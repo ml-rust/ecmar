@@ -319,7 +319,14 @@ fn supports_inline_callee<'a>(
     let len = proto.code.len();
     let mut has_control_flow = false;
     let mut has_return = false;
-    for (i, op) in proto.code.iter().enumerate() {
+    let mut i = 0;
+    while i < len {
+        if let Some(end_pc) = match_private_brand_check(proto, i) {
+            has_control_flow = true;
+            i = end_pc;
+            continue;
+        }
+        let op = &proto.code[i];
         let is_last = i + 1 == len;
         match op {
             OpCode::Return { .. } => {
@@ -354,11 +361,60 @@ fn supports_inline_callee<'a>(
                 }
             }
         }
+        i += 1;
     }
     if has_control_flow && len > MAX_INLINE_MULTIBLOCK_LEN {
         return false;
     }
     has_return && matches!(proto.code.last(), Some(OpCode::Return { .. }))
+}
+
+/// Matches the non-derived instance private brand check sequence emitted by
+/// `emit_check_private_brand`:
+/// `GetPrivate(\0brand_i_...)`, `LoadCtx`, `StrictEq`, `JumpIfTrue(i+5)`, `ThrowTypeError`.
+///
+/// When the `GetPrivate` IC is populated, the shape guard on `obj` uniquely identifies the
+/// class evaluation for non-derived classes, so the callee's closure-env `LoadCtx` is skipped.
+fn match_private_brand_check(proto: &FunctionProto, i: usize) -> Option<usize> {
+    let code = &proto.code;
+    if i + 4 >= code.len() {
+        return None;
+    }
+    let OpCode::GetPrivate {
+        dst: obj_brand,
+        name_idx,
+        ic_idx,
+        ..
+    } = code[i]
+    else {
+        return None;
+    };
+    let is_base_brand = matches!(
+        proto.constants.get(name_idx as usize),
+        Some(Constant::String(s)) if s.starts_with("\0brand_i_")
+    );
+    if !is_base_brand || collect_poly_private_entries(proto, ic_idx).is_empty() {
+        return None;
+    }
+    let OpCode::LoadCtx { dst: cur_brand, .. } = code[i + 1] else {
+        return None;
+    };
+    let OpCode::StrictEq { dst: eq_reg, a, b } = code[i + 2] else {
+        return None;
+    };
+    if !((a == obj_brand && b == cur_brand) || (a == cur_brand && b == obj_brand)) {
+        return None;
+    }
+    let OpCode::JumpIfTrue { cond, target } = code[i + 3] else {
+        return None;
+    };
+    if cond != eq_reg || target as usize != i + 5 {
+        return None;
+    }
+    if !matches!(code[i + 4], OpCode::ThrowTypeError { .. }) {
+        return None;
+    }
+    Some(i + 5)
 }
 
 fn is_direct_native_builtin(builtin_id: BuiltinId, argc: u16, is_method: bool) -> bool {
@@ -765,9 +821,10 @@ fn op_supported_in_inline_callee<'a>(
             is_seq_length_get(proto, *name_idx, *ic_idx)
                 || mono_own_inline_entry(proto, *ic_idx).is_some()
         }
-        OpCode::GetPrivate { ic_idx, .. } => {
+        OpCode::GetPrivate { ic_idx, .. } | OpCode::SetPrivate { ic_idx, .. } => {
             !collect_poly_private_entries(proto, *ic_idx).is_empty()
         }
+        OpCode::ToNumeric { .. } => true,
         OpCode::Call { call_ic_idx, .. } | OpCode::CallMethod { call_ic_idx, .. } => {
             lookup_mono_js_callee(proto, *call_ic_idx, depth, lookup_callee).is_some()
         }
@@ -3502,6 +3559,45 @@ fn inline_straight_line_callee<'a>(
                 );
                 set_reg(&mut regs, dst, val_v);
             }
+            OpCode::SetPrivate {
+                obj, val, ic_idx, ..
+            } => {
+                let entries = collect_poly_private_entries(callee, ic_idx);
+                if entries.is_empty() {
+                    return None;
+                }
+                let obj_v = get_reg(&regs, obj);
+                let val_v = get_reg(&regs, val);
+                let frame = make_frame(graph, pc, &regs);
+                let _ = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::SetPrivate {
+                        obj: obj_v,
+                        val: val_v,
+                        ic_idx,
+                        entries: entries.into_boxed_slice(),
+                        pc,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+            }
+            OpCode::ToNumeric { dst, src } => {
+                let s = get_reg(&regs, src);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::CheckNumber { val: s, frame },
+                    Repr::Boxed,
+                    Facts::number(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
             OpCode::SetPropIc {
                 obj, ic_idx, val, ..
             } => {
@@ -4160,6 +4256,38 @@ fn inline_multiblock_callee<'a>(
         for i in start..end {
             let pc = i as u32;
             let op = code[i];
+            if let Some(end_pc) = match_private_brand_check(callee, i) {
+                let OpCode::GetPrivate {
+                    dst, obj, ic_idx, ..
+                } = op
+                else {
+                    return None;
+                };
+                let entries = collect_poly_private_entries(callee, ic_idx);
+                let obj_v = get_reg(&regs, obj);
+                let frame = make_frame(graph, pc, &regs);
+                let val_v = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GetPrivate {
+                        obj: obj_v,
+                        ic_idx,
+                        entries: entries.into_boxed_slice(),
+                        pc,
+                        dst,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, val_v);
+                let ti = *leader_to_idx.get(&end_pc)?;
+                graph.block_mut(bb).term = Terminator::Jump(blk_ids[ti]);
+                incoming[ti].push((bb, regs.clone()));
+                terminated = true;
+                break;
+            }
             match op {
                 OpCode::Jump { target } => {
                     let ti = *leader_to_idx.get(&(target as usize))?;
@@ -4637,6 +4765,45 @@ fn emit_inline_callee_nonbranch_op<'a>(
                 Facts::unknown(),
             );
             set_reg(regs, dst, val_v);
+        }
+        OpCode::SetPrivate {
+            obj, val, ic_idx, ..
+        } => {
+            let entries = collect_poly_private_entries(callee, ic_idx);
+            if entries.is_empty() {
+                return false;
+            }
+            let obj_v = get_reg(regs, obj);
+            let val_v = get_reg(regs, val);
+            let frame = make_frame(graph, pc, regs);
+            let _ = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                Op::SetPrivate {
+                    obj: obj_v,
+                    val: val_v,
+                    ic_idx,
+                    entries: entries.into_boxed_slice(),
+                    pc,
+                    frame,
+                },
+                Repr::Boxed,
+                Facts::unknown(),
+            );
+        }
+        OpCode::ToNumeric { dst, src } => {
+            let s = get_reg(regs, src);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                Op::CheckNumber { val: s, frame },
+                Repr::Boxed,
+                Facts::number(),
+            );
+            set_reg(regs, dst, id);
         }
         OpCode::SetPropIc {
             obj, ic_idx, val, ..

@@ -563,6 +563,16 @@ pub fn lower_to_cranelift(
             .push(cranelift_codegen::ir::AbiParam::new(types::I64));
         builder.import_signature(sig)
     };
+    let i32_to_str_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        builder.import_signature(sig)
+    };
 
     // Create entry block and load invariant fields from `JitContext`.
     let entry_cl = builder.create_block();
@@ -681,6 +691,7 @@ pub fn lower_to_cranelift(
         push_try_sig,
         pop_try_sig,
         typeof_val_sig,
+        i32_to_str_sig,
         values: HashMap::with_capacity(graph.next_val as usize),
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
@@ -843,6 +854,7 @@ struct LowerState<'a> {
     push_try_sig: SigRef,
     pop_try_sig: SigRef,
     typeof_val_sig: SigRef,
+    i32_to_str_sig: SigRef,
     values: HashMap<ValId, (Value, Repr)>,
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
@@ -3706,179 +3718,275 @@ impl<'a> LowerState<'a> {
                 builder.ins().brif(callee_ok, fast_blk, &[], slow_blk, &[]);
 
                 builder.switch_to_block(fast_blk);
-                self.emit_frame_flush(builder, *frame);
-                if self.has_fuel_limit {
-                    self.flush_fuel(builder);
+                if (*builtin_id, arg_vals.len()) == (BuiltinId::StringCtor, 1) {
+                    let arg0_v = arg_vals[0];
+                    let prefix = builder.ins().ushr_imm_u(arg0_v, 32);
+                    let is_str =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, STRING_HANDLE_PREFIX);
+                    let str_blk = builder.create_block();
+                    let not_str_blk = builder.create_block();
+                    let smi_blk = builder.create_block();
+                    let other_blk = builder.create_block();
+                    builder.set_cold_block(other_blk);
+
+                    builder.ins().brif(is_str, str_blk, &[], not_str_blk, &[]);
+                    builder.switch_to_block(str_blk);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(arg0_v)]);
+
+                    builder.switch_to_block(not_str_blk);
+                    let is_smi = self.is_int(builder, arg0_v);
+                    builder.ins().brif(is_smi, smi_blk, &[], other_blk, &[]);
+
+                    builder.switch_to_block(smi_blk);
+                    let arg0_i32 = builder.ins().ireduce(types::I32, arg0_v);
+                    let small_int_tbl_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted(),
+                        self.ctx_ptr,
+                        offset_of!(JitContext, small_int_strs_ptr) as i32,
+                    );
+                    let has_tbl = builder
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, small_int_tbl_ptr, 0);
+                    let in_range = builder.ins().icmp_imm_s(
+                        IntCC::UnsignedLessThan,
+                        arg0_i32,
+                        crate::vm::SMALL_INT_STR_CACHE_LEN as i64,
+                    );
+                    let cache_ok = builder.ins().band(has_tbl, in_range);
+                    let smi_hit_blk = builder.create_block();
+                    let smi_miss_blk = builder.create_block();
+                    builder.set_cold_block(smi_miss_blk);
+                    builder
+                        .ins()
+                        .brif(cache_ok, smi_hit_blk, &[], smi_miss_blk, &[]);
+
+                    builder.switch_to_block(smi_hit_blk);
+                    let idx_ext = if self.ptr_ty == types::I32 {
+                        arg0_i32
+                    } else {
+                        builder.ins().uextend(self.ptr_ty, arg0_i32)
+                    };
+                    let off = builder.ins().ishl_imm_s(idx_ext, 3);
+                    let entry_ptr = builder.ins().iadd(small_int_tbl_ptr, off);
+                    let cached_bits =
+                        builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), entry_ptr, 0);
+                    builder
+                        .ins()
+                        .jump(done_blk, &[BlockArg::Value(cached_bits)]);
+
+                    builder.switch_to_block(smi_miss_blk);
+                    self.emit_frame_flush(builder, *frame);
+                    if self.has_fuel_limit {
+                        self.flush_fuel(builder);
+                    }
+                    let smi_fn = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted().with_readonly(),
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, i32_to_str) as i32,
+                    );
+                    let smi_call = builder.ins().call_indirect(
+                        self.i32_to_str_sig,
+                        smi_fn,
+                        &[self.ctx_ptr, arg0_i32],
+                    );
+                    let smi_ret = builder.inst_results(smi_call)[0];
+                    self.emit_check_helper_error_to(
+                        builder,
+                        *frame,
+                        done_blk,
+                        &[BlockArg::Value(smi_ret)],
+                    );
+
+                    builder.switch_to_block(other_blk);
+                    self.emit_frame_flush(builder, *frame);
+                    if self.has_fuel_limit {
+                        self.flush_fuel(builder);
+                    }
+                    let other_fn = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted().with_readonly(),
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, string_ctor_1) as i32,
+                    );
+                    let other_call = builder.ins().call_indirect(
+                        self.typeof_val_sig,
+                        other_fn,
+                        &[self.ctx_ptr, arg0_v],
+                    );
+                    let other_ret = builder.inst_results(other_call)[0];
+                    self.emit_check_helper_error_to(
+                        builder,
+                        *frame,
+                        done_blk,
+                        &[BlockArg::Value(other_ret)],
+                    );
+                } else {
+                    self.emit_frame_flush(builder, *frame);
+                    if self.has_fuel_limit {
+                        self.flush_fuel(builder);
+                    }
+                    let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                    let call_ret = match (*builtin_id, arg_vals.len()) {
+                        (BuiltinId::MapGet, 1) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, map_get) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::MapSet, 2) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, map_set) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.ctx_val_3_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, arg_vals[0], arg_vals[1]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::ArrayJoin, argc @ (0 | 1)) => {
+                            let sep_v = if argc == 1 { arg_vals[0] } else { undef_v };
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, array_join) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, sep_v],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::ArraySlice, argc @ (0..=2)) => {
+                            let start_v = if argc >= 1 { arg_vals[0] } else { undef_v };
+                            let end_v = if argc >= 2 { arg_vals[1] } else { undef_v };
+                            let argc_v = builder.ins().iconst(types::I32, argc as i64);
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, array_slice) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_slice_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, argc_v, start_v, end_v],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::StringIndexOf, 1) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, string_index_of) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::StringSlice, 1) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, string_slice_1) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::StringSplit, 1) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, string_split_1) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::ObjectHasOwnProperty, 1) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, has_own_prop) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::ParseInt, argc @ (1 | 2)) => {
+                            let radix_v = if argc == 2 { arg_vals[1] } else { undef_v };
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, parse_int_2) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, arg_vals[0], radix_v],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::ArrayIsArray, 1) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, array_is_array) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.typeof_val_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        _ => return false,
+                    };
+                    self.emit_check_helper_error_to(
+                        builder,
+                        *frame,
+                        done_blk,
+                        &[BlockArg::Value(call_ret)],
+                    );
                 }
-                let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-                let call_ret = match (*builtin_id, arg_vals.len()) {
-                    (BuiltinId::MapGet, 1) => {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, map_get) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.array_push_one_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, this_v, arg_vals[0]],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::MapSet, 2) => {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, map_set) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.ctx_val_3_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, this_v, arg_vals[0], arg_vals[1]],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::ArrayJoin, argc @ (0 | 1)) => {
-                        let sep_v = if argc == 1 { arg_vals[0] } else { undef_v };
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, array_join) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.array_push_one_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, this_v, sep_v],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::ArraySlice, argc @ (0..=2)) => {
-                        let start_v = if argc >= 1 { arg_vals[0] } else { undef_v };
-                        let end_v = if argc >= 2 { arg_vals[1] } else { undef_v };
-                        let argc_v = builder.ins().iconst(types::I32, argc as i64);
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, array_slice) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.array_slice_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, this_v, argc_v, start_v, end_v],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::StringIndexOf, 1) => {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, string_index_of) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.array_push_one_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, this_v, arg_vals[0]],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::StringSlice, 1) => {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, string_slice_1) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.array_push_one_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, this_v, arg_vals[0]],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::StringSplit, 1) => {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, string_split_1) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.array_push_one_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, this_v, arg_vals[0]],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::ObjectHasOwnProperty, 1) => {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, has_own_prop) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.array_push_one_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, this_v, arg_vals[0]],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::ParseInt, argc @ (1 | 2)) => {
-                        let radix_v = if argc == 2 { arg_vals[1] } else { undef_v };
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, parse_int_2) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.array_push_one_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, arg_vals[0], radix_v],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::ArrayIsArray, 1) => {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, array_is_array) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.typeof_val_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, arg_vals[0]],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    (BuiltinId::StringCtor, 1) => {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, string_ctor_1) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.typeof_val_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, arg_vals[0]],
-                        );
-                        builder.inst_results(call)[0]
-                    }
-                    _ => return false,
-                };
-                self.emit_check_helper_error_to(
-                    builder,
-                    *frame,
-                    done_blk,
-                    &[BlockArg::Value(call_ret)],
-                );
 
                 builder.switch_to_block(slow_blk);
                 self.emit_helper_call(
@@ -7743,9 +7851,18 @@ impl<'a> LowerState<'a> {
                 }
                 builder.ins().jump(miss_blk, &[]);
 
-                builder.switch_to_block(miss_blk);
-                let _ = self.emit_bytecode_op_inner(builder, *pc, None, *frame);
-                builder.ins().jump(done_blk, &[]);
+                let is_inlined = self
+                    .graph
+                    .frames
+                    .get(*frame as usize)
+                    .is_some_and(|f| f.caller.is_some());
+                if is_inlined {
+                    self.fill_cold_deopt_block_kind(builder, miss_blk, *frame, DeoptKind::Shape);
+                } else {
+                    builder.switch_to_block(miss_blk);
+                    let _ = self.emit_bytecode_op_inner(builder, *pc, None, *frame);
+                    builder.ins().jump(done_blk, &[]);
+                }
 
                 builder.switch_to_block(done_blk);
                 self.set_val(id, vb, Repr::Boxed);
