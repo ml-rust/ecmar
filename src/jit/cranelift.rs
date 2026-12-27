@@ -905,7 +905,7 @@ impl JitCompiler {
                 res
             };
             match opt_sites {
-                Ok(deopt_sites) => {
+                Ok((deopt_sites, validity_cells)) => {
                     let ir_insts = self.ctx.func.dfg.num_insts();
                     let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
                     let code_bytes = match self.ctx.compile(isa, &mut trap_sink) {
@@ -922,7 +922,7 @@ impl JitCompiler {
                             &mut embedded_proto_ids,
                             caller_proto_id,
                         );
-                        return Some((code_bytes, deopt_sites, embedded_proto_ids, Vec::new()));
+                        return Some((code_bytes, deopt_sites, embedded_proto_ids, validity_cells));
                     }
                     self.last_inline_stats.opt_refusal =
                         Some(crate::jit::opt::OptRefusalReason::LowerFailed);

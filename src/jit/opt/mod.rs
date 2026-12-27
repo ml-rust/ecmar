@@ -495,6 +495,23 @@ pub enum PropGetEntry {
         /// Expected direct prototype handle index (`0` for `null` prototype).
         expected_proto_idx: u32,
     },
+    /// Multi-hop prototype data property on `holder_idx` guarded by a `ValidityCell`.
+    ProtoChain {
+        /// Expected receiver hidden-class shape ID.
+        shape: u32,
+        /// Expected direct prototype handle index (`0` for `null` prototype).
+        expected_proto_idx: u32,
+        /// Prototype holder arena handle index.
+        holder_idx: u32,
+        /// Slot index on the holder prototype object.
+        slot: u32,
+        /// Optional expected hidden-class shape ID of the holder prototype.
+        proto_shape: Option<u32>,
+        /// Raw pointer to the `ValidityCell`'s `AtomicU32` version word.
+        validity_cell_ptr: usize,
+        /// Expected `ValidityCell` version.
+        expected_version: u32,
+    },
 }
 
 /// Single cached entry in a polymorphic property write ([`Op::SetPropPoly`]).
@@ -956,7 +973,7 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
-    /// Polymorphic property read with inline/overflow own & 1-hop proto dispatch,
+    /// Polymorphic property read with inline/overflow own & proto dispatch,
     /// falling back directly to `JitHelpers::get_prop` on miss.
     GetPropPoly {
         /// Receiver object value.
@@ -965,8 +982,17 @@ pub enum Op {
         name_idx: u16,
         /// Inline cache slot index.
         ic_idx: u16,
-        /// Cached shape entries (up to 4).
+        /// Cached shape entries (up to 8).
         entries: Box<[PropGetEntry]>,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Computed property read via `JitHelpers::get_index` (avoids `exec_single_op`).
+    GetIndexSlow {
+        /// Receiver object value.
+        obj: ValId,
+        /// Computed property key value.
+        key: ValId,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -1250,6 +1276,7 @@ pub fn op_effects(op: &Op) -> Effects {
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
         | Op::GetPropPoly { .. }
+        | Op::GetIndexSlow { .. }
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
@@ -1296,6 +1323,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
         | Op::GetPropPoly { .. }
+        | Op::GetIndexSlow { .. }
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
@@ -1415,6 +1443,10 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         Op::ArrayPushOne { arr, val, .. } => {
             f(*arr);
             f(*val);
+        }
+        Op::GetIndexSlow { obj, key, .. } => {
+            f(*obj);
+            f(*key);
         }
         Op::StoreCtx { val, .. } => f(*val),
         Op::UnboxI32(v)
@@ -1573,6 +1605,10 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         Op::ArrayPushOne { arr, val, .. } => {
             *arr = f(*arr);
             *val = f(*val);
+        }
+        Op::GetIndexSlow { obj, key, .. } => {
+            *obj = f(*obj);
+            *key = f(*key);
         }
         Op::StoreCtx { val, .. } => *val = f(*val),
         Op::UnboxI32(v)
@@ -1781,6 +1817,8 @@ pub struct OptGraph {
     pub osr_entry: Option<u32>,
     /// Optional destination register indexed by bytecode PC (for unspecialized fallback lowering).
     pub pc_dst: Vec<Option<u16>>,
+    /// Validity cells pinned by prototype-chain IC guards embedded as raw pointers in code.
+    pub validity_cells: Vec<crate::vm::ValidityCellGuard>,
 }
 
 impl OptGraph {
@@ -1797,6 +1835,7 @@ impl OptGraph {
             entry: BlockId(0),
             osr_entry: None,
             pc_dst: Vec::new(),
+            validity_cells: Vec::new(),
         }
     }
 
@@ -2207,11 +2246,18 @@ pub fn try_build_ir<'a>(
     call_conv: cranelift_codegen::isa::CallConv,
     has_fuel_limit: bool,
     lookup_callee: &dyn Fn(u32) -> Option<crate::jit::cranelift::ProtoView<'a>>,
-) -> Result<Vec<crate::jit::cranelift::DeoptSite>, OptRefusalReason> {
+) -> Result<
+    (
+        Vec<crate::jit::cranelift::DeoptSite>,
+        Vec<crate::vm::ValidityCellGuard>,
+    ),
+    OptRefusalReason,
+> {
     let deopted_set: HashSet<u32> = deopted.iter().copied().collect();
     let mut graph =
         build::build_graph_with_lookup(proto_id, proto, deopted_set, osr_entry, lookup_callee)?;
     optimize(&mut graph);
-    lower::lower_to_cranelift(builder, &graph, ptr_ty, call_conv, has_fuel_limit)
-        .ok_or(OptRefusalReason::LowerFailed)
+    let sites = lower::lower_to_cranelift(builder, &graph, ptr_ty, call_conv, has_fuel_limit)
+        .ok_or(OptRefusalReason::LowerFailed)?;
+    Ok((sites, graph.validity_cells))
 }

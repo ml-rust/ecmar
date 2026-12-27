@@ -585,6 +585,11 @@ fn insert_boundary_conversions(
                     let f = Some(*frame);
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
                 }
+                Op::GetIndexSlow { obj, key, frame } => {
+                    let f = Some(*frame);
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
+                    *key = coerce_for(graph, &mut new_insts, reprs, *key, Repr::Boxed, f);
+                }
                 Op::LoadSeqElement {
                     obj, idx, frame, ..
                 } => {

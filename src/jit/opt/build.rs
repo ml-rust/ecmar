@@ -16,7 +16,7 @@ use crate::jit::cranelift::ProtoView;
 use crate::value::HeapKind;
 
 /// Maximum number of polymorphic property IC arms emitted inline in `opt`.
-const MAX_OPT_POLY_ARMS: usize = 4;
+const MAX_OPT_POLY_ARMS: usize = 8;
 
 /// Returns the single monomorphic own-data `(shape, slot)` entry (inline or overflow)
 /// if `ic_idx` holds no proto, setter, or transition entries.
@@ -41,7 +41,11 @@ fn mono_own_inline_entry(proto: &FunctionProto, ic_idx: u16) -> Option<IcEntry> 
 }
 
 /// Collects up to [`MAX_OPT_POLY_ARMS`] own (inline/overflow) and 1-hop prototype data entries.
-fn collect_poly_get_entries(proto: &FunctionProto, ic_idx: u16) -> Vec<super::PropGetEntry> {
+fn collect_poly_get_entries(
+    proto: &FunctionProto,
+    ic_idx: u16,
+    validity_cells: &mut Vec<crate::vm::ValidityCellGuard>,
+) -> Vec<super::PropGetEntry> {
     let Some(slot) = proto.ic_slot(ic_idx as usize) else {
         return Vec::new();
     };
@@ -90,6 +94,17 @@ fn collect_poly_get_entries(proto: &FunctionProto, ic_idx: u16) -> Vec<super::Pr
                             holder_idx: p.holder_handle.index(),
                             proto_shape: proto_shape.0,
                             slot: p.holder_slot,
+                        });
+                    } else if let Some(guard) = p.cell.as_ref() {
+                        validity_cells.push(guard.clone());
+                        out.push(super::PropGetEntry::ProtoChain {
+                            shape: p.receiver_shape.0,
+                            expected_proto_idx: p.expected_proto.map_or(0, |h| h.index()),
+                            holder_idx: p.holder_handle.index(),
+                            slot: p.holder_slot,
+                            proto_shape: p.proto_shape.map(|s| s.0),
+                            validity_cell_ptr: guard.version_ptr() as usize,
+                            expected_version: guard.version,
                         });
                     }
                 }
@@ -166,7 +181,7 @@ fn collect_poly_set_entries(proto: &FunctionProto, ic_idx: u16) -> Vec<super::Pr
 /// Returns a cached shape-transition entry (null or ordinary prototype).
 fn mono_proto_transition(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u32, u32, u32)> {
     let ic = proto.ic_slot(ic_idx as usize)?.as_full()?;
-    if ic.entries().is_empty() && ic.setter_count() == 0 && ic.transition_count() == 1 {
+    if ic.setter_count() == 0 && ic.transition_count() == 1 {
         let t = ic.transition_entry()?;
         if t.is_cell_valid() {
             let expected_proto_idx = t.proto.map_or(0, |h| h.index());
@@ -1353,6 +1368,23 @@ pub fn build_graph_with_lookup<'a>(
                         );
                         set_reg(&mut cur_regs, dst, id);
                     }
+                    OpCode::GetIndex { dst, obj, key } => {
+                        let obj_v = get_reg(&cur_regs, obj);
+                        let key_v = get_reg(&cur_regs, key);
+                        let id = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::GetIndexSlow {
+                                obj: obj_v,
+                                key: key_v,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, dst, id);
+                    }
                     OpCode::SetPropIc {
                         obj,
                         name_idx,
@@ -1906,7 +1938,8 @@ pub fn build_graph_with_lookup<'a>(
                         );
                         set_reg(&mut cur_regs, dst, val_v);
                     } else {
-                        let poly_entries = collect_poly_get_entries(proto, ic_idx);
+                        let poly_entries =
+                            collect_poly_get_entries(proto, ic_idx, &mut graph.validity_cells);
                         let op = if !poly_entries.is_empty() {
                             Op::GetPropPoly {
                                 obj: obj_v,

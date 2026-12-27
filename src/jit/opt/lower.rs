@@ -131,6 +131,7 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::StoreCtx { .. }
                 | Op::GetProp { .. }
                 | Op::GetPropPoly { .. }
+                | Op::GetIndexSlow { .. }
                 | Op::GetPrivate { .. }
                 | Op::SetProp { .. }
                 | Op::SetPropPoly { .. }
@@ -1813,6 +1814,54 @@ impl<'a> LowerState<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_helper_call(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        callee_v: Value,
+        this_v: Value,
+        arg_vals: &[Value],
+        call_ic_idx: Option<u32>,
+        frame: u32,
+        done_blk: Block,
+    ) {
+        self.emit_frame_flush(builder, frame);
+        if self.has_fuel_limit {
+            self.flush_fuel(builder);
+        }
+        let args_ptr = if arg_vals.is_empty() {
+            builder.ins().iconst(self.ptr_ty, 0)
+        } else {
+            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                (arg_vals.len() * 8) as u32,
+                3,
+            ));
+            for (i, &av) in arg_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .stack_store(types::I64, av, slot, (i * 8) as i32);
+            }
+            builder.ins().stack_addr(self.ptr_ty, slot, 0)
+        };
+        let call_fn = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, call) as i32,
+        );
+        let slow_argc = builder.ins().iconst(types::I32, arg_vals.len() as i64);
+        let ic_bits = call_ic_idx.unwrap_or(u32::MAX);
+        let slow_ic = builder.ins().iconst(types::I32, i64::from(ic_bits));
+        let slow_call = builder.ins().call_indirect(
+            self.call_sig,
+            call_fn,
+            &[self.ctx_ptr, callee_v, this_v, args_ptr, slow_argc, slow_ic],
+        );
+        let slow_ret = builder.inst_results(slow_call)[0];
+        self.emit_check_helper_error_to(builder, frame, done_blk, &[BlockArg::Value(slow_ret)]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_call(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -1825,13 +1874,8 @@ impl<'a> LowerState<'a> {
         pc: u32,
         frame: u32,
     ) -> bool {
-        let dst = self.graph.pc_dst.get(pc as usize).copied().flatten();
-        let Some(callee_pid) = expected_proto else {
-            let out_v = self.emit_bytecode_op_inner(builder, pc, dst, frame);
-            self.set_val(id, out_v, Repr::Boxed);
-            return true;
-        };
         if args.len() > 8 {
+            let dst = self.graph.pc_dst.get(pc as usize).copied().flatten();
             let out_v = self.emit_bytecode_op_inner(builder, pc, dst, frame);
             self.set_val(id, out_v, Repr::Boxed);
             return true;
@@ -1851,6 +1895,23 @@ impl<'a> LowerState<'a> {
         }
         let callee_v = self.box_to_i64(builder, callee_raw, callee_repr);
         let this_v = self.box_to_i64(builder, this_raw, this_repr);
+
+        let Some(callee_pid) = expected_proto else {
+            let done_blk = builder.create_block();
+            let result_param = builder.append_block_param(done_blk, types::I64);
+            self.emit_helper_call(
+                builder,
+                callee_v,
+                this_v,
+                &arg_vals,
+                call_ic_idx,
+                frame,
+                done_blk,
+            );
+            builder.switch_to_block(done_blk);
+            self.set_val(id, result_param, Repr::Boxed);
+            return true;
+        };
 
         let slow_blk = builder.create_block();
         builder.set_cold_block(slow_blk);
@@ -2717,41 +2778,15 @@ impl<'a> LowerState<'a> {
 
         // Cold fallback: call `JitHelpers::call` directly (avoids `exec_single_op`).
         builder.switch_to_block(slow_blk);
-        self.emit_frame_flush(builder, frame);
-        if self.has_fuel_limit {
-            self.flush_fuel(builder);
-        }
-        let args_ptr = if arg_vals.is_empty() {
-            builder.ins().iconst(self.ptr_ty, 0)
-        } else {
-            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                (arg_vals.len() * 8) as u32,
-                3,
-            ));
-            for (i, &av) in arg_vals.iter().enumerate() {
-                builder
-                    .ins()
-                    .stack_store(self.ptr_ty, av, slot, (i * 8) as i32);
-            }
-            builder.ins().stack_addr(self.ptr_ty, slot, 0)
-        };
-        let call_fn = builder.ins().load(
-            self.ptr_ty,
-            MemFlagsData::trusted().with_readonly(),
-            self.helpers_ptr,
-            offset_of!(JitHelpers, call) as i32,
+        self.emit_helper_call(
+            builder,
+            callee_v,
+            this_v,
+            &arg_vals,
+            call_ic_idx,
+            frame,
+            done_blk,
         );
-        let slow_argc = builder.ins().iconst(types::I32, arg_vals.len() as i64);
-        let ic_bits = call_ic_idx.unwrap_or(u32::MAX);
-        let slow_ic = builder.ins().iconst(types::I32, i64::from(ic_bits));
-        let slow_call = builder.ins().call_indirect(
-            self.call_sig,
-            call_fn,
-            &[self.ctx_ptr, callee_v, this_v, args_ptr, slow_argc, slow_ic],
-        );
-        let slow_ret = builder.inst_results(slow_call)[0];
-        self.emit_check_helper_error_to(builder, frame, done_blk, &[BlockArg::Value(slow_ret)]);
 
         builder.switch_to_block(done_blk);
         self.set_val(id, result_param, Repr::Boxed);
@@ -4377,6 +4412,7 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
+                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -4390,6 +4426,33 @@ impl<'a> LowerState<'a> {
                     self.get_prop_sig,
                     fn_ptr,
                     &[self.ctx_ptr, ob, n_v, ic_v],
+                );
+                let res = builder.inst_results(call)[0];
+                self.emit_check_helper_error_to(builder, *frame, done_blk, &[BlockArg::Value(res)]);
+                builder.switch_to_block(done_blk);
+                self.set_val(id, out_param, Repr::Boxed);
+            }
+            Op::GetIndexSlow { obj, key, frame } => {
+                let (Some((ov, or)), Some((kv, kr))) = (self.get_val(*obj), self.get_val(*key))
+                else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let kb = self.box_to_i64(builder, kv, kr);
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I64);
+                self.emit_frame_flush(builder, *frame);
+                self.flush_fuel(builder);
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, get_index) as i32,
+                );
+                let call = builder.ins().call_indirect(
+                    self.array_push_one_sig,
+                    fn_ptr,
+                    &[self.ctx_ptr, ob, kb],
                 );
                 let res = builder.inst_results(call)[0];
                 self.emit_check_helper_error_to(builder, *frame, done_blk, &[BlockArg::Value(res)]);
@@ -4556,12 +4619,101 @@ impl<'a> LowerState<'a> {
                             self.bump_ic_hit(builder);
                             builder.ins().jump(done_blk, &[BlockArg::Value(undef_v)]);
                         }
+                        PropGetEntry::ProtoChain {
+                            shape,
+                            expected_proto_idx,
+                            holder_idx,
+                            slot,
+                            proto_shape,
+                            validity_cell_ptr,
+                            expected_version,
+                        } => {
+                            let want_shape = builder.ins().iconst(types::I32, i64::from(shape));
+                            let eq_shape =
+                                builder.ins().icmp(IntCC::Equal, actual_shape, want_shape);
+                            let recv_proto =
+                                builder
+                                    .ins()
+                                    .load(types::I32, MemFlagsData::trusted(), hdr, 8);
+                            let want_proto = builder
+                                .ins()
+                                .iconst(types::I32, i64::from(expected_proto_idx));
+                            let eq_proto = builder.ins().icmp(IntCC::Equal, recv_proto, want_proto);
+                            let both = builder.ins().band(eq_shape, eq_proto);
+                            builder.ins().brif(both, hit_blk, &[], next_blk, &[]);
+
+                            builder.switch_to_block(hit_blk);
+                            let cell_ptr =
+                                builder.ins().iconst(self.ptr_ty, validity_cell_ptr as i64);
+                            let cur_ver = builder.ins().load(
+                                types::I32,
+                                MemFlagsData::trusted(),
+                                cell_ptr,
+                                0,
+                            );
+                            let cell_ok = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                cur_ver,
+                                i64::from(expected_version),
+                            );
+                            let h_off = builder.ins().iconst(types::I32, i64::from(holder_idx));
+                            let h_hdr = self.emit_arena_hdr(builder, h_off);
+                            let h_flags =
+                                builder
+                                    .ins()
+                                    .load(types::I8, MemFlagsData::trusted(), h_hdr, 7);
+                            let h_dict = builder
+                                .ins()
+                                .band_imm_s(h_flags, i64::from(CellFlags::DICT_MODE.bits()));
+                            let h_not_dict = builder.ins().icmp_imm_s(IntCC::Equal, h_dict, 0);
+                            let h_len = builder.ins().load(
+                                types::I32,
+                                MemFlagsData::trusted(),
+                                h_hdr,
+                                (16 + INLINE_PROP_SLOTS * 8) as i32,
+                            );
+                            let h_slot_ok = builder.ins().icmp_imm_s(
+                                IntCC::UnsignedGreaterThan,
+                                h_len,
+                                i64::from(slot),
+                            );
+                            let mut h_ok = builder.ins().band(cell_ok, h_not_dict);
+                            h_ok = builder.ins().band(h_ok, h_slot_ok);
+                            if let Some(ps) = proto_shape {
+                                let h_shape = builder.ins().load(
+                                    types::I32,
+                                    MemFlagsData::trusted(),
+                                    h_hdr,
+                                    0,
+                                );
+                                let want_h_shape = builder.ins().iconst(types::I32, i64::from(ps));
+                                let h_shape_ok =
+                                    builder.ins().icmp(IntCC::Equal, h_shape, want_h_shape);
+                                h_ok = builder.ins().band(h_ok, h_shape_ok);
+                            }
+                            let h_load_blk = builder.create_block();
+                            builder.ins().brif(h_ok, h_load_blk, &[], miss_blk, &[]);
+
+                            builder.switch_to_block(h_load_blk);
+                            let (_, slot_hdr, slot_off) = self.emit_arena_slot_addr_checked(
+                                builder, h_off, h_hdr, slot, miss_blk,
+                            );
+                            let loaded = builder.ins().load(
+                                types::I64,
+                                MemFlagsData::trusted(),
+                                slot_hdr,
+                                slot_off,
+                            );
+                            self.bump_ic_hit(builder);
+                            builder.ins().jump(done_blk, &[BlockArg::Value(loaded)]);
+                        }
                     }
                     builder.switch_to_block(next_blk);
                 }
                 builder.ins().jump(miss_blk, &[]);
 
                 builder.switch_to_block(miss_blk);
+                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -4662,6 +4814,7 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let vb = self.box_to_i64(builder, vv, vr);
                 let done_blk = builder.create_block();
+                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let helper_off = if *define_own {
                     offset_of!(JitHelpers, define_own_prop)
@@ -4758,6 +4911,7 @@ impl<'a> LowerState<'a> {
                 builder.ins().jump(miss_blk, &[]);
 
                 builder.switch_to_block(miss_blk);
+                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -4912,6 +5066,7 @@ impl<'a> LowerState<'a> {
                 }
 
                 builder.switch_to_block(miss_blk);
+                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let helper_off = if *define_own {
                     offset_of!(JitHelpers, define_own_prop)
