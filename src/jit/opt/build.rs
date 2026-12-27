@@ -2163,6 +2163,12 @@ pub fn build_graph_with_lookup<'a>(
                         } else {
                             collect_poly_set_entries(proto, ic_idx)
                         };
+                        let is_mega = !has_transitions
+                            && poly_entries.is_empty()
+                            && matches!(
+                                proto.ic_slot(ic_idx as usize),
+                                Some(IcSlot::Full(ic)) if ic.state() == IcState::Megamorphic
+                            );
                         let op = if !poly_entries.is_empty() {
                             Op::SetPropPoly {
                                 obj: obj_v,
@@ -2170,6 +2176,15 @@ pub fn build_graph_with_lookup<'a>(
                                 ic_idx,
                                 val: val_v,
                                 entries: poly_entries.into_boxed_slice(),
+                                frame,
+                            }
+                        } else if is_mega && let Some(atom_id) = mega_prop_atom(proto, name_idx) {
+                            Op::SetPropMega {
+                                obj: obj_v,
+                                name_idx,
+                                atom_id,
+                                ic_idx,
+                                val: val_v,
                                 frame,
                             }
                         } else if let Some((old_shape, new_shape, slot, expected_proto_idx)) =

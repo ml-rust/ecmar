@@ -1115,6 +1115,22 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Megamorphic property write probing the VM-wide direct-mapped cache,
+    /// falling back directly to `JitHelpers::set_prop` on miss.
+    SetPropMega {
+        /// Receiver object value.
+        obj: ValId,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Interned property atom id (`atom.0 < u32::MAX`).
+        atom_id: u32,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Value to store.
+        val: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Shape-transition property write for null- or ordinary-prototype objects via
     /// inline transition (for `define_own` inline slots) or `JitHelpers::set_prop_transition`,
     /// falling back to `JitHelpers::define_own_prop` / `JitHelpers::set_prop` on miss.
@@ -1383,6 +1399,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
+        | Op::SetPropMega { .. }
         | Op::SetPropTransition { .. }
         | Op::SetPrivate { .. }
         | Op::GenericArith { .. }
@@ -1438,6 +1455,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::GetPrivate { .. }
         | Op::SetProp { .. }
         | Op::SetPropPoly { .. }
+        | Op::SetPropMega { .. }
         | Op::SetPropTransition { .. }
         | Op::SetPrivate { .. }
         | Op::GenericArith { .. }
@@ -1650,6 +1668,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         Op::StoreField { obj, val, .. }
         | Op::SetProp { obj, val, .. }
         | Op::SetPropPoly { obj, val, .. }
+        | Op::SetPropMega { obj, val, .. }
         | Op::SetPropTransition { obj, val, .. }
         | Op::SetPrivate { obj, val, .. } => {
             f(*obj);
@@ -1842,6 +1861,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         Op::StoreField { obj, val, .. }
         | Op::SetProp { obj, val, .. }
         | Op::SetPropPoly { obj, val, .. }
+        | Op::SetPropMega { obj, val, .. }
         | Op::SetPropTransition { obj, val, .. }
         | Op::SetPrivate { obj, val, .. } => {
             *obj = f(*obj);
@@ -2421,7 +2441,6 @@ fn op_is_general_form(op: &Op) -> bool {
                 ..
             }
             | Op::GetIndexSlow { .. }
-            | Op::GenericArith { .. }
             | Op::GenericBit { .. }
             | Op::GenericToNumeric { .. }
             | Op::Call {
@@ -2432,6 +2451,9 @@ fn op_is_general_form(op: &Op) -> bool {
             | Op::PushTry { .. }
             | Op::PopTry
             | Op::Typeof { .. }
+    ) || matches!(
+        op,
+        Op::GenericArith { op, .. } if !matches!(op, ArithOp::Add)
     ) || matches!(
         op,
         Op::NewArray { elems, .. } if elems.len() > crate::heap::arena_store::INLINE_ARRAY_CAP
