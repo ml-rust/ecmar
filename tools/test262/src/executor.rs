@@ -116,6 +116,7 @@ fn execute_in_realm(
     let mut cfg = VmConfig {
         max_heap_bytes: opts.max_heap_bytes,
         fuel: opts.fuel,
+        shadow_realm: true,
         ..Default::default()
     };
 

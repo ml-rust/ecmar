@@ -1362,6 +1362,9 @@ pub struct VmConfig {
     pub max_native_stack_bytes: usize,
     /// Maximum executable JIT code bytes allocated by this VM's `CodeArena` (default: 64 MiB).
     pub max_jit_code_bytes: usize,
+    /// Expose the experimental `ShadowRealm` global in every realm (default: `false`,
+    /// matching V8's `--harmony-shadow-realm` flag).
+    pub shadow_realm: bool,
 }
 
 impl std::fmt::Debug for VmConfig {
@@ -1381,6 +1384,7 @@ impl std::fmt::Debug for VmConfig {
             .field("max_call_depth", &self.max_call_depth)
             .field("max_native_stack_bytes", &self.max_native_stack_bytes)
             .field("max_jit_code_bytes", &self.max_jit_code_bytes)
+            .field("shadow_realm", &self.shadow_realm)
             .finish()
     }
 }
@@ -1406,6 +1410,7 @@ impl Default for VmConfig {
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
             max_native_stack_bytes: 0,
             max_jit_code_bytes: 64 * 1024 * 1024,
+            shadow_realm: false,
         }
     }
 }
@@ -1971,6 +1976,8 @@ pub struct Vm {
     pub(crate) tier2_window_spent_ns: u64,
     /// Maximum JavaScript call-stack depth before raising `RangeError`.
     pub max_call_depth: usize,
+    /// Whether the experimental `ShadowRealm` global is exposed in realms on this VM.
+    pub(crate) shadow_realm_enabled: bool,
     /// Native OS thread stack size budget in bytes for the stack guard (`0` = default 8 MiB).
     pub(crate) max_native_stack_bytes: usize,
     /// Lowest permitted native stack pointer while inside a guarded VM entry (`0` = inactive).
@@ -2421,10 +2428,13 @@ impl Vm {
         let array_species_cell = std::sync::Arc::new(ValidityCell::new(std::sync::Arc::clone(
             &validity_cell_live_count,
         )));
-        let cur_realm = Box::new(crate::vm::RealmState::new(
+        let mut cur_realm = Box::new(crate::vm::RealmState::new(
             1,
             std::sync::Arc::clone(&validity_cell_live_count),
         ));
+        if !config.shadow_realm {
+            cur_realm.lazy_builtins |= crate::vm::realm_state::LAZY_SHADOW_REALM;
+        }
         let mut heap = Heap::new(config.max_heap_bytes);
         let initial_cell_bytes = crate::vm::VALIDITY_CELL_BYTES;
         heap.add_external_bytes(initial_cell_bytes);
@@ -2523,6 +2533,7 @@ impl Vm {
             #[cfg(feature = "jit")]
             tier2_window_spent_ns: 0,
             max_call_depth: config.max_call_depth,
+            shadow_realm_enabled: config.shadow_realm,
             max_native_stack_bytes: config.max_native_stack_bytes,
             native_stack_limit: 0,
             proxy_depth: 0,
@@ -4480,10 +4491,13 @@ impl Vm {
     pub fn create_realm(&mut self) -> EcmaResult<RealmId> {
         self.bump_global_struct_epoch();
         let epoch = self.alloc_global_epoch();
-        let new_state = Box::new(crate::vm::RealmState::new(
+        let mut new_state = Box::new(crate::vm::RealmState::new(
             epoch,
             std::sync::Arc::clone(&self.validity_cell_live_count),
         ));
+        if !self.shadow_realm_enabled {
+            new_state.lazy_builtins |= crate::vm::realm_state::LAZY_SHADOW_REALM;
+        }
         let cur_idx = self.current_realm.index as usize;
         let reuse = self.realms.iter().enumerate().find_map(|(idx, slot)| {
             if idx != cur_idx && slot.state.is_none() && slot.is_collectable() {

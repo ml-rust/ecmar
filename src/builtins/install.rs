@@ -303,7 +303,12 @@ pub(crate) fn install_lazy_group(vm: &mut Vm, bit: u16) -> EcmaResult<()> {
         LAZY_DATE => {
             date::install(vm, obj_proto).and_then(|()| ensure_builtin_fn_meta(vm, "Date", 7))
         }
-        LAZY_SHADOW_REALM => shadow_realm::install(vm, obj_proto),
+        LAZY_SHADOW_REALM => {
+            if !vm.shadow_realm_enabled {
+                return Ok(());
+            }
+            shadow_realm::install(vm, obj_proto)
+        }
         _ => Ok(()),
     };
     if !charge_script {

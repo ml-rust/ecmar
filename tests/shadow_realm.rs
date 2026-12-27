@@ -2,10 +2,43 @@
 
 use ecmar::{EcmaError, EcmaResult, Realm, VmConfig};
 
+fn shadow_realm() -> EcmaResult<Realm> {
+    Realm::with_config(VmConfig {
+        shadow_realm: true,
+        ..VmConfig::default()
+    })
+}
+
+/// `ShadowRealm` is off by default and hidden from every realm.
+#[test]
+fn shadow_realm_hidden_by_default() -> EcmaResult<()> {
+    let check = "[
+        typeof ShadowRealm,
+        'ShadowRealm' in globalThis,
+        Object.hasOwn(globalThis, 'ShadowRealm'),
+        Object.prototype.hasOwnProperty.call(globalThis, 'ShadowRealm'),
+        Object.getOwnPropertyNames(globalThis).includes('ShadowRealm'),
+        Reflect.ownKeys(globalThis).includes('ShadowRealm'),
+    ].join()";
+    let mut realm = Realm::new()?;
+    let root = realm.eval(check)?;
+    assert_eq!(
+        realm.format_value(root),
+        "undefined,false,false,false,false,false"
+    );
+    let second = realm.create_realm()?;
+    let other = realm.eval_in_realm(second, check)?;
+    assert_eq!(
+        realm.format_value(other),
+        "undefined,false,false,false,false,false"
+    );
+    Ok(())
+}
+
 /// Values cross a `ShadowRealm` boundary as primitives or wrapped functions only.
 #[test]
 fn shadow_realm_wraps_functions_in_both_directions() -> EcmaResult<()> {
-    let mut realm = Realm::new()?;
+    let mut realm = shadow_realm()?;
     let out = realm.eval(
         "var r = new ShadowRealm();
          var log = [];
@@ -32,7 +65,7 @@ fn shadow_realm_wraps_functions_in_both_directions() -> EcmaResult<()> {
 
 #[test]
 fn shadow_realm_survives_gc_and_deep_recursion() -> EcmaResult<()> {
-    let mut realm = Realm::new()?;
+    let mut realm = shadow_realm()?;
     realm.eval(
         "var r = new ShadowRealm();
          var keep = r.evaluate('var n = 0; () => { n++; return () => n; }');
@@ -56,12 +89,13 @@ fn shadow_realm_survives_gc_and_deep_recursion() -> EcmaResult<()> {
 fn shadow_realm_obeys_heap_and_fuel_limits() -> EcmaResult<()> {
     let mut realm = Realm::with_config(VmConfig {
         max_heap_bytes: 8 * 1024 * 1024,
+        shadow_realm: true,
         ..VmConfig::default()
     })?;
     let res = realm.eval("var all = []; for (;;) all.push(new ShadowRealm());");
     assert!(matches!(res, Err(EcmaError::OutOfMemory)), "{res:?}");
 
-    let mut realm = Realm::new()?;
+    let mut realm = shadow_realm()?;
     realm.set_fuel(200_000);
     let res = realm.eval("try { new ShadowRealm().evaluate('for (;;) {}'); } catch (e) { 1 }");
     assert!(matches!(res, Err(EcmaError::FuelExhausted)), "{res:?}");
@@ -80,7 +114,7 @@ fn shadow_realm_has_its_own_module_map() -> EcmaResult<()> {
             Ok("let n = 0; export function next() { return ++n; } export const obj = {};".into())
         }
     }
-    let mut realm = Realm::new()?;
+    let mut realm = shadow_realm()?;
     realm.set_module_loader(Some(Box::new(Loader)));
     realm.eval(
         "var log = [];
@@ -108,6 +142,7 @@ fn shadow_realm_has_its_own_module_map() -> EcmaResult<()> {
 fn unreachable_shadow_realms_are_reclaimed() -> EcmaResult<()> {
     let mut realm = Realm::with_config(VmConfig {
         max_heap_bytes: 24 * 1024 * 1024,
+        shadow_realm: true,
         ..VmConfig::default()
     })?;
     // Lazily installed built-ins must not raise the heap limit either.
@@ -146,7 +181,7 @@ fn import_value_waits_for_a_pending_module() -> EcmaResult<()> {
             Ok(ecmar::ModuleSource::Pending)
         }
     }
-    let mut realm = Realm::new()?;
+    let mut realm = shadow_realm()?;
     realm.set_module_loader(Some(Box::new(Loader)));
     realm.eval(
         "var log = [];
@@ -170,6 +205,7 @@ fn hot_calls_cross_the_boundary() -> EcmaResult<()> {
         baseline_threshold: 2,
         hot_threshold: 50,
         sync_jit: true,
+        shadow_realm: true,
         ..VmConfig::default()
     })?;
     let out = realm.eval(
@@ -186,7 +222,7 @@ fn hot_calls_cross_the_boundary() -> EcmaResult<()> {
 /// Built-ins that are installed on first use are own properties of every global object.
 #[test]
 fn unused_builtins_are_own_properties_of_the_global() -> EcmaResult<()> {
-    let mut realm = Realm::new()?;
+    let mut realm = shadow_realm()?;
     let out = realm.eval(
         "var src = \"['Date', 'WeakMap', 'ShadowRealm', 'missing'].map((k) => Object.hasOwn(globalThis, k)).join()\";
          (0, eval)(src) + ';' + new ShadowRealm().evaluate(src)",
