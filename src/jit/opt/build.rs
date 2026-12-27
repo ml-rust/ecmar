@@ -1,9 +1,9 @@
 //! Pass 1: Register bytecode → typed SSA [`OptGraph`].
 //!
-//! Part D1 covers pure integer/float arithmetic, bitwise ops, comparisons, constants,
-//! local moves, branches, loops, and returns. Functions with unsupported opcodes,
-//! `try`/`with`, `arguments`, `eval`, `new.target`, `super`, generators, or `async`
-//! return `false` from [`supports_proto`] so the existing compiler handles them.
+//! Lowers register bytecode into the typed SSA [`OptGraph`] IR. Functions whose
+//! optimized graph retains general-form operations in loops (or too many outside
+//! loops) are declined by the quality gate so the baseline/legacy compiler handles
+//! them.
 
 use std::collections::{HashMap, HashSet};
 
