@@ -973,8 +973,8 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
-    /// Shape-transition property write for null-prototype objects via `JitHelpers::set_prop_transition`,
-    /// falling back directly to `JitHelpers::set_prop` on miss.
+    /// Shape-transition property write for null- or ordinary-prototype objects via
+    /// `JitHelpers::set_prop_transition`, falling back directly to `JitHelpers::set_prop` on miss.
     SetPropTransition {
         /// Receiver object value.
         obj: ValId,
@@ -1001,6 +1001,34 @@ pub enum Op {
         shape: u32,
         /// Inline slot count.
         slot_count: u16,
+    },
+    /// Allocates an empty ordinary object via `JitHelpers::new_object`.
+    NewObject {
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Allocates an array literal of `elems` via `JitHelpers::new_array`.
+    NewArray {
+        /// Element values (contiguous in source registers).
+        elems: Box<[ValId]>,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Pushes an exception handler entry via `JitHelpers::push_try`.
+    PushTry {
+        /// Instruction index of catch handler (`u32::MAX` if absent).
+        catch_target: u32,
+        /// Register receiving thrown value in catch handler.
+        catch_reg: u16,
+        /// Instruction index of finally handler (`u32::MAX` if absent).
+        finally_target: u32,
+    },
+    /// Pops the top exception handler entry via `JitHelpers::pop_try`.
+    PopTry,
+    /// Evaluates ECMAScript `typeof val` (inline primitive fast path + `JitHelpers::typeof_val`).
+    Typeof {
+        /// Operand value.
+        val: ValId,
     },
     /// Allocates a closure for `proto_id`.
     AllocClosure {
@@ -1134,10 +1162,14 @@ pub fn op_effects(op: &Op) -> Effects {
         Op::StoreElement { .. } | Op::StoreSeqElement { .. } => Effects::ELEMENTS,
         Op::StoreField { .. } => Effects::SHAPES,
         Op::StoreCtx { .. } => Effects::GLOBALS,
-        Op::AllocObject { .. } | Op::AllocClosure { .. } | Op::ArrayNewDense { .. } => {
-            Effects::MAY_GC
-        }
+        Op::AllocObject { .. }
+        | Op::AllocClosure { .. }
+        | Op::ArrayNewDense { .. }
+        | Op::NewObject { .. }
+        | Op::NewArray { .. } => Effects::MAY_GC,
         Op::ArrayPushOne { .. } => Effects::ELEMENTS | Effects::LENGTHS | Effects::MAY_GC,
+        Op::Typeof { .. } => Effects::NONE,
+        Op::PushTry { .. } | Op::PopTry => Effects::ALL,
 
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
@@ -1190,6 +1222,8 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::Call { .. }
         | Op::GenericCall { .. }
         | Op::BytecodeOp { .. }
+        | Op::PushTry { .. }
+        | Op::PopTry
         | Op::LoadReg { .. } => Effects::ALL,
         Op::ConstI32(_)
         | Op::ConstF64(_)
@@ -1226,6 +1260,9 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::StoreField { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
+        | Op::NewObject { .. }
+        | Op::NewArray { .. }
+        | Op::Typeof { .. }
         | Op::ArrayNewDense { .. }
         | Op::ArrayPushOne { .. }
         | Op::StoreCtx { .. }
@@ -1254,7 +1291,16 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::LoadCtx { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
+        | Op::NewObject { .. }
+        | Op::PushTry { .. }
+        | Op::PopTry
         | Op::Nop => {}
+        Op::NewArray { elems, .. } => {
+            for &e in elems.iter() {
+                f(e);
+            }
+        }
+        Op::Typeof { val } => f(*val),
         Op::CheckInt { val, .. }
         | Op::CheckNumber { val, .. }
         | Op::CheckBool { val, .. }
@@ -1396,7 +1442,16 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::LoadCtx { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
+        | Op::NewObject { .. }
+        | Op::PushTry { .. }
+        | Op::PopTry
         | Op::Nop => {}
+        Op::NewArray { elems, .. } => {
+            for e in elems.iter_mut() {
+                *e = f(*e);
+            }
+        }
+        Op::Typeof { val } => *val = f(*val),
         Op::CheckInt { val, .. }
         | Op::CheckNumber { val, .. }
         | Op::CheckBool { val, .. }

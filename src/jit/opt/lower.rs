@@ -96,6 +96,11 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                     }
                 }
                 Op::BytecodeOp { .. }
+                | Op::NewObject { .. }
+                | Op::NewArray { .. }
+                | Op::PushTry { .. }
+                | Op::PopTry
+                | Op::Typeof { .. }
                 | Op::Call { .. }
                 | Op::Copy(_)
                 | Op::CheckInt { .. }
@@ -365,6 +370,54 @@ pub fn lower_to_cranelift(
             .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
         builder.import_signature(sig)
     };
+    let new_object_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        builder.import_signature(sig)
+    };
+    let new_array_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        builder.import_signature(sig)
+    };
+    let push_try_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        builder.import_signature(sig)
+    };
+    let pop_try_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        builder.import_signature(sig)
+    };
+    let typeof_val_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        builder.import_signature(sig)
+    };
 
     // Create entry block and load invariant fields from `JitContext`.
     let entry_cl = builder.create_block();
@@ -469,6 +522,11 @@ pub fn lower_to_cranelift(
         direct_fn_sig,
         resume_child_in_place_sig,
         release_frame_extras_sig,
+        new_object_sig,
+        new_array_sig,
+        push_try_sig,
+        pop_try_sig,
+        typeof_val_sig,
         values: HashMap::with_capacity(graph.next_val as usize),
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
@@ -563,6 +621,11 @@ struct LowerState<'a> {
     direct_fn_sig: SigRef,
     resume_child_in_place_sig: SigRef,
     release_frame_extras_sig: SigRef,
+    new_object_sig: SigRef,
+    new_array_sig: SigRef,
+    push_try_sig: SigRef,
+    pop_try_sig: SigRef,
+    typeof_val_sig: SigRef,
     values: HashMap<ValId, (Value, Repr)>,
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
@@ -2350,6 +2413,125 @@ impl<'a> LowerState<'a> {
             Op::BytecodeOp { pc, dst, frame } => {
                 self.emit_bytecode_op(builder, id, *pc, *dst, *frame, Repr::Boxed);
             }
+            Op::NewObject { frame } => {
+                self.emit_frame_flush(builder, *frame);
+                if self.has_fuel_limit {
+                    self.flush_fuel(builder);
+                }
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, new_object) as i32,
+                );
+                let call =
+                    builder
+                        .ins()
+                        .call_indirect(self.new_object_sig, fn_ptr, &[self.ctx_ptr]);
+                let ret = builder.inst_results(call)[0];
+                let done_blk = builder.create_block();
+                self.emit_check_helper_error_to(builder, *frame, done_blk, &[]);
+                builder.switch_to_block(done_blk);
+                self.set_val(id, ret, Repr::Boxed);
+            }
+            Op::NewArray { elems, frame } => {
+                let count = elems.len();
+                let elems_ptr = if count > 0 {
+                    let slot =
+                        builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                            cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                            (count * 8) as u32,
+                            3,
+                        ));
+                    for (i, &ev) in elems.iter().enumerate() {
+                        let Some((v, r)) = self.get_val(ev) else {
+                            return false;
+                        };
+                        let boxed = self.box_to_i64(builder, v, r);
+                        builder
+                            .ins()
+                            .stack_store(self.ptr_ty, boxed, slot, (i * 8) as i32);
+                    }
+                    builder.ins().stack_addr(self.ptr_ty, slot, 0)
+                } else {
+                    builder.ins().iconst(self.ptr_ty, 0)
+                };
+                self.emit_frame_flush(builder, *frame);
+                if self.has_fuel_limit {
+                    self.flush_fuel(builder);
+                }
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, new_array) as i32,
+                );
+                let count_v = builder.ins().iconst(types::I32, count as i64);
+                let call = builder.ins().call_indirect(
+                    self.new_array_sig,
+                    fn_ptr,
+                    &[self.ctx_ptr, elems_ptr, count_v],
+                );
+                let ret = builder.inst_results(call)[0];
+                let done_blk = builder.create_block();
+                self.emit_check_helper_error_to(builder, *frame, done_blk, &[]);
+                builder.switch_to_block(done_blk);
+                self.set_val(id, ret, Repr::Boxed);
+            }
+            Op::PushTry {
+                catch_target,
+                catch_reg,
+                finally_target,
+            } => {
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, push_try) as i32,
+                );
+                let catch_v = builder.ins().iconst(types::I32, i64::from(*catch_target));
+                let reg_v = builder.ins().iconst(types::I32, i64::from(*catch_reg));
+                let finally_v = builder.ins().iconst(types::I32, i64::from(*finally_target));
+                builder.ins().call_indirect(
+                    self.push_try_sig,
+                    fn_ptr,
+                    &[self.ctx_ptr, catch_v, reg_v, finally_v],
+                );
+                let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                self.set_val(id, undef, Repr::Boxed);
+            }
+            Op::PopTry => {
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, pop_try) as i32,
+                );
+                builder
+                    .ins()
+                    .call_indirect(self.pop_try_sig, fn_ptr, &[self.ctx_ptr]);
+                let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                self.set_val(id, undef, Repr::Boxed);
+            }
+            Op::Typeof { val } => {
+                let Some((v, r)) = self.get_val(*val) else {
+                    return false;
+                };
+                let boxed = self.box_to_i64(builder, v, r);
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, typeof_val) as i32,
+                );
+                let call = builder.ins().call_indirect(
+                    self.typeof_val_sig,
+                    fn_ptr,
+                    &[self.ctx_ptr, boxed],
+                );
+                let ret = builder.inst_results(call)[0];
+                self.set_val(id, ret, Repr::Boxed);
+            }
             Op::Call {
                 callee,
                 this_val,
@@ -2371,6 +2553,39 @@ impl<'a> LowerState<'a> {
                 ) {
                     return false;
                 }
+            }
+            Op::GenericArith {
+                op: ArithOp::Add,
+                lhs,
+                rhs: Some(rhs),
+                frame,
+            } => {
+                let (Some((lv, lr)), Some((rv, rr))) = (self.get_val(*lhs), self.get_val(*rhs))
+                else {
+                    return false;
+                };
+                let lb = self.box_to_i64(builder, lv, lr);
+                let rb = self.box_to_i64(builder, rv, rr);
+                self.emit_frame_flush(builder, *frame);
+                if self.has_fuel_limit {
+                    self.flush_fuel(builder);
+                }
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, add_slow) as i32,
+                );
+                let call = builder.ins().call_indirect(
+                    self.array_push_one_sig,
+                    fn_ptr,
+                    &[self.ctx_ptr, lb, rb],
+                );
+                let ret = builder.inst_results(call)[0];
+                let done_blk = builder.create_block();
+                self.emit_check_helper_error_to(builder, *frame, done_blk, &[]);
+                builder.switch_to_block(done_blk);
+                self.set_val(id, ret, Repr::Boxed);
             }
             Op::GenericArith { frame, .. }
             | Op::GenericBit { frame, .. }

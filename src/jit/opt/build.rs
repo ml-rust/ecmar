@@ -125,13 +125,14 @@ fn collect_poly_set_entries(proto: &FunctionProto, ic_idx: u16) -> Vec<super::Pr
     out
 }
 
-/// Returns a cached shape-transition entry with `null` prototype (no validity cell required).
-fn mono_null_proto_transition(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u32, u32, u32)> {
+/// Returns a cached shape-transition entry (null or ordinary prototype).
+fn mono_proto_transition(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u32, u32, u32)> {
     let ic = proto.ic_slot(ic_idx as usize)?.as_full()?;
     if ic.entries().is_empty() && ic.setter_count() == 0 && ic.transition_count() == 1 {
         let t = ic.transition_entry()?;
-        if t.proto.is_none() && t.is_cell_valid() {
-            return Some((t.old_shape.0, t.new_shape.0, t.slot, 0));
+        if t.is_cell_valid() {
+            let expected_proto_idx = t.proto.map_or(0, |h| h.index());
+            return Some((t.old_shape.0, t.new_shape.0, t.slot, expected_proto_idx));
         }
     }
     None
@@ -1819,7 +1820,7 @@ pub fn build_graph_with_lookup<'a>(
                                 frame,
                             }
                         } else if let Some((old_shape, new_shape, slot, expected_proto_idx)) =
-                            mono_null_proto_transition(proto, ic_idx)
+                            mono_proto_transition(proto, ic_idx)
                         {
                             Op::SetPropTransition {
                                 obj: obj_v,
@@ -2353,6 +2354,90 @@ pub fn build_graph_with_lookup<'a>(
                     );
                     graph.block_mut(bb).term = Terminator::Unreachable;
                     block_terminated = true;
+                }
+                OpCode::NewObject { dst } => {
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let id = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::NewObject { frame },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::NewArray { dst, start, count } => {
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let id = if count <= 8 {
+                        let elems: Vec<ValId> =
+                            (0..count).map(|i| get_reg(&cur_regs, start + i)).collect();
+                        emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::NewArray {
+                                elems: elems.into_boxed_slice(),
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        )
+                    } else {
+                        emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::BytecodeOp {
+                                pc,
+                                dst: Some(dst),
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        )
+                    };
+                    set_reg(&mut cur_regs, dst, id);
+                }
+                OpCode::PushTry {
+                    catch_target,
+                    catch_reg,
+                    finally_target,
+                } => {
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::PushTry {
+                            catch_target,
+                            catch_reg,
+                            finally_target,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                }
+                OpCode::PopTry => {
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::PopTry,
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                }
+                OpCode::Typeof { dst, src } => {
+                    let val = get_reg(&cur_regs, src);
+                    let id = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::Typeof { val },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut cur_regs, dst, id);
                 }
                 other => {
                     let frame = push_frame(&mut graph, pc, &cur_regs);

@@ -601,6 +601,15 @@ fn insert_boundary_conversions(
                     let f = Some(*frame);
                     *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
                 }
+                Op::NewArray { elems, frame } => {
+                    let f = Some(*frame);
+                    for e in elems.iter_mut() {
+                        *e = coerce_for(graph, &mut new_insts, reprs, *e, Repr::Boxed, f);
+                    }
+                }
+                Op::Typeof { val } => {
+                    *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, None);
+                }
                 _ => {}
             }
 
