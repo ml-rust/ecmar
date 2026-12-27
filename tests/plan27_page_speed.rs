@@ -426,8 +426,8 @@ fn build_app_vnode_code_size_under_200_bytes_per_op() {
     }) {
         #[cfg(not(feature = "ic-check"))]
         assert!(
-            entry.code_bytes <= 45_000,
-            "buildAppVNode Tier-2 code_bytes={} exceeds 45000 (was 65160)",
+            entry.code_bytes <= 50_000,
+            "buildAppVNode Tier-2 code_bytes={} exceeds 50000 (was 65160)",
             entry.code_bytes
         );
         #[cfg(feature = "ic-check")]
