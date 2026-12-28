@@ -536,10 +536,7 @@ fn receiver_str_info(vm: &Vm, this: JsValue) -> EcmaResult<(Cow<'_, str>, bool)>
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    let is_ascii = vm
-        .heap
-        .js_string(h)
-        .is_some_and(crate::heap::JsString::is_ascii);
+    let is_ascii = vm.heap.string_is_ascii(h);
     let s = vm
         .heap
         .get_string_lossy(h)
@@ -550,11 +547,8 @@ fn receiver_str_info(vm: &Vm, this: JsValue) -> EcmaResult<(Cow<'_, str>, bool)>
 /// Flattens a rope in place so that later reads borrow its bytes instead of copying them.
 #[inline]
 fn flatten_rope(vm: &mut Vm, h: Handle) {
-    if matches!(
-        vm.heap.js_string(h),
-        Some(crate::heap::JsString::Cons { .. })
-    ) {
-        let _ = vm.heap.flatten_string(h);
+    if vm.heap.string_is_rope(h) {
+        let _ = vm.heap.flatten_rope_in_place(h);
     }
 }
 
@@ -582,12 +576,15 @@ fn arg_str(vm: &mut Vm, val: JsValue) -> EcmaResult<ArgStr> {
 /// Returns the UTF-8 bytes of a heap string. Copies only for a rope.
 #[inline]
 fn heap_bytes(vm: &Vm, h: Handle) -> Option<(Cow<'_, [u8]>, bool)> {
-    let s = vm.heap.js_string(h)?;
-    let bytes = match s.as_flat_bytes() {
-        Some(b) => Cow::Borrowed(b),
+    if h.kind() != HeapKind::String {
+        return None;
+    }
+    let is_ascii = vm.heap.string_is_ascii(h);
+    let bytes = match vm.heap.string_as_flat_str(h) {
+        Some(s) => Cow::Borrowed(s.as_bytes()),
         None => Cow::Owned(vm.heap.collect_cons_string(h).into_bytes()),
     };
-    Some((bytes, s.is_ascii()))
+    Some((bytes, is_ascii))
 }
 
 #[inline]
@@ -715,11 +712,9 @@ pub(crate) fn replace_literal_inline(
     needle: Handle,
     replacement: Handle,
 ) -> Option<LiteralReplace> {
-    let subject = heap.js_string(subject)?;
-    let replacement = heap.js_string(replacement)?;
-    let s = subject.as_flat_bytes()?;
-    let needle = heap.js_string(needle)?.as_flat_bytes()?;
-    let rep = replacement.as_flat_bytes()?;
+    let s = heap.string_as_flat_str(subject)?.as_bytes();
+    let needle = heap.string_as_flat_str(needle)?.as_bytes();
+    let rep = heap.string_as_flat_str(replacement)?.as_bytes();
     if rep.contains(&b'$') {
         return None;
     }
@@ -738,7 +733,7 @@ pub(crate) fn replace_literal_inline(
         out,
         new_len,
         #[cfg(feature = "jit")]
-        (subject.is_ascii() && replacement.is_ascii()),
+        (heap.string_is_ascii(subject) && heap.string_is_ascii(replacement)),
     ))
 }
 
@@ -816,10 +811,11 @@ fn string_handle(this: JsValue) -> EcmaResult<Handle> {
 /// Returns `(utf16_len, is_ascii)` from the cached string header.
 #[inline]
 fn string_len(vm: &Vm, h: Handle) -> EcmaResult<(usize, bool)> {
-    vm.heap
-        .js_string(h)
-        .map(|s| (s.utf16_len(), s.is_ascii()))
-        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))
+    let len = vm
+        .heap
+        .string_utf16_len(h)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    Ok((len, vm.heap.string_is_ascii(h)))
 }
 
 /// Returns the UTF-16 range `start..end` of the heap string `this`.
@@ -1552,10 +1548,7 @@ fn to_utf16_units_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<(Vec<u16>, bo
         ));
     }
     if let Some(h) = prim.as_handle().filter(|h| h.kind() == HeapKind::String) {
-        let is_ascii = vm
-            .heap
-            .js_string(h)
-            .is_some_and(crate::heap::JsString::is_ascii);
+        let is_ascii = vm.heap.string_is_ascii(h);
         return Ok((vm.heap.collect_utf16_units(h), is_ascii));
     }
     let s = vm.format_value(prim);
@@ -1858,12 +1851,15 @@ pub(crate) fn str_replace_plain(
             owned_needle.as_ref(),
             search.as_handle().filter(|h| h.kind() == HeapKind::String),
         ) {
-            if let (Some(s_js), Some(n_js)) =
-                (vm.heap.js_string(receiver_handle), vm.heap.js_string(sh))
-                && let (Some(sb), Some(nb)) = (s_js.as_flat_bytes(), n_js.as_flat_bytes())
-            {
+            if let (Some(s_str), Some(n_str)) = (
+                vm.heap.string_as_flat_str(receiver_handle),
+                vm.heap.string_as_flat_str(sh),
+            ) {
+                let sb = s_str.as_bytes();
+                let nb = n_str.as_bytes();
+                let s_ascii = vm.heap.string_is_ascii(receiver_handle);
                 Some(find_bytes(sb, nb).map(|pos| {
-                    let char_idx = if s_js.is_ascii() {
+                    let char_idx = if s_ascii {
                         pos
                     } else {
                         std::str::from_utf8(&sb[..pos]).map_or(pos, |prefix| prefix.chars().count())

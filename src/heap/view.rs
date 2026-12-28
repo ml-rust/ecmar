@@ -23,8 +23,8 @@ use super::arena_store::{
 use super::fn_cell::{self, HandleField};
 use super::{
     DictProperties, JsArrayBuffer, JsClosure, JsDataView, JsFinalizationRegistry, JsGenerator,
-    JsIterator, JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray,
-    JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId,
+    JsIterator, JsMap, JsPromise, JsProxy, JsRegExp, JsSet, JsSymbol, JsTypedArray, JsWeakMap,
+    JsWeakRef, JsWeakSet, NativeFnId,
 };
 use crate::fxhash::FxHashMap;
 use crate::gc::header::HEADER_WORDS;
@@ -1114,8 +1114,6 @@ impl FnViewMut<'_> {
 /// Read-only view of any heap cell, by kind.
 #[derive(Clone)]
 pub enum CellRef<'a> {
-    /// String payload.
-    String(&'a JsString),
     /// Ordinary object.
     Object(ObjView<'a>),
     /// Dense array.
@@ -1166,7 +1164,6 @@ impl CellRef<'_> {
     /// Returns the kind of the cell.
     pub fn kind(&self) -> HeapKind {
         match self {
-            Self::String(_) => HeapKind::String,
             Self::Object(_) => HeapKind::Object,
             Self::Array(_) => HeapKind::Array,
             Self::Function(_) => HeapKind::Function,
@@ -1195,8 +1192,6 @@ impl CellRef<'_> {
 
 /// Mutable view of any heap cell, by kind.
 pub enum CellMut<'a> {
-    /// String payload.
-    String(&'a JsString),
     /// Ordinary object.
     Object(ObjViewMut<'a>),
     /// Dense array.
@@ -1285,7 +1280,6 @@ macro_rules! payload_accessors {
 }
 
 payload_accessors! {
-    String => strings, js_string, [pub(crate) js_string_mut], JsString;
     Promise => promises, promise, [pub promise_mut], JsPromise;
     Map => maps, map, [pub map_mut], JsMap;
     Set => sets, js_set, [pub js_set_mut], JsSet;
@@ -1332,7 +1326,7 @@ impl super::Heap {
         let hk = heap_kind_from_u8(self.gc.kind(cell))?;
         let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
         Some(match hk {
-            HeapKind::String => CellRef::String(self.tables.strings.get(idx)?),
+            HeapKind::String => return None,
             HeapKind::Object => CellRef::Object(ObjView {
                 gc: &self.gc,
                 tables: &self.tables,
@@ -1401,7 +1395,7 @@ impl super::Heap {
         self.gc.barrier(cell);
         let idx = self.gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
         Some(match hk {
-            HeapKind::String => CellMut::String(self.tables.strings.get(idx)?),
+            HeapKind::String => return None,
             HeapKind::Object => CellMut::Object(ObjViewMut {
                 gc: &mut self.gc,
                 tables: &mut self.tables,

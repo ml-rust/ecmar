@@ -70,8 +70,18 @@ mod view;
 #[allow(unused_imports)]
 pub(crate) use arena_store::{
     ARRAY_CELL_WORDS, ARRAY_DATA_PTR_OFFSET, ARRAY_FLAG_INLINE, FN_CELL_WORDS, FN_FLAG_DIRECT,
-    INLINE_ARRAY_CAP, PAYLOAD_INDEX_OFFSET, STR_CELL_WORDS, STR_DATA_PTR_OFFSET, STR_FLAG_ASCII,
-    STR_FLAG_PACKED_ASCII, TA_CELL_WORDS, TA_DATA_PTR_OFFSET, inline_array_cell_words, ta_fast_tag,
+    INLINE_ARRAY_CAP, LargeString, MAX_ARENA_ASCII_BYTES, MAX_ARENA_UTF8_BYTES,
+    MAX_ARENA_UTF16_UNITS, PAYLOAD_INDEX_OFFSET, STR_ENC_ASCII, STR_ENC_UTF8, STR_ENC_UTF16,
+    STR_FLAG_ASCII, STR_FLAG_LARGE, STR_FLAG_LONE_SURROGATE, STR_KIND_FLAT_ASCII,
+    STR_KIND_FLAT_UTF8, STR_KIND_FLAT_UTF16, STR_KIND_LARGE_FLAT, STR_KIND_MASK, STR_KIND_PART,
+    STR_KIND_ROPE, STR_LARGE_CELL_WORDS, STR_PART_CELL_WORDS, STR_ROPE_CELL_WORDS,
+    STR_WORD2_OFFSET, STR_WORD3_OFFSET, TA_CELL_WORDS, TA_DATA_PTR_OFFSET, inline_array_cell_words,
+    str_kind, ta_fast_tag,
+};
+#[cfg(feature = "jit")]
+#[allow(unused_imports)]
+pub(crate) use arena_store::{
+    STR_FLAT_DATA_BYTE_OFFSET, STR_HASH_BYTE_OFFSET, STR_UTF16_LEN_BYTE_OFFSET,
 };
 pub use view::{
     ArrayView, ArrayViewMut, CellMut, CellRef, CtxView, CtxViewMut, FnView, FnViewMut, ObjView,
@@ -83,6 +93,9 @@ pub const CONS_MIN_BYTES: usize = INLINE_STR_MAX_BYTES + 1;
 
 /// Maximum UTF-8 byte length stored inline inside [`JsString::Inline`] without a heap allocation.
 pub const INLINE_STR_MAX_BYTES: usize = 30;
+
+/// Maximum ASCII byte length for short flat joins/slices stored directly in a 4-word `FLAT_ASCII` cell.
+const SHORT_JOIN_LIMIT: usize = 16;
 
 /// Minimum slice byte length before substring operations allocate a zero-copy [`JsString::Sliced`] view.
 pub const SLICE_MIN_BYTES: usize = 4;
@@ -1941,7 +1954,43 @@ impl HeapObject {
     /// Bytes stored outside the arena for this object, matching `SideTables::free_cell`.
     pub fn side_cost(&self) -> usize {
         match self {
-            Self::String(s) => arena_store::string_side_cost(s),
+            Self::String(s) => match s {
+                JsString::Inline(_) | JsString::Cons { .. } => 0,
+                JsString::Flat { text, is_ascii, .. } => {
+                    let limit = if *is_ascii {
+                        MAX_ARENA_ASCII_BYTES
+                    } else {
+                        MAX_ARENA_UTF8_BYTES
+                    };
+                    if text.len() > limit { text.len() } else { 0 }
+                }
+                JsString::Shared { text, is_ascii, .. } => {
+                    let limit = if *is_ascii {
+                        MAX_ARENA_ASCII_BYTES
+                    } else {
+                        MAX_ARENA_UTF8_BYTES
+                    };
+                    if text.len() > limit { text.len() } else { 0 }
+                }
+                JsString::Sliced {
+                    byte_len, is_ascii, ..
+                } => {
+                    let len = *byte_len as usize;
+                    let limit = if *is_ascii {
+                        MAX_ARENA_ASCII_BYTES
+                    } else {
+                        MAX_ARENA_UTF8_BYTES
+                    };
+                    if len > limit { len } else { 0 }
+                }
+                JsString::Utf16 { units } => {
+                    if units.len() > MAX_ARENA_UTF16_UNITS {
+                        units.len().saturating_mul(2)
+                    } else {
+                        0
+                    }
+                }
+            },
             Self::Object(o) => o
                 .dict
                 .as_ref()
@@ -2979,53 +3028,361 @@ impl Heap {
         Ok(Handle::new(kind, cell))
     }
 
-    /// Allocates a `JsString` directly without going through [`HeapObject`] dispatch.
+    /// Allocates a flat ASCII string cell directly in the arena (or `LARGE_FLAT` above [`MAX_ARENA_ASCII_BYTES`]).
     #[inline]
-    fn alloc_js_string(&mut self, s: JsString) -> EcmaResult<Handle> {
-        let side_cost = arena_store::string_side_cost(&s);
-        self.check_budget(HEADER_BYTES.saturating_add(side_cost))?;
-        let is_ascii = s.is_ascii();
-        let utf16_len = s.utf16_len().min(u32::MAX as usize) as u32;
-        let inline_long_ascii = match &s {
-            JsString::Inline(inline) if is_ascii && inline.as_str().len() > 8 => Some(
-                arena_store::pack_inline_ascii_words(inline.as_str().as_bytes()),
-            ),
-            _ => None,
-        };
-        let (flat_ascii_ptr, is_packed) = arena_store::str_cell_data_word(&s);
-        let mut flags = if is_ascii {
-            arena_store::STR_FLAG_ASCII
-        } else {
-            CellFlags::NONE
-        };
-        if is_packed {
-            flags = CellFlags::from_bits(flags.bits() | arena_store::STR_FLAG_PACKED_ASCII.bits());
+    fn alloc_flat_ascii_cell(
+        &mut self,
+        bytes: &[u8],
+        hash: u32,
+        atom_raw: u32,
+    ) -> EcmaResult<Handle> {
+        if bytes.len() > MAX_ARENA_ASCII_BYTES {
+            let utf16_len = bytes.len().min(u32::MAX as usize) as u32;
+            return self.alloc_large_utf8_cell(
+                bytes.to_vec().into_boxed_slice(),
+                true,
+                utf16_len,
+                hash,
+                atom_raw,
+            );
         }
-        let cell_words = if inline_long_ascii.is_some() {
-            arena_store::STR_INLINE_CELL_WORDS
-        } else {
-            arena_store::STR_CELL_WORDS
-        };
-        let idx = self.tables.strings.alloc(s);
-        let init = CellInit::new(HeapKind::String as u8).with_flags(flags);
-        let cell = self.alloc_arena_cell(cell_words, init).inspect_err(|_| {
-            self.tables.strings.free(idx);
-        })?;
+        self.check_budget(HEADER_BYTES)?;
+        let flags = CellFlags::from_bits(STR_KIND_FLAT_ASCII | STR_FLAG_ASCII.bits());
+        let init = CellInit::new(HeapKind::String as u8)
+            .with_shape(hash)
+            .with_flags(flags);
+        let cell = self.alloc_arena_cell(arena_store::flat_ascii_cell_words(bytes.len()), init)?;
+        let utf16_len = bytes.len() as u32;
+        self.gc.write_raw(
+            cell,
+            1,
+            crate::gc::header::encode_word1(atom_raw, utf16_len),
+        );
+        arena_store::write_arena_bytes(&mut self.gc, cell, STR_WORD2_OFFSET, bytes);
+        Ok(Handle::new(HeapKind::String, cell))
+    }
+
+    /// Allocates a flat UTF-8 (or ASCII) string cell directly in the arena (or `LARGE_FLAT`).
+    #[inline]
+    fn alloc_flat_utf8_cell(
+        &mut self,
+        s: &str,
+        is_ascii: bool,
+        utf16_len: u32,
+        hash: u32,
+        atom_raw: u32,
+    ) -> EcmaResult<Handle> {
+        if is_ascii {
+            return self.alloc_flat_ascii_cell(s.as_bytes(), hash, atom_raw);
+        }
+        if s.len() > MAX_ARENA_UTF8_BYTES {
+            return self.alloc_large_utf8_cell(
+                s.as_bytes().to_vec().into_boxed_slice(),
+                false,
+                utf16_len,
+                hash,
+                atom_raw,
+            );
+        }
+        self.check_budget(HEADER_BYTES)?;
+        let flags = CellFlags::from_bits(STR_KIND_FLAT_UTF8);
+        let init = CellInit::new(HeapKind::String as u8)
+            .with_shape(hash)
+            .with_flags(flags);
+        let cell = self.alloc_arena_cell(arena_store::flat_utf8_cell_words(s.len()), init)?;
+        self.gc.write_raw(
+            cell,
+            1,
+            crate::gc::header::encode_word1(atom_raw, utf16_len),
+        );
+        self.gc.write_raw(cell, STR_WORD2_OFFSET, s.len() as u64);
+        arena_store::write_arena_bytes(&mut self.gc, cell, STR_WORD3_OFFSET, s.as_bytes());
+        Ok(Handle::new(HeapKind::String, cell))
+    }
+
+    /// Allocates a flat UTF-8 (or ASCII) string cell from an owned `Vec<u8>`, avoiding a copy for large strings.
+    #[inline]
+    fn alloc_flat_bytes_owned(
+        &mut self,
+        bytes: Vec<u8>,
+        is_ascii: bool,
+        utf16_len: u32,
+        hash: u32,
+        atom_raw: u32,
+    ) -> EcmaResult<Handle> {
+        if is_ascii {
+            if bytes.len() > MAX_ARENA_ASCII_BYTES {
+                return self.alloc_large_utf8_cell(
+                    bytes.into_boxed_slice(),
+                    true,
+                    utf16_len,
+                    hash,
+                    atom_raw,
+                );
+            }
+            return self.alloc_flat_ascii_cell(&bytes, hash, atom_raw);
+        }
+        if bytes.len() > MAX_ARENA_UTF8_BYTES {
+            return self.alloc_large_utf8_cell(
+                bytes.into_boxed_slice(),
+                false,
+                utf16_len,
+                hash,
+                atom_raw,
+            );
+        }
+        self.check_budget(HEADER_BYTES)?;
+        let flags = CellFlags::from_bits(STR_KIND_FLAT_UTF8);
+        let init = CellInit::new(HeapKind::String as u8)
+            .with_shape(hash)
+            .with_flags(flags);
+        let cell = self.alloc_arena_cell(arena_store::flat_utf8_cell_words(bytes.len()), init)?;
+        self.gc.write_raw(
+            cell,
+            1,
+            crate::gc::header::encode_word1(atom_raw, utf16_len),
+        );
+        self.gc
+            .write_raw(cell, STR_WORD2_OFFSET, bytes.len() as u64);
+        arena_store::write_arena_bytes(&mut self.gc, cell, STR_WORD3_OFFSET, &bytes);
+        Ok(Handle::new(HeapKind::String, cell))
+    }
+
+    /// Allocates a flat UTF-16 string cell containing at least one lone surrogate.
+    #[inline]
+    fn alloc_flat_utf16_cell(
+        &mut self,
+        units: &[u16],
+        hash: u32,
+        atom_raw: u32,
+    ) -> EcmaResult<Handle> {
+        if units.len() > MAX_ARENA_UTF16_UNITS {
+            return self.alloc_large_utf16_cell(units.to_vec().into_boxed_slice(), hash, atom_raw);
+        }
+        self.check_budget(HEADER_BYTES)?;
+        let flags = CellFlags::from_bits(STR_KIND_FLAT_UTF16 | STR_FLAG_LONE_SURROGATE.bits());
+        let init = CellInit::new(HeapKind::String as u8)
+            .with_shape(hash)
+            .with_flags(flags);
+        let cell = self.alloc_arena_cell(arena_store::flat_utf16_cell_words(units.len()), init)?;
+        let utf16_len = units.len() as u32;
+        self.gc.write_raw(
+            cell,
+            1,
+            crate::gc::header::encode_word1(atom_raw, utf16_len),
+        );
+        arena_store::write_arena_u16(&mut self.gc, cell, STR_WORD2_OFFSET, units);
+        Ok(Handle::new(HeapKind::String, cell))
+    }
+
+    /// Allocates a flat UTF-16 string cell from an owned `Vec<u16>`, avoiding a copy for large strings.
+    #[inline]
+    fn alloc_flat_utf16_units_owned(
+        &mut self,
+        units: Vec<u16>,
+        hash: u32,
+        atom_raw: u32,
+    ) -> EcmaResult<Handle> {
+        if units.len() > MAX_ARENA_UTF16_UNITS {
+            return self.alloc_large_utf16_cell(units.into_boxed_slice(), hash, atom_raw);
+        }
+        self.alloc_flat_utf16_cell(&units, hash, atom_raw)
+    }
+
+    /// Allocates a 4-word `STR_KIND_LARGE_FLAT` cell backed by [`SideTables::large_strings`].
+    #[inline]
+    fn alloc_large_utf8_cell(
+        &mut self,
+        bytes: Box<[u8]>,
+        is_ascii: bool,
+        utf16_len: u32,
+        hash: u32,
+        atom_raw: u32,
+    ) -> EcmaResult<Handle> {
+        let byte_len = bytes.len();
+        self.check_budget(HEADER_BYTES.saturating_add(byte_len))?;
+        let ls = LargeString::Utf8 { bytes, is_ascii };
+        let data_ptr = ls.data_ptr();
+        let enc = ls.enc();
+        let mut flag_bits = STR_KIND_LARGE_FLAT | STR_FLAG_LARGE.bits();
+        if is_ascii {
+            flag_bits |= STR_FLAG_ASCII.bits();
+        }
+        let init = CellInit::new(HeapKind::String as u8)
+            .with_shape(hash)
+            .with_flags(CellFlags::from_bits(flag_bits));
+        let cell = self.alloc_arena_cell(STR_LARGE_CELL_WORDS, init)?;
+        self.gc.write_raw(
+            cell,
+            1,
+            crate::gc::header::encode_word1(atom_raw, utf16_len),
+        );
+        self.gc.write_raw(cell, STR_WORD2_OFFSET, data_ptr);
+        self.gc.write_raw(
+            cell,
+            STR_WORD3_OFFSET,
+            arena_store::pack_u32_pair(byte_len.min(u32::MAX as usize) as u32, enc),
+        );
+        self.tables.large_strings.insert(cell, ls);
+        self.side_bytes = self.side_bytes.saturating_add(byte_len);
+        Ok(Handle::new(HeapKind::String, cell))
+    }
+
+    /// Allocates a 4-word `STR_KIND_LARGE_FLAT` UTF-16 cell backed by [`SideTables::large_strings`].
+    #[inline]
+    fn alloc_large_utf16_cell(
+        &mut self,
+        units: Box<[u16]>,
+        hash: u32,
+        atom_raw: u32,
+    ) -> EcmaResult<Handle> {
+        let unit_len = units.len();
+        let byte_len = unit_len.saturating_mul(2);
+        self.check_budget(HEADER_BYTES.saturating_add(byte_len))?;
+        let ls = LargeString::Utf16 { units };
+        let data_ptr = ls.data_ptr();
+        let enc = ls.enc();
+        let flag_bits =
+            STR_KIND_LARGE_FLAT | STR_FLAG_LARGE.bits() | STR_FLAG_LONE_SURROGATE.bits();
+        let init = CellInit::new(HeapKind::String as u8)
+            .with_shape(hash)
+            .with_flags(CellFlags::from_bits(flag_bits));
+        let cell = self.alloc_arena_cell(STR_LARGE_CELL_WORDS, init)?;
+        self.gc.write_raw(
+            cell,
+            1,
+            crate::gc::header::encode_word1(atom_raw, unit_len.min(u32::MAX as usize) as u32),
+        );
+        self.gc.write_raw(cell, STR_WORD2_OFFSET, data_ptr);
+        self.gc.write_raw(
+            cell,
+            STR_WORD3_OFFSET,
+            arena_store::pack_u32_pair(byte_len.min(u32::MAX as usize) as u32, enc),
+        );
+        self.tables.large_strings.insert(cell, ls);
+        self.side_bytes = self.side_bytes.saturating_add(byte_len);
+        Ok(Handle::new(HeapKind::String, cell))
+    }
+
+    /// Allocates a 4-word `STR_KIND_ROPE` cell referencing `left` and `right`.
+    #[inline]
+    fn alloc_rope_cell(
+        &mut self,
+        left: Handle,
+        right: Handle,
+        byte_len: u32,
+        utf16_len: u32,
+        is_ascii: bool,
+        has_lone: bool,
+    ) -> EcmaResult<Handle> {
+        self.check_budget(HEADER_BYTES)?;
+        let mut flag_bits = STR_KIND_ROPE;
+        if is_ascii {
+            flag_bits |= STR_FLAG_ASCII.bits();
+        }
+        if has_lone {
+            flag_bits |= STR_FLAG_LONE_SURROGATE.bits();
+        }
+        let init =
+            CellInit::new(HeapKind::String as u8).with_flags(CellFlags::from_bits(flag_bits));
+        let cell = self.alloc_arena_cell(STR_ROPE_CELL_WORDS, init)?;
         self.gc
             .write_raw(cell, 1, crate::gc::header::encode_word1(0, utf16_len));
-        self.gc
-            .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
-        if let Some(words) = inline_long_ascii {
-            for (i, word) in words.into_iter().enumerate() {
-                self.gc
-                    .write_raw(cell, arena_store::STR_DATA_PTR_OFFSET + i as u32, word);
-            }
-        } else {
-            self.gc
-                .write_raw(cell, arena_store::STR_DATA_PTR_OFFSET, flat_ascii_ptr);
-        }
-        self.side_bytes = self.side_bytes.saturating_add(side_cost);
+        self.gc.write_raw(
+            cell,
+            STR_WORD2_OFFSET,
+            arena_store::pack_u32_pair(left.index(), right.index()),
+        );
+        self.gc.write_raw(
+            cell,
+            STR_WORD3_OFFSET,
+            if has_lone { 0 } else { byte_len as u64 },
+        );
         Ok(Handle::new(HeapKind::String, cell))
+    }
+
+    /// Allocates a 4-word depth-1 `STR_KIND_PART` cell referencing a flat/large-flat `parent`.
+    #[inline]
+    fn alloc_part_cell(
+        &mut self,
+        parent: Handle,
+        start: u32,
+        byte_len: u32,
+        utf16_len: u32,
+        is_ascii: bool,
+        has_lone: bool,
+    ) -> EcmaResult<Handle> {
+        self.check_budget(HEADER_BYTES)?;
+        let mut flag_bits = STR_KIND_PART;
+        if is_ascii {
+            flag_bits |= STR_FLAG_ASCII.bits();
+        }
+        if has_lone {
+            flag_bits |= STR_FLAG_LONE_SURROGATE.bits();
+        }
+        let init =
+            CellInit::new(HeapKind::String as u8).with_flags(CellFlags::from_bits(flag_bits));
+        let cell = self.alloc_arena_cell(STR_PART_CELL_WORDS, init)?;
+        self.gc
+            .write_raw(cell, 1, crate::gc::header::encode_word1(0, utf16_len));
+        self.gc.write_raw(
+            cell,
+            STR_WORD2_OFFSET,
+            arena_store::pack_u32_pair(parent.index(), start),
+        );
+        self.gc.write_raw(cell, STR_WORD3_OFFSET, byte_len as u64);
+        Ok(Handle::new(HeapKind::String, cell))
+    }
+
+    /// Allocates a `JsString` directly into the GC arena without going through [`HeapObject`] dispatch.
+    #[inline]
+    fn alloc_js_string(&mut self, s: JsString) -> EcmaResult<Handle> {
+        match s {
+            JsString::Inline(inline) => self.alloc_flat_utf8_cell(
+                inline.as_str(),
+                inline.is_ascii(),
+                inline.utf16_len() as u32,
+                0,
+                0,
+            ),
+            JsString::Flat {
+                text,
+                utf16_len,
+                is_ascii,
+            } => self.alloc_flat_bytes_owned(text.into_bytes(), is_ascii, utf16_len, 0, 0),
+            JsString::Shared {
+                text,
+                utf16_len,
+                is_ascii,
+            } => self.alloc_flat_utf8_cell(&text, is_ascii, utf16_len, 0, 0),
+            JsString::Sliced {
+                parent,
+                byte_start,
+                byte_len,
+                utf16_len,
+                is_ascii,
+            } => {
+                let start = byte_start as usize;
+                let end = start.saturating_add(byte_len as usize);
+                let sub = parent
+                    .get(start..end)
+                    .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?;
+                self.alloc_flat_utf8_cell(sub, is_ascii, utf16_len, 0, 0)
+            }
+            JsString::Cons {
+                left,
+                right,
+                byte_len,
+                utf16_len,
+                is_ascii,
+            } => {
+                let has_lone = !is_ascii
+                    && (self.string_has_lone_surrogate(left)
+                        || self.string_has_lone_surrogate(right));
+                self.alloc_rope_cell(left, right, byte_len, utf16_len, is_ascii, has_lone)
+            }
+            JsString::Utf16 { units } => self.alloc_flat_utf16_units_owned(units.into_vec(), 0, 0),
+        }
     }
 
     /// Allocates an inline `BigInt` (`i128`) directly in arena words `2..4`.
@@ -3434,10 +3791,17 @@ impl Heap {
         true
     }
 
-    /// Allocates a string object, storing strings up to [`INLINE_STR_MAX_BYTES`] inline.
+    /// Allocates a string cell directly in the GC arena (or `LARGE_FLAT` above the arena limit).
     #[inline]
     pub fn alloc_str(&mut self, s: &str) -> EcmaResult<Handle> {
-        self.alloc_js_string(JsString::from_str_inline_or_flat(s))
+        let is_ascii = s.is_ascii();
+        let utf16_len = if is_ascii {
+            s.len()
+        } else {
+            s.encode_utf16().count()
+        }
+        .min(u32::MAX as usize) as u32;
+        self.alloc_flat_utf8_cell(s, is_ascii, utf16_len, 0, 0)
     }
 
     /// Formats `n` as decimal ASCII on the stack and allocates it inline (zero Rust heap alloc).
@@ -3464,56 +3828,101 @@ impl Heap {
         self.alloc_inline_ascii(&buf[pos..])
     }
 
-    /// Concatenates `a` and `b`, storing results up to [`INLINE_STR_MAX_BYTES`] inline with
-    /// zero Rust heap allocation.
+    /// Concatenates `a` and `b` directly into a flat arena string cell.
     #[inline]
     pub fn alloc_concat_str(&mut self, a: &str, b: &str) -> EcmaResult<Handle> {
         let total = a.len().saturating_add(b.len());
-        if total <= INLINE_STR_MAX_BYTES {
-            let is_ascii = a.is_ascii() && b.is_ascii();
-            let utf16_len = if is_ascii {
-                total
+        let is_ascii = a.is_ascii() && b.is_ascii();
+        if is_ascii && total <= MAX_ARENA_ASCII_BYTES {
+            self.check_budget(HEADER_BYTES)?;
+            let flags = CellFlags::from_bits(STR_KIND_FLAT_ASCII | STR_FLAG_ASCII.bits());
+            let init = CellInit::new(HeapKind::String as u8).with_flags(flags);
+            let cell = self.alloc_arena_cell(arena_store::flat_ascii_cell_words(total), init)?;
+            self.gc
+                .write_raw(cell, 1, crate::gc::header::encode_word1(0, total as u32));
+            let mut stack = [0u8; 64];
+            if total <= stack.len() {
+                stack[..a.len()].copy_from_slice(a.as_bytes());
+                stack[a.len()..total].copy_from_slice(b.as_bytes());
+                arena_store::write_arena_bytes(
+                    &mut self.gc,
+                    cell,
+                    STR_WORD2_OFFSET,
+                    &stack[..total],
+                );
             } else {
-                a.encode_utf16().count() + b.encode_utf16().count()
-            } as u8;
-            if let Some(inline) = InlineStr::from_pair(a, b, is_ascii, utf16_len) {
-                return self.alloc_js_string(JsString::Inline(inline));
+                let mut buf = Vec::with_capacity(total);
+                buf.extend_from_slice(a.as_bytes());
+                buf.extend_from_slice(b.as_bytes());
+                arena_store::write_arena_bytes(&mut self.gc, cell, STR_WORD2_OFFSET, &buf);
             }
+            return Ok(Handle::new(HeapKind::String, cell));
         }
         let mut buf = String::with_capacity(total);
         buf.push_str(a);
         buf.push_str(b);
-        self.alloc_js_string(JsString::from_flat(buf))
+        let utf16_len = if is_ascii {
+            total
+        } else {
+            buf.encode_utf16().count()
+        }
+        .min(u32::MAX as usize) as u32;
+        self.alloc_flat_bytes_owned(buf.into_bytes(), is_ascii, utf16_len, 0, 0)
     }
 
-    /// Allocates an inline ASCII string without re-validating UTF-8 or ASCII.
+    /// Allocates an ASCII string directly in the arena without re-validating UTF-8.
     #[inline]
     pub(crate) fn alloc_inline_ascii(&mut self, bytes: &[u8]) -> EcmaResult<Handle> {
-        if let Some(inline) = InlineStr::from_ascii_bytes(bytes) {
-            return self.alloc_js_string(JsString::Inline(inline));
+        if bytes.is_ascii() {
+            return self.alloc_flat_ascii_cell(bytes, 0, 0);
         }
         let s = std::str::from_utf8(bytes)
             .map_err(|_| EcmaError::TypeError("Invalid UTF-8 string bytes".into()))?;
-        self.alloc_js_string(JsString::from_str_inline_or_flat(s))
+        self.alloc_str(s)
     }
 
     /// Allocates a flat string object.
     #[inline]
     pub fn alloc_string(&mut self, s: impl Into<String>) -> EcmaResult<JsValue> {
-        let handle = self.alloc_js_string(JsString::from_flat(s.into()))?;
+        let s = s.into();
+        let is_ascii = s.is_ascii();
+        let utf16_len = if is_ascii {
+            s.len()
+        } else {
+            s.encode_utf16().count()
+        }
+        .min(u32::MAX as usize) as u32;
+        let handle = self.alloc_flat_bytes_owned(s.into_bytes(), is_ascii, utf16_len, 0, 0)?;
         Ok(JsValue::from_handle(handle))
     }
 
     /// Allocates a string from UTF-16 code units, preserving lone surrogates.
     #[inline]
     pub fn alloc_utf16_string(&mut self, units: &[u16]) -> EcmaResult<Handle> {
-        self.alloc_js_string(JsString::from_utf16(units))
+        if has_lone_surrogate_u16(units) {
+            return self.alloc_flat_utf16_cell(units, 0, 0);
+        }
+        let text = String::from_utf16_lossy(units);
+        let is_ascii = text.is_ascii();
+        self.alloc_flat_bytes_owned(
+            text.into_bytes(),
+            is_ascii,
+            units.len().min(u32::MAX as usize) as u32,
+            0,
+            0,
+        )
     }
 
     /// Allocates a string from an owned `Vec<u16>`, preserving lone surrogates.
     #[inline]
     pub fn alloc_utf16_string_vec(&mut self, units: Vec<u16>) -> EcmaResult<Handle> {
-        self.alloc_js_string(JsString::from_utf16_vec(units))
+        if has_lone_surrogate_u16(&units) {
+            return self.alloc_flat_utf16_units_owned(units, 0, 0);
+        }
+        let utf16_len = units.len().min(u32::MAX as usize) as u32;
+        let text = String::from_utf16_lossy(&units);
+        let is_ascii = text.is_ascii();
+        self.alloc_flat_bytes_owned(text.into_bytes(), is_ascii, utf16_len, 0, 0)
     }
 
     /// Allocates a string from an atom-table property key, decoding `UTF16_KEY_PREFIX` if present.
@@ -3575,8 +3984,8 @@ impl Heap {
         }
     }
 
-    /// Allocates a JS string from a [`crate::atom::PropertyKey`] without allocating a Rust
-    /// `String` for canonical array indices, inline strings, or shared interned atoms.
+    /// Allocates a JS string from a [`crate::atom::PropertyKey`], pre-filling cached
+    /// hash and atom metadata on the arena string cell.
     #[inline]
     pub fn alloc_str_from_property_key(
         &mut self,
@@ -3590,27 +3999,17 @@ impl Heap {
                 if s.starts_with(UTF16_KEY_PREFIX) {
                     return self.alloc_str_from_key(s);
                 }
-                let h = if let Some(inline) = InlineStr::new(s) {
-                    self.alloc_js_string(JsString::Inline(inline))?
-                } else if let Some(arc) = atoms.arc_str(atom) {
-                    let is_ascii = arc.is_ascii();
-                    let utf16_len = if is_ascii {
-                        arc.len()
-                    } else {
-                        arc.encode_utf16().count()
-                    } as u32;
-                    self.alloc_js_string(JsString::Shared {
-                        text: arc,
-                        utf16_len,
-                        is_ascii,
-                    })?
+                let is_ascii = s.is_ascii();
+                let utf16_len = if is_ascii {
+                    s.len()
                 } else {
-                    self.alloc_str(s)?
-                };
-                if !s.starts_with(crate::vm::SYMBOL_KEY_PREFIX) {
-                    self.set_string_cached_atom(h, atom);
+                    s.encode_utf16().count()
                 }
-                Ok(h)
+                .min(u32::MAX as usize) as u32;
+                let cache_atom = !s.starts_with(crate::vm::SYMBOL_KEY_PREFIX) && atom.0 < u32::MAX;
+                let hash = if cache_atom { atoms.hash(atom) } else { 0 };
+                let atom_raw = if cache_atom { atom.0 + 1 } else { 0 };
+                self.alloc_flat_utf8_cell(s, is_ascii, utf16_len, hash, atom_raw)
             }
             crate::atom::PropertyKey::Symbol(atom) | crate::atom::PropertyKey::Private(atom) => {
                 self.alloc_str_from_key(atoms.str(atom))
@@ -3618,23 +4017,343 @@ impl Heap {
         }
     }
 
-    /// Concatenates two heap string handles, allocating a lazy [`JsString::Cons`] node when
-    /// the combined byte length meets [`CONS_MIN_BYTES`] and no surrogate pair forms at the join.
+    #[inline]
+    fn is_live_string_cell(&self, cell: u32) -> bool {
+        self.gc.is_allocated(cell) && self.gc.kind(cell) == HeapKind::String as u8
+    }
+
+    #[inline]
+    fn flat_utf8_bytes_of_cell(&self, cell: u32) -> Option<&[u8]> {
+        let flags = self.gc.flags(cell);
+        if flags.contains(STR_FLAG_LONE_SURROGATE) {
+            return None;
+        }
+        match str_kind(flags) {
+            STR_KIND_FLAT_ASCII => {
+                let len = self.gc.storage(cell) as usize;
+                Some(arena_store::arena_bytes_at(
+                    &self.gc,
+                    cell,
+                    STR_WORD2_OFFSET,
+                    len,
+                ))
+            }
+            STR_KIND_FLAT_UTF8 => {
+                let len = self.gc.read(cell, STR_WORD2_OFFSET) as usize;
+                Some(arena_store::arena_bytes_at(
+                    &self.gc,
+                    cell,
+                    STR_WORD3_OFFSET,
+                    len,
+                ))
+            }
+            STR_KIND_LARGE_FLAT => match self.tables.large_strings.get(&cell)? {
+                LargeString::Utf8 { bytes, .. } => Some(bytes.as_ref()),
+                LargeString::Utf16 { .. } => None,
+            },
+            STR_KIND_PART => {
+                let w2 = self.gc.read(cell, STR_WORD2_OFFSET);
+                let parent = w2 as u32;
+                let start = (w2 >> 32) as usize;
+                let byte_len = self.gc.read(cell, STR_WORD3_OFFSET) as usize;
+                let parent_bytes = self.flat_utf8_bytes_of_cell_no_part(parent)?;
+                parent_bytes.get(start..start.saturating_add(byte_len))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn flat_utf8_bytes_of_cell_no_part(&self, cell: u32) -> Option<&[u8]> {
+        let flags = self.gc.flags(cell);
+        match str_kind(flags) {
+            STR_KIND_FLAT_ASCII => {
+                let len = self.gc.storage(cell) as usize;
+                Some(arena_store::arena_bytes_at(
+                    &self.gc,
+                    cell,
+                    STR_WORD2_OFFSET,
+                    len,
+                ))
+            }
+            STR_KIND_FLAT_UTF8 => {
+                let len = self.gc.read(cell, STR_WORD2_OFFSET) as usize;
+                Some(arena_store::arena_bytes_at(
+                    &self.gc,
+                    cell,
+                    STR_WORD3_OFFSET,
+                    len,
+                ))
+            }
+            STR_KIND_LARGE_FLAT => match self.tables.large_strings.get(&cell)? {
+                LargeString::Utf8 { bytes, .. } => Some(bytes.as_ref()),
+                LargeString::Utf16 { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn flat_utf16_units_of_cell(&self, cell: u32) -> Option<&[u16]> {
+        let flags = self.gc.flags(cell);
+        match str_kind(flags) {
+            STR_KIND_FLAT_UTF16 => {
+                let len = self.gc.storage(cell) as usize;
+                Some(arena_store::arena_u16_at(
+                    &self.gc,
+                    cell,
+                    STR_WORD2_OFFSET,
+                    len,
+                ))
+            }
+            STR_KIND_LARGE_FLAT => match self.tables.large_strings.get(&cell)? {
+                LargeString::Utf16 { units } => Some(units.as_ref()),
+                LargeString::Utf8 { .. } => None,
+            },
+            STR_KIND_PART if flags.contains(STR_FLAG_LONE_SURROGATE) => {
+                let w2 = self.gc.read(cell, STR_WORD2_OFFSET);
+                let parent = w2 as u32;
+                let start = (w2 >> 32) as usize;
+                let unit_len = (self.gc.read(cell, STR_WORD3_OFFSET) as usize) / 2;
+                let parent_units = self.flat_utf16_units_of_cell_no_part(parent)?;
+                parent_units.get(start..start.saturating_add(unit_len))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn flat_utf16_units_of_cell_no_part(&self, cell: u32) -> Option<&[u16]> {
+        let flags = self.gc.flags(cell);
+        match str_kind(flags) {
+            STR_KIND_FLAT_UTF16 => {
+                let len = self.gc.storage(cell) as usize;
+                Some(arena_store::arena_u16_at(
+                    &self.gc,
+                    cell,
+                    STR_WORD2_OFFSET,
+                    len,
+                ))
+            }
+            STR_KIND_LARGE_FLAT => match self.tables.large_strings.get(&cell)? {
+                LargeString::Utf16 { units } => Some(units.as_ref()),
+                LargeString::Utf8 { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Returns the cached UTF-16 code unit length of a string handle in O(1).
+    #[inline]
+    pub fn string_utf16_len(&self, handle: Handle) -> Option<usize> {
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
+        }
+        Some(self.gc.storage(cell) as usize)
+    }
+
+    /// Returns the cached UTF-16 code unit length of a string handle in O(1).
+    #[inline]
+    pub fn str_utf16_len(&self, handle: Handle) -> Option<usize> {
+        self.string_utf16_len(handle)
+    }
+
+    /// Returns the byte length of a string handle in O(1).
+    ///
+    /// For `STR_KIND_ROPE` containing a lone surrogate, `word3` is `0`.
+    #[inline]
+    pub fn string_byte_len(&self, handle: Handle) -> Option<usize> {
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
+        }
+        let flags = self.gc.flags(cell);
+        Some(match str_kind(flags) {
+            STR_KIND_FLAT_ASCII => self.gc.storage(cell) as usize,
+            STR_KIND_FLAT_UTF8 => self.gc.read(cell, STR_WORD2_OFFSET) as usize,
+            STR_KIND_FLAT_UTF16 => (self.gc.storage(cell) as usize).saturating_mul(2),
+            STR_KIND_ROPE | STR_KIND_PART => self.gc.read(cell, STR_WORD3_OFFSET) as usize,
+            STR_KIND_LARGE_FLAT => self.gc.read(cell, STR_WORD3_OFFSET) as u32 as usize,
+            _ => return None,
+        })
+    }
+
+    /// Returns `true` when `handle` is a string whose characters are all ASCII (`< 0x80`).
+    #[inline]
+    pub fn string_is_ascii(&self, handle: Handle) -> bool {
+        let cell = handle.index();
+        handle.kind() == HeapKind::String
+            && self.is_live_string_cell(cell)
+            && self.gc.flags(cell).contains(STR_FLAG_ASCII)
+    }
+
+    /// Returns `true` when `handle` is a string containing at least one lone surrogate.
+    #[inline]
+    pub fn string_is_utf16(&self, handle: Handle) -> bool {
+        self.string_has_lone_surrogate(handle)
+    }
+
+    /// Returns `true` when `handle` is a `STR_KIND_ROPE` cell.
+    #[inline]
+    pub fn string_is_rope(&self, handle: Handle) -> bool {
+        let cell = handle.index();
+        handle.kind() == HeapKind::String
+            && self.is_live_string_cell(cell)
+            && str_kind(self.gc.flags(cell)) == STR_KIND_ROPE
+    }
+
+    /// Returns `true` when `handle` is a `STR_KIND_PART` slice cell.
+    #[inline]
+    pub fn string_is_part(&self, handle: Handle) -> bool {
+        let cell = handle.index();
+        handle.kind() == HeapKind::String
+            && self.is_live_string_cell(cell)
+            && str_kind(self.gc.flags(cell)) == STR_KIND_PART
+    }
+
+    /// Returns `true` when `handle` is a `STR_KIND_LARGE_FLAT` cell.
+    #[inline]
+    pub fn string_is_large_flat(&self, handle: Handle) -> bool {
+        let cell = handle.index();
+        handle.kind() == HeapKind::String
+            && self.is_live_string_cell(cell)
+            && str_kind(self.gc.flags(cell)) == STR_KIND_LARGE_FLAT
+    }
+
+    /// Returns `true` if `handle` is a string containing at least one lone surrogate (O(1)).
+    #[inline]
+    pub fn string_has_lone_surrogate(&self, handle: Handle) -> bool {
+        let cell = handle.index();
+        handle.kind() == HeapKind::String
+            && self.is_live_string_cell(cell)
+            && self.gc.flags(cell).contains(STR_FLAG_LONE_SURROGATE)
+    }
+
+    /// Borrows a flat/part/large-flat well-formed string as `&str` with zero copy and zero allocation.
+    ///
+    /// Returns `None` for ropes, UTF-16 (lone-surrogate) strings, or non-string handles.
+    #[inline]
+    #[allow(unsafe_code)]
+    pub fn string_as_flat_str(&self, handle: Handle) -> Option<&str> {
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
+        }
+        let bytes = self.flat_utf8_bytes_of_cell(cell)?;
+        // SAFETY: All `FLAT_ASCII`, `FLAT_UTF8`, `LargeString::Utf8`, and UTF-8 `PART`
+        // cells store valid UTF-8 byte ranges validated at construction.
+        Some(unsafe { std::str::from_utf8_unchecked(bytes) })
+    }
+
+    /// Returns the non-zero hash of a string handle, computing it on the fly if uncached.
+    #[inline]
+    pub fn string_hash(&self, handle: Handle) -> u32 {
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return 0;
+        }
+        let cached = self.gc.shape(cell);
+        if cached != 0 {
+            return cached;
+        }
+        self.compute_string_hash(cell)
+    }
+
+    /// Returns the non-zero hash of a string handle, caching it in `word0` if it was uncached.
+    #[inline]
+    pub fn string_hash_mut(&mut self, handle: Handle) -> u32 {
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return 0;
+        }
+        let cached = self.gc.shape(cell);
+        if cached != 0 {
+            return cached;
+        }
+        let h = self.compute_string_hash(cell);
+        self.gc.set_shape(cell, h);
+        h
+    }
+
+    fn compute_string_hash(&self, cell: u32) -> u32 {
+        let flags = self.gc.flags(cell);
+        if flags.contains(STR_FLAG_LONE_SURROGATE) {
+            let mut h: u32 = 0x811c_9dc5;
+            let mut stack = vec![cell];
+            while let Some(cur) = stack.pop() {
+                let cf = self.gc.flags(cur);
+                match str_kind(cf) {
+                    STR_KIND_ROPE => {
+                        let w2 = self.gc.read(cur, STR_WORD2_OFFSET);
+                        stack.push((w2 >> 32) as u32);
+                        stack.push(w2 as u32);
+                    }
+                    STR_KIND_FLAT_UTF16 | STR_KIND_LARGE_FLAT | STR_KIND_PART
+                        if cf.contains(STR_FLAG_LONE_SURROGATE) =>
+                    {
+                        if let Some(units) = self.flat_utf16_units_of_cell(cur) {
+                            for &u in units {
+                                h ^= u32::from(u);
+                                h = h.wrapping_mul(0x0100_0193);
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(bytes) = self.flat_utf8_bytes_of_cell(cur) {
+                            if cf.contains(STR_FLAG_ASCII) {
+                                for &b in bytes {
+                                    h ^= u32::from(b);
+                                    h = h.wrapping_mul(0x0100_0193);
+                                }
+                            } else if let Ok(s) = std::str::from_utf8(bytes) {
+                                for u in s.encode_utf16() {
+                                    h ^= u32::from(u);
+                                    h = h.wrapping_mul(0x0100_0193);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return if h == 0 { 1 } else { h };
+        }
+        if let Some(bytes) = self.flat_utf8_bytes_of_cell(cell) {
+            return crate::atom::hash_str_bytes(bytes);
+        }
+        let mut h: u32 = 0x811c_9dc5;
+        let mut stack = vec![cell];
+        while let Some(cur) = stack.pop() {
+            if str_kind(self.gc.flags(cur)) == STR_KIND_ROPE {
+                let w2 = self.gc.read(cur, STR_WORD2_OFFSET);
+                stack.push((w2 >> 32) as u32);
+                stack.push(w2 as u32);
+            } else if let Some(bytes) = self.flat_utf8_bytes_of_cell(cur) {
+                for &b in bytes {
+                    h ^= u32::from(b);
+                    h = h.wrapping_mul(0x0100_0193);
+                }
+            }
+        }
+        if h == 0 { 1 } else { h }
+    }
+
+    /// Concatenates two heap string handles, allocating a 4-word `STR_KIND_ROPE` cell
+    /// (or a 4-word `STR_KIND_FLAT_ASCII` cell for short flat ASCII joins).
     pub fn alloc_cons_string(&mut self, left: Handle, right: Handle) -> EcmaResult<Handle> {
-        let (l_bytes, l_u16, l_ascii) = match self.js_string(left) {
-            Some(s) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
-            None => return Err(EcmaError::TypeError("Expected string operand".into())),
+        let (Some(l_u16), Some(r_u16)) =
+            (self.string_utf16_len(left), self.string_utf16_len(right))
+        else {
+            return Err(EcmaError::TypeError("Expected string operand".into()));
         };
-        let (r_bytes, r_u16, r_ascii) = match self.js_string(right) {
-            Some(s) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
-            None => return Err(EcmaError::TypeError("Expected string operand".into())),
-        };
-        if l_bytes == 0 {
+        if l_u16 == 0 {
             return Ok(right);
         }
-        if r_bytes == 0 {
+        if r_u16 == 0 {
             return Ok(left);
         }
+        let l_ascii = self.string_is_ascii(left);
+        let r_ascii = self.string_is_ascii(right);
         let l_lone = !l_ascii && self.string_has_lone_surrogate(left);
         let r_lone = !r_ascii && self.string_has_lone_surrogate(right);
         let forms_surrogate_pair = l_lone
@@ -3647,11 +4366,15 @@ impl Heap {
             self.append_utf16_to(right, &mut units);
             return self.alloc_utf16_string_vec(units);
         }
+        let is_ascii = l_ascii && r_ascii;
+        let has_lone = l_lone || r_lone;
+        let l_bytes = self.string_byte_len(left).unwrap_or(0);
+        let r_bytes = self.string_byte_len(right).unwrap_or(0);
         let total_bytes = l_bytes.saturating_add(r_bytes);
         let total_u16 = l_u16.saturating_add(r_u16);
         let (Ok(byte_len), Ok(utf16_len)) = (u32::try_from(total_bytes), u32::try_from(total_u16))
         else {
-            if l_lone || r_lone {
+            if has_lone {
                 let mut units = Vec::with_capacity(total_u16);
                 self.append_utf16_to(left, &mut units);
                 self.append_utf16_to(right, &mut units);
@@ -3660,36 +4383,39 @@ impl Heap {
             let mut buf = String::with_capacity(total_bytes);
             self.append_string_to(left, &mut buf);
             self.append_string_to(right, &mut buf);
-            return self.alloc_js_string(JsString::from_flat(buf));
+            return self.alloc_flat_bytes_owned(
+                buf.into_bytes(),
+                is_ascii,
+                total_u16.min(u32::MAX as usize) as u32,
+                0,
+                0,
+            );
         };
-        if !l_lone
-            && !r_lone
-            && total_bytes <= INLINE_STR_MAX_BYTES
-            && let (Some(ls), Some(rs)) = (self.js_string(left), self.js_string(right))
-            && let (Some(l_str), Some(r_str)) = (ls.as_flat_str(), rs.as_flat_str())
-            && let Some(inline) =
-                InlineStr::from_pair(l_str, r_str, l_ascii && r_ascii, total_u16 as u8)
+        if !has_lone
+            && is_ascii
+            && total_bytes <= SHORT_JOIN_LIMIT
+            && let (Some(ls), Some(rs)) = (
+                self.string_as_flat_str(left),
+                self.string_as_flat_str(right),
+            )
         {
-            return self.alloc_js_string(JsString::Inline(inline));
+            let mut buf = [0u8; SHORT_JOIN_LIMIT];
+            buf[..ls.len()].copy_from_slice(ls.as_bytes());
+            buf[ls.len()..total_bytes].copy_from_slice(rs.as_bytes());
+            return self.alloc_flat_ascii_cell(&buf[..total_bytes], 0, 0);
         }
-        if total_bytes < CONS_MIN_BYTES && (l_lone || r_lone) {
+        if total_bytes < CONS_MIN_BYTES && has_lone {
             let mut units = Vec::with_capacity(total_u16);
             self.append_utf16_to(left, &mut units);
             self.append_utf16_to(right, &mut units);
             return self.alloc_utf16_string_vec(units);
         }
-        self.alloc_js_string(JsString::Cons {
-            left,
-            right,
-            byte_len,
-            utf16_len,
-            is_ascii: l_ascii && r_ascii,
-        })
+        self.alloc_rope_cell(left, right, byte_len, utf16_len, is_ascii, has_lone)
     }
 
     /// Concatenates a string handle `a` with the decimal representation of `n`,
-    /// writing directly into an inline stack buffer without allocating a Rust `String`
-    /// when the result fits in [`INLINE_STR_MAX_BYTES`].
+    /// writing directly into a 4-word `FLAT_ASCII` cell when the result fits in
+    /// [`SHORT_JOIN_LIMIT`] bytes.
     pub fn alloc_str_plus_i32(&mut self, a: Handle, n: i32) -> EcmaResult<Handle> {
         let mut int_buf = [0u8; 12];
         let mut pos = int_buf.len();
@@ -3710,27 +4436,30 @@ impl Heap {
             }
         }
         let int_bytes = &int_buf[pos..];
-        let (a_bytes, a_u16, a_ascii) = match self.js_string(a) {
-            Some(s) => (s.byte_len(), s.utf16_len(), s.is_ascii()),
-            None => return Err(EcmaError::TypeError("Expected string operand".into())),
+        let Some(a_u16) = self.string_utf16_len(a) else {
+            return Err(EcmaError::TypeError("Expected string operand".into()));
         };
-        if a_bytes == 0 {
-            return self.alloc_inline_ascii(int_bytes);
+        if a_u16 == 0 {
+            return self.alloc_flat_ascii_cell(int_bytes, 0, 0);
         }
-        if a_bytes.saturating_add(int_bytes.len()) <= INLINE_STR_MAX_BYTES
-            && let Some(a_str) = self.js_string(a).and_then(JsString::as_flat_str)
-            && let Ok(int_str) = std::str::from_utf8(int_bytes)
-            && let Some(inline) =
-                InlineStr::from_pair(a_str, int_str, a_ascii, (a_u16 + int_bytes.len()) as u8)
+        if self.string_is_ascii(a)
+            && a_u16.saturating_add(int_bytes.len()) <= SHORT_JOIN_LIMIT
+            && let Some(a_str) = self.string_as_flat_str(a)
         {
-            return self.alloc_js_string(JsString::Inline(inline));
+            let total = a_str.len() + int_bytes.len();
+            let mut buf = [0u8; SHORT_JOIN_LIMIT];
+            buf[..a_str.len()].copy_from_slice(a_str.as_bytes());
+            buf[a_str.len()..total].copy_from_slice(int_bytes);
+            return self.alloc_flat_ascii_cell(&buf[..total], 0, 0);
         }
-        let int_h = self.alloc_inline_ascii(int_bytes)?;
+        let int_h = self.alloc_flat_ascii_cell(int_bytes, 0, 0)?;
         self.alloc_cons_string(a, int_h)
     }
 
-    /// Allocates a substring of `handle` over `[byte_start..byte_end]`, creating a zero-copy
-    /// [`JsString::Sliced`] view when the slice length meets [`SLICE_MIN_BYTES`].
+    /// Allocates a substring of `handle` over byte range `[byte_start..byte_end]`.
+    ///
+    /// Flattens ropes non-recursively, collapses parts-of-parts to depth 1, and copies
+    /// short slices or small slices of huge parents to avoid retaining large backing cells.
     pub fn alloc_sliced_string(
         &mut self,
         handle: Handle,
@@ -3738,274 +4467,248 @@ impl Heap {
         byte_end: usize,
     ) -> EcmaResult<Handle> {
         if byte_end <= byte_start {
-            return self.alloc(HeapObject::String(JsString::from_str_inline_or_flat("")));
+            return self.alloc_flat_ascii_cell(&[], 0, 0);
         }
         let slice_len = byte_end - byte_start;
-        if slice_len <= INLINE_STR_MAX_BYTES {
-            let s = self
-                .flatten_string(handle)
-                .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-            let sub = s
-                .get(byte_start..byte_end)
-                .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?;
-            if let Some(inline) = InlineStr::new(sub) {
-                return self.alloc(HeapObject::String(JsString::Inline(inline)));
-            }
-            return Err(EcmaError::RangeError("Invalid string slice bounds".into()));
+        self.flatten_rope_in_place(handle)?;
+        let cell = handle.index();
+        let flags = self.gc.flags(cell);
+        if flags.contains(STR_FLAG_LONE_SURROGATE) {
+            return Err(EcmaError::TypeError("Expected string receiver".into()));
         }
-        let _ = self
-            .flatten_string(handle)
-            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-        let s = self
-            .js_string_mut(handle)
-            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-        let (parent, abs_start, is_ascii) = match s {
-            JsString::Inline(_) => {
-                return Err(EcmaError::RangeError("Invalid string slice bounds".into()));
-            }
-            JsString::Flat {
-                text,
-                utf16_len,
-                is_ascii,
-            } => {
-                let parent_len = text.len();
-                if slice_len < 64
-                    && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
-                    && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
-                {
-                    let sub = text
-                        .get(byte_start..byte_end)
-                        .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?
-                        .to_owned();
-                    return self.alloc(HeapObject::String(JsString::from_flat(sub)));
-                }
-                let shared: Arc<str> = Arc::from(text.as_str());
-                let is_ascii = *is_ascii;
-                let utf16_len = *utf16_len;
-                *s = JsString::Shared {
-                    text: Arc::clone(&shared),
-                    utf16_len,
-                    is_ascii,
-                };
-                let (word, is_packed) = arena_store::str_cell_data_word(&JsString::Shared {
-                    text: Arc::clone(&shared),
-                    utf16_len,
-                    is_ascii,
-                });
-                arena_store::set_cell_flag(
-                    &mut self.gc,
-                    handle.index(),
-                    arena_store::STR_FLAG_PACKED_ASCII,
-                    is_packed,
-                );
-                self.gc
-                    .write_raw(handle.index(), arena_store::STR_DATA_PTR_OFFSET, word);
-                (shared, byte_start, is_ascii)
-            }
-            JsString::Shared { text, is_ascii, .. } => {
-                let parent_len = text.len();
-                if slice_len < 64
-                    && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
-                    && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
-                {
-                    let sub = text
-                        .get(byte_start..byte_end)
-                        .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?
-                        .to_owned();
-                    return self.alloc(HeapObject::String(JsString::from_flat(sub)));
-                }
-                (Arc::clone(text), byte_start, *is_ascii)
-            }
-            JsString::Sliced {
-                parent,
-                byte_start: base,
-                byte_len,
-                is_ascii,
-                ..
-            } => {
-                if byte_end > *byte_len as usize {
+        let (parent_handle, abs_start, parent_len, is_ascii) = match str_kind(flags) {
+            STR_KIND_PART => {
+                let w2 = self.gc.read(cell, STR_WORD2_OFFSET);
+                let parent_cell = w2 as u32;
+                let base = (w2 >> 32) as usize;
+                let part_byte_len = self.gc.read(cell, STR_WORD3_OFFSET) as usize;
+                if byte_end > part_byte_len {
                     return Err(EcmaError::RangeError("slice end out of bounds".into()));
                 }
-                let abs_start = (*base as usize) + byte_start;
-                let parent_len = parent.len();
-                if slice_len < 64
-                    && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
-                    && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len
-                {
-                    let abs_end = abs_start.saturating_add(slice_len);
-                    let sub = parent
-                        .get(abs_start..abs_end)
-                        .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?
-                        .to_owned();
-                    return self.alloc(HeapObject::String(JsString::from_flat(sub)));
+                let parent_h = Handle::new(HeapKind::String, parent_cell);
+                let p_len = self.string_byte_len(parent_h).unwrap_or(part_byte_len);
+                (
+                    parent_h,
+                    base.saturating_add(byte_start),
+                    p_len,
+                    flags.contains(STR_FLAG_ASCII),
+                )
+            }
+            STR_KIND_FLAT_ASCII | STR_KIND_FLAT_UTF8 | STR_KIND_LARGE_FLAT => {
+                let p_len = self.string_byte_len(handle).unwrap_or(0);
+                if byte_end > p_len {
+                    return Err(EcmaError::RangeError("Invalid string slice bounds".into()));
                 }
-                (Arc::clone(parent), abs_start, *is_ascii)
+                (handle, byte_start, p_len, flags.contains(STR_FLAG_ASCII))
             }
-            JsString::Cons { .. } | JsString::Utf16 { .. } => {
-                return Err(EcmaError::TypeError("Expected string receiver".into()));
-            }
+            _ => return Err(EcmaError::TypeError("Expected string receiver".into())),
         };
         let abs_end = abs_start.saturating_add(slice_len);
-        let sub_str = parent
-            .get(abs_start..abs_end)
-            .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?;
-        let utf16_len = if is_ascii {
-            slice_len
-        } else {
-            sub_str.encode_utf16().count()
+        let should_copy = slice_len <= SHORT_JOIN_LIMIT
+            || (slice_len < 64
+                && parent_len > SLICE_RETENTION_PARENT_MIN_BYTES
+                && slice_len.saturating_mul(SLICE_RETENTION_MAX_RATIO) < parent_len);
+        if should_copy {
+            let copied = {
+                let parent_str = self
+                    .string_as_flat_str(parent_handle)
+                    .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+                let sub = parent_str
+                    .get(abs_start..abs_end)
+                    .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?;
+                let utf16_len = if is_ascii {
+                    slice_len
+                } else {
+                    sub.encode_utf16().count()
+                }
+                .min(u32::MAX as usize) as u32;
+                (sub.as_bytes().to_vec(), utf16_len)
+            };
+            return self.alloc_flat_bytes_owned(copied.0, is_ascii, copied.1, 0, 0);
+        }
+        let utf16_len = {
+            let parent_str = self
+                .string_as_flat_str(parent_handle)
+                .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+            let sub = parent_str
+                .get(abs_start..abs_end)
+                .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?;
+            if is_ascii {
+                slice_len
+            } else {
+                sub.encode_utf16().count()
+            }
         };
-        let (Ok(byte_start_u32), Ok(byte_len_u32), Ok(utf16_len_u32)) = (
+        let (Ok(abs_start_u32), Ok(slice_len_u32), Ok(utf16_len_u32)) = (
             u32::try_from(abs_start),
             u32::try_from(slice_len),
             u32::try_from(utf16_len),
         ) else {
-            return self.alloc(HeapObject::String(JsString::from_flat(sub_str.to_owned())));
+            let copied = self
+                .string_as_flat_str(parent_handle)
+                .and_then(|s| s.get(abs_start..abs_end))
+                .ok_or_else(|| EcmaError::RangeError("Invalid string slice bounds".into()))?
+                .to_owned();
+            return self.alloc_flat_bytes_owned(
+                copied.into_bytes(),
+                is_ascii,
+                utf16_len.min(u32::MAX as usize) as u32,
+                0,
+                0,
+            );
         };
-        self.alloc(HeapObject::String(JsString::Sliced {
-            parent,
-            byte_start: byte_start_u32,
-            byte_len: byte_len_u32,
-            utf16_len: utf16_len_u32,
+        self.alloc_part_cell(
+            parent_handle,
+            abs_start_u32,
+            slice_len_u32,
+            utf16_len_u32,
             is_ascii,
-        }))
-    }
-
-    /// Returns `true` if `handle` is a string containing at least one lone surrogate.
-    pub fn string_has_lone_surrogate(&self, handle: Handle) -> bool {
-        let Some(s) = self.js_string(handle) else {
-            return false;
-        };
-        if s.is_ascii() {
-            return false;
-        }
-        if s.is_utf16() {
-            return true;
-        }
-        let JsString::Cons { left, right, .. } = s else {
-            return false;
-        };
-        let mut stack = vec![*right, *left];
-        while let Some(cur) = stack.pop() {
-            match self.js_string(cur) {
-                Some(JsString::Utf16 { .. }) => return true,
-                Some(JsString::Cons {
-                    left,
-                    right,
-                    is_ascii: false,
-                    ..
-                }) => {
-                    stack.push(*right);
-                    stack.push(*left);
-                }
-                _ => {}
-            }
-        }
-        false
+            false,
+        )
     }
 
     /// Returns the first UTF-16 code unit of a string handle, or `None` if empty or not a string.
-    pub fn first_code_unit(&self, mut handle: Handle) -> Option<u16> {
+    pub fn first_code_unit(&self, handle: Handle) -> Option<u16> {
+        let mut cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
+        }
         loop {
-            match self.js_string(handle)? {
-                JsString::Cons { left, right, .. } => {
-                    if self.str_utf16_len(*left).unwrap_or(0) > 0 {
-                        handle = *left;
-                    } else {
-                        handle = *right;
-                    }
+            let flags = self.gc.flags(cell);
+            if str_kind(flags) == STR_KIND_ROPE {
+                let w2 = self.gc.read(cell, STR_WORD2_OFFSET);
+                let left = w2 as u32;
+                let right = (w2 >> 32) as u32;
+                if self.gc.storage(left) > 0 {
+                    cell = left;
+                } else {
+                    cell = right;
                 }
-                JsString::Utf16 { units } => return units.first().copied(),
-                s => return s.as_flat_str()?.encode_utf16().next(),
+                continue;
             }
+            if flags.contains(STR_FLAG_LONE_SURROGATE) {
+                return self.flat_utf16_units_of_cell(cell)?.first().copied();
+            }
+            let bytes = self.flat_utf8_bytes_of_cell(cell)?;
+            if flags.contains(STR_FLAG_ASCII) {
+                return bytes.first().copied().map(u16::from);
+            }
+            return std::str::from_utf8(bytes).ok()?.encode_utf16().next();
         }
     }
 
     /// Returns the last UTF-16 code unit of a string handle, or `None` if empty or not a string.
-    pub fn last_code_unit(&self, mut handle: Handle) -> Option<u16> {
+    pub fn last_code_unit(&self, handle: Handle) -> Option<u16> {
+        let mut cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
+        }
         loop {
-            match self.js_string(handle)? {
-                JsString::Cons { left, right, .. } => {
-                    if self.str_utf16_len(*right).unwrap_or(0) > 0 {
-                        handle = *right;
-                    } else {
-                        handle = *left;
-                    }
+            let flags = self.gc.flags(cell);
+            if str_kind(flags) == STR_KIND_ROPE {
+                let w2 = self.gc.read(cell, STR_WORD2_OFFSET);
+                let left = w2 as u32;
+                let right = (w2 >> 32) as u32;
+                if self.gc.storage(right) > 0 {
+                    cell = right;
+                } else {
+                    cell = left;
                 }
-                JsString::Utf16 { units } => return units.last().copied(),
-                s => {
-                    return s.as_flat_str()?.chars().next_back().map(|ch| {
-                        let mut buf = [0u16; 2];
-                        let enc = ch.encode_utf16(&mut buf);
-                        enc[enc.len() - 1]
-                    });
-                }
+                continue;
             }
+            if flags.contains(STR_FLAG_LONE_SURROGATE) {
+                return self.flat_utf16_units_of_cell(cell)?.last().copied();
+            }
+            let bytes = self.flat_utf8_bytes_of_cell(cell)?;
+            if flags.contains(STR_FLAG_ASCII) {
+                return bytes.last().copied().map(u16::from);
+            }
+            return std::str::from_utf8(bytes)
+                .ok()?
+                .chars()
+                .next_back()
+                .map(|ch| {
+                    let mut buf = [0u16; 2];
+                    let enc = ch.encode_utf16(&mut buf);
+                    enc[enc.len() - 1]
+                });
         }
     }
 
-    /// Appends the UTF-16 code units of `handle` (walking any rope) to `out`.
+    /// Appends the UTF-16 code units of `handle` (walking any rope iteratively) to `out`.
     pub fn append_utf16_to(&self, handle: Handle, out: &mut Vec<u16>) {
-        let mut stack = vec![handle];
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return;
+        }
+        self.append_cell_utf16_to(cell, out);
+    }
+
+    fn append_cell_utf16_to(&self, root: u32, out: &mut Vec<u16>) {
+        let mut stack = vec![root];
         while let Some(cur) = stack.pop() {
-            match self.js_string(cur) {
-                Some(JsString::Cons { left, right, .. }) => {
-                    stack.push(*right);
-                    stack.push(*left);
-                }
-                Some(JsString::Utf16 { units }) => {
+            let flags = self.gc.flags(cur);
+            if str_kind(flags) == STR_KIND_ROPE {
+                let w2 = self.gc.read(cur, STR_WORD2_OFFSET);
+                stack.push((w2 >> 32) as u32);
+                stack.push(w2 as u32);
+            } else if flags.contains(STR_FLAG_LONE_SURROGATE) {
+                if let Some(units) = self.flat_utf16_units_of_cell(cur) {
                     out.extend_from_slice(units);
                 }
-                Some(s) => {
-                    if let Some(flat) = s.as_flat_str() {
-                        out.extend(flat.encode_utf16());
-                    }
+            } else if let Some(bytes) = self.flat_utf8_bytes_of_cell(cur) {
+                if flags.contains(STR_FLAG_ASCII) {
+                    out.extend(bytes.iter().copied().map(u16::from));
+                } else if let Ok(s) = std::str::from_utf8(bytes) {
+                    out.extend(s.encode_utf16());
                 }
-                None => {}
             }
         }
     }
 
-    /// Collects the UTF-16 code units of a string handle (walking any rope).
+    /// Collects the UTF-16 code units of a string handle (walking any rope iteratively).
     pub fn collect_utf16_units(&self, handle: Handle) -> Vec<u16> {
-        let cap = match self.js_string(handle) {
-            Some(s) => s.utf16_len(),
-            None => return Vec::new(),
+        let Some(cap) = self.string_utf16_len(handle) else {
+            return Vec::new();
         };
         let mut out = Vec::with_capacity(cap);
-        self.append_utf16_to(handle, &mut out);
+        self.append_cell_utf16_to(handle.index(), &mut out);
         out
     }
 
     /// Returns the UTF-16 code unit at `index` in a string handle, or `None` if out of bounds.
-    pub fn string_code_unit_at(&self, mut handle: Handle, mut index: usize) -> Option<u16> {
+    pub fn string_code_unit_at(&self, handle: Handle, mut index: usize) -> Option<u16> {
+        let mut cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
+        }
         loop {
-            match self.js_string(handle)? {
-                JsString::Cons {
-                    left,
-                    right,
-                    utf16_len,
-                    ..
-                } => {
-                    if index >= *utf16_len as usize {
-                        return None;
-                    }
-                    let l_len = self.str_utf16_len(*left).unwrap_or(0);
-                    if index < l_len {
-                        handle = *left;
-                    } else {
-                        index -= l_len;
-                        handle = *right;
-                    }
-                }
-                JsString::Utf16 { units } => return units.get(index).copied(),
-                s => {
-                    let flat = s.as_flat_str()?;
-                    if s.is_ascii() {
-                        return flat.as_bytes().get(index).copied().map(u16::from);
-                    }
-                    return flat.encode_utf16().nth(index);
-                }
+            let flags = self.gc.flags(cell);
+            let len = self.gc.storage(cell) as usize;
+            if index >= len {
+                return None;
             }
+            if str_kind(flags) == STR_KIND_ROPE {
+                let w2 = self.gc.read(cell, STR_WORD2_OFFSET);
+                let left = w2 as u32;
+                let right = (w2 >> 32) as u32;
+                let l_len = self.gc.storage(left) as usize;
+                if index < l_len {
+                    cell = left;
+                } else {
+                    index -= l_len;
+                    cell = right;
+                }
+                continue;
+            }
+            if flags.contains(STR_FLAG_LONE_SURROGATE) {
+                return self.flat_utf16_units_of_cell(cell)?.get(index).copied();
+            }
+            let bytes = self.flat_utf8_bytes_of_cell(cell)?;
+            if flags.contains(STR_FLAG_ASCII) {
+                return bytes.get(index).copied().map(u16::from);
+            }
+            return std::str::from_utf8(bytes).ok()?.encode_utf16().nth(index);
         }
     }
 
@@ -4019,83 +4722,156 @@ impl Heap {
         Some(self.collect_utf16_units(handle))
     }
 
-    fn append_string_to(&self, handle: Handle, out: &mut String) {
-        let mut stack = vec![handle];
+    fn append_cell_bytes_to(&self, root: u32, out: &mut Vec<u8>) {
+        let mut stack = vec![root];
         while let Some(cur) = stack.pop() {
-            match self.js_string(cur) {
-                Some(JsString::Cons { left, right, .. }) => {
-                    stack.push(*right);
-                    stack.push(*left);
+            let flags = self.gc.flags(cur);
+            if str_kind(flags) == STR_KIND_ROPE {
+                let w2 = self.gc.read(cur, STR_WORD2_OFFSET);
+                stack.push((w2 >> 32) as u32);
+                stack.push(w2 as u32);
+            } else if flags.contains(STR_FLAG_LONE_SURROGATE) {
+                if let Some(units) = self.flat_utf16_units_of_cell(cur) {
+                    out.extend_from_slice(String::from_utf16_lossy(units).as_bytes());
                 }
-                Some(JsString::Utf16 { units }) => {
-                    out.push_str(&String::from_utf16_lossy(units));
-                }
-                Some(s) => {
-                    if let Some(flat) = s.as_flat_str() {
-                        out.push_str(flat);
-                    }
-                }
-                None => {}
+            } else if let Some(bytes) = self.flat_utf8_bytes_of_cell(cur) {
+                out.extend_from_slice(bytes);
             }
         }
     }
 
-    /// Iteratively materializes a [`JsString::Cons`] rope (or flat/sliced string) without recursion.
+    fn append_string_to(&self, handle: Handle, out: &mut String) {
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return;
+        }
+        let mut stack = vec![cell];
+        while let Some(cur) = stack.pop() {
+            let flags = self.gc.flags(cur);
+            if str_kind(flags) == STR_KIND_ROPE {
+                let w2 = self.gc.read(cur, STR_WORD2_OFFSET);
+                stack.push((w2 >> 32) as u32);
+                stack.push(w2 as u32);
+            } else if flags.contains(STR_FLAG_LONE_SURROGATE) {
+                if let Some(units) = self.flat_utf16_units_of_cell(cur) {
+                    out.push_str(&String::from_utf16_lossy(units));
+                }
+            } else if let Some(bytes) = self.flat_utf8_bytes_of_cell(cur)
+                && let Ok(s) = std::str::from_utf8(bytes)
+            {
+                out.push_str(s);
+            }
+        }
+    }
+
+    /// Iteratively materializes a rope (or flat/part/large-flat string) without recursion.
     /// Lone surrogates are replaced with U+FFFD (lossy).
     pub fn collect_cons_string(&self, handle: Handle) -> String {
-        let cap = match self.js_string(handle) {
-            Some(s) => s.byte_len(),
-            None => return String::new(),
-        };
+        let cap = self.string_byte_len(handle).unwrap_or(0);
         let mut out = String::with_capacity(cap);
         self.append_string_to(handle, &mut out);
         out
     }
 
-    /// Returns the cached UTF-16 code unit length of a string handle in O(1).
-    #[inline]
-    pub fn str_utf16_len(&self, handle: Handle) -> Option<usize> {
-        self.js_string(handle).map(JsString::utf16_len)
+    /// Flattens a `STR_KIND_ROPE` cell in place using an explicit stack (no recursion).
+    ///
+    /// - Short ASCII ropes (`<= SHORT_JOIN_LIMIT` bytes) are written directly into the
+    ///   rope cell itself as `STR_KIND_FLAT_ASCII` (zero allocation, zero hops).
+    /// - Longer ropes allocate a single flat/large-flat cell and rewrite the rope cell
+    ///   in place to a depth-1 `STR_KIND_PART` pointing at it, preserving cached hash
+    ///   and atom metadata and firing the write barrier.
+    pub fn flatten_rope_in_place(&mut self, handle: Handle) -> EcmaResult<()> {
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return Err(EcmaError::TypeError("Expected string receiver".into()));
+        }
+        let flags = self.gc.flags(cell);
+        if str_kind(flags) != STR_KIND_ROPE {
+            return Ok(());
+        }
+        let utf16_len = self.gc.storage(cell);
+        let is_ascii = flags.contains(STR_FLAG_ASCII);
+        let has_lone = flags.contains(STR_FLAG_LONE_SURROGATE);
+
+        if is_ascii && !has_lone && (utf16_len as usize) <= SHORT_JOIN_LIMIT {
+            let mut buf = [0u8; SHORT_JOIN_LIMIT];
+            let mut pos = 0usize;
+            let mut stack = vec![cell];
+            while let Some(cur) = stack.pop() {
+                let cf = self.gc.flags(cur);
+                if str_kind(cf) == STR_KIND_ROPE {
+                    let w2 = self.gc.read(cur, STR_WORD2_OFFSET);
+                    stack.push((w2 >> 32) as u32);
+                    stack.push(w2 as u32);
+                } else if let Some(bytes) = self.flat_utf8_bytes_of_cell(cur) {
+                    let end = pos.saturating_add(bytes.len()).min(SHORT_JOIN_LIMIT);
+                    buf[pos..end].copy_from_slice(&bytes[..(end - pos)]);
+                    pos = end;
+                }
+            }
+            arena_store::write_arena_bytes(&mut self.gc, cell, STR_WORD2_OFFSET, &buf[..pos]);
+            self.gc.set_flags(
+                cell,
+                CellFlags::from_bits(STR_KIND_FLAT_ASCII | STR_FLAG_ASCII.bits()),
+            );
+            return Ok(());
+        }
+
+        if has_lone {
+            let mut units = Vec::with_capacity(utf16_len as usize);
+            self.append_cell_utf16_to(cell, &mut units);
+            let byte_len = units.len().saturating_mul(2);
+            let flat_h = self.alloc_flat_utf16_units_owned(units, 0, 0)?;
+            self.gc.set_flags(
+                cell,
+                CellFlags::from_bits(STR_KIND_PART | STR_FLAG_LONE_SURROGATE.bits()),
+            );
+            self.gc.write_raw(
+                cell,
+                STR_WORD2_OFFSET,
+                arena_store::pack_u32_pair(flat_h.index(), 0),
+            );
+            self.gc.write_raw(cell, STR_WORD3_OFFSET, byte_len as u64);
+            self.gc.barrier(cell);
+            return Ok(());
+        }
+
+        let est_bytes = self.gc.read(cell, STR_WORD3_OFFSET) as usize;
+        let mut bytes = Vec::with_capacity(est_bytes);
+        self.append_cell_bytes_to(cell, &mut bytes);
+        let byte_len = bytes.len();
+        let flat_h = self.alloc_flat_bytes_owned(bytes, is_ascii, utf16_len, 0, 0)?;
+        let mut part_flags = STR_KIND_PART;
+        if is_ascii {
+            part_flags |= STR_FLAG_ASCII.bits();
+        }
+        self.gc.set_flags(cell, CellFlags::from_bits(part_flags));
+        self.gc.write_raw(
+            cell,
+            STR_WORD2_OFFSET,
+            arena_store::pack_u32_pair(flat_h.index(), 0),
+        );
+        self.gc.write_raw(cell, STR_WORD3_OFFSET, byte_len as u64);
+        self.gc.barrier(cell);
+        Ok(())
     }
 
-    /// Flattens a [`JsString::Cons`] rope in place and returns its contiguous `&str`,
-    /// or `None` if the string contains a lone surrogate ([`JsString::Utf16`]).
+    /// Flattens a `STR_KIND_ROPE` in place and returns its contiguous `&str`,
+    /// or `None` if the string contains a lone surrogate.
     pub fn flatten_string(&mut self, handle: Handle) -> Option<&str> {
         self.flatten_string_info(handle).map(|(s, _)| s)
     }
 
-    /// Flattens a [`JsString::Cons`] rope in place if needed and returns `(text, is_ascii)`.
-    /// Returns `None` if the string contains a lone surrogate ([`JsString::Utf16`]).
+    /// Flattens a `STR_KIND_ROPE` in place if needed and returns `(text, is_ascii)`.
+    /// Returns `None` if the string contains a lone surrogate or allocation fails.
     pub fn flatten_string_info(&mut self, handle: Handle) -> Option<(&str, bool)> {
-        if handle.kind() != HeapKind::String {
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(handle.index()) {
             return None;
         }
-        let is_cons = matches!(self.js_string(handle)?, JsString::Cons { .. });
-        if is_cons {
-            if self.string_has_lone_surrogate(handle) {
-                let units = self.collect_utf16_units(handle);
-                let js_str = JsString::from_utf16_vec(units);
-                let added_bytes = arena_store::string_side_cost(&js_str);
-                self.side_bytes = self.side_bytes.saturating_add(added_bytes);
-                if let Some(s) = self.js_string_mut(handle) {
-                    *s = js_str;
-                }
-                arena_store::sync_string_cell(&mut self.gc, &self.tables, handle.index());
-                return self
-                    .js_string(handle)
-                    .and_then(|s| Some((s.as_flat_str()?, s.is_ascii())));
-            }
-            let flat = self.collect_cons_string(handle);
-            let js_str = JsString::from_flat(flat);
-            let added_bytes = arena_store::string_side_cost(&js_str);
-            self.side_bytes = self.side_bytes.saturating_add(added_bytes);
-            if let Some(s) = self.js_string_mut(handle) {
-                *s = js_str;
-            }
-            arena_store::sync_string_cell(&mut self.gc, &self.tables, handle.index());
-        }
-        let s = self.js_string(handle)?;
-        Some((s.as_flat_str()?, s.is_ascii()))
+        self.flatten_rope_in_place(handle).ok()?;
+        let is_ascii = self.string_is_ascii(handle);
+        let s = self.string_as_flat_str(handle)?;
+        Some((s, is_ascii))
     }
 
     /// Allocates a `BigInt` object holding an inline `i128`.
@@ -4408,64 +5184,70 @@ impl Heap {
     }
 
     /// Returns the UTF-8 string contents if `handle` references a well-formed string object,
-    /// or `None` if it is not a string or contains a lone surrogate ([`JsString::Utf16`]).
+    /// or `None` if it is not a string or contains a lone surrogate.
     #[inline]
     pub fn get_string(&self, handle: Handle) -> Option<Cow<'_, str>> {
-        let s = self.js_string(handle)?;
-        match s.as_flat_str() {
-            Some(flat) => Some(Cow::Borrowed(flat)),
-            None => {
-                if self.string_has_lone_surrogate(handle) {
-                    return None;
-                }
-                Some(Cow::Owned(self.collect_cons_string(handle)))
-            }
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
         }
+        if let Some(flat) = self.string_as_flat_str(handle) {
+            return Some(Cow::Borrowed(flat));
+        }
+        if self.gc.flags(cell).contains(STR_FLAG_LONE_SURROGATE) {
+            return None;
+        }
+        Some(Cow::Owned(self.collect_cons_string(handle)))
     }
 
     /// Returns `(text, is_ascii)` if `handle` references a well-formed string object,
-    /// or `None` if it is not a string or contains a lone surrogate ([`JsString::Utf16`]).
+    /// or `None` if it is not a string or contains a lone surrogate.
     #[inline]
     pub fn get_string_info(&self, handle: Handle) -> Option<(Cow<'_, str>, bool)> {
-        let s = self.js_string(handle)?;
-        let is_ascii = s.is_ascii();
-        match s.as_flat_str() {
-            Some(flat) => Some((Cow::Borrowed(flat), is_ascii)),
-            None => {
-                if self.string_has_lone_surrogate(handle) {
-                    return None;
-                }
-                Some((Cow::Owned(self.collect_cons_string(handle)), is_ascii))
-            }
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
         }
+        let is_ascii = self.gc.flags(cell).contains(STR_FLAG_ASCII);
+        if let Some(flat) = self.string_as_flat_str(handle) {
+            return Some((Cow::Borrowed(flat), is_ascii));
+        }
+        if self.gc.flags(cell).contains(STR_FLAG_LONE_SURROGATE) {
+            return None;
+        }
+        Some((Cow::Owned(self.collect_cons_string(handle)), is_ascii))
     }
 
     /// Returns the string contents of `handle`, replacing any lone surrogates with U+FFFD.
     /// Use only for output leaving the engine or number parsing.
     #[inline]
     pub fn get_string_lossy(&self, handle: Handle) -> Option<Cow<'_, str>> {
-        let s = self.js_string(handle)?;
-        match s.as_flat_str() {
-            Some(flat) => Some(Cow::Borrowed(flat)),
-            None => Some(Cow::Owned(self.collect_cons_string(handle))),
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
         }
+        if let Some(flat) = self.string_as_flat_str(handle) {
+            return Some(Cow::Borrowed(flat));
+        }
+        Some(Cow::Owned(self.collect_cons_string(handle)))
     }
 
     /// Returns the property-key encoding of `handle`: normal UTF-8 for well-formed strings,
     /// or `UTF16_KEY_PREFIX` + hex UTF-16 units for strings containing lone surrogates.
     #[inline]
     pub fn get_string_key(&self, handle: Handle) -> Option<Cow<'_, str>> {
-        let s = self.js_string(handle)?;
-        match s.as_flat_str() {
-            Some(flat) => Some(Cow::Borrowed(flat)),
-            None => {
-                if self.string_has_lone_surrogate(handle) {
-                    let units = self.collect_utf16_units(handle);
-                    Some(Cow::Owned(encode_utf16_key(&units)))
-                } else {
-                    Some(Cow::Owned(self.collect_cons_string(handle)))
-                }
-            }
+        let cell = handle.index();
+        if handle.kind() != HeapKind::String || !self.is_live_string_cell(cell) {
+            return None;
+        }
+        if let Some(flat) = self.string_as_flat_str(handle) {
+            return Some(Cow::Borrowed(flat));
+        }
+        if self.gc.flags(cell).contains(STR_FLAG_LONE_SURROGATE) {
+            let units = self.collect_utf16_units(handle);
+            Some(Cow::Owned(encode_utf16_key(&units)))
+        } else {
+            Some(Cow::Owned(self.collect_cons_string(handle)))
         }
     }
 
@@ -4496,22 +5278,27 @@ impl Heap {
         self.get_string_key(value.as_handle()?)
     }
 
-    /// Exact ECMAScript equality for two string handles, handling [`JsString::Utf16`].
+    /// Exact ECMAScript equality for two string handles, using cached length and hash fast paths.
     pub fn string_eq(&self, a: Handle, b: Handle) -> bool {
         if a == b {
             return true;
         }
-        let (Some(sa), Some(sb)) = (self.js_string(a), self.js_string(b)) else {
+        let (Some(la), Some(lb)) = (self.string_utf16_len(a), self.string_utf16_len(b)) else {
             return false;
         };
-        if sa.utf16_len() != sb.utf16_len() {
+        if la != lb {
             return false;
         }
-        if let (Some(fa), Some(fb)) = (sa.as_flat_str(), sb.as_flat_str()) {
+        let ha = self.gc.shape(a.index());
+        let hb = self.gc.shape(b.index());
+        if ha != 0 && hb != 0 && ha != hb {
+            return false;
+        }
+        if let (Some(fa), Some(fb)) = (self.string_as_flat_str(a), self.string_as_flat_str(b)) {
             return fa == fb;
         }
-        let a_lone = !sa.is_ascii() && self.string_has_lone_surrogate(a);
-        let b_lone = !sb.is_ascii() && self.string_has_lone_surrogate(b);
+        let a_lone = self.string_has_lone_surrogate(a);
+        let b_lone = self.string_has_lone_surrogate(b);
         if a_lone != b_lone {
             return false;
         }
@@ -4557,11 +5344,15 @@ impl Heap {
         if a == b {
             return std::cmp::Ordering::Equal;
         }
-        let (Some(sa), Some(sb)) = (self.js_string(a), self.js_string(b)) else {
+        if a.kind() != HeapKind::String
+            || b.kind() != HeapKind::String
+            || !self.is_live_string_cell(a.index())
+            || !self.is_live_string_cell(b.index())
+        {
             return std::cmp::Ordering::Equal;
-        };
-        if sa.is_ascii() && sb.is_ascii() {
-            return match (sa.as_flat_str(), sb.as_flat_str()) {
+        }
+        if self.string_is_ascii(a) && self.string_is_ascii(b) {
+            return match (self.string_as_flat_str(a), self.string_as_flat_str(b)) {
                 (Some(fa), Some(fb)) => fa.cmp(fb),
                 _ => self
                     .collect_cons_string(a)
@@ -6751,34 +7542,15 @@ mod tests {
             realm.vm().heap.get_string(sliced_h).as_deref(),
             Some(&expected_full[100..1100])
         );
-        let parent_arc = match realm.vm().heap.js_string(s_h) {
-            Some(JsString::Shared { text, .. }) => Arc::clone(text),
-            other => {
-                return Err(EcmaError::TypeError(format!(
-                    "expected promoted JsString::Shared, got {other:?}"
-                )));
-            }
-        };
-        match realm.vm().heap.js_string(sliced_h) {
-            Some(JsString::Sliced {
-                parent,
-                byte_start,
-                byte_len,
-                utf16_len,
-                is_ascii,
-            }) => {
-                assert!(Arc::ptr_eq(parent, &parent_arc));
-                assert_eq!(*byte_start, 100);
-                assert_eq!(*byte_len, 1000);
-                assert_eq!(*utf16_len, 1000);
-                assert!(*is_ascii);
-            }
-            other => {
-                return Err(EcmaError::TypeError(format!(
-                    "expected JsString::Sliced, got {other:?}"
-                )));
-            }
-        }
+        assert!(realm.vm().heap.string_is_part(s_h));
+        let s_parent_cell = realm.vm().heap.gc.read(s_h.index(), STR_WORD2_OFFSET) as u32;
+        assert!(realm.vm().heap.string_is_part(sliced_h));
+        let sliced_w2 = realm.vm().heap.gc.read(sliced_h.index(), STR_WORD2_OFFSET);
+        assert_eq!(sliced_w2 as u32, s_parent_cell);
+        assert_eq!((sliced_w2 >> 32) as u32, 100);
+        assert_eq!(realm.vm().heap.string_byte_len(sliced_h), Some(1000));
+        assert_eq!(realm.vm().heap.string_utf16_len(sliced_h), Some(1000));
+        assert!(realm.vm().heap.string_is_ascii(sliced_h));
         Ok(())
     }
 
@@ -7023,35 +7795,20 @@ mod tests {
 
         let large = heap.alloc(HeapObject::String(JsString::from_flat("x".repeat(4096))))?;
         let small_slice = heap.alloc_sliced_string(large, 10, 16)?;
-        match heap.js_string(small_slice) {
-            Some(JsString::Inline(s)) => {
-                assert_eq!(s.as_bytes(), b"xxxxxx");
-            }
-            other => {
-                return Err(EcmaError::TypeError(format!(
-                    "expected JsString::Inline, got {other:?}"
-                )));
-            }
-        }
-        assert!(matches!(heap.js_string(large), Some(JsString::Flat { .. })));
+        assert_eq!(
+            str_kind(heap.gc.flags(small_slice.index())),
+            STR_KIND_FLAT_ASCII
+        );
+        assert_eq!(heap.string_as_flat_str(small_slice), Some("xxxxxx"));
+        assert!(heap.string_is_large_flat(large));
 
         let medium = heap.alloc(HeapObject::String(JsString::from_flat("a".repeat(64))))?;
         let medium_slice = heap.alloc_sliced_string(medium, 0, 32)?;
-        match heap.js_string(medium_slice) {
-            Some(JsString::Sliced {
-                byte_start,
-                byte_len,
-                ..
-            }) => {
-                assert_eq!(*byte_start, 0);
-                assert_eq!(*byte_len, 32);
-            }
-            other => {
-                return Err(EcmaError::TypeError(format!(
-                    "expected JsString::Sliced, got {other:?}"
-                )));
-            }
-        }
+        assert!(heap.string_is_part(medium_slice));
+        let medium_w2 = heap.gc.read(medium_slice.index(), STR_WORD2_OFFSET);
+        assert_eq!(medium_w2 as u32, medium.index());
+        assert_eq!((medium_w2 >> 32) as u32, 0);
+        assert_eq!(heap.string_byte_len(medium_slice), Some(32));
         Ok(())
     }
 

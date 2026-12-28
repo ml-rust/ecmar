@@ -7957,10 +7957,7 @@ fn exec_to_array(
             .as_handle()
             .filter(|h| h.kind() == crate::value::HeapKind::String)
             .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-        let ascii = vm
-            .heap
-            .js_string(sh)
-            .is_some_and(crate::heap::JsString::is_ascii);
+        let ascii = vm.heap.string_is_ascii(sh);
         let subject = vm
             .heap
             .get_string_lossy(sh)
@@ -8434,12 +8431,7 @@ fn alloc_static_slice(
     end: Option<usize>,
     utf16_offsets: bool,
 ) -> EcmaResult<JsValue> {
-    if utf16_offsets
-        || vm
-            .heap
-            .js_string(input_h)
-            .is_some_and(crate::heap::JsString::is_utf16)
-    {
+    if utf16_offsets || vm.heap.string_is_utf16(input_h) {
         let units = vm.heap.collect_utf16_units(input_h);
         let a = start.unwrap_or(0).min(units.len());
         let b = end.unwrap_or(units.len()).min(units.len());

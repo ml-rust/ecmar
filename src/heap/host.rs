@@ -4,12 +4,11 @@
 
 use super::arena_store::{
     ARRAY_FLAG_INLINE, CTX_SLOTS_OFFSET, KIND_SLOTS, OBJ_INLINE_OFFSET, OBJ_SLOT_LEN_OFFSET,
-    PAYLOAD_INDEX_OFFSET, SLOTS_DATA_OFFSET, SLOTS_LEN_OFFSET, SideTables, heap_kind_from_u8,
+    PAYLOAD_INDEX_OFFSET, SLOTS_DATA_OFFSET, SLOTS_LEN_OFFSET, STR_KIND_PART, STR_KIND_ROPE,
+    STR_WORD2_OFFSET, SideTables, heap_kind_from_u8, str_kind,
 };
 use super::fn_cell;
-use super::{
-    INLINE_PROP_SLOTS, IteratorSource, JsString, NativeGcTables, PromiseReaction, PromiseState,
-};
+use super::{INLINE_PROP_SLOTS, IteratorSource, NativeGcTables, PromiseReaction, PromiseState};
 use std::fmt;
 
 use crate::atom::PropertyKey;
@@ -575,10 +574,20 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             visit_host_data(tables, cell, visitor);
         }
         HeapKind::String => {
-            let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-            if let Some(JsString::Cons { left, right, .. }) = tables.strings.get(payload_idx) {
-                visit_handle(visitor, EdgeDesc::Internal("cons_left"), *left);
-                visit_handle(visitor, EdgeDesc::Internal("cons_right"), *right);
+            let flags = word0_flags(arena.read(cell, 0));
+            match str_kind(flags) {
+                STR_KIND_ROPE => {
+                    let w2 = arena.read(cell, STR_WORD2_OFFSET);
+                    let left = w2 as u32;
+                    let right = (w2 >> 32) as u32;
+                    visitor.edge(EdgeDesc::Internal("cons_left"), left);
+                    visitor.edge(EdgeDesc::Internal("cons_right"), right);
+                }
+                STR_KIND_PART => {
+                    let parent = arena.read(cell, STR_WORD2_OFFSET) as u32;
+                    visitor.edge(EdgeDesc::Internal("part_parent"), parent);
+                }
+                _ => {}
             }
         }
         HeapKind::Symbol | HeapKind::BigInt => {

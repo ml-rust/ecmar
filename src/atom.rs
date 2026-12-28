@@ -98,10 +98,37 @@ pub fn parse_array_index(s: &str) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
+/// Fast non-zero 32-bit FNV-1a hash of raw string bytes (`0` is remapped to `1`).
+///
+/// For ASCII inputs, [`hash_utf16_units`] produces the exact same value.
+#[inline]
+pub fn hash_str_bytes(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Fast non-zero 32-bit FNV-1a hash of UTF-16 code units (`0` is remapped to `1`).
+///
+/// For ASCII inputs (`u < 0x80`), this matches [`hash_str_bytes`] identically.
+#[inline]
+pub fn hash_utf16_units(units: &[u16]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &u in units {
+        h ^= u32::from(u);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if h == 0 { 1 } else { h }
+}
+
 /// Per-realm intern table mapping property names to [`Atom`]s.
 #[derive(Debug, Clone, Default)]
 pub struct AtomTable {
     names: Vec<Arc<str>>,
+    hashes: Vec<u32>,
     index: FxHashMap<Arc<str>, Atom>,
 }
 
@@ -131,8 +158,15 @@ impl AtomTable {
         let atom = Atom(self.names.len() as u32);
         let text: Arc<str> = Arc::from(s);
         self.names.push(Arc::clone(&text));
+        self.hashes.push(hash_str_bytes(s.as_bytes()));
         self.index.insert(text, atom);
         atom
+    }
+
+    /// Returns the cached non-zero hash of `atom`, or `0` for an unknown atom.
+    #[inline]
+    pub fn hash(&self, atom: Atom) -> u32 {
+        self.hashes.get(atom.0 as usize).copied().unwrap_or(0)
     }
 
     /// Returns the atom for `s` without interning.
@@ -270,5 +304,25 @@ mod tests {
         assert_eq!(parse_array_index("+1"), None);
         assert_eq!(parse_array_index("99999999999"), None);
         assert_eq!(parse_array_index("1e3"), None);
+    }
+
+    #[test]
+    fn string_hash_matches_ascii_utf16_and_is_cached_on_atoms() {
+        let mut t = AtomTable::new();
+        let a = t.intern("hello");
+        let h_bytes = hash_str_bytes(b"hello");
+        let h_u16 = hash_utf16_units(&[
+            b'h' as u16,
+            b'e' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            b'o' as u16,
+        ]);
+        assert_ne!(h_bytes, 0);
+        assert_eq!(h_bytes, h_u16);
+        assert_eq!(t.hash(a), h_bytes);
+        assert_eq!(t.hash(Atom(999)), 0);
+        assert_ne!(hash_str_bytes(b""), 0);
+        assert_eq!(hash_str_bytes(b""), hash_utf16_units(&[]));
     }
 }

@@ -47,11 +47,11 @@ use super::{
     FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8,
     FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32, INLINE_PROP_SLOTS, JsArrayBuffer,
     JsDataView, JsFinalizationRegistry, JsGenerator, JsIterator, JsMap, JsPromise, JsProxy,
-    JsRegExp, JsSet, JsString, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId,
+    JsRegExp, JsSet, JsSymbol, JsTypedArray, JsWeakMap, JsWeakRef, JsWeakSet, NativeFnId,
     TypedArrayKind, VALUE_BYTES, WEAK_MAP_ENTRY_BYTES, WEAK_SET_ENTRY_BYTES,
 };
 use crate::fxhash::FxHashMap;
-use crate::gc::header::{HEADER_WORDS, encode_word1};
+use crate::gc::header::HEADER_WORDS;
 use crate::gc::{Arena, CellFlags, CellInit, Gc, GcError, GcHost, Tracer};
 use crate::property::{AccessorPair, HostCollection, HostData};
 use crate::value::{Handle, HeapKind, JsValue};
@@ -78,16 +78,6 @@ pub(super) fn array_side_cost(len: usize) -> usize {
 #[inline]
 pub(super) fn dict_side_cost(len: usize) -> usize {
     len.saturating_mul(VALUE_BYTES)
-}
-
-#[inline]
-pub(super) fn string_side_cost(s: &JsString) -> usize {
-    match s {
-        JsString::Inline(_) | JsString::Sliced { .. } | JsString::Cons { .. } => 0,
-        JsString::Flat { text, .. } => text.len(),
-        JsString::Shared { text, .. } => text.len(),
-        JsString::Utf16 { units } => units.len().saturating_mul(2),
-    }
 }
 
 #[inline]
@@ -291,27 +281,221 @@ pub const OBJ_FLAG_HOST_COLLECTION_OVERRIDE: CellFlags = CellFlags::HAS_ELEMENTS
 /// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on typed array cells.
 pub const TA_FLAG_WRITABLE: CellFlags = CellFlags::HAS_ELEMENTS;
 
-/// Header flag on `HeapKind::String` cells indicating all bytes are ASCII (`< 0x80`).
-/// Repurposes [`CellFlags::HAS_ELEMENTS`], which is unused on string cells.
+/// Bitmask for the string cell subtype stored in `CellFlags` bits `0..=2`.
+pub const STR_KIND_MASK: u8 = 0x07;
+/// Flat 1-byte ASCII string; bytes live directly at `word2` (byte offset 16), zero-padded.
+pub const STR_KIND_FLAT_ASCII: u8 = 0;
+/// Flat UTF-8 string; `word2` (offset 16) = `byte_len`, bytes live at `word3` (byte offset 24).
+pub const STR_KIND_FLAT_UTF8: u8 = 1;
+/// Flat UTF-16 string (contains lone surrogate); `u16` units live directly at `word2` (byte offset 16).
+pub const STR_KIND_FLAT_UTF16: u8 = 2;
+/// Lazy concatenation rope; `word2` = `left | (right << 32)`, `word3` = `byte_len` (`0` if UTF-16).
+pub const STR_KIND_ROPE: u8 = 3;
+/// Depth-1 slice into a flat or large-flat string; `word2` = `parent | (start << 32)`, `word3` = `byte_len`.
+pub const STR_KIND_PART: u8 = 4;
+/// Large flat string backed by [`SideTables::large_strings`]; `word2` = `data_ptr`, `word3` = `byte_len | (enc << 32)`.
+pub const STR_KIND_LARGE_FLAT: u8 = 5;
+
+/// Header flag on `HeapKind::String` cells indicating all characters are ASCII (`< 0x80`).
+/// Repurposes [`CellFlags::HAS_ELEMENTS`].
 pub const STR_FLAG_ASCII: CellFlags = CellFlags::HAS_ELEMENTS;
 
-/// Header flag on `HeapKind::String` cells indicating `STR_DATA_PTR_OFFSET` holds
-/// packed little-endian ASCII bytes (zero-padded) instead of a pointer: 1..=8 bytes in
-/// a 4-word [`STR_CELL_WORDS`] cell, or 9..=30 bytes across 4 words in a 7-word
-/// [`STR_INLINE_CELL_WORDS`] cell.
-/// Repurposes [`CellFlags::DICT_MODE`], which is unused on string cells.
-pub const STR_FLAG_PACKED_ASCII: CellFlags = CellFlags::DICT_MODE;
+/// Header flag on `HeapKind::String` cells marking a [`STR_KIND_LARGE_FLAT`] cell backed by
+/// [`SideTables::large_strings`]. Repurposes [`CellFlags::HAS_SPARSE_DATA`].
+pub const STR_FLAG_LARGE: CellFlags = CellFlags::HAS_SPARSE_DATA;
 
-/// Body word offset on a `String` cell holding either packed ASCII bytes
-/// (when [`STR_FLAG_PACKED_ASCII`] is set) or a cached flat ASCII pointer (`u64`).
-pub const STR_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
+/// Header flag on `HeapKind::String` cells marking presence of at least one lone surrogate.
+/// Repurposes [`CellFlags::HOST_COLLECTION`].
+pub const STR_FLAG_LONE_SURROGATE: CellFlags = CellFlags::HOST_COLLECTION;
 
-/// Total word size of a `String` arena cell (`header + payload_idx + flat_ascii_ptr`).
-pub const STR_CELL_WORDS: u32 = HEADER_WORDS + 2;
+/// Encoding tag stored in bits `32..63` of `word3` on [`STR_KIND_LARGE_FLAT`] cells: ASCII bytes.
+pub const STR_ENC_ASCII: u32 = 0;
+/// Encoding tag stored in bits `32..63` of `word3` on [`STR_KIND_LARGE_FLAT`] cells: UTF-8 bytes.
+pub const STR_ENC_UTF8: u32 = 1;
+/// Encoding tag stored in bits `32..63` of `word3` on [`STR_KIND_LARGE_FLAT`] cells: UTF-16 code units.
+pub const STR_ENC_UTF16: u32 = 2;
 
-/// Total word size of a `String` arena cell with 9..=30 inline ASCII bytes
-/// (`header + payload_idx + 4 inline byte words`).
-pub const STR_INLINE_CELL_WORDS: u32 = HEADER_WORDS + 5;
+/// Body word offset of string payload word 2 (byte offset 16).
+pub const STR_WORD2_OFFSET: u32 = HEADER_WORDS;
+/// Body word offset of string payload word 3 (byte offset 24).
+pub const STR_WORD3_OFFSET: u32 = HEADER_WORDS + 1;
+
+/// Byte offset of cached string hash (`word0` low 32 bits, `0` = uncached).
+#[cfg(feature = "jit")]
+pub const STR_HASH_BYTE_OFFSET: u32 = 0;
+/// Byte offset of cached UTF-16 code unit length (`word1` high 32 bits).
+#[cfg(feature = "jit")]
+pub const STR_UTF16_LEN_BYTE_OFFSET: u32 = 12;
+/// Byte offset of [`STR_KIND_FLAT_ASCII`] / [`STR_KIND_FLAT_UTF16`] inline data (`word2`).
+#[cfg(feature = "jit")]
+pub const STR_FLAT_DATA_BYTE_OFFSET: u32 = STR_WORD2_OFFSET * 8;
+
+/// Total word size of a [`STR_KIND_ROPE`] cell.
+pub const STR_ROPE_CELL_WORDS: u32 = HEADER_WORDS + 2;
+/// Total word size of a [`STR_KIND_PART`] cell.
+pub const STR_PART_CELL_WORDS: u32 = HEADER_WORDS + 2;
+/// Total word size of a [`STR_KIND_LARGE_FLAT`] cell.
+pub const STR_LARGE_CELL_WORDS: u32 = HEADER_WORDS + 2;
+
+const _: () = assert!(crate::gc::SIZE_CLASS_WORDS[crate::gc::NUM_SIZE_CLASSES - 1] == 256);
+
+/// Maximum ASCII byte length stored directly in an arena cell (`(256 - 2) * 8 = 2032`).
+pub const MAX_ARENA_ASCII_BYTES: usize = (256 - 2) * 8;
+/// Maximum UTF-8 byte length stored directly in an arena cell (`(256 - 3) * 8 = 2024`).
+pub const MAX_ARENA_UTF8_BYTES: usize = (256 - 3) * 8;
+/// Maximum UTF-16 code unit count stored directly in an arena cell (`(256 - 2) * 4 = 1016`).
+pub const MAX_ARENA_UTF16_UNITS: usize = (256 - 2) * 4;
+
+/// Out-of-arena backing buffer for [`STR_KIND_LARGE_FLAT`] string cells.
+#[derive(Debug)]
+pub enum LargeString {
+    /// Flat UTF-8 (or ASCII when `is_ascii` is true) bytes.
+    Utf8 {
+        /// Backing byte slice.
+        bytes: Box<[u8]>,
+        /// `true` when every byte is `< 0x80`.
+        is_ascii: bool,
+    },
+    /// Flat UTF-16 code units containing at least one lone surrogate.
+    Utf16 {
+        /// Backing UTF-16 code unit slice.
+        units: Box<[u16]>,
+    },
+}
+
+impl LargeString {
+    /// Returns the backing byte size charged to `side_bytes`.
+    #[inline]
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Utf8 { bytes, .. } => bytes.len(),
+            Self::Utf16 { units } => units.len().saturating_mul(2),
+        }
+    }
+
+    /// Returns the raw backing buffer pointer stored in `word2`.
+    #[inline]
+    pub fn data_ptr(&self) -> u64 {
+        match self {
+            Self::Utf8 { bytes, .. } => bytes.as_ptr() as usize as u64,
+            Self::Utf16 { units } => units.as_ptr() as usize as u64,
+        }
+    }
+
+    /// Returns the encoding tag (`STR_ENC_*`) stored in `word3 >> 32`.
+    #[inline]
+    pub fn enc(&self) -> u32 {
+        match self {
+            Self::Utf8 { is_ascii: true, .. } => STR_ENC_ASCII,
+            Self::Utf8 {
+                is_ascii: false, ..
+            } => STR_ENC_UTF8,
+            Self::Utf16 { .. } => STR_ENC_UTF16,
+        }
+    }
+}
+
+/// Returns the string cell subtype (`STR_KIND_*`) from `flags`.
+#[inline]
+pub const fn str_kind(flags: CellFlags) -> u8 {
+    flags.bits() & STR_KIND_MASK
+}
+
+/// Packs `(lo, hi)` `u32` values into a `u64`.
+#[inline]
+pub const fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    (lo as u64) | ((hi as u64) << 32)
+}
+
+/// Cell word count for a flat ASCII string of `byte_len` bytes (minimum 4 words).
+#[inline]
+pub const fn flat_ascii_cell_words(byte_len: usize) -> u32 {
+    let words = HEADER_WORDS as usize + byte_len.div_ceil(8);
+    if words < 4 { 4 } else { words as u32 }
+}
+
+/// Cell word count for a flat UTF-8 string of `byte_len` bytes (minimum 4 words).
+#[inline]
+pub const fn flat_utf8_cell_words(byte_len: usize) -> u32 {
+    let words = HEADER_WORDS as usize + 1 + byte_len.div_ceil(8);
+    if words < 4 { 4 } else { words as u32 }
+}
+
+/// Cell word count for a flat UTF-16 string of `unit_len` code units (minimum 4 words).
+#[inline]
+pub const fn flat_utf16_cell_words(unit_len: usize) -> u32 {
+    let words = HEADER_WORDS as usize + unit_len.div_ceil(4);
+    if words < 4 { 4 } else { words as u32 }
+}
+
+/// Borrows `byte_len` initialized bytes starting at word `start_word` of `cell`.
+#[inline]
+#[allow(unsafe_code)]
+pub fn arena_bytes_at(gc: &Gc, cell: u32, start_word: u32, byte_len: usize) -> &[u8] {
+    if byte_len == 0 {
+        return &[];
+    }
+    let word_len = byte_len.div_ceil(8) as u32;
+    let words = gc.slice(cell, start_word, word_len);
+    debug_assert!(words.len().saturating_mul(8) >= byte_len);
+    // SAFETY: `words` is a valid contiguous `&[u64]` in the arena; reading its
+    // initialized prefix as `byte_len` bytes on little-endian is valid.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), byte_len) }
+}
+
+/// Borrows `unit_len` initialized `u16` code units starting at word `start_word` of `cell`.
+#[inline]
+#[allow(unsafe_code)]
+pub fn arena_u16_at(gc: &Gc, cell: u32, start_word: u32, unit_len: usize) -> &[u16] {
+    if unit_len == 0 {
+        return &[];
+    }
+    let word_len = unit_len.div_ceil(4) as u32;
+    let words = gc.slice(cell, start_word, word_len);
+    debug_assert!(words.len().saturating_mul(4) >= unit_len);
+    // SAFETY: `words` is 8-byte aligned (therefore 2-byte aligned) and initialized.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u16>(), unit_len) }
+}
+
+/// Copies `bytes` into `cell` starting at word `start_word`, zero-padding the final word.
+#[inline]
+#[allow(unsafe_code)]
+pub fn write_arena_bytes(gc: &mut Gc, cell: u32, start_word: u32, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let word_len = bytes.len().div_ceil(8) as u32;
+    let words = gc.slice_mut(cell, start_word, word_len);
+    if let Some(last) = words.last_mut() {
+        *last = 0;
+    }
+    // SAFETY: `words` is exclusively borrowed and `words.len() * 8 >= bytes.len()`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes.len());
+    }
+}
+
+/// Copies `units` into `cell` starting at word `start_word`, zero-padding the final word.
+#[inline]
+#[allow(unsafe_code)]
+pub fn write_arena_u16(gc: &mut Gc, cell: u32, start_word: u32, units: &[u16]) {
+    if units.is_empty() {
+        return;
+    }
+    let word_len = units.len().div_ceil(4) as u32;
+    let words = gc.slice_mut(cell, start_word, word_len);
+    if let Some(last) = words.last_mut() {
+        *last = 0;
+    }
+    // SAFETY: `words` is exclusively borrowed, 2-byte aligned, and `words.len() * 4 >= units.len()`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            units.as_ptr(),
+            words.as_mut_ptr().cast::<u16>(),
+            units.len(),
+        );
+    }
+}
 
 /// Body word offset of the low 64 bits of an inline `BigInt` (`i128`) cell.
 pub const BIGINT_LO_OFFSET: u32 = HEADER_WORDS;
@@ -326,84 +510,6 @@ pub const BIGINT_FLAG_LARGE: CellFlags = CellFlags::HAS_ELEMENTS;
 
 /// Total word size of an inline `BigInt` (`i128`) arena cell (`header + lo + hi`).
 pub const BIGINT_CELL_WORDS: u32 = HEADER_WORDS + 2;
-
-/// Packs `1..=8` ASCII bytes into a zero-padded little-endian `u64`.
-#[inline]
-fn pack_short_ascii(bytes: &[u8]) -> u64 {
-    let mut buf = [0u8; 8];
-    buf[..bytes.len()].copy_from_slice(bytes);
-    u64::from_le_bytes(buf)
-}
-
-/// Packs `1..=30` ASCII bytes into four zero-padded little-endian `u64` words.
-#[inline]
-pub fn pack_inline_ascii_words(bytes: &[u8]) -> [u64; 4] {
-    let mut buf = [0u8; 32];
-    let len = bytes.len().min(32);
-    buf[..len].copy_from_slice(&bytes[..len]);
-    [
-        u64::from_le_bytes([
-            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-        ]),
-        u64::from_le_bytes([
-            buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-        ]),
-        u64::from_le_bytes([
-            buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
-        ]),
-        u64::from_le_bytes([
-            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
-        ]),
-    ]
-}
-
-/// Returns `(word, is_packed_ascii)` for a `String` cell's `STR_DATA_PTR_OFFSET` word.
-#[inline]
-pub fn str_cell_data_word(s: &JsString) -> (u64, bool) {
-    let slice: Option<&[u8]> = match s {
-        JsString::Inline(inline) if s.is_ascii() => Some(inline.as_str().as_bytes()),
-        JsString::Flat {
-            text,
-            is_ascii: true,
-            ..
-        } => Some(text.as_bytes()),
-        JsString::Shared {
-            text,
-            is_ascii: true,
-            ..
-        } => Some(text.as_bytes()),
-        JsString::Sliced {
-            parent,
-            byte_start,
-            byte_len,
-            is_ascii: true,
-            ..
-        } => {
-            let start = *byte_start as usize;
-            let end = start + *byte_len as usize;
-            parent.get(start..end).map(str::as_bytes)
-        }
-        _ => None,
-    };
-    if let Some(bytes) = slice {
-        if !bytes.is_empty() && bytes.len() <= 8 {
-            return (pack_short_ascii(bytes), true);
-        }
-        if matches!(s, JsString::Inline(_)) {
-            if !bytes.is_empty() && bytes.len() <= 30 {
-                return (pack_short_ascii(&bytes[..8]), true);
-            }
-        } else {
-            return (bytes.as_ptr() as usize as u64, false);
-        }
-    }
-    (0, false)
-}
-
-#[inline]
-pub fn str_flat_ascii_ptr(s: &JsString) -> u64 {
-    str_cell_data_word(s).0
-}
 
 /// Maps a [`TypedArrayKind`] to its inline header `shape` tag (`FAST_META_TA_*`),
 /// or [`FAST_META_SLOW`] for kinds without a JIT fast path.
@@ -537,8 +643,8 @@ pub struct SideTables {
     pub fn_eval_ids: FxHashMap<u32, u64>,
     /// Sparse per-closure owning realm IDs (keyed by cell offset; omitted for `RealmId::ROOT`).
     pub(crate) fn_realms: FxHashMap<u32, crate::vm::RealmId>,
-    /// String payloads (`HeapKind::String`).
-    pub strings: SlotTable<JsString>,
+    /// Large flat string payloads backed outside the arena (`STR_KIND_LARGE_FLAT`, keyed by cell offset).
+    pub large_strings: FxHashMap<u32, LargeString>,
     /// Symbol payloads (`HeapKind::Symbol`).
     pub symbols: SlotTable<JsSymbol>,
     /// Native function id payloads (`HeapKind::NativeFn`).
@@ -623,8 +729,8 @@ impl SideTables {
         for elems in self.arrays.iter() {
             total = total.saturating_add(array_side_cost(elems.len()));
         }
-        for s in self.strings.iter() {
-            total = total.saturating_add(string_side_cost(s));
+        for ls in self.large_strings.values() {
+            total = total.saturating_add(ls.byte_len());
         }
         for sym in self.symbols.iter() {
             total = total.saturating_add(symbol_side_cost(sym));
@@ -719,11 +825,11 @@ impl SideTables {
                     }
                 }
                 HeapKind::String => {
-                    if let Some(s) = self.strings.free(payload_idx) {
-                        let cost = string_side_cost(&s);
-                        if cost != 0 {
-                            freed_bytes = freed_bytes.saturating_add(cost);
-                        }
+                    if flags.contains(STR_FLAG_LARGE)
+                        && !self.large_strings.is_empty()
+                        && let Some(ls) = self.large_strings.remove(&cell_offset)
+                    {
+                        freed_bytes = freed_bytes.saturating_add(ls.byte_len());
                     }
                     maybe_sparse = false;
                 }
@@ -958,6 +1064,9 @@ impl SideTables {
 pub const fn owns_side_data(kind: u8, flags: CellFlags) -> bool {
     if kind == KIND_SLOTS {
         return false;
+    }
+    if matches!(heap_kind_from_u8(kind), Some(HeapKind::String)) {
+        return flags.contains(STR_FLAG_LARGE);
     }
     if matches!(heap_kind_from_u8(kind), Some(HeapKind::Array)) && flags.contains(ARRAY_FLAG_INLINE)
     {
@@ -1241,12 +1350,19 @@ pub fn cache_is_current(gc: &Gc, tables: &SideTables, cell: u32) -> bool {
                 })
             }
         }
-        Some(HeapKind::String) => tables.strings.get(payload_idx).is_none_or(|s| {
-            let len = s.utf16_len().min(u32::MAX as usize) as u32;
-            gc.flags(cell).contains(STR_FLAG_ASCII) == s.is_ascii()
-                && gc.storage(cell) == len
-                && gc.read(cell, STR_DATA_PTR_OFFSET) == str_flat_ascii_ptr(s)
-        }),
+        Some(HeapKind::String) => {
+            if str_kind(gc.flags(cell)) == STR_KIND_LARGE_FLAT {
+                gc.flags(cell).contains(STR_FLAG_LARGE)
+                    && tables.large_strings.get(&cell).is_some_and(|ls| {
+                        let w3 = gc.read(cell, STR_WORD3_OFFSET);
+                        gc.read(cell, STR_WORD2_OFFSET) == ls.data_ptr()
+                            && (w3 as u32) as usize == ls.byte_len()
+                            && (w3 >> 32) as u32 == ls.enc()
+                    })
+            } else {
+                true
+            }
+        }
         Some(HeapKind::TypedArray) => tables.typed_arrays.get(payload_idx).is_none_or(|ta| {
             let (writable, len, data_ptr) = ta_cached_fields(gc, tables, ta);
             gc.shape(cell) == ta_fast_tag(ta.kind)
@@ -1328,21 +1444,4 @@ fn ta_cached_fields(gc: &Gc, tables: &SideTables, ta: &JsTypedArray) -> (u32, u3
             _ => (0, 0, 0),
         }
     }
-}
-
-/// Synchronizes a `String` arena cell's inline header ([`STR_FLAG_ASCII`], `utf16_len`)
-/// and cached flat ASCII pointer ([`STR_DATA_PTR_OFFSET`]).
-#[inline]
-pub fn sync_string_cell(gc: &mut Gc, tables: &SideTables, cell: u32) {
-    debug_assert_eq!(gc.kind(cell), HeapKind::String as u8);
-    let payload_idx = gc.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
-    let Some(s) = tables.strings.get(payload_idx) else {
-        return;
-    };
-    let (data_word, is_packed) = str_cell_data_word(s);
-    set_cell_flag(gc, cell, STR_FLAG_ASCII, s.is_ascii());
-    set_cell_flag(gc, cell, STR_FLAG_PACKED_ASCII, is_packed);
-    let len = s.utf16_len().min(u32::MAX as usize) as u32;
-    gc.write_raw(cell, 1, encode_word1(gc.proto(cell), len));
-    gc.write_raw(cell, STR_DATA_PTR_OFFSET, data_word);
 }

@@ -5573,8 +5573,7 @@ impl Vm {
     ) {
         let Some(input) = self
             .heap
-            .js_string(subject)
-            .and_then(crate::heap::JsString::as_flat_str)
+            .string_as_flat_str(subject)
             .filter(|s| s.len() <= 128)
         else {
             return;
@@ -12691,12 +12690,14 @@ impl Vm {
             return format!("{f}");
         }
         if let Some(h) = val.as_handle() {
-            return match self.heap.cell(h) {
-                Some(CellRef::String(_)) => self
+            if h.kind() == crate::value::HeapKind::String {
+                return self
                     .heap
                     .get_string_lossy(h)
                     .map(Cow::into_owned)
-                    .unwrap_or_default(),
+                    .unwrap_or_default();
+            }
+            return match self.heap.cell(h) {
                 Some(CellRef::Array(elems)) => elems
                     .iter()
                     .map(|e| self.format_value(*e))

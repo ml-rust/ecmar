@@ -2870,8 +2870,11 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
             let proto_id = unsafe { (*ctx).proto_id };
             let pc = unsafe { (*ctx).resume_pc } as usize;
             record_str_index_fb(vm, proto_id, pc);
-            if let Some(s) = vm.heap.as_str(obj)
-                && s.is_ascii()
+            if vm.heap.string_is_rope(h) && !vm.needs_gc_safepoint() && !vm.heap.over_limit() {
+                let _ = vm.heap.flatten_rope_in_place(h);
+            }
+            if vm.heap.string_is_ascii(h)
+                && let Some(s) = vm.heap.string_as_flat_str(h)
                 && let Some(&byte) = s.as_bytes().get(idx as usize)
                 && let Some(Some(ch_h)) = vm.ascii_chars.get(byte as usize).copied()
             {
@@ -4453,27 +4456,21 @@ pub extern "C" fn jit_add_str_str_leaf(ctx: *mut JitContext, a_bits: u64, b_bits
     if ha.kind() != crate::value::HeapKind::String || hb.kind() != crate::value::HeapKind::String {
         return 0;
     }
-    let res = if let (Some(sa), Some(sb)) = (vm.heap.js_string(ha), vm.heap.js_string(hb))
-        && let (Some(ba), Some(bb)) = (sa.as_flat_bytes(), sb.as_flat_bytes())
-        && ba.len().saturating_add(bb.len()) <= crate::heap::INLINE_STR_MAX_BYTES
+    const SHORT_JOIN_LIMIT: usize = 16;
+    let res = if let (Some(sa), Some(sb)) = (
+        vm.heap.string_as_flat_str(ha),
+        vm.heap.string_as_flat_str(hb),
+    ) && sa.len().saturating_add(sb.len()) <= SHORT_JOIN_LIMIT
+        && vm.heap.string_is_ascii(ha)
+        && vm.heap.string_is_ascii(hb)
     {
-        if sa.is_ascii() && sb.is_ascii() {
-            let total = ba.len() + bb.len();
-            let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-            buf[..ba.len()].copy_from_slice(ba);
-            buf[ba.len()..total].copy_from_slice(bb);
-            vm.heap.alloc_inline_ascii(&buf[..total])
-        } else {
-            let total = ba.len() + bb.len();
-            let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-            buf[..ba.len()].copy_from_slice(ba);
-            buf[ba.len()..total].copy_from_slice(bb);
-            if let Ok(s) = std::str::from_utf8(&buf[..total]) {
-                vm.heap.alloc_str(s)
-            } else {
-                vm.heap.alloc_cons_string(ha, hb)
-            }
-        }
+        let ba = sa.as_bytes();
+        let bb = sb.as_bytes();
+        let total = ba.len() + bb.len();
+        let mut buf = [0u8; SHORT_JOIN_LIMIT];
+        buf[..ba.len()].copy_from_slice(ba);
+        buf[ba.len()..total].copy_from_slice(bb);
+        vm.heap.alloc_inline_ascii(&buf[..total])
     } else {
         vm.heap.alloc_cons_string(ha, hb)
     };
@@ -4512,26 +4509,20 @@ pub extern "C" fn jit_add_str_i32_leaf(ctx: *mut JitContext, a_bits: u64, b_bits
     }
     let mut num_buf = [0u8; 12];
     let num_len = crate::vm::fmt_i32_to_stack(bi, &mut num_buf);
-    let res = if let Some(sa) = vm.heap.js_string(ha)
-        && let Some(ba) = sa.as_flat_bytes()
-        && ba.len().saturating_add(num_len) <= crate::heap::INLINE_STR_MAX_BYTES
+    let res = if let Some(sa) = vm.heap.string_as_flat_str(ha)
+        && sa.len().saturating_add(num_len) <= crate::heap::INLINE_STR_MAX_BYTES
     {
-        if sa.is_ascii() {
-            let total = ba.len() + num_len;
-            let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-            buf[..ba.len()].copy_from_slice(ba);
-            buf[ba.len()..total].copy_from_slice(&num_buf[..num_len]);
+        let ba = sa.as_bytes();
+        let total = ba.len() + num_len;
+        let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+        buf[..ba.len()].copy_from_slice(ba);
+        buf[ba.len()..total].copy_from_slice(&num_buf[..num_len]);
+        if vm.heap.string_is_ascii(ha) {
             vm.heap.alloc_inline_ascii(&buf[..total])
+        } else if let Ok(s) = std::str::from_utf8(&buf[..total]) {
+            vm.heap.alloc_str(s)
         } else {
-            let total = ba.len() + num_len;
-            let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
-            buf[..ba.len()].copy_from_slice(ba);
-            buf[ba.len()..total].copy_from_slice(&num_buf[..num_len]);
-            if let Ok(s) = std::str::from_utf8(&buf[..total]) {
-                vm.heap.alloc_str(s)
-            } else {
-                vm.heap.alloc_str_plus_i32(ha, bi)
-            }
+            vm.heap.alloc_str_plus_i32(ha, bi)
         }
     } else {
         vm.heap.alloc_str_plus_i32(ha, bi)
@@ -4576,8 +4567,8 @@ pub extern "C" fn jit_add_slow(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -
                     }
                 }
                 let flat_str = |h: crate::value::Handle| -> Option<(&[u8], bool)> {
-                    let s = vm.heap.js_string(h)?;
-                    Some((s.as_flat_bytes()?, s.is_ascii()))
+                    let s = vm.heap.string_as_flat_str(h)?;
+                    Some((s.as_bytes(), vm.heap.string_is_ascii(h)))
                 };
                 let inline_buf = if let (Some(ha), Some(hb)) = (va.as_handle(), vb.as_handle())
                     && ha.kind() == crate::value::HeapKind::String
@@ -4796,7 +4787,7 @@ pub extern "C" fn jit_str_eq(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> 
         return 0;
     }
     // SAFETY: `vm_ptr` is exclusively borrowed for this call frame; no references escape.
-    let vm = unsafe { &*vm_ptr };
+    let vm = unsafe { &mut *vm_ptr };
     let va = JsValue::from_bits(a_bits);
     let vb = JsValue::from_bits(b_bits);
     match (va.as_handle(), vb.as_handle()) {
@@ -4804,6 +4795,22 @@ pub extern "C" fn jit_str_eq(ctx: *mut JitContext, a_bits: u64, b_bits: u64) -> 
             if ha.kind() == crate::value::HeapKind::String
                 && hb.kind() == crate::value::HeapKind::String =>
         {
+            if !vm.needs_gc_safepoint() && !vm.heap.over_limit() {
+                if vm.heap.string_is_rope(ha) {
+                    let _ = vm.heap.flatten_rope_in_place(ha);
+                }
+                if vm.heap.string_is_rope(hb) {
+                    let _ = vm.heap.flatten_rope_in_place(hb);
+                }
+            }
+            if ha == hb {
+                return 1;
+            }
+            let h_a = vm.heap.string_hash_mut(ha);
+            let h_b = vm.heap.string_hash_mut(hb);
+            if h_a != h_b {
+                return 0;
+            }
             i32::from(vm.heap.string_eq(ha, hb))
         }
         _ => 0,
@@ -5395,12 +5402,11 @@ pub extern "C" fn jit_regexp_test(ctx: *mut JitContext, re_bits: u64, arg_bits: 
     if crate::builtins::regexp_fast::unmodified(vm, re_val).is_none() {
         return fallback;
     }
-    let cache_hit = if let (Some(re), Some(s_obj)) =
-        (vm.heap.regexp(re_h), vm.heap.js_string(arg_h))
+    let cache_hit = if let (Some(re), Some(s)) =
+        (vm.heap.regexp(re_h), vm.heap.string_as_flat_str(arg_h))
         && !re.global
         && !re.sticky
         && let Some(Ok(regex)) = re.shared.compiled.get()
-        && let Some(s) = s_obj.as_flat_str()
         && let Some((matched, spans)) =
             crate::vm::lookup_regexp_results_cache_slice(&vm.regexp_results_cache, regex, s, 0)
     {
@@ -5496,8 +5502,7 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
                 }
                 if hit.has_spans
                     && hit.spans_len > 0
-                    && let Some(js_s) = vm.heap.js_string(arg_h)
-                    && let Some(s) = js_s.as_flat_str().filter(|st| st.is_ascii())
+                    && let Some(s) = vm.heap.string_as_flat_str(arg_h).filter(|st| st.is_ascii())
                     && let Some((m0_start, _m0_end)) = hit.spans[0]
                 {
                     let input_byte_len = s.len();
@@ -5750,9 +5755,10 @@ pub extern "C" fn jit_string_replace(
                 }
                 if hit.has_spans
                     && hit.spans_len > 0
-                    && let (Some(s_obj), Some(rep_obj)) =
-                        (vm.heap.js_string(str_h), vm.heap.js_string(repl_h))
-                    && let (Some(s), Some(rep)) = (s_obj.as_flat_str(), rep_obj.as_flat_str())
+                    && let (Some(s), Some(rep)) = (
+                        vm.heap.string_as_flat_str(str_h),
+                        vm.heap.string_as_flat_str(repl_h),
+                    )
                     && s.is_ascii()
                     && rep.is_ascii()
                     && let Some((m0_start, m0_end)) = hit.spans[0]
@@ -6426,13 +6432,9 @@ pub(crate) extern "C" fn jit_map_get(ctx: *mut JitContext, map_bits: u64, key_bi
             let key = JsValue::from_bits(key_bits);
             if let Some(h) = map_val.as_handle()
                 && h.kind() == HeapKind::Map
-                && key.as_handle().is_none_or(|kh| {
-                    kh.kind() != HeapKind::String
-                        || !matches!(
-                            vm.heap.js_string(kh),
-                            Some(crate::heap::JsString::Cons { .. })
-                        )
-                })
+                && key
+                    .as_handle()
+                    .is_none_or(|kh| kh.kind() != HeapKind::String || !vm.heap.string_is_rope(kh))
                 && let Some(m) = vm.heap.map(h)
             {
                 let lookup = crate::heap::CollectionKeyRef::from_value(&vm.heap, key);
@@ -6489,13 +6491,9 @@ pub(crate) extern "C" fn jit_map_set(
             let val = JsValue::from_bits(val_bits);
             if let Some(h) = map_val.as_handle()
                 && h.kind() == HeapKind::Map
-                && key.as_handle().is_none_or(|kh| {
-                    kh.kind() != HeapKind::String
-                        || !matches!(
-                            vm.heap.js_string(kh),
-                            Some(crate::heap::JsString::Cons { .. })
-                        )
-                })
+                && key
+                    .as_handle()
+                    .is_none_or(|kh| kh.kind() != HeapKind::String || !vm.heap.string_is_rope(kh))
             {
                 let can_insert = !vm.needs_gc_safepoint();
                 let (existing_idx, new_key) = {

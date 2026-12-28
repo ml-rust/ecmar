@@ -8048,7 +8048,7 @@ impl Vm {
     /// Coerces `values` via `ToString` left-to-right and concatenates them into a
     /// single inline (`<= INLINE_STR_MAX_BYTES`), flat (no cons rope), or UTF-16 string.
     pub(crate) fn concat_n_values(&mut self, values: &[JsValue]) -> EcmaResult<JsValue> {
-        use crate::heap::{INLINE_STR_MAX_BYTES, JsString};
+        use crate::heap::INLINE_STR_MAX_BYTES;
 
         if values.is_empty() {
             return Ok(JsValue::from_handle(self.heap.alloc_str("")?));
@@ -8149,7 +8149,7 @@ impl Vm {
                     let u = match *part {
                         ConcatPart::Int(n) => fmt_i32_to_stack(n, &mut num_buf),
                         ConcatPart::Static(s) => s.len(),
-                        ConcatPart::Str(h) => self.heap.js_string(h).map_or(0, JsString::utf16_len),
+                        ConcatPart::Str(h) => self.heap.string_utf16_len(h).unwrap_or(0),
                     };
                     total_units = total_units
                         .checked_add(u)
@@ -8189,9 +8189,7 @@ impl Vm {
                             pos += bytes.len();
                         }
                         ConcatPart::Str(h) => {
-                            if let Some(text) =
-                                self.heap.js_string(h).and_then(JsString::as_flat_str)
-                            {
+                            if let Some(text) = self.heap.string_as_flat_str(h) {
                                 let bytes = text.as_bytes();
                                 buf[pos..pos + bytes.len()].copy_from_slice(bytes);
                                 pos += bytes.len();
@@ -8220,7 +8218,7 @@ impl Vm {
                     }
                     ConcatPart::Static(s) => out.push_str(s),
                     ConcatPart::Str(h) => {
-                        if let Some(text) = self.heap.js_string(h).and_then(JsString::as_flat_str) {
+                        if let Some(text) = self.heap.string_as_flat_str(h) {
                             out.push_str(text);
                         }
                     }

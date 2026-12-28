@@ -1131,7 +1131,7 @@ pub(crate) fn is_intrinsic_ctor(vm: &Vm, ctor: JsValue) -> bool {
     vm.cur_realm.regexp_fast.ctor == Some(ctor)
 }
 
-/// Subject of a heap string (borrowed for flat UTF-8, lossy owned for [`JsString::Utf16`]).
+/// Subject of a heap string (borrowed for flat UTF-8, lossy owned for UTF-16 lone-surrogate strings).
 fn text(vm: &Vm, s_val: JsValue) -> EcmaResult<std::borrow::Cow<'_, str>> {
     s_val
         .as_handle()
@@ -1145,10 +1145,7 @@ fn text_and_ascii(vm: &Vm, s_val: JsValue) -> EcmaResult<(std::borrow::Cow<'_, s
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    let ascii = vm
-        .heap
-        .js_string(h)
-        .is_some_and(crate::heap::JsString::is_ascii);
+    let ascii = vm.heap.string_is_ascii(h);
     let s = vm
         .heap
         .get_string_lossy(h)
@@ -1327,10 +1324,7 @@ fn cached_match(
     {
         return Some(found);
     }
-    let s = vm
-        .heap
-        .js_string(subject)
-        .and_then(crate::heap::JsString::as_flat_str)?;
+    let s = vm.heap.string_as_flat_str(subject)?;
     let (matched, hit) = lookup_regexp_results_cache_slice(&vm.regexp_results_cache, regex, s, 0)?;
     let found = usable(matched, hit, spans)?;
     let has_spans = found && !spans.is_empty();
@@ -1425,12 +1419,14 @@ pub(crate) fn encode_subject_if_needed(
     pattern_source: &str,
 ) -> Option<String> {
     let sh = s_val.as_handle()?;
-    let js_str = vm.heap.js_string(sh)?;
-    if js_str.is_ascii() {
+    if sh.kind() != HeapKind::String || vm.heap.string_is_ascii(sh) {
         return None;
     }
     if unicode {
-        let units = js_str.as_utf16_slice()?;
+        if !vm.heap.string_is_utf16(sh) {
+            return None;
+        }
+        let units = vm.heap.collect_utf16_units(sh);
         let has_lone = units.iter().enumerate().any(|(i, &u)| {
             if (0xD800..=0xDBFF).contains(&u) {
                 !units
@@ -1446,7 +1442,7 @@ pub(crate) fn encode_subject_if_needed(
             }
         });
         let marker = if has_lone {
-            pick_surrogate_marker(units, pattern_source)
+            pick_surrogate_marker(&units, pattern_source)
         } else {
             '\u{FDD0}'
         };
@@ -1476,14 +1472,15 @@ pub(crate) fn encode_subject_if_needed(
         }
         return Some(out);
     }
-    if let Some(units) = js_str.as_utf16_slice() {
+    if vm.heap.string_is_utf16(sh) {
+        let units = vm.heap.collect_utf16_units(sh);
         let mut out = String::with_capacity(units.len() * 3);
-        for &u in units {
+        for &u in &units {
             out.push(utf16_unit_to_pua_char(u));
         }
         return Some(out);
     }
-    let s = js_str.as_flat_str()?;
+    let s = vm.heap.string_as_flat_str(sh)?;
     encode_str_to_pua_if_astral(s)
 }
 
@@ -1573,8 +1570,8 @@ fn js_string_to_utf16_vec(vm: &Vm, s_val: JsValue) -> EcmaResult<Vec<u16>> {
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    if let Some(units) = vm.heap.js_string(h).and_then(|s| s.as_utf16_slice()) {
-        return Ok(units.to_vec());
+    if vm.heap.string_is_utf16(h) {
+        return Ok(vm.heap.collect_utf16_units(h));
     }
     let s = vm
         .heap
@@ -1933,8 +1930,11 @@ fn match_utf16_fast_anchored_class_plus(
     if start != 0 {
         return Some(false);
     }
-    let units = vm.heap.js_string(subject)?.as_utf16_slice()?;
-    let matched = match_utf16_anchored_class_plus(units, ranges, negated);
+    if !vm.heap.string_is_utf16(subject) {
+        return None;
+    }
+    let units = vm.heap.collect_utf16_units(subject);
+    let matched = match_utf16_anchored_class_plus(&units, ranges, negated);
     if matched {
         spans.push(Some((0, encoded.len())));
     }
@@ -2027,34 +2027,29 @@ pub(crate) fn builtin_exec(
                 _ => None,
             }
         })
-        && vm
-            .heap
-            .js_string(subject)
-            .and_then(|s| s.as_utf16_slice())
-            .is_some()
+        && vm.heap.string_is_utf16(subject)
     {
         let _ = get_regexp_last_index(vm, this, rx, raw_li)?;
-        if let Some(units) = vm.heap.js_string(subject).and_then(|s| s.as_utf16_slice()) {
-            let u_len = units.len();
-            if u_len > MAX_INPUT_BYTES {
-                return Err(EcmaError::RangeError(
-                    "RegExp input exceeds maximum allowed length".into(),
-                ));
-            }
-            let matched = match_utf16_anchored_class_plus(units, &ranges, negated);
-            if matched {
-                vm.cur_realm.last_regexp_match = Some(crate::vm::LastRegExpMatch {
-                    input: subject,
-                    start: 0,
-                    end: u_len,
-                    groups: [None; 10],
-                    last_paren: None,
-                    pending_regex: None,
-                    utf16_offsets: true,
-                });
-            }
-            return Ok(matched);
+        let units = vm.heap.collect_utf16_units(subject);
+        let u_len = units.len();
+        if u_len > MAX_INPUT_BYTES {
+            return Err(EcmaError::RangeError(
+                "RegExp input exceeds maximum allowed length".into(),
+            ));
         }
+        let matched = match_utf16_anchored_class_plus(&units, &ranges, negated);
+        if matched {
+            vm.cur_realm.last_regexp_match = Some(crate::vm::LastRegExpMatch {
+                input: subject,
+                start: 0,
+                end: u_len,
+                groups: [None; 10],
+                last_paren: None,
+                pending_regex: None,
+                utf16_offsets: true,
+            });
+        }
+        return Ok(matched);
     }
     let encoded = vm.heap.regexp(rx).and_then(|re| {
         let unicode = re.flags.contains('u') || re.flags.contains('v');

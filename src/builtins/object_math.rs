@@ -3433,6 +3433,12 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
     {
         return Ok(keys);
     }
+    if h.kind() == crate::value::HeapKind::String {
+        let count = vm.heap.get_string(h).map_or(0, |s| s.chars().count());
+        let mut keys: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+        keys.push("length".into());
+        return Ok(keys);
+    }
     Ok(match vm.heap.cell(h) {
         Some(CellRef::Object(o)) => {
             let mut keys: Vec<String> = if let Some(dict) = o.dict() {
@@ -3527,15 +3533,6 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
                 }
             }
             keys.extend(non_index_keys);
-            keys
-        }
-        Some(CellRef::String(_)) => {
-            let count = target
-                .as_handle()
-                .and_then(|h| vm.heap.get_string(h))
-                .map_or(0, |s| s.chars().count());
-            let mut keys: Vec<String> = (0..count).map(|i| i.to_string()).collect();
-            keys.push("length".into());
             keys
         }
         Some(CellRef::TypedArray(_)) => {
