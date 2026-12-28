@@ -1014,7 +1014,7 @@ impl Vm {
             },
             _ => (None, false, None),
         };
-        let proto_shape = if handle.kind() == HeapKind::Object
+        let proto_shape = if matches!(handle.kind(), HeapKind::Object | HeapKind::Array)
             && getter.is_none()
             && Some(holder_handle) == expected_proto
         {

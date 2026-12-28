@@ -38,6 +38,8 @@ enum ExprKey {
     LoadSeqTag(ValId),
     GetGlobal(u16),
     LoadCtx(u16, u16, bool),
+    LoadFnCtx(ValId),
+    LoadCtxFrom(ValId, u16, u16, bool),
     LoadField(ValId, u32),
     UnboxI32(ValId),
     UnboxF64(ValId),
@@ -102,6 +104,14 @@ impl ExprKey {
                 checked,
                 ..
             } => Some((Self::LoadCtx(depth, slot, checked), false)),
+            Op::LoadFnCtx { func } => Some((Self::LoadFnCtx(func), false)),
+            Op::LoadCtxFrom {
+                ctx_id,
+                depth,
+                slot,
+                checked,
+                ..
+            } => Some((Self::LoadCtxFrom(ctx_id, depth, slot, checked), false)),
             Op::LoadField { obj, slot } => Some((Self::LoadField(obj, slot), false)),
             Op::UnboxI32(v) => Some((Self::UnboxI32(v), false)),
             Op::UnboxF64(v) => Some((Self::UnboxF64(v), false)),

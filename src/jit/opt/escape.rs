@@ -886,6 +886,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::GetGlobal { frame, .. }
         | Op::SetGlobal { frame, .. }
         | Op::LoadCtx { frame, .. }
+        | Op::LoadCtxFrom { frame, .. }
         | Op::GetProp { frame, .. }
         | Op::GetPropPoly { frame, .. }
         | Op::GetSuperProp { frame, .. }
@@ -910,6 +911,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::ArrayPushOne { frame, .. }
         | Op::StoreCtx { frame, .. }
         | Op::StoreCtxChecked { frame, .. }
+        | Op::StoreCtxFrom { frame, .. }
         | Op::Call { frame, .. }
         | Op::DirectNativeCall { frame, .. }
         | Op::GenericCall { frame, .. } => Some(*frame),
@@ -945,6 +947,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::LoadSeqTag { .. }
         | Op::LoadElement { .. }
         | Op::StoreElement { .. }
+        | Op::LoadFnCtx { .. }
         | Op::LoadField { .. }
         | Op::ForInSnapShape { .. }
         | Op::ForInSnapPacked { .. }

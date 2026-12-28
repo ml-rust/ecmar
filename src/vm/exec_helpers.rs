@@ -9307,6 +9307,23 @@ impl Vm {
             (call_flags & crate::bytecode::CALL_FLAG_HAS_LOOP) != 0,
             proto.code.len(),
         );
+        // Run GC safepoint before `jit_table` lookup so `reclaim_code()` cannot
+        // invalidate a fetched `compiled_ptr` and no `Vec` is allocated on the fast path.
+        if has_rest && self.needs_gc_safepoint() {
+            let saved = self.save_roots();
+            self.push_root(callee);
+            self.push_root(this_val);
+            self.push_root(new_target);
+            if let Some(ctx) = context {
+                self.push_root(JsValue::from_handle(ctx));
+            }
+            for &arg in args {
+                self.push_root(arg);
+            }
+            let res = self.gc_safepoint();
+            self.restore_roots(saved);
+            res?;
+        }
         let is_large_fn = reg_count > 64 || code_len > 512;
         let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
         let tier_up_threshold = Self::tier_up_threshold(has_loop, is_large_fn);
@@ -9413,9 +9430,25 @@ impl Vm {
         }
         let rest_val = if has_rest {
             let rest_slice = args.get(param_count..).unwrap_or(&[]);
-            Some(JsValue::from_handle(
-                self.heap.alloc_array(rest_slice.to_vec())?,
-            ))
+            let arr_h = match self.heap.alloc_array(rest_slice.to_vec()) {
+                Err(EcmaError::OutOfMemory) => {
+                    let saved = self.save_roots();
+                    self.push_root(callee);
+                    self.push_root(this_val);
+                    self.push_root(new_target);
+                    if let Some(ctx) = context {
+                        self.push_root(JsValue::from_handle(ctx));
+                    }
+                    for &arg in args {
+                        self.push_root(arg);
+                    }
+                    self.collect_garbage_with_reason(crate::vm::GcReason::OverLimit);
+                    self.restore_roots(saved);
+                    self.heap.alloc_array(rest_slice.to_vec())?
+                }
+                other => other?,
+            };
+            Some(JsValue::from_handle(arr_h))
         } else {
             None
         };

@@ -1282,40 +1282,45 @@ pub extern "C" fn jit_alloc_rest_array(
         return empty_bits;
     }
     record_rt_call_ctx(ctx, "jit_alloc_rest_array");
-    let vm_ptr = unsafe { (*ctx).vm };
-    if vm_ptr.is_null() {
-        return empty_bits;
-    }
-    // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
-    let vm = unsafe { &mut *vm_ptr };
-    vm.stats.jit_exit_rest_array_alloc += 1;
     let raw: &[u64] = if count > 0 && !args_ptr.is_null() {
         // SAFETY: caller holds `count` initialized NaN-boxed values at `args_ptr`.
         unsafe { slice::from_raw_parts(args_ptr, count as usize) }
     } else {
         &[]
     };
-    let mark = vm.save_roots();
-    for &bits in raw {
-        vm.push_root(JsValue::from_bits(bits));
-    }
-    let res = if raw.len() <= crate::heap::INLINE_ARRAY_CAP {
-        vm.heap.alloc_inline_array_bits(raw)
-    } else {
-        let mut elems = Vec::with_capacity(raw.len());
+    with_ctx_vm_rooted(ctx, empty_bits, |vm, _frame_idx, _proto_id| {
+        vm.stats.jit_exit_rest_array_alloc += 1;
+        let mark = vm.save_roots();
         for &bits in raw {
-            elems.push(JsValue::from_bits(bits));
+            vm.push_root(JsValue::from_bits(bits));
         }
-        vm.heap.alloc_array(elems)
-    };
-    vm.restore_roots(mark);
-    match res {
-        Ok(h) => JsValue::from_handle(h).to_bits(),
-        Err(err) => {
-            record_error(ctx, err);
-            empty_bits
+        if vm.needs_gc_safepoint()
+            && let Err(err) = vm.gc_safepoint()
+        {
+            vm.restore_roots(mark);
+            return Err(err);
         }
-    }
+        let alloc = |vm: &mut Vm| {
+            if raw.len() <= crate::heap::INLINE_ARRAY_CAP {
+                vm.heap.alloc_inline_array_bits(raw)
+            } else {
+                let mut elems = Vec::with_capacity(raw.len());
+                for &bits in raw {
+                    elems.push(JsValue::from_bits(bits));
+                }
+                vm.heap.alloc_array(elems)
+            }
+        };
+        let res = match alloc(vm) {
+            Err(EcmaError::OutOfMemory) => {
+                vm.collect_garbage_with_reason(crate::vm::GcReason::OverLimit);
+                alloc(vm)
+            }
+            other => other,
+        };
+        vm.restore_roots(mark);
+        Ok(JsValue::from_handle(res?).to_bits())
+    })
 }
 
 /// Allocates an ordinary instance object for a direct-callable non-derived constructor.

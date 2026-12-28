@@ -789,6 +789,16 @@ impl Vm {
         args: &[JsValue],
         layout: CallLayout,
     ) -> EcmaResult<(Option<JsValue>, Option<JsValue>)> {
+        if self.heap.should_collect() {
+            let saved = self.save_roots();
+            self.push_root(JsValue::from_handle(handle));
+            for &arg in args {
+                self.push_root(arg);
+            }
+            let res = self.gc_safepoint();
+            self.restore_roots(saved);
+            res?;
+        }
         let rest_val = if layout.has_rest {
             let rest = if args.len() > layout.param_count {
                 args[layout.param_count..].to_vec()

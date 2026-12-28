@@ -306,18 +306,14 @@ struct ArrayCbSite {
     can_skip_fn: bool,
 }
 
-fn proto_has_no_ctx_ops(proto: &FunctionProto) -> bool {
-    !proto.code.iter().any(|op| {
+fn proto_has_inline_ctx_ops(proto: &FunctionProto) -> bool {
+    proto.code.iter().any(|op| {
         matches!(
             op,
             OpCode::LoadCtx { .. }
                 | OpCode::LoadCtxChecked { .. }
                 | OpCode::StoreCtx { .. }
                 | OpCode::StoreCtxChecked { .. }
-                | OpCode::PushContext { .. }
-                | OpCode::PopContext
-                | OpCode::CopyContext
-                | OpCode::MakeClosure { .. }
         )
     })
 }
@@ -530,14 +526,111 @@ fn lookup_mono_js_callee<'a>(
         return None;
     };
     let view = lookup_callee(proto_id)?;
-    if !view.proto.is_class_ctor
-        && proto_has_no_ctx_ops(view.proto)
-        && supports_inline_callee(view.proto, depth + 1, lookup_callee)
-    {
+    if !view.proto.is_class_ctor && supports_inline_callee(view.proto, depth + 1, lookup_callee) {
         Some((proto_id, view))
     } else {
         None
     }
+}
+
+#[derive(Clone, Copy)]
+struct ArrayPushSite {
+    fn_pc: u32,
+    call_pc: u32,
+    name_idx: u16,
+    ic_idx: u16,
+}
+
+fn match_array_push_sites(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> Vec<ArrayPushSite> {
+    let mut sites = Vec::new();
+    let code = &proto.code;
+    for (i, &op) in code.iter().enumerate() {
+        let OpCode::CallMethod {
+            this_reg,
+            callee,
+            argc: 1,
+            call_ic_idx,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        let Some(CallTarget::NativeBuiltin {
+            id: BuiltinId::ArrayPush,
+        }) = proto.call_ics.get(call_ic_idx as usize).map(|ic| ic.target)
+        else {
+            continue;
+        };
+        let win_start = i.saturating_sub(8);
+        let mut found: Option<(usize, u16, u16)> = None;
+        for j in (win_start..i).rev() {
+            if let OpCode::GetPropIc {
+                dst: fd,
+                obj: fo,
+                name_idx,
+                ic_idx,
+            } = code[j]
+                && fd == callee
+                && fo == this_reg
+            {
+                let is_push = matches!(
+                    proto.constants.get(name_idx as usize),
+                    Some(Constant::String(s)) if s.as_ref() == "push"
+                );
+                if is_push {
+                    found = Some((j, name_idx, ic_idx));
+                }
+                break;
+            }
+        }
+        let Some((fn_pc, name_idx, ic_idx)) = found else {
+            continue;
+        };
+        if cb_sites
+            .iter()
+            .any(|s| s.fn_pc == fn_pc as u32 || s.call_pc == i as u32)
+        {
+            continue;
+        }
+        let fn_used_between = ((fn_pc + 1)..i).any(|k| op_uses(code[k]).any(|r| r == callee));
+        let mut fn_used_after = false;
+        for &kop in &code[(i + 1)..] {
+            if op_uses(kop).any(|r| r == callee) {
+                fn_used_after = true;
+                break;
+            }
+            if op_defs(kop) == Some(callee) {
+                break;
+            }
+            if matches!(
+                kop,
+                OpCode::Jump { .. }
+                    | OpCode::JumpIfFalse { .. }
+                    | OpCode::JumpIfTrue { .. }
+                    | OpCode::JumpIfNullish { .. }
+                    | OpCode::LoopBack { .. }
+                    | OpCode::Return { .. }
+                    | OpCode::Throw { .. }
+                    | OpCode::ThrowTypeError { .. }
+            ) {
+                break;
+            }
+        }
+        let arr_overwritten = ((fn_pc + 1)..i).any(|k| op_defs(code[k]) == Some(this_reg));
+        if !fn_used_between
+            && !fn_used_after
+            && !arr_overwritten
+            && span_pure_for_cb_skip(code, fn_pc, i, fn_pc, fn_pc)
+        {
+            sites.push(ArrayPushSite {
+                fn_pc: fn_pc as u32,
+                call_pc: i as u32,
+                name_idx,
+                ic_idx,
+            });
+        }
+    }
+    sites
 }
 
 fn is_array_cb_method_get(
@@ -694,7 +787,7 @@ fn match_array_cb_sites<'a>(
                 continue;
             }
             let span_start = fn_pc.min(cb_pc);
-            let can_skip_closure = proto_has_no_ctx_ops(cb_view.proto)
+            let can_skip_closure = !proto_has_inline_ctx_ops(cb_view.proto)
                 && span_pure_for_cb_skip(code, span_start, i, fn_pc, cb_pc);
             let fn_used_between = ((fn_pc + 1)..i).any(|k| op_uses(code[k]).any(|r| r == callee));
             let mut fn_used_after = false;
@@ -1040,7 +1133,7 @@ fn mono_array_proto_entry(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u3
     if p.receiver_kind != HeapKind::Array
         || p.getter.is_some()
         || p.holder_handle.index() == 0
-        || p.expected_proto != Some(p.holder_handle)
+        || p.expected_proto.is_some_and(|ep| ep != p.holder_handle)
     {
         return None;
     }
@@ -1063,8 +1156,10 @@ fn op_supported_in_inline_callee<'a>(
             Some(Constant::Number(_))
         ),
         OpCode::GetIndex { .. } => true,
-        OpCode::LoadCtx { depth: d, .. } | OpCode::LoadCtxChecked { depth: d, .. } => *d <= 16,
-        OpCode::StoreCtx { depth: 0, .. } => true,
+        OpCode::LoadCtx { depth: d, .. }
+        | OpCode::LoadCtxChecked { depth: d, .. }
+        | OpCode::StoreCtx { depth: d, .. }
+        | OpCode::StoreCtxChecked { depth: d, .. } => *d <= 16,
         OpCode::GetPropIc {
             name_idx, ic_idx, ..
         } => {
@@ -1320,6 +1415,13 @@ pub fn build_graph_with_lookup<'a>(
         } else {
             Vec::new()
         };
+    let push_sites = if (proto.call_flags & CALL_FLAG_HAS_TRY_OR_WITH) == 0 {
+        let mut sites = match_array_push_sites(proto, &cb_sites);
+        sites.retain(|s| !deopted_pcs.contains(&s.fn_pc) && !deopted_pcs.contains(&s.call_pc));
+        sites
+    } else {
+        Vec::new()
+    };
     let scalar_ctx_info = if !cb_sites.is_empty() {
         match_scalar_ctx_for_cb(proto, &cb_sites)
     } else {
@@ -1660,6 +1762,11 @@ pub fn build_graph_with_lookup<'a>(
             if let Some(site) = cb_sites.iter().copied().find(|s| s.fn_pc == pc)
                 && site.can_skip_fn
             {
+                continue;
+            }
+            // Skip `GetPropIc` for a monomorphic `arr.push(x)` call when guarded directly
+            // at the call site (any guard miss deopts back to `fn_pc`).
+            if push_sites.iter().any(|s| s.fn_pc == pc) {
                 continue;
             }
             // Lower `arr.<method>(cb[, init])` directly as an indexed loop.
@@ -2157,6 +2264,7 @@ pub fn build_graph_with_lookup<'a>(
                             pc,
                             target_pid,
                             callee_view.proto,
+                            Some(callee_v),
                             this_v,
                             &args,
                             Some(caller_fs),
@@ -2277,6 +2385,7 @@ pub fn build_graph_with_lookup<'a>(
                             pc,
                             target_pid,
                             callee_view.proto,
+                            Some(callee_v),
                             this_v,
                             &args,
                             Some(caller_fs),
@@ -2316,18 +2425,37 @@ pub fn build_graph_with_lookup<'a>(
                             })
                         ) && argc == 1
                         {
-                            let _ = emit_inst(
-                                &mut graph,
-                                bb,
-                                pc,
-                                Op::CheckArrayMethod {
-                                    callee: callee_v,
-                                    builtin_id: BuiltinId::ArrayPush.index() as u8,
-                                    frame,
-                                },
-                                Repr::Boxed,
-                                Facts::unknown(),
-                            );
+                            if let Some(ps) = push_sites.iter().copied().find(|s| s.call_pc == pc) {
+                                let fn_frame = push_frame(&mut graph, ps.fn_pc, &cur_regs);
+                                let _ = emit_inst(
+                                    &mut graph,
+                                    bb,
+                                    pc,
+                                    Op::CheckArrayProtoMethod {
+                                        arr: this_v,
+                                        name_idx: ps.name_idx,
+                                        ic_idx: ps.ic_idx,
+                                        builtin_id: BuiltinId::ArrayPush.index() as u8,
+                                        mono_proto: mono_array_proto_entry(proto, ps.ic_idx),
+                                        frame: fn_frame,
+                                    },
+                                    Repr::Boxed,
+                                    Facts::unknown(),
+                                );
+                            } else {
+                                let _ = emit_inst(
+                                    &mut graph,
+                                    bb,
+                                    pc,
+                                    Op::CheckArrayMethod {
+                                        callee: callee_v,
+                                        builtin_id: BuiltinId::ArrayPush.index() as u8,
+                                        frame,
+                                    },
+                                    Repr::Boxed,
+                                    Facts::unknown(),
+                                );
+                            }
                             return emit_inst(
                                 &mut graph,
                                 bb,
@@ -3627,6 +3755,7 @@ fn inline_straight_line_callee<'a>(
     caller_pc: u32,
     callee_proto_id: u32,
     callee: &FunctionProto,
+    callee_val: Option<ValId>,
     this_val: ValId,
     args: &[ValId],
     caller_fs: Option<FrameState>,
@@ -3651,6 +3780,7 @@ fn inline_straight_line_callee<'a>(
             caller_pc,
             callee_proto_id,
             callee,
+            callee_val,
             this_val,
             args,
             caller_fs,
@@ -3660,6 +3790,18 @@ fn inline_straight_line_callee<'a>(
     }
     let mut bb = entry_bb;
     let reg_count = callee.reg_count as usize;
+    let callee_ctx_id = callee_val
+        .filter(|_| proto_has_inline_ctx_ops(callee))
+        .map(|func| {
+            emit_inst(
+                graph,
+                bb,
+                caller_pc,
+                Op::LoadFnCtx { func },
+                Repr::I32,
+                Facts::int32(None),
+            )
+        });
     let undef = emit_inst(
         graph,
         bb,
@@ -3785,7 +3927,24 @@ fn inline_straight_line_callee<'a>(
                 set_reg(&mut regs, dst, id);
             }
             OpCode::LoadCtx { dst, depth, slot } => {
-                if depth == 0
+                if let Some(ctx_id) = callee_ctx_id {
+                    let frame = make_frame(graph, pc, &regs);
+                    let id = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::LoadCtxFrom {
+                            ctx_id,
+                            depth,
+                            slot,
+                            checked: false,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut regs, dst, id);
+                } else if depth == 0
                     && let Some(slots) = scalar_ctx.as_deref()
                     && let Some(&v) = slots.get(slot as usize)
                 {
@@ -3811,7 +3970,24 @@ fn inline_straight_line_callee<'a>(
             OpCode::LoadCtxChecked {
                 dst, depth, slot, ..
             } => {
-                if depth == 0
+                if let Some(ctx_id) = callee_ctx_id {
+                    let frame = make_frame(graph, pc, &regs);
+                    let id = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::LoadCtxFrom {
+                            ctx_id,
+                            depth,
+                            slot,
+                            checked: true,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                    set_reg(&mut regs, dst, id);
+                } else if depth == 0
                     && let Some(slots) = scalar_ctx.as_deref()
                     && let Some(&v) = slots.get(slot as usize)
                 {
@@ -3836,7 +4012,24 @@ fn inline_straight_line_callee<'a>(
             }
             OpCode::StoreCtx { depth, slot, src } => {
                 let val = get_reg(&regs, src);
-                if depth == 0
+                if let Some(ctx_id) = callee_ctx_id {
+                    let frame = make_frame(graph, pc, &regs);
+                    let _ = emit_inst(
+                        graph,
+                        bb,
+                        caller_pc,
+                        Op::StoreCtxFrom {
+                            ctx_id,
+                            depth,
+                            slot,
+                            val,
+                            checked: false,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                } else if depth == 0
                     && let Some(slots) = scalar_ctx.as_deref_mut()
                     && let Some(slot_v) = slots.get_mut(slot as usize)
                 {
@@ -3857,6 +4050,28 @@ fn inline_straight_line_callee<'a>(
                         Facts::unknown(),
                     );
                 }
+            }
+            OpCode::StoreCtxChecked {
+                depth, slot, src, ..
+            } => {
+                let val = get_reg(&regs, src);
+                let ctx_id = callee_ctx_id?;
+                let frame = make_frame(graph, pc, &regs);
+                let _ = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::StoreCtxFrom {
+                        ctx_id,
+                        depth,
+                        slot,
+                        val,
+                        checked: true,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
             }
             OpCode::GetPropIc {
                 dst,
@@ -4522,10 +4737,11 @@ fn inline_straight_line_callee<'a>(
                     caller_pc,
                     pid,
                     nested.proto,
+                    Some(cv),
                     undef,
                     &nested_args,
                     Some(nested_fs),
-                    scalar_ctx.as_deref_mut(),
+                    None,
                     depth + 1,
                     lookup_callee,
                 )?;
@@ -4565,10 +4781,11 @@ fn inline_straight_line_callee<'a>(
                     caller_pc,
                     pid,
                     nested.proto,
+                    Some(cv),
                     tv,
                     &nested_args,
                     Some(nested_fs),
-                    scalar_ctx.as_deref_mut(),
+                    None,
                     depth + 1,
                     lookup_callee,
                 )?;
@@ -4594,6 +4811,7 @@ fn inline_multiblock_callee<'a>(
     caller_pc: u32,
     callee_proto_id: u32,
     callee: &FunctionProto,
+    callee_val: Option<ValId>,
     this_val: ValId,
     args: &[ValId],
     caller_fs: Option<FrameState>,
@@ -4660,6 +4878,18 @@ fn inline_multiblock_callee<'a>(
         Repr::Boxed,
         Facts::undef(),
     );
+    let callee_ctx_id = callee_val
+        .filter(|_| proto_has_inline_ctx_ops(callee))
+        .map(|func| {
+            emit_inst(
+                graph,
+                entry_bb,
+                caller_pc,
+                Op::LoadFnCtx { func },
+                Repr::I32,
+                Facts::int32(None),
+            )
+        });
     let mut entry_regs: Vec<ValId> = vec![undef; reg_count];
     for (i, &arg) in args.iter().enumerate() {
         if i < reg_count {
@@ -4912,6 +5142,7 @@ fn inline_multiblock_callee<'a>(
                         pc,
                         callee_proto_id,
                         callee,
+                        callee_ctx_id,
                         this_val,
                         undef,
                         &mut regs,
@@ -4959,6 +5190,7 @@ fn emit_inline_callee_nonbranch_op<'a>(
     pc: u32,
     callee_proto_id: u32,
     callee: &FunctionProto,
+    callee_ctx_id: Option<ValId>,
     this_val: ValId,
     undef: ValId,
     regs: &mut [ValId],
@@ -5086,16 +5318,27 @@ fn emit_inline_callee_nonbranch_op<'a>(
             slot,
         } => {
             let frame = make_frame(graph, pc, regs);
-            let id = emit_inst(
-                graph,
-                cur_bb,
-                caller_pc,
+            let load_op = if let Some(ctx_id) = callee_ctx_id {
+                Op::LoadCtxFrom {
+                    ctx_id,
+                    depth: cd,
+                    slot,
+                    checked: false,
+                    frame,
+                }
+            } else {
                 Op::LoadCtx {
                     depth: cd,
                     slot,
                     checked: false,
                     frame,
-                },
+                }
+            };
+            let id = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                load_op,
                 Repr::Boxed,
                 Facts::unknown(),
             );
@@ -5108,16 +5351,27 @@ fn emit_inline_callee_nonbranch_op<'a>(
             ..
         } => {
             let frame = make_frame(graph, pc, regs);
-            let id = emit_inst(
-                graph,
-                cur_bb,
-                caller_pc,
+            let load_op = if let Some(ctx_id) = callee_ctx_id {
+                Op::LoadCtxFrom {
+                    ctx_id,
+                    depth: cd,
+                    slot,
+                    checked: true,
+                    frame,
+                }
+            } else {
                 Op::LoadCtx {
                     depth: cd,
                     slot,
                     checked: true,
                     frame,
-                },
+                }
+            };
+            let id = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                load_op,
                 Repr::Boxed,
                 Facts::unknown(),
             );
@@ -5130,14 +5384,53 @@ fn emit_inline_callee_nonbranch_op<'a>(
         } => {
             let val = get_reg(regs, src);
             let frame = make_frame(graph, pc, regs);
-            let _ = emit_inst(
-                graph,
-                cur_bb,
-                caller_pc,
+            let store_op = if let Some(ctx_id) = callee_ctx_id {
+                Op::StoreCtxFrom {
+                    ctx_id,
+                    depth: cd,
+                    slot,
+                    val,
+                    checked: false,
+                    frame,
+                }
+            } else {
                 Op::StoreCtx {
                     depth: cd,
                     slot,
                     val,
+                    frame,
+                }
+            };
+            let _ = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                store_op,
+                Repr::Boxed,
+                Facts::unknown(),
+            );
+        }
+        OpCode::StoreCtxChecked {
+            depth: cd,
+            slot,
+            src,
+            ..
+        } => {
+            let val = get_reg(regs, src);
+            let Some(ctx_id) = callee_ctx_id else {
+                return false;
+            };
+            let frame = make_frame(graph, pc, regs);
+            let _ = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                Op::StoreCtxFrom {
+                    ctx_id,
+                    depth: cd,
+                    slot,
+                    val,
+                    checked: true,
                     frame,
                 },
                 Repr::Boxed,
@@ -5728,6 +6021,7 @@ fn emit_inline_callee_nonbranch_op<'a>(
                 caller_pc,
                 pid,
                 nested.proto,
+                Some(cv),
                 undef,
                 &nested_args,
                 Some(nested_fs),
@@ -5776,6 +6070,7 @@ fn emit_inline_callee_nonbranch_op<'a>(
                 caller_pc,
                 pid,
                 nested.proto,
+                Some(cv),
                 tv,
                 &nested_args,
                 Some(nested_fs),
@@ -5824,6 +6119,7 @@ fn emit_array_cb_loop<'a>(
             name_idx: site.fn_name_idx,
             ic_idx: site.fn_ic_idx,
             builtin_id: site.kind.builtin_id().index() as u8,
+            mono_proto: mono_array_proto_entry(caller, site.fn_ic_idx),
             frame,
         }
     } else {
@@ -5998,6 +6294,7 @@ fn emit_array_cb_loop<'a>(
         site.call_pc,
         site.cb_proto_id,
         cb_view.proto,
+        None,
         cb_this,
         &cb_args,
         Some(caller_fs),

@@ -201,7 +201,7 @@ fn infer_inst(
         | Op::LoadDenseVecLen { .. }
         | Op::ArrayLen { .. }
         | Op::TypedArrayLen { .. } => (None, Repr::I32, Facts::int32(Some((0, i32::MAX as i64)))),
-        Op::LoadDenseVecElem { .. } => (None, Repr::I32, Facts::int32(None)),
+        Op::LoadDenseVecElem { .. } | Op::LoadFnCtx { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::Copy(v) => (None, r_of(v), f_of(v)),
         Op::GenericArith {
             op: arith_op,
@@ -720,6 +720,17 @@ fn insert_boundary_conversions(
                 }
                 Op::StoreCtxChecked { val, frame, .. } => {
                     let f = Some(*frame);
+                    *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
+                }
+                Op::LoadCtxFrom { ctx_id, frame, .. } => {
+                    let f = Some(*frame);
+                    *ctx_id = coerce_for(graph, &mut new_insts, reprs, *ctx_id, Repr::I32, f);
+                }
+                Op::StoreCtxFrom {
+                    ctx_id, val, frame, ..
+                } => {
+                    let f = Some(*frame);
+                    *ctx_id = coerce_for(graph, &mut new_insts, reprs, *ctx_id, Repr::I32, f);
                     *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
                 }
                 Op::GetSuperProp { home, frame, .. } => {

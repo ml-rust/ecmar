@@ -712,6 +712,8 @@ pub enum Op {
         ic_idx: u16,
         /// [`crate::ic::BuiltinId`] index.
         builtin_id: u8,
+        /// Optional monomorphic 1-hop Array prototype entry `(holder_idx, proto_shape, holder_slot)`.
+        mono_proto: Option<(u32, u32, u32)>,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -968,6 +970,39 @@ pub enum Op {
         /// Slot index inside the target context.
         slot: u16,
         /// If `true`, deopt on `TAG_EMPTY` (TDZ check); otherwise yield `undefined`.
+        checked: bool,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Loads a `JsFunction` cell's immutable `context_id: u32` (`0` if the function has no closure context).
+    LoadFnCtx {
+        /// Function value (`JsFunction` handle).
+        func: ValId,
+    },
+    /// Reads a captured variable slot from an arena `Context` chain starting at `ctx_id`.
+    LoadCtxFrom {
+        /// Starting context cell offset (`I32`, from `LoadFnCtx`).
+        ctx_id: ValId,
+        /// Parent links to walk from `ctx_id`.
+        depth: u16,
+        /// Slot index inside the target context.
+        slot: u16,
+        /// If `true`, deopt on `TAG_EMPTY` (TDZ check); otherwise yield `undefined`.
+        checked: bool,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Writes a captured variable slot in an arena `Context` chain starting at `ctx_id`.
+    StoreCtxFrom {
+        /// Starting context cell offset (`I32`, from `LoadFnCtx`).
+        ctx_id: ValId,
+        /// Parent links to walk from `ctx_id`.
+        depth: u16,
+        /// Slot index inside the target context.
+        slot: u16,
+        /// Value to store.
+        val: ValId,
+        /// If `true`, deopt if the existing slot is `TAG_EMPTY` (TDZ check).
         checked: bool,
         /// Deopt frame state index.
         frame: u32,
@@ -1471,6 +1506,8 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::LoadDenseVecElem { .. }
         | Op::GetGlobal { .. }
         | Op::LoadCtx { .. }
+        | Op::LoadFnCtx { .. }
+        | Op::LoadCtxFrom { .. }
         | Op::LoadElement { .. }
         | Op::LoadField { .. }
         | Op::Copy(_)
@@ -1478,8 +1515,8 @@ pub fn op_effects(op: &Op) -> Effects {
 
         Op::StoreElement { .. } | Op::StoreSeqElement { .. } => Effects::ELEMENTS,
         Op::StoreField { .. } => Effects::SHAPES,
-        Op::StoreCtx { .. } => Effects::GLOBALS,
-        Op::StoreCtxChecked { .. } => Effects::ALL,
+        Op::StoreCtx { .. } | Op::StoreCtxFrom { checked: false, .. } => Effects::GLOBALS,
+        Op::StoreCtxChecked { .. } | Op::StoreCtxFrom { checked: true, .. } => Effects::ALL,
         Op::SetGlobal { .. } => Effects::ALL,
         Op::AllocObject { .. }
         | Op::AllocClosure { .. }
@@ -1545,7 +1582,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::CheckTypedArray { .. }
         | Op::CheckSeq { .. }
         | Op::LoadSeqTag { .. } => Effects::SHAPES | Effects::LENGTHS,
-        Op::GetGlobal { .. } | Op::LoadCtx { .. } => Effects::GLOBALS,
+        Op::GetGlobal { .. } | Op::LoadCtx { .. } | Op::LoadCtxFrom { .. } => Effects::GLOBALS,
         Op::CheckIterationIntact { .. }
         | Op::CheckArrayMethod { .. }
         | Op::CheckArrayProtoMethod { .. }
@@ -1624,8 +1661,10 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::Typeof { .. }
         | Op::ArrayNewDense { .. }
         | Op::ArrayPushOne { .. }
+        | Op::LoadFnCtx { .. }
         | Op::StoreCtx { .. }
         | Op::StoreCtxChecked { .. }
+        | Op::StoreCtxFrom { .. }
         | Op::SetGlobal { .. }
         | Op::Copy(_)
         | Op::Nop => Effects::NONE,
@@ -1724,6 +1763,12 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
                 f(*s);
                 f(*p);
             }
+        }
+        Op::LoadFnCtx { func } => f(*func),
+        Op::LoadCtxFrom { ctx_id, .. } => f(*ctx_id),
+        Op::StoreCtxFrom { ctx_id, val, .. } => {
+            f(*ctx_id);
+            f(*val);
         }
         Op::StoreCtx { val, .. } => f(*val),
         Op::StoreCtxChecked { val, .. } => f(*val),
@@ -1933,6 +1978,12 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
                 *s = f(*s);
                 *p = f(*p);
             }
+        }
+        Op::LoadFnCtx { func } => *func = f(*func),
+        Op::LoadCtxFrom { ctx_id, .. } => *ctx_id = f(*ctx_id),
+        Op::StoreCtxFrom { ctx_id, val, .. } => {
+            *ctx_id = f(*ctx_id);
+            *val = f(*val);
         }
         Op::StoreCtx { val, .. } => *val = f(*val),
         Op::StoreCtxChecked { val, .. } => *val = f(*val),
