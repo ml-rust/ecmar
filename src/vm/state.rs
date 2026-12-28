@@ -8258,7 +8258,12 @@ impl Vm {
             } else {
                 0
             }
-            | if !is_baseline && !unescaped_args && !proto.has_rest {
+            | if jit_entry
+                .and_then(|e| e.compiled.as_ref())
+                .is_some_and(|c| c.used_opt())
+                && !unescaped_args
+                && !proto.has_rest
+            {
                 crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT
             } else {
                 0
