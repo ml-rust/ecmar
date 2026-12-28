@@ -2097,10 +2097,7 @@ impl<'a> IrState<'a> {
     }
 
     fn try_spend_inline_budget(&self, ops: usize) -> bool {
-        if ops <= TINY_INLINE_MAX_OPS {
-            if self.optimize {
-                return true;
-            }
+        if ops <= TINY_INLINE_MAX_OPS && !self.optimize {
             let used = self.tiny_inline_count.get();
             if used < MAX_TINY_INLINES_NO_OPT {
                 self.tiny_inline_count.set(used + 1);
@@ -4743,11 +4740,11 @@ fn build_ir<'a>(
         is_large_fn,
         compact_loop_free,
         inline_budget: Cell::new(if optimize {
-            256
+            64
         } else if is_large_fn {
             0
         } else {
-            96
+            48
         }),
         tiny_inline_count: Cell::new(0),
         inline_stats: Cell::new(InlineCompileStats {
@@ -8996,6 +8993,13 @@ fn emit_mega_has_own_prop(
 
 const MAX_INLINE_DEPTH: u8 = 4;
 
+fn proto_has_nested_call(proto: &FunctionProto) -> bool {
+    proto
+        .code
+        .iter()
+        .any(|op| matches!(op, OpCode::Call { .. } | OpCode::CallMethod { .. }))
+}
+
 /// Returns `true` if `proto` is a small, forward-only leaf function eligible for
 /// speculative inline expansion inside a caller (no nested calls).
 #[cfg(test)]
@@ -12505,7 +12509,7 @@ fn emit_direct_call_sequence_ext(
     let inline_all_args = dyn_args.is_none()
         && static_argc_fits
         && known_callee
-            .is_some_and(|kc| usize::from(kc.reg_count).saturating_sub(arg_vals.len()) <= 4);
+            .is_some_and(|kc| usize::from(kc.reg_count).saturating_sub(arg_vals.len()) <= 8);
     if inline_all_args && let Some(kc) = known_callee {
         for (i, &arg_v) in arg_vals.iter().enumerate() {
             builder.ins().store(
@@ -12886,29 +12890,43 @@ fn emit_direct_call_sequence_ext(
             .ins()
             .store(MemFlagsData::trusted(), cur_rest_arr, rest_dst_addr, 0);
         // Clear any extra trailing argument slots past `param_count + 1`.
-        let rfill_idx_var = builder.declare_var(state.ptr_ty);
-        let rest_end_start = builder.ins().iadd(param_count_ptr, one);
-        builder.def_var(rfill_idx_var, rest_end_start);
-        let rfill_hdr = builder.create_block();
-        let rfill_body = builder.create_block();
-        builder.ins().jump(rfill_hdr, &[]);
-        builder.switch_to_block(rfill_hdr);
-        let rf = builder.use_var(rfill_idx_var);
-        let more_rf = builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, rf, target_reg_count);
-        builder
-            .ins()
-            .brif(more_rf, rfill_body, &[], after_rest_blk, &[]);
-        builder.switch_to_block(rfill_body);
-        let rf_off = builder.ins().imul(rf, eight);
-        let rf_addr = builder.ins().iadd(cur_callee_regs, rf_off);
-        builder
-            .ins()
-            .store(MemFlagsData::trusted(), undef_v, rf_addr, 0);
-        let next_rf = builder.ins().iadd(rf, one);
-        builder.def_var(rfill_idx_var, next_rf);
-        builder.ins().jump(rfill_hdr, &[]);
+        if let Some(kc) = known_callee
+            && usize::from(kc.reg_count).saturating_sub(usize::from(kc.param_count) + 1) <= 8
+        {
+            for i in (usize::from(kc.param_count) + 1)..usize::from(kc.reg_count) {
+                builder.ins().store(
+                    MemFlagsData::trusted(),
+                    undef_v,
+                    cur_callee_regs,
+                    (i * 8) as i32,
+                );
+            }
+            builder.ins().jump(after_rest_blk, &[]);
+        } else {
+            let rfill_idx_var = builder.declare_var(state.ptr_ty);
+            let rest_end_start = builder.ins().iadd(param_count_ptr, one);
+            builder.def_var(rfill_idx_var, rest_end_start);
+            let rfill_hdr = builder.create_block();
+            let rfill_body = builder.create_block();
+            builder.ins().jump(rfill_hdr, &[]);
+            builder.switch_to_block(rfill_hdr);
+            let rf = builder.use_var(rfill_idx_var);
+            let more_rf = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, rf, target_reg_count);
+            builder
+                .ins()
+                .brif(more_rf, rfill_body, &[], after_rest_blk, &[]);
+            builder.switch_to_block(rfill_body);
+            let rf_off = builder.ins().imul(rf, eight);
+            let rf_addr = builder.ins().iadd(cur_callee_regs, rf_off);
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), undef_v, rf_addr, 0);
+            let next_rf = builder.ins().iadd(rf, one);
+            builder.def_var(rfill_idx_var, next_rf);
+            builder.ins().jump(rfill_hdr, &[]);
+        }
 
         builder.switch_to_block(after_rest_blk);
         builder.use_var(callee_regs_ptr_var)
@@ -14195,7 +14213,7 @@ fn emit_get_prop(
 
             builder.switch_to_block(next_check);
         }
-        if ic_own_truncated
+        if (ic_own_truncated || ic_entries.len() >= 2)
             && let Some(Some(crate::atom::PropertyKey::String(atom))) =
                 state.proto.const_keys.get(name_idx as usize)
             && atom.0 < u32::MAX
@@ -14390,6 +14408,7 @@ fn emit_get_prop(
                 && let Some(g_pid) = entry.getter_proto_id
                 && let Some(getter_view) = (state.lookup_callee)(g_pid)
                 && is_pure_inline_callee_with_lookup(getter_view.proto, state.lookup_callee)
+                && state.try_spend_inline_budget(getter_view.proto.code.len())
             {
                 let callee_v = builder
                     .ins()
@@ -14567,7 +14586,11 @@ fn emit_get_prop(
                     && !(state.is_large_fn && !state.optimize)
                     && let Some(g_pid) = e.getter_proto_id
                     && let Some(view) = (state.lookup_callee)(g_pid)
+                    && (poly_proto_entries.len() < 2
+                        || (view.proto.code.len() <= TINY_INLINE_MAX_OPS
+                            && !proto_has_nested_call(view.proto)))
                     && is_pure_inline_callee_with_lookup(view.proto, state.lookup_callee)
+                    && state.try_spend_inline_budget(view.proto.code.len())
                 {
                     Some((g_pid, view))
                 } else {
@@ -21330,32 +21353,36 @@ fn emit_call(
                         .icmp_imm_s(IntCC::Equal, actual_proto_id, i64::from(target_pid));
                 builder.ins().brif(pid_eq, hit_blk, &[], next_blk, &[]);
                 builder.switch_to_block(hit_blk);
-                let poly_inline_callee =
-                    if let Some(callee_view) = (state.lookup_callee)(target_pid) {
-                        let ops = callee_view.proto.code.len();
-                        if state.is_large_fn && !state.optimize && ops > TINY_INLINE_MAX_OPS {
-                            state.record_inline_stat(|s| s.refused_large_fn_no_opt += 1);
-                            None
-                        } else if !is_pure_inline_callee_with_lookup(
-                            callee_view.proto,
-                            state.lookup_callee,
-                        ) {
-                            state.record_inline_stat(|s| s.refused_not_pure += 1);
-                            None
-                        } else if !state.try_spend_inline_budget(ops) {
-                            state.record_inline_stat(|s| s.refused_budget += 1);
-                            None
-                        } else {
-                            state.record_inline_stat(|s| s.calls_inlined += 1);
-                            Some(callee_view)
-                        }
-                    } else if state.is_large_fn && !state.optimize {
+                let poly_inline_callee = if let Some(callee_view) =
+                    (state.lookup_callee)(target_pid)
+                {
+                    let ops = callee_view.proto.code.len();
+                    if (len >= 2
+                        && (ops > TINY_INLINE_MAX_OPS || proto_has_nested_call(callee_view.proto)))
+                        || (state.is_large_fn && !state.optimize && ops > TINY_INLINE_MAX_OPS)
+                    {
                         state.record_inline_stat(|s| s.refused_large_fn_no_opt += 1);
                         None
-                    } else {
-                        state.record_inline_stat(|s| s.refused_no_snapshot += 1);
+                    } else if !is_pure_inline_callee_with_lookup(
+                        callee_view.proto,
+                        state.lookup_callee,
+                    ) {
+                        state.record_inline_stat(|s| s.refused_not_pure += 1);
                         None
-                    };
+                    } else if !state.try_spend_inline_budget(ops) {
+                        state.record_inline_stat(|s| s.refused_budget += 1);
+                        None
+                    } else {
+                        state.record_inline_stat(|s| s.calls_inlined += 1);
+                        Some(callee_view)
+                    }
+                } else if state.is_large_fn && !state.optimize {
+                    state.record_inline_stat(|s| s.refused_large_fn_no_opt += 1);
+                    None
+                } else {
+                    state.record_inline_stat(|s| s.refused_no_snapshot += 1);
+                    None
+                };
                 if let Some(callee_view) = poly_inline_callee {
                     let inline_blk = builder.create_block();
                     builder

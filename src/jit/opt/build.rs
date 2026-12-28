@@ -2900,9 +2900,12 @@ pub fn build_graph_with_lookup<'a>(
                             Some(IcSlot::MonoOwn(_)) => false,
                         };
                         let op = if !poly_entries.is_empty() {
+                            let name_atom =
+                                mega_prop_atom(proto, name_idx).map_or(0, |atom_id| atom_id + 1);
                             Op::GetPropPoly {
                                 obj: obj_v,
                                 name_idx,
+                                name_atom,
                                 ic_idx,
                                 entries: poly_entries.into_boxed_slice(),
                                 frame,

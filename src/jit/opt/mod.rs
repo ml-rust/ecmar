@@ -1089,6 +1089,8 @@ pub enum Op {
         obj: ValId,
         /// Property name constant index.
         name_idx: u16,
+        /// Property name atom ID + 1 for `mega_prop_cache` fallback (`0` = none).
+        name_atom: u32,
         /// Inline cache slot index.
         ic_idx: u16,
         /// Cached shape entries (up to 8).

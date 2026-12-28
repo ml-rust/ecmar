@@ -2712,15 +2712,15 @@ impl<'a> LowerState<'a> {
         let arena_ok = builder
             .ins()
             .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
-        self.branch_if_false(builder, arena_ok, slow_blk);
         let prefix = builder.ins().ushr_imm_u(callee_v, 32);
         let is_fn = builder
             .ins()
             .icmp_imm_s(IntCC::Equal, prefix, FUNCTION_HANDLE_PREFIX);
-        self.branch_if_false(builder, is_fn, slow_blk);
         let cell_off = builder.ins().ireduce(types::I32, callee_v);
         let off_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
-        self.branch_if_false(builder, off_nz, slow_blk);
+        let g1_ok = builder.ins().band(arena_ok, is_fn);
+        let g1_ok = builder.ins().band(g1_ok, off_nz);
+        self.branch_if_false(builder, g1_ok, slow_blk);
 
         // 2. Guard hdr.proto_id == callee_pid, FN_FLAG_DIRECT != 0, same realm,
         //    and not a bound-this function.
@@ -2732,7 +2732,6 @@ impl<'a> LowerState<'a> {
             builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, actual_proto_id, i64::from(callee_pid));
-        self.branch_if_false(builder, proto_ok, slow_blk);
         let fn_flags = builder
             .ins()
             .load(types::I8, MemFlagsData::trusted(), fn_hdr, 7);
@@ -2740,7 +2739,6 @@ impl<'a> LowerState<'a> {
             .ins()
             .band_imm_s(fn_flags, i64::from(FN_FLAG_DIRECT.bits()));
         let is_direct = builder.ins().icmp_imm_s(IntCC::NotEqual, direct_bit, 0);
-        self.branch_if_false(builder, is_direct, slow_blk);
         let fn_state =
             builder
                 .ins()
@@ -2757,12 +2755,14 @@ impl<'a> LowerState<'a> {
         let same_realm = builder
             .ins()
             .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
-        self.branch_if_false(builder, same_realm, slow_blk);
         let bound_bit = builder
             .ins()
             .band_imm_s(fn_state, i64::from(FN_STATE_BOUND_THIS));
         let not_bound = builder.ins().icmp_imm_s(IntCC::Equal, bound_bit, 0);
-        self.branch_if_false(builder, not_bound, slow_blk);
+        let g2_ok = builder.ins().band(proto_ok, is_direct);
+        let g2_ok = builder.ins().band(g2_ok, same_realm);
+        let g2_ok = builder.ins().band(g2_ok, not_bound);
+        self.branch_if_false(builder, g2_ok, slow_blk);
 
         // 3. Guard direct_targets_len > callee_pid and target.fn_ptr != 0.
         let dt_len = builder.ins().load(
@@ -2799,7 +2799,6 @@ impl<'a> LowerState<'a> {
             offset_of!(DirectCallTarget, fn_ptr) as i32,
         );
         let fn_ptr_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, target_fn_ptr, 0);
-        self.branch_if_false(builder, fn_ptr_nz, slow_blk);
         let has_rest_flags = builder.ins().load(
             types::I32,
             MemFlagsData::trusted(),
@@ -2811,7 +2810,8 @@ impl<'a> LowerState<'a> {
             i64::from(DT_FLAG_HAS_REST | DT_FLAG_UNESCAPED_ARGS | DT_FLAG_IS_BASELINE),
         );
         let no_rest_or_uargs = builder.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
-        self.branch_if_false(builder, no_rest_or_uargs, slow_blk);
+        let g3_ok = builder.ins().band(fn_ptr_nz, no_rest_or_uargs);
+        self.branch_if_false(builder, g3_ok, slow_blk);
 
         // 4. Guard frame depth, native stack limit, reg_stack_cap, argc <= reg_count,
         //    sloppy `this` acceptability, and fuel != 0.
@@ -2902,23 +2902,20 @@ impl<'a> LowerState<'a> {
             target_param_count_32,
             argc_v32,
         );
-        self.branch_if_false(builder, depth_ok_len, slow_blk);
-        self.branch_if_false(builder, stack_ok, slow_blk);
-        self.branch_if_false(builder, no_wrap, slow_blk);
-        self.branch_if_false(builder, fits_stack, slow_blk);
-        self.branch_if_false(builder, argc_fits_regs, slow_blk);
-        self.branch_if_false(builder, argc_fits_params, slow_blk);
         let is_strict = builder.ins().load(
             types::I32,
             MemFlagsData::trusted(),
             target_ptr,
             offset_of!(DirectCallTarget, is_strict) as i32,
         );
-        let mut this_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, is_strict, 0);
-        for bits in [TAG_NULL, TAG_UNDEFINED] {
-            let eq = builder.ins().icmp_imm_s(IntCC::Equal, this_v, bits);
-            this_ok = builder.ins().bor(this_ok, eq);
-        }
+        let is_sloppy = builder.ins().icmp_imm_s(IntCC::Equal, is_strict, 0);
+        let is_strict_b = builder.ins().bxor_imm_u(is_sloppy, 1);
+        let is_null = builder.ins().icmp_imm_s(IntCC::Equal, this_v, TAG_NULL);
+        let is_undef = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, this_v, TAG_UNDEFINED);
+        let is_nullish = builder.ins().bor(is_null, is_undef);
+        let mut this_ok = builder.ins().bor(is_strict_b, is_nullish);
         let this_prefix = builder.ins().ushr_imm_u(this_v, 32);
         for p in [
             OBJECT_HANDLE_PREFIX,
@@ -2928,12 +2925,20 @@ impl<'a> LowerState<'a> {
             let eq = builder.ins().icmp_imm_s(IntCC::Equal, this_prefix, p);
             this_ok = builder.ins().bor(this_ok, eq);
         }
-        self.branch_if_false(builder, this_ok, slow_blk);
-        if self.has_fuel_limit {
+        let g4_ok = builder.ins().band(depth_ok_len, stack_ok);
+        let g4_ok = builder.ins().band(g4_ok, no_wrap);
+        let g4_ok = builder.ins().band(g4_ok, fits_stack);
+        let g4_ok = builder.ins().band(g4_ok, argc_fits_regs);
+        let g4_ok = builder.ins().band(g4_ok, argc_fits_params);
+        let g4_ok = builder.ins().band(g4_ok, this_ok);
+        let g4_ok = if self.has_fuel_limit {
             let fuel = builder.use_var(self.fuel_var);
             let has_fuel = builder.ins().icmp_imm_s(IntCC::NotEqual, fuel, 0);
-            self.branch_if_false(builder, has_fuel, slow_blk);
-        }
+            builder.ins().band(g4_ok, has_fuel)
+        } else {
+            g4_ok
+        };
+        self.branch_if_false(builder, g4_ok, slow_blk);
 
         // Fast path: direct native-to-native call.
         self.emit_frame_flush(builder, frame);
@@ -2959,11 +2964,6 @@ impl<'a> LowerState<'a> {
         let no_ctx_bits = builder.ins().iconst(types::I64, 0);
         let child_context_bits = builder.ins().select(has_ctx, tagged_ctx, no_ctx_bits);
 
-        let is_null = builder.ins().icmp_imm_s(IntCC::Equal, this_v, TAG_NULL);
-        let is_undef = builder
-            .ins()
-            .icmp_imm_s(IntCC::Equal, this_v, TAG_UNDEFINED);
-        let is_nullish = builder.ins().bor(is_null, is_undef);
         let global_this_bits = builder.ins().load(
             types::I64,
             MemFlagsData::trusted(),
@@ -2973,7 +2973,6 @@ impl<'a> LowerState<'a> {
         let gt_defined = builder
             .ins()
             .icmp_imm_s(IntCC::NotEqual, global_this_bits, TAG_UNDEFINED);
-        let is_sloppy = builder.ins().icmp_imm_s(IntCC::Equal, is_strict, 0);
         let coerce_this = builder.ins().band(is_sloppy, is_nullish);
         let coerce_this = builder.ins().band(coerce_this, gt_defined);
         let effective_this = builder.ins().select(coerce_this, global_this_bits, this_v);
@@ -3011,6 +3010,7 @@ impl<'a> LowerState<'a> {
             .ins()
             .icmp(IntCC::UnsignedLessThan, argc_ptr, fill_limit);
         let fill_body = builder.create_block();
+        builder.set_cold_block(fill_body);
         let fill_done = builder.create_block();
         let fill_idx_var = builder.declare_var(self.ptr_ty);
         builder.def_var(fill_idx_var, argc_ptr);
@@ -3524,6 +3524,7 @@ impl<'a> LowerState<'a> {
         let ret_err_blk = builder.create_block();
         builder.set_cold_block(ret_err_blk);
         let no_err_blk = builder.create_block();
+        builder.set_cold_block(no_err_blk);
         builder
             .ins()
             .brif(is_err, ret_err_blk, &[], no_err_blk, &[]);
@@ -3824,6 +3825,7 @@ impl<'a> LowerState<'a> {
                 let slow_blk = builder.create_block();
                 builder.set_cold_block(slow_blk);
                 let slow_init_blk = builder.create_block();
+                builder.set_cold_block(slow_init_blk);
                 let slow_ret_param = builder.append_block_param(slow_init_blk, types::I64);
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
@@ -8245,6 +8247,7 @@ impl<'a> LowerState<'a> {
             Op::GetPropPoly {
                 obj,
                 name_idx,
+                name_atom,
                 ic_idx,
                 entries,
                 frame,
@@ -8257,6 +8260,14 @@ impl<'a> LowerState<'a> {
                 let out_param = builder.append_block_param(done_blk, types::I64);
                 let miss_blk = builder.create_block();
                 builder.set_cold_block(miss_blk);
+                let mega_blk = if *name_atom != 0 {
+                    let b = builder.create_block();
+                    builder.set_cold_block(b);
+                    Some(b)
+                } else {
+                    None
+                };
+                let poly_miss_blk = mega_blk.unwrap_or(miss_blk);
 
                 let (cell_off, hdr) = if let Some(&cached) = self.known_obj_hdr.get(obj) {
                     cached
@@ -8264,14 +8275,14 @@ impl<'a> LowerState<'a> {
                     let arena_ok = builder
                         .ins()
                         .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
-                    self.branch_if_false(builder, arena_ok, miss_blk);
                     let prefix = builder.ins().ushr_imm_u(ob, 32);
                     let want_prefix = builder.ins().iconst(types::I64, OBJECT_HANDLE_PREFIX);
                     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
-                    self.branch_if_false(builder, prefix_ok, miss_blk);
                     let cell_off = builder.ins().ireduce(types::I32, ob);
                     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
-                    self.branch_if_false(builder, cell_ok, miss_blk);
+                    let hdr_ok = builder.ins().band(arena_ok, prefix_ok);
+                    let hdr_ok = builder.ins().band(hdr_ok, cell_ok);
+                    self.branch_if_false(builder, hdr_ok, miss_blk);
                     let hdr = self.emit_arena_hdr(builder, cell_off);
                     (cell_off, hdr)
                 };
@@ -8315,7 +8326,9 @@ impl<'a> LowerState<'a> {
                     }
                     if let Some(matched) = any_match {
                         let hit_blk = builder.create_block();
-                        builder.ins().brif(matched, hit_blk, &[], miss_blk, &[]);
+                        builder
+                            .ins()
+                            .brif(matched, hit_blk, &[], poly_miss_blk, &[]);
                         builder.switch_to_block(hit_blk);
                         let loaded = builder.ins().load(
                             types::I64,
@@ -8326,7 +8339,7 @@ impl<'a> LowerState<'a> {
                         self.bump_ic_hit(builder);
                         builder.ins().jump(done_blk, &[BlockArg::Value(loaded)]);
                     } else {
-                        builder.ins().jump(miss_blk, &[]);
+                        builder.ins().jump(poly_miss_blk, &[]);
                     }
                 } else {
                     for entry in entries.iter() {
@@ -8540,7 +8553,20 @@ impl<'a> LowerState<'a> {
                         }
                         builder.switch_to_block(next_blk);
                     }
-                    builder.ins().jump(miss_blk, &[]);
+                    builder.ins().jump(poly_miss_blk, &[]);
+                }
+
+                if let Some(mb) = mega_blk {
+                    builder.switch_to_block(mb);
+                    let atom_plus_one = builder.ins().iconst(types::I32, i64::from(*name_atom));
+                    self.emit_mega_prop_probe(
+                        builder,
+                        hdr,
+                        actual_shape,
+                        atom_plus_one,
+                        done_blk,
+                        miss_blk,
+                    );
                 }
 
                 builder.switch_to_block(miss_blk);
@@ -9241,14 +9267,14 @@ impl<'a> LowerState<'a> {
                     let arena_ok = builder
                         .ins()
                         .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
-                    self.branch_if_false(builder, arena_ok, miss_blk);
                     let prefix = builder.ins().ushr_imm_u(ob, 32);
                     let want_prefix = builder.ins().iconst(types::I64, OBJECT_HANDLE_PREFIX);
                     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
-                    self.branch_if_false(builder, prefix_ok, miss_blk);
                     let cell_off = builder.ins().ireduce(types::I32, ob);
                     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
-                    self.branch_if_false(builder, cell_ok, miss_blk);
+                    let hdr_ok = builder.ins().band(arena_ok, prefix_ok);
+                    let hdr_ok = builder.ins().band(hdr_ok, cell_ok);
+                    self.branch_if_false(builder, hdr_ok, miss_blk);
                     let hdr = self.emit_arena_hdr(builder, cell_off);
                     (cell_off, hdr)
                 };
@@ -9551,14 +9577,14 @@ impl<'a> LowerState<'a> {
                     let arena_ok = builder
                         .ins()
                         .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
-                    self.branch_if_false(builder, arena_ok, miss_blk);
                     let prefix = builder.ins().ushr_imm_u(ob, 32);
                     let want_prefix = builder.ins().iconst(types::I64, OBJECT_HANDLE_PREFIX);
                     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
-                    self.branch_if_false(builder, prefix_ok, miss_blk);
                     let cell_off = builder.ins().ireduce(types::I32, ob);
                     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
-                    self.branch_if_false(builder, cell_ok, miss_blk);
+                    let hdr_ok = builder.ins().band(arena_ok, prefix_ok);
+                    let hdr_ok = builder.ins().band(hdr_ok, cell_ok);
+                    self.branch_if_false(builder, hdr_ok, miss_blk);
                     let hdr = self.emit_arena_hdr(builder, cell_off);
                     (cell_off, hdr)
                 };
@@ -9682,6 +9708,7 @@ impl<'a> LowerState<'a> {
                             let ov_check_blk = builder.create_block();
                             let ov_cap_blk = builder.create_block();
                             let ov_call_blk = builder.create_block();
+                            builder.set_cold_block(ov_call_blk);
                             builder
                                 .ins()
                                 .brif(tr_ok, ov_check_blk, &[], next_tr_blk, &[]);
