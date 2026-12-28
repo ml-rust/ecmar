@@ -3303,6 +3303,7 @@ fn emit_iterator_next(
         blocks,
         blocks.get(site.after_pc as usize).copied().flatten(),
         zero_done,
+        true,
         site.done_pc,
     )?;
 
@@ -3316,6 +3317,7 @@ fn emit_iterator_next(
         blocks,
         blocks.get(site.after_pc as usize).copied().flatten(),
         one_done,
+        true,
         site.done_pc,
     )?;
 

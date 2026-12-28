@@ -2156,6 +2156,7 @@ struct IrState<'a> {
     deopt_sites: std::cell::RefCell<Vec<DeoptSite>>,
     embedded_proto_ids: std::cell::RefCell<Vec<u32>>,
     used_validity_cells: std::cell::RefCell<Vec<crate::vm::ValidityCellGuard>>,
+    verified_cells: std::cell::RefCell<crate::fxhash::FxHashSet<(usize, u32)>>,
     live_proto_ics_base: usize,
     live_proto_ics_len: usize,
     lookup_callee: &'a dyn Fn(u32) -> Option<ProtoView<'a>>,
@@ -2293,6 +2294,23 @@ impl<'a> IrState<'a> {
         }
     }
 
+    fn clear_verified_cells(&self) {
+        self.verified_cells.borrow_mut().clear();
+    }
+
+    fn is_cell_verified(&self, guard: &crate::vm::ValidityCellGuard) -> bool {
+        self.verified_cells
+            .borrow()
+            .contains(&(guard.version_ptr() as usize, guard.version))
+    }
+
+    fn mark_cell_verified(&self, guard: &crate::vm::ValidityCellGuard) {
+        self.verified_cells
+            .borrow_mut()
+            .insert((guard.version_ptr() as usize, guard.version));
+        self.record_validity_cell(guard);
+    }
+
     fn load_helper_fn(&self, builder: &mut FunctionBuilder<'_>, offset: usize) -> Value {
         builder.ins().load(
             self.ptr_ty,
@@ -2351,6 +2369,7 @@ impl<'a> IrState<'a> {
 
     fn clear_shape_facts(&self) {
         self.shape_facts.borrow_mut().clear();
+        self.clear_verified_cells();
     }
 
     fn record_shape_fact(&self, obj_v: Value, fact: KnownObjFact) {
@@ -2387,6 +2406,7 @@ impl<'a> IrState<'a> {
     /// Single-predecessor blocks inherit their sole predecessor's end facts;
     /// multi-predecessor / entry / exception blocks clear everything.
     fn enter_block_facts(&self, pc: usize, blk: Block) {
+        self.clear_verified_cells();
         let saved = self.pred_edge_facts.borrow_mut().remove(&blk);
         if self.block_pred_counts.get(pc).copied().unwrap_or(2) == 1
             && let Some(Some(facts)) = saved
@@ -4824,6 +4844,7 @@ fn build_ir<'a>(
             ids
         }),
         used_validity_cells: std::cell::RefCell::new(Vec::new()),
+        verified_cells: std::cell::RefCell::new(crate::fxhash::FxHashSet::default()),
         live_proto_ics_base: main.live_proto_ics_base,
         live_proto_ics_len: main.live_proto_ics_len,
         lookup_callee,
@@ -6586,27 +6607,31 @@ fn emit_virtual_alloc(
         state.ctx_ptr,
         offset_of!(JitContext, scalar_repl_ver_ptr) as i32,
     );
-    let want_ver_ptr = builder.ins().iconst(
-        state.ptr_ty,
-        state.scalar_repl_guard.version_ptr() as usize as i64,
-    );
-    let ptr_ok = builder.ins().icmp(IntCC::Equal, ver_ptr, want_ver_ptr);
-    let cur_ver = builder
-        .ins()
-        .load(types::I32, MemFlagsData::trusted(), ver_ptr, 0);
-    let want_ver = builder
-        .ins()
-        .iconst(types::I32, state.scalar_repl_guard.version as i64);
-    let ver_eq = builder.ins().icmp(IntCC::Equal, cur_ver, want_ver);
-    let ver_ok = builder.ins().band(ptr_ok, ver_eq);
-    state.record_validity_cell(state.scalar_repl_guard);
-    let ok_blk = builder.create_block();
-    let deopt_blk = builder.create_block();
-    builder.set_cold_block(deopt_blk);
-    builder.ins().brif(ver_ok, ok_blk, &[], deopt_blk, &[]);
-    builder.switch_to_block(deopt_blk);
-    state.jump_deopt(builder, pc);
-    builder.switch_to_block(ok_blk);
+    if !state.is_cell_verified(state.scalar_repl_guard) {
+        let want_ver_ptr = builder.ins().iconst(
+            state.ptr_ty,
+            state.scalar_repl_guard.version_ptr() as usize as i64,
+        );
+        let ptr_ok = builder.ins().icmp(IntCC::Equal, ver_ptr, want_ver_ptr);
+        let deopt_blk = builder.create_block();
+        builder.set_cold_block(deopt_blk);
+        let ver_blk = builder.create_block();
+        builder.ins().brif(ptr_ok, ver_blk, &[], deopt_blk, &[]);
+        builder.switch_to_block(ver_blk);
+        let cur_ver = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), ver_ptr, 0);
+        let want_ver = builder
+            .ins()
+            .iconst(types::I32, state.scalar_repl_guard.version as i64);
+        let ver_eq = builder.ins().icmp(IntCC::Equal, cur_ver, want_ver);
+        let ok_blk = builder.create_block();
+        builder.ins().brif(ver_eq, ok_blk, &[], deopt_blk, &[]);
+        builder.switch_to_block(deopt_blk);
+        state.jump_deopt(builder, pc);
+        builder.switch_to_block(ok_blk);
+        state.mark_cell_verified(state.scalar_repl_guard);
+    }
 
     let base = alloc.slot_base as usize;
     match alloc.kind {
@@ -8286,17 +8311,26 @@ fn emit_arena_object_hdr(
     let arena_ok = builder
         .ins()
         .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
+    let prefix_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(arena_ok, prefix_blk, &[], slow_block, &[]);
+    builder.switch_to_block(prefix_blk);
+
     let shift_32 = builder.ins().iconst(types::I64, 32);
     let prefix = builder.ins().ushr(obj_v, shift_32);
     let want_prefix = builder.ins().iconst(types::I64, OBJECT_HANDLE_PREFIX);
     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+    let cell_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(prefix_ok, cell_blk, &[], slow_block, &[]);
+    builder.switch_to_block(cell_blk);
+
     let cell_off = builder.ins().ireduce(types::I32, obj_v);
     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
-    let addr_ok = builder.ins().band(arena_ok, prefix_ok);
-    let addr_ok = builder.ins().band(addr_ok, cell_ok);
-
     let hdr_blk = builder.create_block();
-    builder.ins().brif(addr_ok, hdr_blk, &[], slow_block, &[]);
+    builder.ins().brif(cell_ok, hdr_blk, &[], slow_block, &[]);
 
     builder.switch_to_block(hdr_blk);
     let hdr = emit_arena_hdr(builder, state, cell_off);
@@ -8394,21 +8428,62 @@ fn emit_arena_kind_hdr(
     let arena_ok = builder
         .ins()
         .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
+    let prefix_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(arena_ok, prefix_blk, &[], slow_block, &[]);
+    builder.switch_to_block(prefix_blk);
+
     let shift_32 = builder.ins().iconst(types::I64, 32);
     let prefix = builder.ins().ushr(val_v, shift_32);
     let want_prefix = builder.ins().iconst(types::I64, expected_prefix);
     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
+    let cell_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(prefix_ok, cell_blk, &[], slow_block, &[]);
+    builder.switch_to_block(cell_blk);
+
     let cell_off = builder.ins().ireduce(types::I32, val_v);
     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
-    let addr_ok = builder.ins().band(arena_ok, prefix_ok);
-    let addr_ok = builder.ins().band(addr_ok, cell_ok);
-
     let hdr_blk = builder.create_block();
-    builder.ins().brif(addr_ok, hdr_blk, &[], slow_block, &[]);
+    builder.ins().brif(cell_ok, hdr_blk, &[], slow_block, &[]);
 
     builder.switch_to_block(hdr_blk);
     let hdr = emit_arena_hdr(builder, state, cell_off);
     (cell_off, hdr)
+}
+
+/// Emits short-circuit validity-cell version checks for `guards`, branching
+/// immediately to `fail_blk` on the first mismatch.
+///
+/// Deduplicates both within `guards` and against `state.verified_cells` for
+/// the current basic block.
+fn emit_validity_cell_checks<'g>(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    guards: impl IntoIterator<Item = &'g crate::vm::ValidityCellGuard>,
+    fail_blk: Block,
+) {
+    let mut checked: Vec<(usize, u32)> = Vec::new();
+    for guard in guards {
+        let key = (guard.version_ptr() as usize, guard.version);
+        if state.is_cell_verified(guard) || checked.contains(&key) {
+            continue;
+        }
+        let cell_ptr = builder.ins().iconst(state.ptr_ty, key.0 as i64);
+        let cur_ver = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+        let eq = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
+        let next_blk = builder.create_block();
+        builder.ins().brif(eq, next_blk, &[], fail_blk, &[]);
+        builder.switch_to_block(next_blk);
+        state.record_validity_cell(guard);
+        checked.push(key);
+    }
 }
 
 /// Resolved slot address in the §3.2 arena layout, paired with the cell that holds it.
@@ -10698,19 +10773,25 @@ fn emit_inlined_pure_callee_inner(
                             );
                             builder.ins().icmp(IntCC::Equal, cur_ver, want_ver)
                         } else if let Some(guard) = entry.cell.as_ref() {
-                            let cell_ptr = builder
-                                .ins()
-                                .iconst(state.ptr_ty, guard.version_ptr() as i64);
-                            let cur_ver = builder.ins().load(
-                                types::I32,
-                                MemFlagsData::trusted(),
-                                cell_ptr,
-                                0,
-                            );
-                            state.record_validity_cell(guard);
-                            builder
-                                .ins()
-                                .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64)
+                            if state.is_cell_verified(guard) {
+                                builder.ins().iconst(types::I8, 1)
+                            } else {
+                                let cell_ptr = builder
+                                    .ins()
+                                    .iconst(state.ptr_ty, guard.version_ptr() as i64);
+                                let cur_ver = builder.ins().load(
+                                    types::I32,
+                                    MemFlagsData::trusted(),
+                                    cell_ptr,
+                                    0,
+                                );
+                                state.record_validity_cell(guard);
+                                builder.ins().icmp_imm_s(
+                                    IntCC::Equal,
+                                    cur_ver,
+                                    guard.version as i64,
+                                )
+                            }
                         } else {
                             builder.ins().iconst(types::I8, 1)
                         };
@@ -14092,6 +14173,7 @@ fn emit_get_prop(
 
             if !hc_ic.override_builtins
                 && let Some(guard) = &hc_ic.proto_cell
+                && !state.is_cell_verified(guard)
             {
                 let cell_ptr = builder
                     .ins()
@@ -14487,34 +14569,12 @@ fn emit_get_prop(
             builder.switch_to_block(pb);
         }
         // 1. Check deduplicated validity cells for all cached entries.
-        let mut cell_ok = builder.ins().iconst(types::I8, 1);
-        let mut checked_cells: Vec<crate::vm::ValidityCellGuard> = Vec::new();
-        for e in &poly_proto_entries {
-            if let Some(guard) = e.cell.as_ref()
-                && !checked_cells.iter().any(|g| {
-                    std::sync::Arc::ptr_eq(&g.cell, &guard.cell) && g.version == guard.version
-                })
-            {
-                let cell_ptr = builder
-                    .ins()
-                    .iconst(state.ptr_ty, guard.version_ptr() as i64);
-                let cur_ver = builder
-                    .ins()
-                    .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
-                let eq = builder
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
-                cell_ok = builder.ins().band(cell_ok, eq);
-                state.record_validity_cell(guard);
-                checked_cells.push(guard.clone());
-            }
-        }
-        let recv_check = builder.create_block();
-        builder
-            .ins()
-            .brif(cell_ok, recv_check, &[], slow_block, &[]);
-
-        builder.switch_to_block(recv_check);
+        emit_validity_cell_checks(
+            builder,
+            state,
+            poly_proto_entries.iter().filter_map(|e| e.cell.as_ref()),
+            slow_block,
+        );
         let (recv_off, recv_hdr, recv_shape) = if allow_hc_no_named {
             emit_arena_object_hdr_allow_hc_no_named(
                 builder,
@@ -15157,16 +15217,20 @@ fn emit_get_prop(
             );
             builder.ins().icmp(IntCC::Equal, cur_ver, want_ver)
         } else if let Some(guard) = entry.cell.as_ref() {
-            let cell_ptr = builder
-                .ins()
-                .iconst(state.ptr_ty, guard.version_ptr() as i64);
-            let cur_ver = builder
-                .ins()
-                .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
-            state.record_validity_cell(guard);
-            builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64)
+            if state.is_cell_verified(guard) {
+                builder.ins().iconst(types::I8, 1)
+            } else {
+                let cell_ptr = builder
+                    .ins()
+                    .iconst(state.ptr_ty, guard.version_ptr() as i64);
+                let cur_ver = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                state.record_validity_cell(guard);
+                builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64)
+            }
         } else {
             builder.ins().iconst(types::I8, 1)
         };
@@ -16443,7 +16507,9 @@ fn emit_set_prop(
             builder
                 .ins()
                 .icmp_imm_s(IntCC::Equal, actual_shape, i64::from(tr.old_shape.0));
-        if let Some(guard) = tr.cell.as_ref() {
+        if let Some(guard) = tr.cell.as_ref()
+            && !state.is_cell_verified(guard)
+        {
             let cell_ptr = builder
                 .ins()
                 .iconst(state.ptr_ty, guard.version_ptr() as i64);
@@ -16640,36 +16706,15 @@ fn emit_set_prop(
         }
 
         if has_transitions {
-            let mut cell_ok = builder.ins().iconst(types::I8, 1);
-            let mut checked_cells: Vec<crate::vm::ValidityCellGuard> = Vec::new();
-            for tr in &poly_transition_entries {
-                if let Some(guard) = tr.cell.as_ref()
-                    && !checked_cells.iter().any(|g| {
-                        std::sync::Arc::ptr_eq(&g.cell, &guard.cell) && g.version == guard.version
-                    })
-                {
-                    let cell_ptr = builder
-                        .ins()
-                        .iconst(state.ptr_ty, guard.version_ptr() as i64);
-                    let cur_ver =
-                        builder
-                            .ins()
-                            .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
-                    let eq = builder
-                        .ins()
-                        .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
-                    cell_ok = builder.ins().band(cell_ok, eq);
-                    state.record_validity_cell(guard);
-                    checked_cells.push(guard.clone());
-                }
-            }
+            emit_validity_cell_checks(
+                builder,
+                state,
+                poly_transition_entries
+                    .iter()
+                    .filter_map(|tr| tr.cell.as_ref()),
+                own_miss_block,
+            );
             let want_epoch = builder.ins().iconst(types::I64, 0);
-            let tr_dispatch_block = builder.create_block();
-            builder
-                .ins()
-                .brif(cell_ok, tr_dispatch_block, &[], own_miss_block, &[]);
-
-            builder.switch_to_block(tr_dispatch_block);
             let actual_proto = builder
                 .ins()
                 .load(types::I32, MemFlagsData::trusted(), hdr_ptr, 8);
@@ -16838,34 +16883,12 @@ fn emit_set_prop(
         if let Some(sb) = setter_block {
             builder.switch_to_block(sb);
         }
-        let mut cell_ok = builder.ins().iconst(types::I8, 1);
-        let mut checked_cells: Vec<crate::vm::ValidityCellGuard> = Vec::new();
-        for e in &poly_setter_entries {
-            if let Some(guard) = e.cell.as_ref()
-                && !checked_cells.iter().any(|g| {
-                    std::sync::Arc::ptr_eq(&g.cell, &guard.cell) && g.version == guard.version
-                })
-            {
-                let cell_ptr = builder
-                    .ins()
-                    .iconst(state.ptr_ty, guard.version_ptr() as i64);
-                let cur_ver = builder
-                    .ins()
-                    .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
-                let eq = builder
-                    .ins()
-                    .icmp_imm_s(IntCC::Equal, cur_ver, guard.version as i64);
-                cell_ok = builder.ins().band(cell_ok, eq);
-                state.record_validity_cell(guard);
-                checked_cells.push(guard.clone());
-            }
-        }
-        let recv_check = builder.create_block();
-        builder
-            .ins()
-            .brif(cell_ok, recv_check, &[], slow_block, &[]);
-
-        builder.switch_to_block(recv_check);
+        emit_validity_cell_checks(
+            builder,
+            state,
+            poly_setter_entries.iter().filter_map(|e| e.cell.as_ref()),
+            slow_block,
+        );
         let (recv_off, recv_hdr, recv_shape) = emit_arena_object_hdr(
             builder,
             state,
@@ -23478,12 +23501,16 @@ fn emit_fused_num_cmp_branch(
     jump_on_true: bool,
 ) -> Option<bool> {
     let flag = emit_num_cmp_flag(builder, state, pc, a_reg, b_reg, icc, fcc)?;
-    let take = if jump_on_true {
-        flag
-    } else {
-        builder.ins().bxor_imm_u(flag, 1)
-    };
-    emit_cond_branch_with_loop_edges(builder, state, pc + 1, blocks, next_block, take, target)
+    emit_cond_branch_with_loop_edges(
+        builder,
+        state,
+        pc + 1,
+        blocks,
+        next_block,
+        flag,
+        jump_on_true,
+        target,
+    )
 }
 
 /// Compares two equal-length non-empty strings inline:
@@ -23958,6 +23985,7 @@ fn emit_loop_back(
     Some(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_cond_branch_with_loop_edges(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
@@ -23965,6 +23993,7 @@ fn emit_cond_branch_with_loop_edges(
     blocks: &[Option<Block>],
     next_block: Option<Block>,
     cond: Value,
+    on_true: bool,
     target: u32,
 ) -> Option<bool> {
     let target_usize = target as usize;
@@ -23997,7 +24026,11 @@ fn emit_cond_branch_with_loop_edges(
     state.record_edge_facts(target_dest);
     state.record_edge_facts(fall_dest);
     if !target_exits && !fall_exits {
-        builder.ins().brif(cond, target_dest, &[], fall_dest, &[]);
+        if on_true {
+            builder.ins().brif(cond, target_dest, &[], fall_dest, &[]);
+        } else {
+            builder.ins().brif(cond, fall_dest, &[], target_dest, &[]);
+        }
         return Some(true);
     }
 
@@ -24011,7 +24044,11 @@ fn emit_cond_branch_with_loop_edges(
     } else {
         fall_dest
     };
-    builder.ins().brif(cond, t_blk, &[], f_blk, &[]);
+    if on_true {
+        builder.ins().brif(cond, t_blk, &[], f_blk, &[]);
+    } else {
+        builder.ins().brif(cond, f_blk, &[], t_blk, &[]);
+    }
     if target_exits {
         builder.switch_to_block(t_blk);
         state.box_active_modified_to_val_vars(builder);
@@ -24039,12 +24076,9 @@ fn emit_branch(
     let val = state.read_reg(builder, cond, pc)?;
     state.eval_truthy_to_var(builder, val, pc);
     let truthy = builder.use_var(state.tmp_bool);
-    let take = if on_true {
-        truthy
-    } else {
-        builder.ins().bxor_imm_u(truthy, 1)
-    };
-    emit_cond_branch_with_loop_edges(builder, state, pc, blocks, next_block, take, target)
+    emit_cond_branch_with_loop_edges(
+        builder, state, pc, blocks, next_block, truthy, on_true, target,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -24059,7 +24093,9 @@ fn emit_branch_nullish(
 ) -> Option<bool> {
     let v = state.read_reg(builder, val, pc)?;
     let is_nullish = state.is_nullish(builder, v);
-    emit_cond_branch_with_loop_edges(builder, state, pc, blocks, next_block, is_nullish, target)
+    emit_cond_branch_with_loop_edges(
+        builder, state, pc, blocks, next_block, is_nullish, true, target,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -24074,7 +24110,9 @@ fn emit_branch_undef(
 ) -> Option<bool> {
     let v = state.read_reg(builder, val, pc)?;
     let is_undef = builder.ins().icmp_imm_s(IntCC::Equal, v, TAG_UNDEFINED);
-    emit_cond_branch_with_loop_edges(builder, state, pc, blocks, next_block, is_undef, target)
+    emit_cond_branch_with_loop_edges(
+        builder, state, pc, blocks, next_block, is_undef, true, target,
+    )
 }
 
 #[cfg(test)]

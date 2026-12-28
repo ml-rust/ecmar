@@ -14429,6 +14429,7 @@ mod code_cache_limit_tests {
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: Some((vec![0xC3; 64], Vec::new(), Vec::new())),
+            fast_code_bytes: None,
             embedded_proto_ids: Vec::new(),
             validity_cells: Vec::new(),
             compile_ns: 0,

@@ -956,6 +956,7 @@ fn lower_to_cranelift_inner(
         fast_call_exit_sig,
         values: HashMap::with_capacity(graph.next_val as usize),
         known_obj_hdr: HashMap::new(),
+        verified_cells: crate::fxhash::FxHashSet::default(),
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
         backedges,
@@ -1030,6 +1031,7 @@ fn lower_to_cranelift_inner(
     // Lower every block in RPO so all dominating definitions precede uses.
     for &bb_id in &dom.rpo {
         state.known_obj_hdr.clear();
+        state.verified_cells.clear();
         let bi = bb_id.idx();
         let cl_blk = state.cl_blocks[bi];
         builder.switch_to_block(cl_blk);
@@ -1057,6 +1059,11 @@ fn lower_to_cranelift_inner(
         for inst in &insts[..end] {
             if !state.lower_inst(builder, inst.id, &inst.op, inst.repr, inst.pc) {
                 return None;
+            }
+            if super::op_effects(&inst.op)
+                .intersects(super::Effects::SHAPES.union(super::Effects::CALLS_JS))
+            {
+                state.verified_cells.clear();
             }
         }
 
@@ -1128,6 +1135,7 @@ struct LowerState<'a> {
     fast_call_exit_sig: SigRef,
     values: HashMap<ValId, (Value, Repr)>,
     known_obj_hdr: HashMap<ValId, (Value, Value)>,
+    verified_cells: crate::fxhash::FxHashSet<(usize, u32)>,
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
     backedges: HashSet<(BlockId, BlockId)>,
@@ -2016,8 +2024,7 @@ impl<'a> LowerState<'a> {
                 let ge_min = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, val, min_v);
                 let le_max = builder.ins().fcmp(FloatCC::LessThanOrEqual, val, max_v);
                 let in_range = builder.ins().band(ge_min, le_max);
-                let not_ok = builder.ins().bxor_imm_u(in_range, 1);
-                self.emit_deopt_if(builder, not_ok, frame);
+                self.emit_deopt_unless(builder, in_range, frame);
                 self.f64_to_i32_trunc(builder, val)
             }
             Repr::Boxed => {
@@ -2049,8 +2056,7 @@ impl<'a> LowerState<'a> {
                 let ge_min = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, fv, min_v);
                 let le_max = builder.ins().fcmp(FloatCC::LessThanOrEqual, fv, max_v);
                 let in_range = builder.ins().band(ge_min, le_max);
-                let not_ok = builder.ins().bxor_imm_u(in_range, 1);
-                self.emit_deopt_if(builder, not_ok, frame);
+                self.emit_deopt_unless(builder, in_range, frame);
                 let fi = self.f64_to_i32_trunc(builder, fv);
                 builder.ins().jump(done_blk, &[BlockArg::Value(fi)]);
 
@@ -2306,6 +2312,34 @@ impl<'a> LowerState<'a> {
         let deopt_blk = builder.create_block();
         let ok_blk = builder.create_block();
         builder.ins().brif(cond, deopt_blk, &[], ok_blk, &[]);
+        self.fill_cold_deopt_block_kind(builder, deopt_blk, frame_idx, kind);
+        builder.switch_to_block(ok_blk);
+    }
+
+    fn emit_deopt_unless(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        cond: Value,
+        frame_idx: u32,
+    ) {
+        self.emit_deopt_unless_kind(builder, cond, frame_idx, DeoptKind::Other);
+    }
+
+    fn emit_deopt_unless_kind(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        cond: Value,
+        frame_idx: u32,
+        kind: DeoptKind,
+    ) {
+        if self.opt_fail_seed.is_some() && self.opt_fail_sig.is_some() {
+            let not_ok = builder.ins().bxor_imm_u(cond, 1);
+            self.emit_deopt_if_kind(builder, not_ok, frame_idx, kind);
+            return;
+        }
+        let deopt_blk = builder.create_block();
+        let ok_blk = builder.create_block();
+        builder.ins().brif(cond, ok_blk, &[], deopt_blk, &[]);
         self.fill_cold_deopt_block_kind(builder, deopt_blk, frame_idx, kind);
         builder.switch_to_block(ok_blk);
     }
@@ -2835,8 +2869,7 @@ impl<'a> LowerState<'a> {
         let is_str_h = builder.ins().icmp(IntCC::Equal, prefix, str_pref);
         let kind_ok = builder.ins().bor(is_arr_h, is_ta_h);
         let kind_ok = builder.ins().bor(kind_ok, is_str_h);
-        let kind_bad = builder.ins().bxor_imm_u(kind_ok, 1);
-        self.emit_deopt_if_kind(builder, kind_bad, frame, DeoptKind::Shape);
+        self.emit_deopt_unless_kind(builder, kind_ok, frame, DeoptKind::Shape);
 
         let hdr = self.emit_arena_hdr(builder, cell_off);
         let shape = builder
@@ -2874,8 +2907,7 @@ impl<'a> LowerState<'a> {
         let ta_ok = builder.ins().band(ta_ok, ta_writable_ok);
         let ok = builder.ins().bor(arr_ok, ta_ok);
         let ok = builder.ins().bor(ok, is_str_h);
-        let not_ok = builder.ins().bxor_imm_u(ok, 1);
-        self.emit_deopt_if_kind(builder, not_ok, frame, DeoptKind::Shape);
+        self.emit_deopt_unless_kind(builder, ok, frame, DeoptKind::Shape);
         (cell_off, hdr, shape)
     }
 
@@ -5731,8 +5763,7 @@ impl<'a> LowerState<'a> {
                 let is_i = self.is_int(builder, sb);
                 let is_f = self.is_f64(builder, sb);
                 let is_num = builder.ins().bor(is_i, is_f);
-                let not_num = builder.ins().bxor_imm_u(is_num, 1);
-                self.emit_deopt_if(builder, not_num, *frame);
+                self.emit_deopt_unless(builder, is_num, *frame);
                 self.set_val(id, sb, Repr::Boxed);
             }
             Op::GenericArith { frame, .. } => {
@@ -5784,8 +5815,7 @@ impl<'a> LowerState<'a> {
                     }
                     Repr::Boxed => {
                         let is_i = self.is_int(builder, v);
-                        let is_not_i = builder.ins().bxor_imm_u(is_i, 1);
-                        self.emit_deopt_if_kind(builder, is_not_i, *frame, DeoptKind::Type);
+                        self.emit_deopt_unless_kind(builder, is_i, *frame, DeoptKind::Type);
                         self.set_val(id, v, Repr::Boxed);
                     }
                     Repr::F64 => {
@@ -5800,8 +5830,7 @@ impl<'a> LowerState<'a> {
                             .iconst(types::I64, (-0.0_f64).to_bits() as i64);
                         let not_neg_zero = builder.ins().icmp(IntCC::NotEqual, raw_bits, neg_zero);
                         let ok = builder.ins().band(in_range, not_neg_zero);
-                        let not_ok = builder.ins().bxor_imm_u(ok, 1);
-                        self.emit_deopt_if_kind(builder, not_ok, *frame, DeoptKind::Type);
+                        self.emit_deopt_unless_kind(builder, ok, *frame, DeoptKind::Type);
                         let iv = builder.ins().fcvt_to_sint(types::I32, v);
                         let back = builder.ins().fcvt_from_sint(types::F64, iv);
                         let not_exact = builder.ins().fcmp(FloatCC::NotEqual, back, v);
@@ -5833,8 +5862,7 @@ impl<'a> LowerState<'a> {
                     }
                     Repr::Boxed => {
                         let is_n = self.is_number(builder, v);
-                        let not_n = builder.ins().bxor_imm_u(is_n, 1);
-                        self.emit_deopt_if_kind(builder, not_n, *frame, DeoptKind::Type);
+                        self.emit_deopt_unless_kind(builder, is_n, *frame, DeoptKind::Type);
                         self.set_val(id, v, Repr::Boxed);
                     }
                     Repr::Bool => {
@@ -5862,8 +5890,7 @@ impl<'a> LowerState<'a> {
                     }
                     Repr::Boxed => {
                         let is_b = self.is_bool(builder, v);
-                        let not_b = builder.ins().bxor_imm_u(is_b, 1);
-                        self.emit_deopt_if_kind(builder, not_b, *frame, DeoptKind::Type);
+                        self.emit_deopt_unless_kind(builder, is_b, *frame, DeoptKind::Type);
                         self.set_val(id, v, Repr::Boxed);
                     }
                     _ => {
@@ -6322,8 +6349,7 @@ impl<'a> LowerState<'a> {
                 let cell_off = builder.ins().ireduce(types::I32, cb);
                 let off_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
                 let hdr_ok = builder.ins().band(is_fn, off_nz);
-                let hdr_bad = builder.ins().bxor_imm_u(hdr_ok, 1);
-                self.emit_deopt_if(builder, hdr_bad, *frame);
+                self.emit_deopt_unless(builder, hdr_ok, *frame);
 
                 let fn_hdr = self.emit_arena_hdr(builder, cell_off);
                 let actual_pid = builder
@@ -6358,8 +6384,7 @@ impl<'a> LowerState<'a> {
                 let same_realm = builder.ins().icmp(IntCC::Equal, fn_realm, ctx_realm);
                 let ok = builder.ins().band(pid_ok, is_direct);
                 let ok = builder.ins().band(ok, same_realm);
-                let bad = builder.ins().bxor_imm_u(ok, 1);
-                self.emit_deopt_if(builder, bad, *frame);
+                self.emit_deopt_unless(builder, ok, *frame);
                 self.set_val(id, cb, Repr::Boxed);
             }
             Op::CheckIterationIntact { frame } => {
@@ -6945,8 +6970,7 @@ impl<'a> LowerState<'a> {
                     .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
                 let bits_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, ctx_bits, 0);
                 let start_ok = builder.ins().band(arena_ok, bits_ok);
-                let start_bad = builder.ins().bxor_imm_u(start_ok, 1);
-                self.emit_deopt_if(builder, start_bad, *frame);
+                self.emit_deopt_unless(builder, start_ok, *frame);
 
                 let mut cur_off = builder.ins().ireduce(types::I32, ctx_bits);
                 let cur_bad = builder.ins().icmp_imm_s(IntCC::Equal, cur_off, 0);
@@ -7005,8 +7029,7 @@ impl<'a> LowerState<'a> {
                     .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
                 let bits_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, ctx_bits, 0);
                 let start_ok = builder.ins().band(arena_ok, bits_ok);
-                let start_bad = builder.ins().bxor_imm_u(start_ok, 1);
-                self.emit_deopt_if(builder, start_bad, *frame);
+                self.emit_deopt_unless(builder, start_ok, *frame);
 
                 let mut cur_off = builder.ins().ireduce(types::I32, ctx_bits);
                 let cur_bad = builder.ins().icmp_imm_s(IntCC::Equal, cur_off, 0);
@@ -7828,8 +7851,7 @@ impl<'a> LowerState<'a> {
                     .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
                 let bits_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, ctx_bits, 0);
                 let start_ok = builder.ins().band(arena_ok, bits_ok);
-                let start_bad = builder.ins().bxor_imm_u(start_ok, 1);
-                self.emit_deopt_if(builder, start_bad, *frame);
+                self.emit_deopt_unless(builder, start_ok, *frame);
 
                 let mut cur_off = builder.ins().ireduce(types::I32, ctx_bits);
                 let cur_bad = builder.ins().icmp_imm_s(IntCC::Equal, cur_off, 0);
@@ -7933,8 +7955,7 @@ impl<'a> LowerState<'a> {
                     .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
                 let cur_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cur_off, 0);
                 let start_ok = builder.ins().band(arena_ok, cur_ok);
-                let start_bad = builder.ins().bxor_imm_u(start_ok, 1);
-                self.emit_deopt_if(builder, start_bad, *frame);
+                self.emit_deopt_unless(builder, start_ok, *frame);
 
                 for _ in 0..*depth {
                     let hdr = self.emit_arena_hdr(builder, cur_off);
@@ -7999,8 +8020,7 @@ impl<'a> LowerState<'a> {
                     .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
                 let cur_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cur_off, 0);
                 let start_ok = builder.ins().band(arena_ok, cur_ok);
-                let start_bad = builder.ins().bxor_imm_u(start_ok, 1);
-                self.emit_deopt_if(builder, start_bad, *frame);
+                self.emit_deopt_unless(builder, start_ok, *frame);
 
                 for _ in 0..*depth {
                     let hdr = self.emit_arena_hdr(builder, cur_off);
@@ -8800,9 +8820,9 @@ impl<'a> LowerState<'a> {
                     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
                     let cell_off = builder.ins().ireduce(types::I32, ob);
                     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
-                    let hdr_ok = builder.ins().band(arena_ok, prefix_ok);
-                    let hdr_ok = builder.ins().band(hdr_ok, cell_ok);
-                    self.branch_if_false(builder, hdr_ok, miss_blk);
+                    self.branch_if_false(builder, arena_ok, miss_blk);
+                    self.branch_if_false(builder, prefix_ok, miss_blk);
+                    self.branch_if_false(builder, cell_ok, miss_blk);
                     let hdr = self.emit_arena_hdr(builder, cell_off);
                     (cell_off, hdr)
                 };
@@ -9003,19 +9023,27 @@ impl<'a> LowerState<'a> {
                                 builder.ins().brif(both, hit_blk, &[], next_blk, &[]);
 
                                 builder.switch_to_block(hit_blk);
-                                let cell_ptr =
-                                    builder.ins().iconst(self.ptr_ty, validity_cell_ptr as i64);
-                                let cur_ver = builder.ins().load(
-                                    types::I32,
-                                    MemFlagsData::trusted(),
-                                    cell_ptr,
-                                    0,
-                                );
-                                let cell_ok = builder.ins().icmp_imm_s(
-                                    IntCC::Equal,
-                                    cur_ver,
-                                    i64::from(expected_version),
-                                );
+                                let cell_ok = if validity_cell_ptr != 0
+                                    && !self
+                                        .verified_cells
+                                        .contains(&(validity_cell_ptr, expected_version))
+                                {
+                                    let cell_ptr =
+                                        builder.ins().iconst(self.ptr_ty, validity_cell_ptr as i64);
+                                    let cur_ver = builder.ins().load(
+                                        types::I32,
+                                        MemFlagsData::trusted(),
+                                        cell_ptr,
+                                        0,
+                                    );
+                                    builder.ins().icmp_imm_s(
+                                        IntCC::Equal,
+                                        cur_ver,
+                                        i64::from(expected_version),
+                                    )
+                                } else {
+                                    builder.ins().iconst(types::I8, 1)
+                                };
                                 let h_off = builder.ins().iconst(types::I32, i64::from(holder_idx));
                                 let h_hdr = self.emit_arena_hdr(builder, h_off);
                                 let h_flags = builder.ins().load(
@@ -9174,15 +9202,23 @@ impl<'a> LowerState<'a> {
                 let mut ok = builder.ins().band(home_not_dict, shape_ok);
                 ok = builder.ins().band(ok, proto_ok);
 
-                let cell_ptr = builder.ins().iconst(self.ptr_ty, *validity_cell_ptr as i64);
-                let cur_ver = builder
-                    .ins()
-                    .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
-                let cell_ok =
-                    builder
-                        .ins()
-                        .icmp_imm_s(IntCC::Equal, cur_ver, i64::from(*expected_version));
-                ok = builder.ins().band(ok, cell_ok);
+                if *validity_cell_ptr != 0
+                    && !self
+                        .verified_cells
+                        .contains(&(*validity_cell_ptr, *expected_version))
+                {
+                    let cell_ptr = builder.ins().iconst(self.ptr_ty, *validity_cell_ptr as i64);
+                    let cur_ver =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                    let cell_ok = builder.ins().icmp_imm_s(
+                        IntCC::Equal,
+                        cur_ver,
+                        i64::from(*expected_version),
+                    );
+                    ok = builder.ins().band(ok, cell_ok);
+                }
 
                 let holder_blk = builder.create_block();
                 builder.ins().brif(ok, holder_blk, &[], slow_blk, &[]);
@@ -9795,9 +9831,9 @@ impl<'a> LowerState<'a> {
                     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
                     let cell_off = builder.ins().ireduce(types::I32, ob);
                     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
-                    let hdr_ok = builder.ins().band(arena_ok, prefix_ok);
-                    let hdr_ok = builder.ins().band(hdr_ok, cell_ok);
-                    self.branch_if_false(builder, hdr_ok, miss_blk);
+                    self.branch_if_false(builder, arena_ok, miss_blk);
+                    self.branch_if_false(builder, prefix_ok, miss_blk);
+                    self.branch_if_false(builder, cell_ok, miss_blk);
                     let hdr = self.emit_arena_hdr(builder, cell_off);
                     (cell_off, hdr)
                 };
@@ -10106,9 +10142,9 @@ impl<'a> LowerState<'a> {
                     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
                     let cell_off = builder.ins().ireduce(types::I32, ob);
                     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
-                    let hdr_ok = builder.ins().band(arena_ok, prefix_ok);
-                    let hdr_ok = builder.ins().band(hdr_ok, cell_ok);
-                    self.branch_if_false(builder, hdr_ok, miss_blk);
+                    self.branch_if_false(builder, arena_ok, miss_blk);
+                    self.branch_if_false(builder, prefix_ok, miss_blk);
+                    self.branch_if_false(builder, cell_ok, miss_blk);
                     let hdr = self.emit_arena_hdr(builder, cell_off);
                     (cell_off, hdr)
                 };
@@ -10184,7 +10220,12 @@ impl<'a> LowerState<'a> {
                         let len_ok = builder.ins().icmp(IntCC::Equal, slot_len, want_len);
                         let mut tr_ok = builder.ins().band(shape_ok, proto_ok);
                         tr_ok = builder.ins().band(tr_ok, len_ok);
-                        if !*define_own && tr.validity_cell_ptr != 0 {
+                        if !*define_own
+                            && tr.validity_cell_ptr != 0
+                            && !self
+                                .verified_cells
+                                .contains(&(tr.validity_cell_ptr, tr.expected_version))
+                        {
                             let cell_ptr = builder
                                 .ins()
                                 .iconst(self.ptr_ty, tr.validity_cell_ptr as i64);
@@ -10444,7 +10485,12 @@ impl<'a> LowerState<'a> {
                     ok = builder.ins().band(ok, shape_ok);
                     ok = builder.ins().band(ok, proto_ok);
                     ok = builder.ins().band(ok, len_ok);
-                    if !*define_own && *validity_cell_ptr != 0 {
+                    if !*define_own
+                        && *validity_cell_ptr != 0
+                        && !self
+                            .verified_cells
+                            .contains(&(*validity_cell_ptr, *expected_version))
+                    {
                         let cell_ptr = builder.ins().iconst(self.ptr_ty, *validity_cell_ptr as i64);
                         let cur_ver =
                             builder
@@ -10846,8 +10892,7 @@ impl<'a> LowerState<'a> {
                 let is_arr_h = builder.ins().icmp(IntCC::Equal, prefix, arr_pref);
                 let pre_ok = builder.ins().band(arena_ok, cell_ok);
                 let pre_ok = builder.ins().band(pre_ok, is_arr_h);
-                let pre_bad = builder.ins().bxor_imm_u(pre_ok, 1);
-                self.emit_deopt_if_kind(builder, pre_bad, *frame, DeoptKind::Shape);
+                self.emit_deopt_unless_kind(builder, pre_ok, *frame, DeoptKind::Shape);
 
                 let hdr = self.emit_arena_hdr(builder, cell_off);
                 let shape = builder
@@ -11346,8 +11391,7 @@ impl<'a> LowerState<'a> {
                 self.emit_deopt_if(builder, not_writable, *frame);
 
                 let is_num = self.is_number(builder, vb);
-                let not_num = builder.ins().bxor_imm_u(is_num, 1);
-                self.emit_deopt_if(builder, not_num, *frame);
+                self.emit_deopt_unless(builder, is_num, *frame);
 
                 let f64_tag = builder
                     .ins()
@@ -11444,8 +11488,7 @@ impl<'a> LowerState<'a> {
                     .ins()
                     .fcmp(FloatCC::LessThanOrEqual, fv_int, max_f_int);
                 let in_range = builder.ins().band(ge_min, le_max);
-                let out_of_range = builder.ins().bxor_imm_u(in_range, 1);
-                self.emit_deopt_if(builder, out_of_range, *frame);
+                self.emit_deopt_unless(builder, in_range, *frame);
                 let iv_64 = builder.ins().fcvt_to_sint_sat(types::I64, fv_int);
                 let iv_conv = builder.ins().ireduce(types::I32, iv_64);
                 builder
