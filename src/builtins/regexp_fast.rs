@@ -1472,16 +1472,28 @@ pub(crate) fn encode_subject_if_needed(
         }
         return Some(out);
     }
-    if vm.heap.string_is_utf16(sh) {
-        let units = vm.heap.collect_utf16_units(sh);
+    if let Some(s) = vm.heap.string_as_flat_str(sh) {
+        return encode_str_to_pua_if_astral(s);
+    }
+    if let Some(units) = vm.heap.flat_utf16_units(sh) {
+        if !units.iter().any(|&u| (0xD800..=0xDFFF).contains(&u)) {
+            return None;
+        }
         let mut out = String::with_capacity(units.len() * 3);
-        for &u in &units {
+        for &u in units {
             out.push(utf16_unit_to_pua_char(u));
         }
         return Some(out);
     }
-    let s = vm.heap.string_as_flat_str(sh)?;
-    encode_str_to_pua_if_astral(s)
+    let units = vm.heap.collect_utf16_units(sh);
+    if !units.iter().any(|&u| (0xD800..=0xDFFF).contains(&u)) {
+        return None;
+    }
+    let mut out = String::with_capacity(units.len() * 3);
+    for &u in &units {
+        out.push(utf16_unit_to_pua_char(u));
+    }
+    Some(out)
 }
 
 #[inline]

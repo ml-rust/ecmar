@@ -1654,9 +1654,7 @@ impl<'a> LowerState<'a> {
         }
         self.emit_frame_flush(builder, frame);
         let (site_idx, resume_pc) = self.record_deopt_site(frame, DeoptKind::Other);
-        let pc_v = builder
-            .ins()
-            .iconst(types::I32, i64::from(resume_pc.saturating_add(1)));
+        let pc_v = builder.ins().iconst(types::I32, i64::from(resume_pc));
         builder.ins().store(
             MemFlagsData::trusted(),
             pc_v,
@@ -1741,12 +1739,7 @@ impl<'a> LowerState<'a> {
         kind: DeoptKind,
         status: i32,
     ) {
-        let (site_idx, raw_resume_pc) = self.record_deopt_site(frame_idx, kind);
-        let resume_pc = if status == JIT_STATUS_ERROR {
-            raw_resume_pc.saturating_add(1)
-        } else {
-            raw_resume_pc
-        };
+        let (site_idx, resume_pc) = self.record_deopt_site(frame_idx, kind);
         let rc = self.graph.reg_count;
         let regs_buf_ptr = if rc == 0 {
             builder.ins().iconst(self.ptr_ty, 0)
@@ -4238,9 +4231,7 @@ impl<'a> LowerState<'a> {
             self.flush_fuel(builder);
         }
         let (err_site_idx, err_resume_pc) = self.record_deopt_site(frame, DeoptKind::Other);
-        let err_pc_v = builder
-            .ins()
-            .iconst(types::I32, i64::from(err_resume_pc.saturating_add(1)));
+        let err_pc_v = builder.ins().iconst(types::I32, i64::from(err_resume_pc));
         builder.ins().store(
             MemFlagsData::trusted(),
             err_pc_v,
@@ -7717,9 +7708,7 @@ impl<'a> LowerState<'a> {
                 builder.switch_to_block(err_blk);
                 self.emit_frame_flush(builder, *frame);
                 let (site_idx, resume_pc) = self.record_deopt_site(*frame, DeoptKind::Other);
-                let pc_v = builder
-                    .ins()
-                    .iconst(types::I32, i64::from(resume_pc.saturating_add(1)));
+                let pc_v = builder.ins().iconst(types::I32, i64::from(resume_pc));
                 builder.ins().store(
                     MemFlagsData::trusted(),
                     pc_v,
