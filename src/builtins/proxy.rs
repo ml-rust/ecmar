@@ -388,7 +388,19 @@ fn to_proxy_key(vm: &mut Vm, key: JsValue) -> EcmaResult<JsValue> {
             return Ok(key);
         }
         if h.kind() == HeapKind::String {
+            let first_sym_byte = crate::vm::SYMBOL_KEY_PREFIX.as_bytes().first().copied();
+            if let Some(s) = vm.heap.string_as_flat_str(h) {
+                if s.as_bytes().first().copied() == first_sym_byte
+                    && let Some(id_str) = s.strip_prefix(crate::vm::SYMBOL_KEY_PREFIX)
+                    && let Ok(id) = id_str.parse::<u64>()
+                {
+                    let description = vm.symbol_description(id);
+                    return vm.symbol_for_id(id, description).map(JsValue::from_handle);
+                }
+                return Ok(key);
+            }
             if let Some(s) = vm.heap.get_string(h)
+                && s.as_bytes().first().copied() == first_sym_byte
                 && let Some(id_str) = s.strip_prefix(crate::vm::SYMBOL_KEY_PREFIX)
                 && let Ok(id) = id_str.parse::<u64>()
             {
@@ -506,7 +518,9 @@ pub(crate) fn proxy_get(
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
             let result = vm.call_value(trap, handler, &[target, key, receiver])?;
-            check_get_invariants(vm, target, key, result)?;
+            if !has_only_configurable_properties(vm, target) {
+                check_get_invariants(vm, target, key, result)?;
+            }
             return Ok(result);
         }
         if let Some(th) = target.as_handle()
@@ -527,11 +541,22 @@ pub(crate) fn proxy_get_with_handle(
     receiver: JsValue,
 ) -> EcmaResult<JsValue> {
     with_proxy_guard(vm, |vm| {
-        let key = to_proxy_key(vm, JsValue::from_handle(key))?;
+        let key = if key.kind() == HeapKind::Symbol
+            || (key.kind() == HeapKind::String
+                && vm.heap.string_as_flat_str(key).is_some_and(|s| {
+                    s.as_bytes().first().copied()
+                        != crate::vm::SYMBOL_KEY_PREFIX.as_bytes().first().copied()
+                })) {
+            JsValue::from_handle(key)
+        } else {
+            to_proxy_key(vm, JsValue::from_handle(key))?
+        };
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
             let result = vm.call_value(trap, handler, &[target, key, receiver])?;
-            check_get_invariants(vm, target, key, result)?;
+            if !has_only_configurable_properties(vm, target) {
+                check_get_invariants(vm, target, key, result)?;
+            }
             return Ok(result);
         }
         if let Some(th) = target.as_handle()

@@ -1727,12 +1727,168 @@ fn write_array_like_slot(vm: &mut Vm, obj: JsValue, idx: usize, val: JsValue) ->
     Ok(())
 }
 
+#[inline]
+fn is_default_array_species_fast(vm: &Vm, h: Handle) -> bool {
+    if h.kind() != HeapKind::Array
+        || vm.array_props.contains_key(&h)
+        || vm.heap.cell_proto_index(h) != 0
+        || (!vm.instance_protos.is_empty() && vm.instance_protos.contains_key(&h))
+    {
+        return false;
+    }
+    let Some(proto_h) = vm.array_proto() else {
+        return false;
+    };
+    let Some(default_ctor_h) = vm
+        .cur_realm
+        .globals
+        .get("Array")
+        .and_then(|v| v.as_handle())
+    else {
+        return false;
+    };
+    let Some(proto_obj) = vm.heap.obj(proto_h) else {
+        return false;
+    };
+    if proto_obj.is_dict() {
+        return false;
+    }
+    let Some(ctor_slot) = vm.shapes.lookup_key(proto_obj.shape(), vm.wk.constructor) else {
+        return false;
+    };
+    if vm
+        .shapes
+        .slot_attrs(proto_obj.shape(), ctor_slot)
+        .is_accessor()
+    {
+        return false;
+    }
+    if vm
+        .heap
+        .get_object_slot(proto_h, ctor_slot)
+        .and_then(|v| v.as_handle())
+        != Some(default_ctor_h)
+    {
+        return false;
+    }
+    let Some(species_key) = vm.wk.symbol_species else {
+        return true;
+    };
+    let Some(bag) = vm
+        .heap
+        .native_fn(default_ctor_h)
+        .and_then(|id| vm.native_props.get(&id.0).copied())
+    else {
+        return false;
+    };
+    let Some(bag_obj) = vm.heap.obj(bag) else {
+        return false;
+    };
+    if bag_obj.is_dict() {
+        return false;
+    }
+    let Some(spec_slot) = vm.shapes.lookup_key(bag_obj.shape(), species_key) else {
+        return false;
+    };
+    if vm
+        .shapes
+        .slot_attrs(bag_obj.shape(), spec_slot)
+        .is_accessor()
+    {
+        return vm
+            .heap
+            .accessor_pair(bag, species_key, &vm.shapes)
+            .and_then(|p| p.getter)
+            .is_some_and(|g| vm.is_builtin_fn_addr(g, array_get_species));
+    }
+    match vm.heap.get_object_slot(bag, spec_slot) {
+        Some(v) => v.is_nullish() || v.as_handle() == Some(default_ctor_h),
+        None => false,
+    }
+}
+
+/// Returns `true` when neither `Array.prototype` nor `Object.prototype` has an own
+/// `Symbol.isConcatSpreadable` property (or the symbol key has never been interned).
+#[inline]
+fn proto_has_no_concat_spreadable(vm: &Vm) -> bool {
+    let Some((id, _)) = vm
+        .symbol_descriptions
+        .iter()
+        .find(|(_, d)| d.as_deref() == Some("Symbol.isConcatSpreadable"))
+    else {
+        return true;
+    };
+    let prefix = crate::vm::SYMBOL_KEY_PREFIX.as_bytes();
+    let mut buf = [0u8; 40];
+    if prefix.len() >= buf.len() {
+        return false;
+    }
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    let mut n = *id;
+    if n == 0 {
+        pos -= 1;
+        tmp[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            tmp[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    let digits = &tmp[pos..];
+    let total = prefix.len() + digits.len();
+    if total > buf.len() {
+        return false;
+    }
+    buf[prefix.len()..total].copy_from_slice(digits);
+    let Ok(key_str) = std::str::from_utf8(&buf[..total]) else {
+        return false;
+    };
+    let Some(atom) = vm.shapes.atoms.lookup(key_str) else {
+        return true;
+    };
+    let key = crate::atom::PropertyKey::String(atom);
+    let Some(arr_proto) = vm.array_proto() else {
+        return false;
+    };
+    let Some(arr_proto_obj) = vm.heap.obj(arr_proto) else {
+        return false;
+    };
+    if arr_proto_obj.is_dict()
+        || vm
+            .heap
+            .get_own_property_key(arr_proto, key, &vm.shapes)
+            .is_some()
+    {
+        return false;
+    }
+    let Some(obj_proto) = arr_proto_obj.proto() else {
+        return true;
+    };
+    let Some(obj_proto_obj) = vm.heap.obj(obj_proto) else {
+        return false;
+    };
+    !obj_proto_obj.is_dict()
+        && obj_proto_obj.proto().is_none()
+        && vm
+            .heap
+            .get_own_property_key(obj_proto, key, &vm.shapes)
+            .is_none()
+}
+
 #[inline(never)]
 fn array_species_create(
     vm: &mut Vm,
     original_array: JsValue,
     length: usize,
 ) -> EcmaResult<Option<JsValue>> {
+    if let Some(h) = original_array.as_handle()
+        && is_default_array_species_fast(vm, h)
+    {
+        return Ok(None);
+    }
     if !is_array_value(vm, original_array)? {
         return Ok(None);
     }
@@ -3007,6 +3163,84 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     }
 
     require_object_like(this)?;
+    if let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::Object)
+        && !vm.heap.is_host_collection(h)
+        && vm
+            .heap
+            .host_data::<crate::builtins::ArgumentsData>(h)
+            .is_none_or(|d| d.is_unmapped())
+        && let Some(len_atom) = vm.shapes.atoms.lookup("length")
+        && let Some((shape, len)) = vm.heap.obj(h).and_then(|o| {
+            if o.is_dict() {
+                return None;
+            }
+            let shape = o.shape();
+            let len_key = crate::atom::PropertyKey::String(len_atom);
+            let len_slot = vm.shapes.lookup_key(shape, len_key)?;
+            if vm.shapes.slot_attrs(shape, len_slot).is_accessor() {
+                return None;
+            }
+            let len_val = vm.heap.get_object_slot(h, len_slot)?;
+            let len = if let Some(n) = len_val.as_int() {
+                if n < 0 { 0 } else { n as usize }
+            } else {
+                let f = len_val.as_f64()?;
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= u32::MAX as f64 {
+                    f as usize
+                } else {
+                    return None;
+                }
+            };
+            Some((shape, len))
+        })
+    {
+        let (start, end) = if args.is_empty() {
+            (0, len)
+        } else {
+            let s = match args.first() {
+                Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+                _ => 0,
+            };
+            let e = match args.get(1) {
+                Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
+                _ => len,
+            };
+            (s, e)
+        };
+        if vm
+            .heap
+            .obj(h)
+            .is_some_and(|o| !o.is_dict() && o.shape() == shape)
+        {
+            let count = end.saturating_sub(start);
+            if count == 0 {
+                return vm.heap.alloc_array(Vec::new()).map(JsValue::from_handle);
+            }
+            let keys = vm.shapes.keys(shape);
+            let mut all_dense = end <= keys.len();
+            if all_dense {
+                for (i, &k) in keys.iter().enumerate().take(end).skip(start) {
+                    if k != crate::atom::PropertyKey::Index(i as u32)
+                        || vm.shapes.slot_attrs(shape, i as u32).is_accessor()
+                    {
+                        all_dense = false;
+                        break;
+                    }
+                }
+            }
+            if all_dense {
+                let mut sliced = Vec::with_capacity(count);
+                for i in start..end {
+                    let val = vm
+                        .heap
+                        .get_object_slot(h, i as u32)
+                        .unwrap_or_else(JsValue::undefined);
+                    sliced.push(val);
+                }
+                return vm.heap.alloc_array(sliced).map(JsValue::from_handle);
+            }
+        }
+    }
     let len = to_length(vm, this)?;
     let start = match args.first() {
         Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
@@ -3442,8 +3676,52 @@ fn arr_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         } else {
             0
         };
-        for i in start..len {
-            if (i - start) & 0x3FF == 0 {
+        let mut scan_from = start;
+        if let Some(view) = vm.heap.array(h) {
+            let slice = view.as_slice();
+            let end = len.min(slice.len());
+            let simple_bits = needle.is_undefined()
+                || needle.is_null()
+                || needle.as_bool().is_some()
+                || needle
+                    .as_handle()
+                    .is_some_and(|nh| !matches!(nh.kind(), HeapKind::String | HeapKind::BigInt));
+            if simple_bits && start < end {
+                let needle_bits = needle.to_bits();
+                let mut found_hole = None;
+                for (offset, &e) in slice[start..end].iter().enumerate() {
+                    if e.to_bits() == needle_bits {
+                        return Ok(JsValue::from_int((start + offset) as i32));
+                    }
+                    if e.is_empty() {
+                        found_hole = Some(start + offset);
+                        break;
+                    }
+                }
+                scan_from = match found_hole {
+                    Some(idx) => idx,
+                    None => end,
+                };
+            } else if needle.as_int().is_some() && start < end {
+                let needle_bits = needle.to_bits();
+                let mut fallback_at = None;
+                for (offset, &e) in slice[start..end].iter().enumerate() {
+                    if e.to_bits() == needle_bits {
+                        return Ok(JsValue::from_int((start + offset) as i32));
+                    }
+                    if e.is_empty() || e.as_f64().is_some() {
+                        fallback_at = Some(start + offset);
+                        break;
+                    }
+                }
+                scan_from = match fallback_at {
+                    Some(idx) => idx,
+                    None => end,
+                };
+            }
+        }
+        for i in scan_from..len {
+            if (i - scan_from) & 0x3FF == 0 {
                 vm.check_stop_signal()?;
             }
             let Some(e) = dense_array_slot(vm, h, i) else {
@@ -4111,8 +4389,14 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         let species = array_species_create(vm, this, del_count)?;
         let items = if args.len() > 2 { &args[2..] } else { &[] };
         let range_end = len.max(len.saturating_sub(del_count).saturating_add(items.len()));
+        let has_holes_in_tail = vm.heap.array(h).is_some_and(|a| {
+            a.as_slice()
+                .get(start..len)
+                .is_some_and(|s| s.iter().any(|v| v.is_empty()))
+        });
         if dense_array_len(vm, h) != Some(len)
-            || array_proto_has_index_in_range(vm, start, range_end)
+            || ((has_holes_in_tail || items.len() > del_count)
+                && array_proto_has_index_in_range(vm, start, range_end))
         {
             return splice_array_in_place(vm, this, species, len, start, del_count, items);
         }
@@ -4131,13 +4415,20 @@ fn arr_splice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
                 "Cannot modify a non-extensible or frozen array".into(),
             ));
         }
-        let removed: Vec<JsValue> = vm
-            .heap
-            .update_array_elems(h, |a| {
-                a.splice(start..start + del_count, items.iter().copied())
-            })
-            .unwrap_or_default();
-        vm.heap.refresh_fast_meta(h);
+        let removed: Vec<JsValue> = if del_count == 1 && items.is_empty() {
+            vm.heap
+                .update_array_elems(h, |a| match a.remove(start) {
+                    Some(v) => vec![v],
+                    None => Vec::new(),
+                })
+                .unwrap_or_default()
+        } else {
+            vm.heap
+                .update_array_elems(h, |a| {
+                    a.splice(start..start + del_count, items.iter().copied())
+                })
+                .unwrap_or_default()
+        };
         if let Some(target) = species {
             return finish_species_array(vm, target, removed, true);
         }
@@ -4829,6 +5120,64 @@ fn is_concat_spreadable(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
 }
 
 fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+    if let Some(this_h) = dense_array_handle(vm, this)
+        && is_default_array_species_fast(vm, this_h)
+        && proto_has_no_concat_spreadable(vm)
+    {
+        let mut all_dense = true;
+        let mut total_len = vm.heap.array_len(this_h).unwrap_or(0);
+        if vm
+            .heap
+            .array(this_h)
+            .is_none_or(|a| a.as_slice().iter().any(|v| v.is_empty()))
+        {
+            all_dense = false;
+        }
+        if all_dense {
+            for &arg in args {
+                let Some(ah) = dense_array_handle(vm, arg) else {
+                    all_dense = false;
+                    break;
+                };
+                if vm.heap.cell_proto_index(ah) != 0
+                    || (!vm.instance_protos.is_empty() && vm.instance_protos.contains_key(&ah))
+                {
+                    all_dense = false;
+                    break;
+                }
+                let Some(view) = vm.heap.array(ah) else {
+                    all_dense = false;
+                    break;
+                };
+                let slice = view.as_slice();
+                if slice.iter().any(|v| v.is_empty()) {
+                    all_dense = false;
+                    break;
+                }
+                match total_len.checked_add(slice.len()) {
+                    Some(n) if (n as f64) <= MAX_SAFE_LENGTH => total_len = n,
+                    _ => {
+                        all_dense = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if all_dense {
+            let mut out = Vec::with_capacity(total_len);
+            if let Some(view) = vm.heap.array(this_h) {
+                out.extend_from_slice(view.as_slice());
+            }
+            for &arg in args {
+                if let Some(ah) = arg.as_handle()
+                    && let Some(view) = vm.heap.array(ah)
+                {
+                    out.extend_from_slice(view.as_slice());
+                }
+            }
+            return vm.heap.alloc_array(out).map(JsValue::from_handle);
+        }
+    }
     let this_obj = to_object_value(vm, this)?;
     let species = array_species_create(vm, this_obj, 0)?;
     let mark = vm.save_roots();

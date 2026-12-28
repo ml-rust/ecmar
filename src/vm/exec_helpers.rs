@@ -9575,7 +9575,18 @@ impl Vm {
         }
         let rest_val = if has_rest {
             let rest_slice = args.get(param_count..).unwrap_or(&[]);
-            let arr_h = match self.heap.alloc_array(rest_slice.to_vec()) {
+            let alloc_rest = |vm: &mut Vm| {
+                if rest_slice.len() <= crate::heap::INLINE_ARRAY_CAP {
+                    let mut bits = [0u64; crate::heap::INLINE_ARRAY_CAP];
+                    for (dst, &v) in bits[..rest_slice.len()].iter_mut().zip(rest_slice.iter()) {
+                        *dst = v.to_bits();
+                    }
+                    vm.heap.alloc_inline_array_bits(&bits[..rest_slice.len()])
+                } else {
+                    vm.heap.alloc_array(rest_slice.to_vec())
+                }
+            };
+            let arr_h = match alloc_rest(self) {
                 Err(EcmaError::OutOfMemory) => {
                     let saved = self.save_roots();
                     self.push_root(callee);
@@ -9589,7 +9600,7 @@ impl Vm {
                     }
                     self.collect_garbage_with_reason(crate::vm::GcReason::OverLimit);
                     self.restore_roots(saved);
-                    self.heap.alloc_array(rest_slice.to_vec())?
+                    alloc_rest(self)?
                 }
                 other => other?,
             };

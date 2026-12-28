@@ -170,7 +170,7 @@ enum JsCallStart {
 }
 
 /// Maximum argument count copied through a stack buffer instead of the argument pool.
-const INLINE_ARGS_CAP: usize = 8;
+const INLINE_ARGS_CAP: usize = 16;
 
 /// Outcome of trying a call inside the current dispatch loop.
 enum FlatCall {
@@ -790,12 +790,18 @@ impl Vm {
         layout: CallLayout,
     ) -> EcmaResult<(Option<JsValue>, Option<JsValue>)> {
         let rest_val = if layout.has_rest {
-            let rest = if args.len() > layout.param_count {
-                args[layout.param_count..].to_vec()
+            let rest_slice = args.get(layout.param_count..).unwrap_or(&[]);
+            let arr_h = if rest_slice.len() <= crate::heap::INLINE_ARRAY_CAP {
+                let mut bits = [0u64; crate::heap::INLINE_ARRAY_CAP];
+                for (dst, &v) in bits[..rest_slice.len()].iter_mut().zip(rest_slice.iter()) {
+                    *dst = v.to_bits();
+                }
+                self.heap
+                    .alloc_inline_array_bits(&bits[..rest_slice.len()])?
             } else {
-                Vec::new()
+                self.heap.alloc_array(rest_slice.to_vec())?
             };
-            Some(JsValue::from_handle(self.heap.alloc_array(rest)?))
+            Some(JsValue::from_handle(arr_h))
         } else {
             None
         };
@@ -889,10 +895,24 @@ impl Vm {
                 .map_or_else(Vec::new, |s| s.to_vec());
             &heap_buf
         };
-        let apply_val = self.get_property(callee_val, "apply")?;
         #[cfg(feature = "jit")]
         {
             self.sync_fn_call_apply_bits();
+            let fn_apply_bits = self.cur_realm.fn_apply_bits;
+            if fn_apply_bits != 0
+                && let Some(ch) = callee_val
+                    .as_handle()
+                    .filter(|h| h.kind() == HeapKind::Function)
+                && self.heap.cell_proto_index(ch) == 0
+                && (self.instance_protos.is_empty() || !self.instance_protos.contains_key(&ch))
+                && self.heap.func(ch).is_some_and(|f| f.props().is_none())
+            {
+                return self.call_value(callee_val, this_val, args);
+            }
+        }
+        let apply_val = self.get_property(callee_val, "apply")?;
+        #[cfg(feature = "jit")]
+        {
             let fn_apply_bits = self.cur_realm.fn_apply_bits;
             if fn_apply_bits != 0 && apply_val.to_bits() == fn_apply_bits {
                 return self.call_value(callee_val, this_val, args);
@@ -935,13 +955,26 @@ impl Vm {
         self.push_root(JsValue::from_handle(ah));
         self.heap
             .set_host_data(ah, Box::new(crate::builtins::ArgumentsData::new()))?;
+        const ARG_INDEX_STRS: [&str; 16] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+        ];
         let index_desc = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(true, true, true),
         );
         for (i, arg) in args.iter().copied().enumerate() {
-            let _ =
-                self.heap
-                    .define_property(ah, &i.to_string(), arg, index_desc, &mut self.shapes)?;
+            if let Some(&key) = ARG_INDEX_STRS.get(i) {
+                let _ = self
+                    .heap
+                    .define_property(ah, key, arg, index_desc, &mut self.shapes)?;
+            } else {
+                let _ = self.heap.define_property(
+                    ah,
+                    &i.to_string(),
+                    arg,
+                    index_desc,
+                    &mut self.shapes,
+                )?;
+            }
         }
         let non_enum_wc = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(true, false, true),
@@ -954,23 +987,37 @@ impl Vm {
             &mut self.shapes,
         )?;
         if let Some(arr_proto) = self.cur_realm.array_proto
-            && let Some(sym_ctor) = self.cur_realm.globals.get("Symbol").copied()
-            && let Ok(iter_sym) = self.get_property(sym_ctor, "iterator")
-            && iter_sym
-                .as_handle()
-                .is_some_and(|sh| self.heap.symbol(sh).is_some())
+            && let Some(sym_iter) = self.wk.symbol_iterator
         {
-            let iter_key = self.to_property_key(iter_sym).into_owned();
-            if let Ok(arr_iter) = self.get_property(JsValue::from_handle(arr_proto), &iter_key)
-                && !arr_iter.is_undefined()
+            if let Some(arr_iter) =
+                self.heap
+                    .get_own_property_key(arr_proto, sym_iter, &self.shapes)
             {
-                let _ = self.heap.define_property(
+                let _ = self.heap.define_property_key(
                     ah,
-                    &iter_key,
+                    sym_iter,
                     arr_iter,
                     non_enum_wc,
                     &mut self.shapes,
                 )?;
+            } else if let Some(sym_ctor) = self.cur_realm.globals.get("Symbol").copied()
+                && let Ok(iter_sym) = self.get_property(sym_ctor, "iterator")
+                && iter_sym
+                    .as_handle()
+                    .is_some_and(|sh| self.heap.symbol(sh).is_some())
+            {
+                let iter_key = self.to_property_key(iter_sym).into_owned();
+                if let Ok(arr_iter) = self.get_property(JsValue::from_handle(arr_proto), &iter_key)
+                    && !arr_iter.is_undefined()
+                {
+                    let _ = self.heap.define_property(
+                        ah,
+                        &iter_key,
+                        arr_iter,
+                        non_enum_wc,
+                        &mut self.shapes,
+                    )?;
+                }
             }
         }
         if is_strict {
@@ -4324,9 +4371,9 @@ impl Vm {
             } => {
                 let f = self.read_reg(frame_idx, callee);
                 let arr_v = self.read_reg(frame_idx, args_arr);
-                let mut buf = [JsValue::undefined(); 8];
+                let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
                 let out = match arr_v.as_handle().and_then(|h| self.heap.array(h)) {
-                    Some(vec) if vec.len() <= 8 => {
+                    Some(vec) if vec.len() <= INLINE_ARGS_CAP => {
                         let len = vec.len();
                         buf[..len].copy_from_slice(vec.as_slice());
                         self.call_value(f, JsValue::undefined(), &buf[..len])?
@@ -4349,10 +4396,10 @@ impl Vm {
             } => {
                 let f = self.read_reg(frame_idx, callee);
                 let arr_v = self.read_reg(frame_idx, args_arr);
-                let mut buf = [JsValue::undefined(); 8];
+                let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
                 self.direct_eval_call = true;
                 let res = match arr_v.as_handle().and_then(|h| self.heap.array(h)) {
-                    Some(vec) if vec.len() <= 8 => {
+                    Some(vec) if vec.len() <= INLINE_ARGS_CAP => {
                         let len = vec.len();
                         buf[..len].copy_from_slice(vec.as_slice());
                         self.call_value(f, JsValue::undefined(), &buf[..len])
@@ -4378,9 +4425,9 @@ impl Vm {
                 let this_val = self.read_reg(frame_idx, this_reg);
                 let f = self.read_reg(frame_idx, callee);
                 let arr_v = self.read_reg(frame_idx, args_arr);
-                let mut buf = [JsValue::undefined(); 8];
+                let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
                 let out = match arr_v.as_handle().and_then(|h| self.heap.array(h)) {
-                    Some(vec) if vec.len() <= 8 => {
+                    Some(vec) if vec.len() <= INLINE_ARGS_CAP => {
                         let len = vec.len();
                         buf[..len].copy_from_slice(vec.as_slice());
                         self.call_value(f, this_val, &buf[..len])?
@@ -4762,11 +4809,20 @@ impl Vm {
                 self.write_reg(frame_idx, dst, JsValue::from_handle(h));
             }
             OpCode::NewArray { dst, start, count } => {
-                let mut elems = Vec::with_capacity(count as usize);
-                for i in 0..count {
-                    elems.push(self.read_reg(frame_idx, start + i));
-                }
-                let h = self.heap.alloc_array(elems)?;
+                let n = count as usize;
+                let h = if n <= crate::heap::INLINE_ARRAY_CAP {
+                    let mut bits = [0u64; crate::heap::INLINE_ARRAY_CAP];
+                    for (i, slot) in bits[..n].iter_mut().enumerate() {
+                        *slot = self.read_reg(frame_idx, start + i as u16).to_bits();
+                    }
+                    self.heap.alloc_inline_array_bits(&bits[..n])?
+                } else {
+                    let mut elems = Vec::with_capacity(n);
+                    for i in 0..count {
+                        elems.push(self.read_reg(frame_idx, start + i));
+                    }
+                    self.heap.alloc_array(elems)?
+                };
                 self.write_reg(frame_idx, dst, JsValue::from_handle(h));
             }
             OpCode::GetTemplateObject { dst, idx } => {

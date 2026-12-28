@@ -1138,6 +1138,64 @@ pub(crate) fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         let h = vm.heap.alloc_array(vals)?;
         return Ok(JsValue::from_handle(h));
     }
+    if let (Some(hay_s), Some(sep_s)) = (
+        vm.heap.string_as_flat_str(this_h),
+        vm.heap.string_as_flat_str(sep_h),
+    ) && hay_s.is_ascii()
+        && sep_s.is_ascii()
+        && sep_s.len() == 1
+        && !vm.heap.string_has_lone_surrogate(this_h)
+        && !vm.heap.string_has_lone_surrogate(sep_h)
+    {
+        let sep_b = sep_s.as_bytes()[0];
+        let hay_b = hay_s.as_bytes();
+        let mut stack_ranges = [(0usize, 0usize); 16];
+        let mut stack_len = 0usize;
+        let mut heap_ranges: Option<Vec<(usize, usize)>> = None;
+        let mut start = 0usize;
+        let mut iters = 0usize;
+        loop {
+            if iters & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
+            iters += 1;
+            let count = heap_ranges.as_ref().map_or(stack_len, Vec::len);
+            if count >= lim_usize {
+                break;
+            }
+            let found = hay_b[start..].iter().position(|&b| b == sep_b);
+            let (end, next) = match found {
+                Some(rel) => (start + rel, Some(start + rel + 1)),
+                None => (hay_b.len(), None),
+            };
+            if let Some(hr) = &mut heap_ranges {
+                hr.push((start, end));
+            } else if stack_len < stack_ranges.len() {
+                stack_ranges[stack_len] = (start, end);
+                stack_len += 1;
+            } else {
+                let mut hr = Vec::with_capacity(stack_ranges.len() * 2);
+                hr.extend_from_slice(&stack_ranges);
+                hr.push((start, end));
+                heap_ranges = Some(hr);
+            }
+            match next {
+                Some(n) => start = n,
+                None => break,
+            }
+        }
+        let ranges = match &heap_ranges {
+            Some(hr) => hr.as_slice(),
+            None => &stack_ranges[..stack_len],
+        };
+        vals.reserve(ranges.len());
+        for &(s, e) in ranges {
+            let part = vm.heap.alloc_sliced_string(this_h, s, e)?;
+            vals.push(JsValue::from_handle(part));
+        }
+        let h = vm.heap.alloc_array(vals)?;
+        return Ok(JsValue::from_handle(h));
+    }
     let sep = arg_str(vm, sep_val)?;
     let sep_len = arg_bytes(vm, &sep).len();
     let mut pos = 0usize;
@@ -1186,12 +1244,37 @@ fn trim_range(s: &str, start: bool, end: bool) -> (usize, usize) {
     (lo, lo + t.len())
 }
 
-fn str_trim(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn str_trim(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     trim_string(vm, this, true, true)
 }
 
 fn trim_string(vm: &mut Vm, this: JsValue, start: bool, end: bool) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
+    if let Some(h) = this.as_handle().filter(|h| h.kind() == HeapKind::String)
+        && let Some(s) = vm.heap.string_as_flat_str(h)
+        && s.is_ascii()
+        && !vm.heap.string_has_lone_surrogate(h)
+    {
+        let bytes = s.as_bytes();
+        let is_ws = |b: u8| b <= 0x20 && matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+        let lo = if start {
+            bytes.iter().position(|&b| !is_ws(b)).unwrap_or(bytes.len())
+        } else {
+            0
+        };
+        let hi = if end {
+            bytes.iter().rposition(|&b| !is_ws(b)).map_or(lo, |i| i + 1)
+        } else {
+            bytes.len()
+        };
+        if lo == 0 && hi == bytes.len() {
+            return Ok(this);
+        }
+        return vm
+            .heap
+            .alloc_sliced_string(h, lo, hi)
+            .map(JsValue::from_handle);
+    }
     let (lo, hi) = {
         let (bytes, is_ascii) = receiver_bytes(vm, this)?;
         if is_ascii {
@@ -1215,7 +1298,7 @@ fn trim_string(vm: &mut Vm, this: JsValue, start: bool, end: bool) -> EcmaResult
     alloc_substring(vm, this, lo, hi)
 }
 
-fn str_to_lower(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn str_to_lower(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     convert_case(vm, this, false)
 }
 
@@ -1323,6 +1406,34 @@ fn escape_lone_surrogates_for_regexp(units: &[u16]) -> String {
 fn convert_case(vm: &mut Vm, this: JsValue, upper: bool) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
     let this_h = string_handle(this)?;
+    if let Some(s) = vm.heap.string_as_flat_str(this_h)
+        && s.is_ascii()
+        && !vm.heap.string_has_lone_surrogate(this_h)
+    {
+        let bytes = s.as_bytes();
+        let needs_convert = if upper {
+            bytes.iter().any(|&b| b.is_ascii_lowercase())
+        } else {
+            bytes.iter().any(|&b| b.is_ascii_uppercase())
+        };
+        if !needs_convert {
+            return Ok(this);
+        }
+        if bytes.len() <= 32 {
+            let mut buf = [0u8; 32];
+            let len = bytes.len();
+            buf[..len].copy_from_slice(bytes);
+            if upper {
+                buf[..len].make_ascii_uppercase();
+            } else {
+                buf[..len].make_ascii_lowercase();
+            }
+            return vm
+                .heap
+                .alloc_inline_ascii(&buf[..len])
+                .map(JsValue::from_handle);
+        }
+    }
     if vm.heap.string_has_lone_surrogate(this_h) {
         let units = vm.heap.collect_utf16_units(this_h);
         let out = map_utf16_scalar_chunks(&units, |chunk| {

@@ -654,6 +654,12 @@ pub struct JitHelpers {
     pub array_slice: extern "C" fn(*mut JitContext, u64, u32, u64, u64) -> u64,
     /// Fast path + full spec fallback for `String.prototype.indexOf(search)`.
     pub string_index_of: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path for 0-arg `String.prototype.toLowerCase()` (returns `TAG_EMPTY` on slow path).
+    pub string_to_lower_case: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path for 0-arg `String.prototype.trim()` (returns `TAG_EMPTY` on slow path).
+    pub string_trim: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path for `Array.prototype.indexOf(x[, from])` (returns `TAG_EMPTY` on slow path).
+    pub array_index_of: extern "C" fn(*mut JitContext, u64, u64, u64, i32, u64) -> u64,
     /// Fast path + full spec fallback for 1-arg `String.prototype.slice(start)`.
     pub string_slice_1: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Fast path + full spec fallback for 1-arg `String.prototype.split(sep)`.
@@ -664,6 +670,8 @@ pub struct JitHelpers {
     pub array_is_array: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Fast path + full spec fallback for `Object.prototype.hasOwnProperty(key)`.
     pub has_own_prop: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Leaf fast path for `Object.prototype.hasOwnProperty.call(obj, key)` (returns `TAG_EMPTY` on miss).
+    pub has_own_prop_call: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Fast path + full spec fallback for 1-arg `String(val)`.
     pub string_ctor_1: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Allocates an empty dense JS array with initial capacity `cap`.
@@ -786,11 +794,15 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     array_join: jit_array_join,
     array_slice: jit_array_slice,
     string_index_of: jit_string_index_of,
+    string_to_lower_case: jit_string_to_lower_case,
+    string_trim: jit_string_trim,
+    array_index_of: jit_array_index_of,
     string_slice_1: jit_string_slice_1,
     string_split_1: jit_string_split_1,
     parse_int_2: jit_parse_int_2,
     array_is_array: jit_array_is_array,
     has_own_prop: jit_has_own_prop,
+    has_own_prop_call: jit_has_own_prop_call,
     string_ctor_1: jit_string_ctor_1,
     array_new_dense: jit_array_new_dense,
     array_species_ok: jit_array_species_ok,
@@ -7392,29 +7404,318 @@ pub(crate) extern "C" fn jit_string_index_of(
 ) -> u64 {
     record_rt_call_ctx(ctx, "jit_string_index_of");
     let empty = JsValue::empty().to_bits();
+    if !ctx.is_null() {
+        // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+        let vm_ptr = unsafe { (*ctx).vm };
+        if !vm_ptr.is_null() {
+            // SAFETY: the JIT never holds a Rust reference to `Vm` across a helper call.
+            let vm = unsafe { &*vm_ptr };
+            let str_val = JsValue::from_bits(str_bits);
+            let search_val = JsValue::from_bits(search_bits);
+            if let Some(sh) = str_val.as_handle().filter(|h| h.kind() == HeapKind::String)
+                && let Some(nh) = search_val
+                    .as_handle()
+                    .filter(|h| h.kind() == HeapKind::String)
+                && let (Some(hay_s), Some(needle_s)) = (
+                    vm.heap.string_as_flat_str(sh),
+                    vm.heap.string_as_flat_str(nh),
+                )
+                && hay_s.is_ascii()
+                && needle_s.is_ascii()
+                && !vm.heap.string_has_lone_surrogate(sh)
+                && !vm.heap.string_has_lone_surrogate(nh)
+            {
+                let hay = hay_s.as_bytes();
+                let needle = needle_s.as_bytes();
+                let pos = match needle.split_first() {
+                    None => 0,
+                    Some((&first, rest)) => {
+                        if rest.is_empty() {
+                            hay.iter()
+                                .position(|&b| b == first)
+                                .map_or(-1, |p| p as i32)
+                        } else if let Some(last) = hay.len().checked_sub(needle.len()) {
+                            let mut i = 0usize;
+                            let mut found = -1i32;
+                            while i <= last {
+                                let Some(rel) = hay[i..=last].iter().position(|&b| b == first)
+                                else {
+                                    break;
+                                };
+                                let p = i + rel;
+                                if hay[p + 1..p + needle.len()] == *rest {
+                                    found = p as i32;
+                                    break;
+                                }
+                                i = p + 1;
+                            }
+                            found
+                        } else {
+                            -1
+                        }
+                    }
+                };
+                return JsValue::from_int(pos).to_bits();
+            }
+        }
+    }
     with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
         let str_val = JsValue::from_bits(str_bits);
         let search_val = JsValue::from_bits(search_bits);
-        if let Some(sh) = str_val.as_handle().filter(|h| h.kind() == HeapKind::String)
-            && let Some(nh) = search_val
-                .as_handle()
-                .filter(|h| h.kind() == HeapKind::String)
-        {
-            let _ = vm.heap.flatten_string_info(sh);
-            let _ = vm.heap.flatten_string_info(nh);
-            if !vm.heap.string_has_lone_surrogate(sh)
-                && !vm.heap.string_has_lone_surrogate(nh)
-                && let (Some(hay), Some(needle)) =
-                    (vm.heap.as_str(str_val), vm.heap.as_str(search_val))
-                && hay.is_ascii()
-                && needle.is_ascii()
-            {
-                let pos = hay.find(needle.as_ref()).map_or(-1, |p| p as i32);
-                return Ok(JsValue::from_int(pos).to_bits());
-            }
-        }
         Ok(crate::builtins::str_index_of(vm, str_val, &[search_val])?.to_bits())
     })
+}
+
+/// Fast path for 0-arg `String.prototype.toLowerCase()` bypassing `with_ctx_vm_rooted`.
+/// Returns `TAG_EMPTY` on guard failure, non-ASCII, rope, long string, or GC safepoint.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_string_to_lower_case(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    recv_bits: u64,
+) -> u64 {
+    let empty = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty;
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty;
+    }
+    // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
+    let vm = unsafe { &mut *vm_ptr };
+    let Some(ch) = JsValue::from_bits(callee_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::NativeFn)
+    else {
+        return empty;
+    };
+    let Some(id) = vm.heap.native_fn(ch) else {
+        return empty;
+    };
+    let expected_fn: crate::vm::BuiltinFn = crate::builtins::string::str_to_lower;
+    if !matches!(
+        vm.natives.get(id.0 as usize),
+        Some(NativeCallable::Builtin(f, _)) if *f as usize == expected_fn as usize
+    ) {
+        return empty;
+    }
+    let Some(sh) = JsValue::from_bits(recv_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+    else {
+        return empty;
+    };
+    if vm.heap.string_has_lone_surrogate(sh) {
+        return empty;
+    }
+    let Some(s) = vm.heap.string_as_flat_str(sh) else {
+        return empty;
+    };
+    if !s.is_ascii() {
+        return empty;
+    }
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b.is_ascii_uppercase()) {
+        return recv_bits;
+    }
+    let len = bytes.len();
+    if len > 32 || vm.needs_gc_safepoint() {
+        return empty;
+    }
+    let mut buf = [0u8; 32];
+    buf[..len].copy_from_slice(bytes);
+    buf[..len].make_ascii_lowercase();
+    match vm.heap.alloc_inline_ascii(&buf[..len]) {
+        Ok(h) => JsValue::from_handle(h).to_bits(),
+        Err(_) => empty,
+    }
+}
+
+/// Fast path for 0-arg `String.prototype.trim()` bypassing `with_ctx_vm_rooted`.
+/// Returns `TAG_EMPTY` on guard failure, non-ASCII, rope, or GC safepoint.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_string_trim(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    recv_bits: u64,
+) -> u64 {
+    let empty = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty;
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty;
+    }
+    // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
+    let vm = unsafe { &mut *vm_ptr };
+    let Some(ch) = JsValue::from_bits(callee_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::NativeFn)
+    else {
+        return empty;
+    };
+    let Some(id) = vm.heap.native_fn(ch) else {
+        return empty;
+    };
+    let expected_fn: crate::vm::BuiltinFn = crate::builtins::string::str_trim;
+    if !matches!(
+        vm.natives.get(id.0 as usize),
+        Some(NativeCallable::Builtin(f, _)) if *f as usize == expected_fn as usize
+    ) {
+        return empty;
+    }
+    let Some(sh) = JsValue::from_bits(recv_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+    else {
+        return empty;
+    };
+    if vm.heap.string_has_lone_surrogate(sh) {
+        return empty;
+    }
+    let Some(s) = vm.heap.string_as_flat_str(sh) else {
+        return empty;
+    };
+    if !s.is_ascii() {
+        return empty;
+    }
+    let bytes = s.as_bytes();
+    let is_ws = |b: u8| b <= 0x20 && matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    let lo = bytes.iter().position(|&b| !is_ws(b)).unwrap_or(bytes.len());
+    let hi = bytes.iter().rposition(|&b| !is_ws(b)).map_or(lo, |i| i + 1);
+    if lo == 0 && hi == bytes.len() {
+        return recv_bits;
+    }
+    if vm.needs_gc_safepoint() {
+        return empty;
+    }
+    let slice_len = hi - lo;
+    if slice_len <= 32 {
+        let mut buf = [0u8; 32];
+        buf[..slice_len].copy_from_slice(&bytes[lo..hi]);
+        return match vm.heap.alloc_inline_ascii(&buf[..slice_len]) {
+            Ok(h) => JsValue::from_handle(h).to_bits(),
+            Err(_) => empty,
+        };
+    }
+    match vm.heap.alloc_sliced_string(sh, lo, hi) {
+        Ok(h) => JsValue::from_handle(h).to_bits(),
+        Err(_) => empty,
+    }
+}
+
+/// Fast path for `Array.prototype.indexOf(x[, from])` bypassing `with_ctx_vm_rooted`.
+/// Returns `TAG_EMPTY` on guard failure, holes, f64/string/BigInt search, or non-array receiver.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_array_index_of(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    recv_bits: u64,
+    search_bits: u64,
+    has_from: i32,
+    from_bits: u64,
+) -> u64 {
+    let empty = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty;
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty;
+    }
+    // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
+    let vm = unsafe { &*vm_ptr };
+    let Some(ch) = JsValue::from_bits(callee_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::NativeFn)
+    else {
+        return empty;
+    };
+    let Some(id) = vm.heap.native_fn(ch) else {
+        return empty;
+    };
+    // `Array.prototype.install` allocates `push` (id-14), `pop` (id-13), `join` (id-4),
+    // and `indexOf` (id) consecutively without intervening native allocations.
+    let id_idx = id.0 as usize;
+    if id_idx < 14
+        || !matches!(
+            vm.natives.get(id_idx),
+            Some(NativeCallable::Builtin(_, None))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 14),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArrayPush)
+            ))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 13),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArrayPop)
+            ))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 4),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArrayJoin)
+            ))
+        )
+    {
+        return empty;
+    }
+    let Some(ah) = JsValue::from_bits(recv_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::Array)
+    else {
+        return empty;
+    };
+    if !vm.array_props.is_empty() && vm.array_props.contains_key(&ah) {
+        return empty;
+    }
+    let Some(elems) = vm.heap.array(ah) else {
+        return empty;
+    };
+    let search = JsValue::from_bits(search_bits);
+    let search_is_int = search.as_int().is_some();
+    if search.as_f64().is_some()
+        || search
+            .as_handle()
+            .is_some_and(|h| matches!(h.kind(), HeapKind::String | HeapKind::BigInt))
+    {
+        return empty;
+    }
+    let start = if has_from == 0 {
+        0usize
+    } else if let Some(n) = JsValue::from_bits(from_bits).as_int()
+        && n >= 0
+    {
+        n as usize
+    } else {
+        return empty;
+    };
+    if start >= elems.len() {
+        return JsValue::from_int(-1).to_bits();
+    }
+    for (offset, &el) in elems[start..].iter().enumerate() {
+        if el.is_empty() {
+            return empty;
+        }
+        if el.to_bits() == search_bits {
+            return JsValue::from_int((start + offset) as i32).to_bits();
+        }
+        if search_is_int && el.as_f64().is_some() {
+            return empty;
+        }
+    }
+    JsValue::from_int(-1).to_bits()
 }
 
 /// Fast path + full spec fallback for 1-arg `String.prototype.slice(start)`.
@@ -7666,6 +7967,60 @@ pub(crate) extern "C" fn jit_has_own_prop(
         }
         Ok(crate::builtins::obj_proto_has_own_property(vm, obj_val, &[key_val])?.to_bits())
     })
+}
+
+/// Leaf fast path for `Object.prototype.hasOwnProperty.call(obj, key)`.
+/// Bypasses `with_ctx_vm_rooted`; returns `TAG_EMPTY` on any non-fast case.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_has_own_prop_call(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    let empty = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty;
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty;
+    }
+    // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
+    let vm = unsafe { &*vm_ptr };
+    let Some(oh) = JsValue::from_bits(obj_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::Object)
+    else {
+        return empty;
+    };
+    if Some(oh) == vm.cur_realm.global_this.as_handle()
+        || !vm.heap.obj(oh).is_some_and(|o| !o.has_host_data())
+    {
+        return empty;
+    }
+    let Some(kh) = JsValue::from_bits(key_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+    else {
+        return empty;
+    };
+    if let Some(atom) = vm.heap.string_cached_atom(kh) {
+        let found = !matches!(
+            vm.own_property_of_handle(oh, "", Some(crate::atom::PropertyKey::String(atom))),
+            crate::vm::OwnPropLookup::Absent
+        );
+        return JsValue::from_bool(found).to_bits();
+    }
+    if let Some(s) = vm.heap.string_as_flat_str(kh) {
+        let pk = vm.shapes.atoms.lookup_key(s);
+        let found = !matches!(
+            vm.own_property_of_handle(oh, s, pk),
+            crate::vm::OwnPropLookup::Absent
+        );
+        return JsValue::from_bool(found).to_bits();
+    }
+    empty
 }
 
 /// Fast path + full spec fallback for 1-arg `String(val)`.

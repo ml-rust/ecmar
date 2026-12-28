@@ -209,6 +209,11 @@ impl ArgumentsData {
         self.param_map.get(idx).copied().flatten()
     }
 
+    #[inline]
+    pub(crate) fn is_unmapped(&self) -> bool {
+        self.param_map.is_empty() || self.param_map.iter().all(Option::is_none)
+    }
+
     /// Returns every index that is still mapped, with its context and slot.
     fn links(&self) -> Vec<(usize, JsValue, u16)> {
         self.param_map
@@ -385,6 +390,31 @@ pub(crate) fn obj_proto_has_own_property(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     let key_val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    if let Some(h) = this.as_handle()
+        && h.kind() == HeapKind::Object
+        && let Some(kh) = key_val.as_handle()
+        && kh.kind() == HeapKind::String
+        && Some(h) != vm.cur_realm.global_this.as_handle()
+        && !vm.heap.is_host_collection(h)
+        && let Some((shape, _allow_writable)) = vm
+            .heap
+            .obj(h)
+            .filter(|o| !o.is_dict())
+            .map(|o| (o.shape(), !o.frozen() && !o.is_prototype()))
+        && let Some(prop_key) = vm.lookup_string_handle_key(kh)
+        && let crate::atom::PropertyKey::String(_atom) = prop_key
+    {
+        #[cfg(feature = "jit")]
+        let allow_writable = _allow_writable;
+        if let Some(_slot_idx) = vm.shapes.lookup_key(shape, prop_key) {
+            #[cfg(feature = "jit")]
+            vm.record_mega_prop_own(shape, _atom, _slot_idx, allow_writable);
+            return Ok(JsValue::from_bool(true));
+        }
+        #[cfg(feature = "jit")]
+        vm.record_mega_prop_absent(shape, _atom);
+        return Ok(JsValue::from_bool(false));
+    }
     let prim_key = to_property_key_primitive_throwing(vm, key_val)?;
     if this.is_nullish() {
         return Err(EcmaError::TypeError(
@@ -2181,6 +2211,23 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let Some(target_h) = target.as_handle() else {
         return Ok(target);
     };
+    let object_proto_clean = {
+        let op = vm.cur_realm.object_proto;
+        vm.is_virtual_alloc_proto_clean()
+            || op.is_some_and(|p| {
+                vm.heap.obj(p).is_some_and(|pobj| {
+                    pobj.shape().is_plain() && !pobj.is_dict() && pobj.proto().is_none()
+                })
+            })
+    };
+    let mut target_is_plain = object_proto_clean
+        && vm.heap.obj(target_h).is_some_and(|tobj| {
+            !tobj.is_dict()
+                && tobj.shape().is_plain()
+                && tobj.extensible()
+                && !tobj.is_prototype()
+                && tobj.proto() == vm.cur_realm.object_proto
+        });
     for src in args.iter().skip(1) {
         if src.is_nullish() {
             continue;
@@ -2223,37 +2270,16 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     }
                     vm.set_property(target, &k, v)?;
                 }
+                target_is_plain = false;
             }
             continue;
         };
-        let target_is_plain = {
-            let op = vm.cur_realm.object_proto;
-            match vm.heap.obj(target_h) {
-                Some(tobj)
-                    if !tobj.is_dict()
-                        && tobj.shape().is_plain()
-                        && tobj.extensible()
-                        && !tobj.is_prototype()
-                        && tobj.proto() == op =>
-                {
-                    vm.is_virtual_alloc_proto_clean()
-                        || op.is_some_and(|p| {
-                            vm.heap.obj(p).is_some_and(|pobj| {
-                                pobj.shape().is_plain() && !pobj.is_dict() && pobj.proto().is_none()
-                            })
-                        })
-                }
-                _ => false,
-            }
-        };
         if target_is_plain
             && !vm.heap.is_host_collection(src_h)
-            && let Some((src_shape, src_len)) = match vm.heap.obj(src_h) {
-                Some(sobj) if !sobj.is_dict() && sobj.shape().is_plain_public() => {
-                    Some((sobj.shape(), sobj.slot_len() as usize))
-                }
-                _ => None,
-            }
+            && let Some((src_shape, src_len)) = vm.heap.obj(src_h).and_then(|sobj| {
+                (!sobj.is_dict() && sobj.shape().is_plain_public())
+                    .then_some((sobj.shape(), sobj.slot_len() as usize))
+            })
         {
             let target_is_empty = vm
                 .heap
@@ -2264,14 +2290,10 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 continue;
             }
             for slot_idx in 0..src_len {
-                let Some((key, val)) = (match vm.heap.obj(src_h) {
-                    Some(sobj) => {
-                        let k = vm.shapes.keys(sobj.shape()).get(slot_idx).copied();
-                        let v = vm.heap.get_object_slot(src_h, slot_idx as u32);
-                        k.zip(v)
-                    }
-                    _ => None,
-                }) else {
+                let Some(key) = vm.shapes.keys(src_shape).get(slot_idx).copied() else {
+                    break;
+                };
+                let Some(val) = vm.heap.get_object_slot(src_h, slot_idx as u32) else {
                     break;
                 };
                 let _ = vm
@@ -2281,6 +2303,8 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             vm.heap.refresh_fast_meta(target_h);
             continue;
         }
+        // Slow source may execute getters/proxies and mutate target shape or prototype.
+        target_is_plain = false;
         let keys = if src_h.kind() == HeapKind::Proxy {
             let raw_keys = crate::builtins::proxy_own_keys(vm, src_h)?;
             let mut enum_keys = Vec::with_capacity(raw_keys.len());

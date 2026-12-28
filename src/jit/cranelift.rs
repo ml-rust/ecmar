@@ -1632,6 +1632,7 @@ struct HelperSigs {
     string_slice: SigRef,
     regexp_test: SigRef,
     array_slice: SigRef,
+    array_index_of: SigRef,
     regexp_exec: SigRef,
     string_replace: SigRef,
     barrier_cell: SigRef,
@@ -1807,6 +1808,17 @@ impl HelperSigs {
             )),
             array_slice: builder.import_signature(mk(
                 &[ptr_ty, types::I64, types::I32, types::I64, types::I64],
+                types::I64,
+            )),
+            array_index_of: builder.import_signature(mk(
+                &[
+                    ptr_ty,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I32,
+                    types::I64,
+                ],
                 types::I64,
             )),
             regexp_test: builder
@@ -19876,9 +19888,10 @@ fn emit_call(
         arg_vals.push(state.read_reg(builder, base + i, pc)?);
     }
 
-    // Inline fast path for `obj.hasOwnProperty(key)` and
-    // `Object.prototype.hasOwnProperty.call(obj, key)` via `MegaPropCache`.
-    if expected_builtin_id.is_none() && this_reg.is_some() && matches!(argc, 1 | 2) {
+    // Inline fast paths for `obj.hasOwnProperty(key)`,
+    // `Object.prototype.hasOwnProperty.call(obj, key)`, `str.toLowerCase()`,
+    // `str.trim()`, and `arr.indexOf(x[, from])`.
+    if expected_builtin_id.is_none() && this_reg.is_some() && matches!(argc, 0..=2) {
         let look_start = (pc as usize).saturating_sub(8);
         let prev_prop_name = state.proto.code[look_start..pc as usize]
             .iter()
@@ -19900,6 +19913,7 @@ fn emit_call(
             let slow_blk = builder.create_block();
             builder.set_cold_block(slow_blk);
             let probe_blk = builder.create_block();
+            let miss_blk = builder.create_block();
             let hit_blk = builder.create_block();
             let hit_val = builder.append_block_param(hit_blk, types::I64);
             let done_blk = builder.create_block();
@@ -19936,7 +19950,159 @@ fn emit_call(
             } else {
                 (arg_vals[0], arg_vals[1])
             };
-            emit_mega_has_own_prop(builder, state, target_v, key_v, slow_blk, hit_blk);
+            emit_mega_has_own_prop(builder, state, target_v, key_v, miss_blk, hit_blk);
+
+            builder.switch_to_block(miss_blk);
+            let leaf_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, has_own_prop_call));
+            let leaf_call = builder.ins().call_indirect(
+                state.sigs.array_push_one,
+                leaf_fn,
+                &[state.ctx_ptr, target_v, key_v],
+            );
+            let leaf_ret = *builder.inst_results(leaf_call).first()?;
+            let leaf_ok = builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, leaf_ret, TAG_EMPTY);
+            builder.ins().brif(
+                leaf_ok,
+                hit_blk,
+                &[BlockArg::Value(leaf_ret)],
+                slow_blk,
+                &[],
+            );
+
+            builder.switch_to_block(hit_blk);
+            state.write_reg(builder, dst, hit_val, pc + 1)?;
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(slow_blk);
+            let args_ptr = {
+                let slot = state.args_slot?;
+                let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+                for (i, arg_v) in arg_vals.iter().copied().enumerate() {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), arg_v, ptr, (i * 8) as i32);
+                }
+                ptr
+            };
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            state.flush_fuel(builder);
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+            let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+            let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.call,
+                fn_ptr,
+                &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v, ic_v],
+            );
+            let slow_ret = *builder.inst_results(call_inst).first()?;
+            state.reload_fuel(builder);
+            state.reload_fast_meta(builder);
+            state.check_helper_error_flushed(builder, pc + 1);
+            state.write_reg(builder, dst, slow_ret, pc + 1)?;
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            return Some(false);
+        }
+
+        let leaf_helper_off = if argc == 0 && prev_prop_name == Some("toLowerCase") {
+            Some(offset_of!(JitHelpers, string_to_lower_case))
+        } else if argc == 0 && prev_prop_name == Some("trim") {
+            Some(offset_of!(JitHelpers, string_trim))
+        } else {
+            None
+        };
+        if let Some(off) = leaf_helper_off {
+            let hit_blk = builder.create_block();
+            let hit_val = builder.append_block_param(hit_blk, types::I64);
+            let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
+            let done_blk = builder.create_block();
+
+            let fn_ptr = state.load_helper_fn(builder, off);
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.array_push_one,
+                fn_ptr,
+                &[state.ctx_ptr, callee_v, this_v],
+            );
+            let fast_ret = *builder.inst_results(call_inst).first()?;
+            let fast_ok = builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, fast_ret, TAG_EMPTY);
+            builder.ins().brif(
+                fast_ok,
+                hit_blk,
+                &[BlockArg::Value(fast_ret)],
+                slow_blk,
+                &[],
+            );
+
+            builder.switch_to_block(hit_blk);
+            state.write_reg(builder, dst, hit_val, pc + 1)?;
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(slow_blk);
+            let args_ptr = builder.ins().iconst(state.ptr_ty, 0);
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            state.flush_fuel(builder);
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+            let argc_v = builder.ins().iconst(types::I32, 0);
+            let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.call,
+                fn_ptr,
+                &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v, ic_v],
+            );
+            let slow_ret = *builder.inst_results(call_inst).first()?;
+            state.reload_fuel(builder);
+            state.reload_fast_meta(builder);
+            state.check_helper_error_flushed(builder, pc + 1);
+            state.write_reg(builder, dst, slow_ret, pc + 1)?;
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            return Some(false);
+        }
+
+        if matches!(argc, 1 | 2) && prev_prop_name == Some("indexOf") {
+            let hit_blk = builder.create_block();
+            let hit_val = builder.append_block_param(hit_blk, types::I64);
+            let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
+            let done_blk = builder.create_block();
+
+            let has_from_v = builder.ins().iconst(types::I32, i64::from(argc >= 2));
+            let from_v = if argc >= 2 {
+                arg_vals[1]
+            } else {
+                builder.ins().iconst(types::I64, TAG_UNDEFINED)
+            };
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, array_index_of));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.array_index_of,
+                fn_ptr,
+                &[
+                    state.ctx_ptr,
+                    callee_v,
+                    this_v,
+                    arg_vals[0],
+                    has_from_v,
+                    from_v,
+                ],
+            );
+            let fast_ret = *builder.inst_results(call_inst).first()?;
+            let fast_ok = builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, fast_ret, TAG_EMPTY);
+            builder.ins().brif(
+                fast_ok,
+                hit_blk,
+                &[BlockArg::Value(fast_ret)],
+                slow_blk,
+                &[],
+            );
 
             builder.switch_to_block(hit_blk);
             state.write_reg(builder, dst, hit_val, pc + 1)?;
