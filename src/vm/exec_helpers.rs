@@ -8058,7 +8058,7 @@ impl Vm {
                 let ic_stale = !is_baseline
                     && entry.compiled_ic_epoch != proto_ic_epoch
                     && entry.recompile_count < max_recompiles
-                    && (!entry.optimized || entry.used);
+                    && (!entry.optimized || entry.used || self.sync_jit);
                 let tier_up = if is_baseline {
                     !entry.optimized
                         && self.baseline_tier_up_ready(proto_id, has_loop, code_len, fast_execs)
@@ -8081,7 +8081,7 @@ impl Vm {
             let ic_stale = !is_baseline
                 && entry.compiled_ic_epoch != proto_ic_epoch
                 && entry.recompile_count < max_recompiles
-                && (!entry.optimized || entry.used);
+                && (!entry.optimized || entry.used || self.sync_jit);
             let tier_up = if is_baseline {
                 !entry.optimized
                     && self.baseline_tier_up_ready(proto_id, has_loop, code_len, fast_execs)
@@ -9386,7 +9386,7 @@ impl Vm {
                 (Some(entry.fast_execs), None)
             } else if (entry.compiled_ic_epoch != proto_ic_epoch
                 && entry.recompile_count < max_recompiles
-                && (!entry.optimized || entry.used))
+                && (!entry.optimized || entry.used || self.sync_jit))
                 || (!entry.optimized && entry.fast_execs >= tier_up_threshold)
             {
                 needs_recompile = true;
@@ -10995,7 +10995,10 @@ mod jit_deopt_tests {
         assert!(entry.is_some_and(|e| e.compiled.is_some()
             && e.compiled_ic_epoch == initial_epoch
             && e.recompile_count == 0));
-        let was_unopt = entry.is_some_and(|e| !e.optimized);
+        let will_tier_up = entry.is_some_and(|e| {
+            !e.optimized
+                && e.fast_execs >= Vm::tier_up_threshold(vm.protos[get_x_id].has_loop, false)
+        });
 
         // Bump ic_epoch past MAX_JIT_RECOMPILES and verify recompilation stops at the bound.
         for step in 1..=(u32::from(MAX_JIT_RECOMPILES) + 2) {
@@ -11005,7 +11008,7 @@ mod jit_deopt_tests {
         let expected_recompiles = MAX_JIT_RECOMPILES;
         assert_eq!(
             vm.stats.native_jit_compilations,
-            initial_compiles + u64::from(expected_recompiles) + u64::from(was_unopt)
+            initial_compiles + u64::from(expected_recompiles) + u64::from(will_tier_up)
         );
         let entry = vm.jit_table[get_x_id].as_ref();
         assert!(entry.is_some_and(|e| e.recompile_count == expected_recompiles));
