@@ -14297,7 +14297,6 @@ fn emit_get_prop(
             let next_blk = builder.create_block();
             if entry.getter.is_none()
                 && let Some(ps) = entry.proto_shape
-                && !ps.has_accessor()
             {
                 let want_shape = builder
                     .ins()
@@ -23249,6 +23248,7 @@ fn emit_fused_num_cmp_branch(
 ///    - `9..=16`: compare `u64` at `hdr + 16` and `u64` at `hdr + 24`.
 ///    - `> 16`: quick reject on first `u64` at `hdr + 16` and last `u64` at `hdr + 16 + len - 8`,
 ///      then fall back to `str_eq` for middle bytes.
+///
 /// Branches to `eq_blk`, `ne_blk`, or `fallback_blk`.
 #[allow(clippy::too_many_arguments)]
 fn emit_inline_flat_ascii_str_eq(

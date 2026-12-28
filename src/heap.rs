@@ -4756,7 +4756,7 @@ impl Heap {
 
     /// Concatenates a string handle `a` with the decimal representation of `n`,
     /// writing directly into a 4-word `FLAT_ASCII` cell when the result fits in
-    /// [`SHORT_JOIN_LIMIT`] bytes.
+    /// `SHORT_JOIN_LIMIT` bytes.
     pub fn alloc_str_plus_i32(&mut self, a: Handle, n: i32) -> EcmaResult<Handle> {
         let mut int_buf = [0u8; 12];
         let mut pos = int_buf.len();

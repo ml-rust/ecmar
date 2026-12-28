@@ -3187,13 +3187,41 @@ pub fn build_graph_with_lookup<'a>(
                     let frame = push_frame(&mut graph, pc, &cur_regs);
                     let fb = graph.index_feedback.get(&pc).copied().unwrap_or_default();
                     let is_deopted = graph.deopted_pcs.contains(&pc);
-                    let key_has_string_fact = !is_deopted
-                        && graph.blocks[bb.idx()]
-                            .insts
+                    let find_inst = |id: ValId| {
+                        graph
+                            .blocks
                             .iter()
                             .rev()
-                            .find(|i| i.id == key_v)
-                            .is_some_and(|i| i.facts.ty == super::ValueType::String);
+                            .find_map(|b| b.insts.iter().rev().find(|i| i.id == id))
+                    };
+                    let is_obj_keys = |id: ValId| {
+                        find_inst(id).is_some_and(|def| matches!(def.op, Op::ObjectKeys { .. }))
+                    };
+                    let key_has_string_fact = !is_deopted
+                        && find_inst(key_v).is_some_and(|i| {
+                            if i.facts.ty == super::ValueType::String {
+                                return true;
+                            }
+                            match i.op {
+                                Op::LoadSeqElement { obj, .. }
+                                | Op::GetIndexKeyed { obj, .. }
+                                | Op::GetIndexSlow { obj, .. } => is_obj_keys(obj),
+                                Op::LoadDenseVecElem { data, .. } => {
+                                    find_inst(data).is_some_and(|def| {
+                                        matches!(
+                                            def.op,
+                                            Op::LoadDenseVecDataPtr { obj, .. } if is_obj_keys(obj)
+                                        )
+                                    })
+                                }
+                                _ => false,
+                            }
+                        });
+                    let obj_is_object = !is_deopted
+                        && find_inst(obj_v).is_some_and(|i| {
+                            i.facts.ty == super::ValueType::Object
+                                || matches!(i.op, Op::NewObject { .. })
+                        });
                     let elem_used_as_arith =
                         [pc as usize + 1, pc as usize + 2]
                             .into_iter()
@@ -3217,6 +3245,10 @@ pub fn build_graph_with_lookup<'a>(
                     let elem_v =
                         if (fb.has_string_key() && !fb.has_int_key() && !fb.has_other_key())
                             || key_has_string_fact
+                            || (obj_is_object
+                                && !fb.has_int_key()
+                                && !fb.has_other_key()
+                                && !fb.seq_failed())
                         {
                             emit_inst(
                                 &mut graph,

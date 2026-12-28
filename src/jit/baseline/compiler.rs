@@ -2297,14 +2297,30 @@ mod x86_64_impl {
                 emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
                 done_jumps.push(self.a.jmp_rel32());
             } else if let Some(ic) = ic_slot {
-                let max_inline = if proto.code.len() > 256 { 2 } else { 1 };
                 let inline_entries: Vec<_> = ic
                     .entries()
                     .iter()
-                    .take(max_inline)
+                    .take(4)
                     .filter(|e| (e.slot as usize) < INLINE_PROP_SLOTS)
                     .collect();
-                if !inline_entries.is_empty() {
+                let proto_entries: Vec<_> = ic
+                    .as_full()
+                    .map(|full| {
+                        full.proto_entries()
+                            .iter()
+                            .filter_map(Option::as_ref)
+                            .take(4)
+                            .filter(|e| {
+                                e.getter.is_none()
+                                    && e.receiver_kind == crate::value::HeapKind::Object
+                                    && (e.holder_slot as usize) < INLINE_PROP_SLOTS
+                                    && e.is_cell_valid()
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if !inline_entries.is_empty() || !proto_entries.is_empty() {
                     self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
                     let call_off = self.a.call_rel32();
                     self.guard_obj_hdr_get_patches.push(call_off);
@@ -2312,10 +2328,12 @@ mod x86_64_impl {
                     miss.push(self.a.jcc_rel32(Cond::E));
 
                     self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
-                    let last = inline_entries.len() - 1;
+                    let total_arms = inline_entries.len() + proto_entries.len();
+                    let last_arm = total_arms - 1;
+
                     for (idx, entry) in inline_entries.iter().enumerate() {
                         self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
-                        let next_entry = if idx < last {
+                        let next_entry = if idx < last_arm {
                             Some(self.a.jcc_rel32(Cond::Ne))
                         } else {
                             miss.push(self.a.jcc_rel32(Cond::Ne));
@@ -2339,79 +2357,133 @@ mod x86_64_impl {
                             self.a.patch_rel32(ne, next_pos);
                         }
                     }
-                } else if proto.code.len() > 256
-                    && ic.entries().is_empty()
-                    && let Some(full) = ic.as_full()
-                    && let Some(entry) = full.proto_entries().first().and_then(Option::as_ref)
-                    && entry.getter.is_none()
-                    && entry.receiver_kind == crate::value::HeapKind::Object
-                    && (entry.holder_slot as usize) < INLINE_PROP_SLOTS
-                    && entry.is_cell_valid()
-                {
-                    let expected_proto_idx = entry.expected_proto.map_or(0, |h| h.index());
-                    let holder_idx = entry.holder_handle.index();
 
-                    self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                    let call_off = self.a.call_rel32();
-                    self.guard_obj_hdr_get_patches.push(call_off);
-                    self.a.test_rr(Reg::Rdx, Reg::Rdx);
-                    miss.push(self.a.jcc_rel32(Cond::E));
+                    let own_count = inline_entries.len();
+                    for (pidx, entry) in proto_entries.iter().enumerate() {
+                        let arm_idx = own_count + pidx;
+                        let is_last = arm_idx == last_arm;
+                        let mut next_arm = Vec::new();
+                        let expected_proto_idx = entry.expected_proto.map_or(0, |h| h.index());
+                        let holder_idx = entry.holder_handle.index();
+                        let direct_proto_shape = entry.proto_shape.filter(|_| {
+                            expected_proto_idx != 0 && holder_idx == expected_proto_idx
+                        });
 
-                    self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
-                    self.a.mov_ri32(Reg::R10, entry.receiver_shape.0);
-                    self.a.cmp_rr32(Reg::Rcx, Reg::R10);
-                    miss.push(self.a.jcc_rel32(Cond::Ne));
+                        self.a.mov_ri32(Reg::R10, entry.receiver_shape.0);
+                        self.a.cmp_rr32(Reg::Rcx, Reg::R10);
+                        let j_shape = self.a.jcc_rel32(Cond::Ne);
+                        if is_last {
+                            miss.push(j_shape);
+                        } else {
+                            next_arm.push(j_shape);
+                        }
 
-                    self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_PROTO);
-                    self.a.mov_ri32(Reg::R10, expected_proto_idx);
-                    self.a.cmp_rr32(Reg::Rcx, Reg::R10);
-                    miss.push(self.a.jcc_rel32(Cond::Ne));
+                        if let Some(ps) = direct_proto_shape {
+                            // 1-hop direct prototype read: check proto != 0 and holder shape == ps.
+                            self.a.mov_rm32(Reg::R8, Reg::Rdx, ARENA_HDR_PROTO);
+                            self.a.test_rr32(Reg::R8, Reg::R8);
+                            let j_proto = self.a.jcc_rel32(Cond::E);
+                            if is_last {
+                                miss.push(j_proto);
+                            } else {
+                                next_arm.push(j_proto);
+                            }
 
-                    if let Some(guard) = entry.cell.as_ref() {
-                        self.a.mov_ri64(Reg::R9, guard.version_ptr() as u64);
-                        self.a.mov_rm32(Reg::R9, Reg::R9, 0);
-                        self.a.mov_ri32(Reg::R10, guard.version);
-                        self.a.cmp_rr32(Reg::R9, Reg::R10);
-                        miss.push(self.a.jcc_rel32(Cond::Ne));
-                        self.validity_cells.push(std::sync::Arc::clone(&guard.cell));
+                            // Resolve proto header in `r8` (preserving `rdx` and `rcx`).
+                            self.a.mov_rm(Reg::R9, CTX, OFF_ARENA_BASE);
+                            self.a.test_rr(Reg::R9, Reg::R9);
+                            miss.push(self.a.jcc_rel32(Cond::E));
+                            self.a.mov_rm32(Reg::R10, CTX, OFF_ARENA_MASK);
+                            self.a.and_rr32(Reg::R8, Reg::R10);
+                            self.a.shl_ri8(Reg::R8, 3);
+                            self.a.add_rr(Reg::R8, Reg::R9);
+
+                            // Reject dict-mode holder and verify cached prototype shape.
+                            self.a.movzx_rm8(Reg::R9, Reg::R8, ARENA_HDR_FLAGS);
+                            self.a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+                            self.a.and_rr32(Reg::R9, Reg::R10);
+                            let j_dict = self.a.jcc_rel32(Cond::Ne);
+                            if is_last {
+                                miss.push(j_dict);
+                            } else {
+                                next_arm.push(j_dict);
+                            }
+
+                            self.a.mov_rm32(Reg::R9, Reg::R8, ARENA_HDR_SHAPE);
+                            self.a.mov_ri32(Reg::R10, ps.0);
+                            self.a.cmp_rr32(Reg::R9, Reg::R10);
+                            let j_ps = self.a.jcc_rel32(Cond::Ne);
+                            if is_last {
+                                miss.push(j_ps);
+                            } else {
+                                next_arm.push(j_ps);
+                            }
+                        } else {
+                            // General prototype-chain hit: check expected_proto, validity cell, and holder.
+                            self.a.mov_rm32(Reg::R8, Reg::Rdx, ARENA_HDR_PROTO);
+                            self.a.mov_ri32(Reg::R10, expected_proto_idx);
+                            self.a.cmp_rr32(Reg::R8, Reg::R10);
+                            let j_proto = self.a.jcc_rel32(Cond::Ne);
+                            if is_last {
+                                miss.push(j_proto);
+                            } else {
+                                next_arm.push(j_proto);
+                            }
+
+                            if let Some(guard) = entry.cell.as_ref() {
+                                self.a.mov_ri64(Reg::R9, guard.version_ptr() as u64);
+                                self.a.mov_rm32(Reg::R9, Reg::R9, 0);
+                                self.a.mov_ri32(Reg::R10, guard.version);
+                                self.a.cmp_rr32(Reg::R9, Reg::R10);
+                                miss.push(self.a.jcc_rel32(Cond::Ne));
+                                self.validity_cells.push(std::sync::Arc::clone(&guard.cell));
+                            }
+
+                            // Resolve holder object header in `r8` (preserving `rdx` and `rcx`).
+                            self.a.mov_rm(Reg::R8, CTX, OFF_ARENA_BASE);
+                            self.a.test_rr(Reg::R8, Reg::R8);
+                            miss.push(self.a.jcc_rel32(Cond::E));
+                            self.a.mov_ri32(Reg::R10, holder_idx);
+                            self.a.test_rr32(Reg::R10, Reg::R10);
+                            miss.push(self.a.jcc_rel32(Cond::E));
+                            self.a.mov_rm32(Reg::R9, CTX, OFF_ARENA_MASK);
+                            self.a.and_rr32(Reg::R9, Reg::R10);
+                            self.a.shl_ri8(Reg::R9, 3);
+                            self.a.add_rr(Reg::R8, Reg::R9);
+
+                            // Reject dict-mode holder and verify optional cached holder shape.
+                            self.a.movzx_rm8(Reg::R9, Reg::R8, ARENA_HDR_FLAGS);
+                            self.a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+                            self.a.and_rr32(Reg::R9, Reg::R10);
+                            miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                            if let Some(ps) = entry.proto_shape {
+                                self.a.mov_rm32(Reg::R9, Reg::R8, ARENA_HDR_SHAPE);
+                                self.a.mov_ri32(Reg::R10, ps.0);
+                                self.a.cmp_rr32(Reg::R9, Reg::R10);
+                                miss.push(self.a.jcc_rel32(Cond::Ne));
+                            }
+                        }
+
+                        self.a.mov_rm32(Reg::R9, Reg::R8, ARENA_OBJ_SLOT_LEN);
+                        self.a.cmp_ri32(Reg::R9, entry.holder_slot as i32);
+                        miss.push(self.a.jcc_rel32(Cond::Be));
+
+                        let off = ARENA_OBJ_INLINE_SLOTS + (entry.holder_slot as i32) * 8;
+                        self.a.mov_rm(Reg::Rax, Reg::R8, off);
+                        #[cfg(feature = "ic-check")]
+                        self.emit_ic_check_prop_hit(obj, name_idx, ic_idx, 3);
+                        self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                        emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
+                        done_jumps.push(self.a.jmp_rel32());
+
+                        if !next_arm.is_empty() {
+                            let next_pos = self.a.pos();
+                            for j in next_arm {
+                                self.a.patch_rel32(j, next_pos);
+                            }
+                        }
                     }
-
-                    // Resolve holder object header in `rdx`.
-                    self.a.mov_rm(Reg::Rdx, CTX, OFF_ARENA_BASE);
-                    self.a.test_rr(Reg::Rdx, Reg::Rdx);
-                    miss.push(self.a.jcc_rel32(Cond::E));
-                    self.a.mov_ri32(Reg::R10, holder_idx);
-                    self.a.test_rr32(Reg::R10, Reg::R10);
-                    miss.push(self.a.jcc_rel32(Cond::E));
-                    self.a.mov_rm32(Reg::R9, CTX, OFF_ARENA_MASK);
-                    self.a.and_rr32(Reg::R9, Reg::R10);
-                    self.a.shl_ri8(Reg::R9, 3);
-                    self.a.add_rr(Reg::Rdx, Reg::R9);
-
-                    // Reject dict-mode holder and verify optional cached holder shape.
-                    self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
-                    self.a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
-                    self.a.and_rr32(Reg::R9, Reg::R10);
-                    miss.push(self.a.jcc_rel32(Cond::Ne));
-
-                    if let Some(ps) = entry.proto_shape {
-                        self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_HDR_SHAPE);
-                        self.a.mov_ri32(Reg::R10, ps.0);
-                        self.a.cmp_rr32(Reg::R9, Reg::R10);
-                        miss.push(self.a.jcc_rel32(Cond::Ne));
-                    }
-
-                    self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_OBJ_SLOT_LEN);
-                    self.a.cmp_ri32(Reg::R9, entry.holder_slot as i32);
-                    miss.push(self.a.jcc_rel32(Cond::Be));
-
-                    let off = ARENA_OBJ_INLINE_SLOTS + (entry.holder_slot as i32) * 8;
-                    self.a.mov_rm(Reg::Rax, Reg::Rdx, off);
-                    #[cfg(feature = "ic-check")]
-                    self.emit_ic_check_prop_hit(obj, name_idx, ic_idx, 3);
-                    self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
-                    emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
-                    done_jumps.push(self.a.jmp_rel32());
                 }
             }
 
@@ -2451,43 +2523,62 @@ mod x86_64_impl {
             ic_idx: u16,
             define_own: bool,
         ) {
-            let mut j_done = None;
+            let mut done_jumps = Vec::new();
             let mut miss = Vec::new();
-            if let Some(entry) = proto
+            if let Some(ic) = proto
                 .ic_slot(usize::from(ic_idx))
                 .filter(|ic| ic.state() != IcState::Megamorphic)
-                .and_then(|ic| ic.entries().first())
-                .filter(|e| (e.slot as usize) < INLINE_PROP_SLOTS)
             {
-                self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
-                let call_off = self.a.call_rel32();
-                self.guard_obj_hdr_patches.push(call_off);
-                self.a.test_rr(Reg::Rdx, Reg::Rdx);
-                miss.push(self.a.jcc_rel32(Cond::E));
+                let inline_entries: Vec<_> = ic
+                    .entries()
+                    .iter()
+                    .take(4)
+                    .filter(|e| (e.slot as usize) < INLINE_PROP_SLOTS)
+                    .collect();
+                if !inline_entries.is_empty() {
+                    self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+                    let call_off = self.a.call_rel32();
+                    self.guard_obj_hdr_patches.push(call_off);
+                    self.a.test_rr(Reg::Rdx, Reg::Rdx);
+                    miss.push(self.a.jcc_rel32(Cond::E));
 
-                // Reject frozen and prototype objects (dict mode was checked by guard stub).
-                self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
-                self.a
-                    .mov_ri32(Reg::R10, ARENA_FLAG_FROZEN | ARENA_FLAG_IS_PROTOTYPE);
-                self.a.and_rr32(Reg::R9, Reg::R10);
-                miss.push(self.a.jcc_rel32(Cond::Ne));
+                    // Reject frozen and prototype objects (dict mode was checked by guard stub).
+                    self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+                    self.a
+                        .mov_ri32(Reg::R10, ARENA_FLAG_FROZEN | ARENA_FLAG_IS_PROTOTYPE);
+                    self.a.and_rr32(Reg::R9, Reg::R10);
+                    miss.push(self.a.jcc_rel32(Cond::Ne));
 
-                self.a.mov_rr(Reg::R8, Reg::Rcx);
-                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
-                self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
-                miss.push(self.a.jcc_rel32(Cond::Ne));
+                    self.a.mov_rr(Reg::R8, Reg::Rcx);
+                    self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
+                    let last = inline_entries.len() - 1;
+                    for (idx, entry) in inline_entries.iter().enumerate() {
+                        self.a.cmp_ri32(Reg::Rcx, entry.shape.0 as i32);
+                        let next_entry = if idx < last {
+                            Some(self.a.jcc_rel32(Cond::Ne))
+                        } else {
+                            miss.push(self.a.jcc_rel32(Cond::Ne));
+                            None
+                        };
 
-                self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_OBJ_SLOT_LEN);
-                self.a.cmp_ri32(Reg::R9, entry.slot as i32);
-                miss.push(self.a.jcc_rel32(Cond::Be));
+                        self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_OBJ_SLOT_LEN);
+                        self.a.cmp_ri32(Reg::R9, entry.slot as i32);
+                        miss.push(self.a.jcc_rel32(Cond::Be));
 
-                self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
-                let off = ARENA_OBJ_INLINE_SLOTS + (entry.slot as i32) * 8;
-                self.a.mov_mr(Reg::Rdx, off, Reg::Rcx);
-                self.emit_arena_write_barrier(Reg::R8, Reg::Rdx, Reg::Rcx);
+                        self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
+                        let off = ARENA_OBJ_INLINE_SLOTS + (entry.slot as i32) * 8;
+                        self.a.mov_mr(Reg::Rdx, off, Reg::Rcx);
+                        self.emit_arena_write_barrier(Reg::R8, Reg::Rdx, Reg::Rcx);
 
-                emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
-                j_done = Some(self.a.jmp_rel32());
+                        emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
+                        done_jumps.push(self.a.jmp_rel32());
+
+                        if let Some(ne) = next_entry {
+                            let next_pos = self.a.pos();
+                            self.a.patch_rel32(ne, next_pos);
+                        }
+                    }
+                }
             }
 
             let slow_pos = self.a.pos();
@@ -2496,8 +2587,8 @@ mod x86_64_impl {
             }
             self.emit_call_set_prop_stub(pc, obj, name_idx, val, ic_idx, define_own);
 
-            if let Some(j) = j_done {
-                let done_pos = self.a.pos();
+            let done_pos = self.a.pos();
+            for j in done_jumps {
                 self.a.patch_rel32(j, done_pos);
             }
         }
