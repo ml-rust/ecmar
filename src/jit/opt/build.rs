@@ -1031,6 +1031,14 @@ fn op_supported_in_inline_callee<'a>(
         OpCode::GetPrivate { ic_idx, .. } | OpCode::SetPrivate { ic_idx, .. } => {
             !collect_poly_private_entries(proto, *ic_idx).is_empty()
         }
+        OpCode::NewObject { .. } => true,
+        OpCode::DefineOwnPropIc { ic_idx, .. } => matches!(
+            mono_proto_transition(proto, *ic_idx),
+            Some((old_shape, new_shape, slot, _, _))
+                if (slot as usize) < crate::heap::INLINE_PROP_SLOTS
+                    && crate::shape::ShapeId(old_shape).is_plain()
+                    && crate::shape::ShapeId(new_shape).is_plain()
+        ),
         OpCode::ToNumeric { .. } => true,
         OpCode::Call { call_ic_idx, .. } | OpCode::CallMethod { call_ic_idx, .. } => {
             lookup_mono_js_callee(proto, *call_ic_idx, depth, lookup_callee).is_some()
@@ -4276,6 +4284,57 @@ fn inline_straight_line_callee<'a>(
                 let id = emit_cmp(graph, bb, caller_pc, CmpKind::StrictNe, a, b, &regs);
                 set_reg(&mut regs, dst, id);
             }
+            OpCode::NewObject { dst } => {
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::NewObject { frame },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
+            OpCode::DefineOwnPropIc {
+                obj,
+                name_idx,
+                val,
+                ic_idx,
+            } => {
+                let (old_shape, new_shape, slot, expected_proto_idx, _cell_guard) =
+                    mono_proto_transition(callee, ic_idx)?;
+                if (slot as usize) >= crate::heap::INLINE_PROP_SLOTS
+                    || !crate::shape::ShapeId(old_shape).is_plain()
+                    || !crate::shape::ShapeId(new_shape).is_plain()
+                {
+                    return None;
+                }
+                let obj_v = get_reg(&regs, obj);
+                let val_v = get_reg(&regs, val);
+                let frame = make_frame(graph, pc, &regs);
+                let _ = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::SetPropTransition {
+                        obj: obj_v,
+                        name_idx,
+                        ic_idx,
+                        val: val_v,
+                        old_shape,
+                        new_shape,
+                        slot,
+                        expected_proto_idx,
+                        validity_cell_ptr: 0,
+                        expected_version: 0,
+                        define_own: true,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+            }
             OpCode::Call {
                 dst,
                 callee: c_reg,
@@ -5390,6 +5449,60 @@ fn emit_inline_callee_nonbranch_op<'a>(
                 Facts::boolean(),
             );
             set_reg(regs, dst, id);
+        }
+        OpCode::NewObject { dst } => {
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                Op::NewObject { frame },
+                Repr::Boxed,
+                Facts::unknown(),
+            );
+            set_reg(regs, dst, id);
+        }
+        OpCode::DefineOwnPropIc {
+            obj,
+            name_idx,
+            val,
+            ic_idx,
+        } => {
+            let Some((old_shape, new_shape, slot, expected_proto_idx, _cell_guard)) =
+                mono_proto_transition(callee, ic_idx)
+            else {
+                return false;
+            };
+            if (slot as usize) >= crate::heap::INLINE_PROP_SLOTS
+                || !crate::shape::ShapeId(old_shape).is_plain()
+                || !crate::shape::ShapeId(new_shape).is_plain()
+            {
+                return false;
+            }
+            let obj_v = get_reg(regs, obj);
+            let val_v = get_reg(regs, val);
+            let frame = make_frame(graph, pc, regs);
+            let _ = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                Op::SetPropTransition {
+                    obj: obj_v,
+                    name_idx,
+                    ic_idx,
+                    val: val_v,
+                    old_shape,
+                    new_shape,
+                    slot,
+                    expected_proto_idx,
+                    validity_cell_ptr: 0,
+                    expected_version: 0,
+                    define_own: true,
+                    frame,
+                },
+                Repr::Boxed,
+                Facts::unknown(),
+            );
         }
         OpCode::Call {
             dst,

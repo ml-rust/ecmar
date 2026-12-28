@@ -670,7 +670,7 @@ impl DictProperties {
 }
 
 /// Number of property slots stored inline per heap entry in [`Heap::inline_slots`].
-pub(crate) const INLINE_PROP_SLOTS: usize = 4;
+pub(crate) const INLINE_PROP_SLOTS: usize = 8;
 
 const _: () = assert!(INLINE_PROP_SLOTS * std::mem::size_of::<JsValue>() >= INLINE_STR_MAX_BYTES);
 
@@ -695,7 +695,7 @@ pub enum PrivateEntry {
 pub struct JsObject {
     /// Current hidden class describing property offsets.
     pub shape: ShapeId,
-    /// Total number of initialized property slots (inline `0..4` plus optional overflow `4..`).
+    /// Total number of initialized property slots (inline `0..8` plus optional overflow `8..`).
     pub(crate) slot_len: u32,
     /// Lazily allocated overflow slot storage for slots `>= INLINE_PROP_SLOTS`.
     #[allow(clippy::box_collection)]

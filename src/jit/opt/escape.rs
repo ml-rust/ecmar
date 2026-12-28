@@ -55,15 +55,21 @@ pub fn run_escape(graph: &mut OptGraph) {
             break;
         }
     }
+    fuse_new_object_with_shape(graph);
 }
 
 fn run_escape_iter(graph: &mut OptGraph) -> bool {
     let mut candidates: HashMap<ValId, (usize, AllocKind)> = HashMap::new();
+    let mut preinit_slots: HashMap<ValId, Vec<(u32, ValId)>> = HashMap::new();
     for (bi, b) in graph.blocks.iter().enumerate() {
         for inst in &b.insts {
             match &inst.op {
                 Op::AllocObject { .. } | Op::NewObject { .. } => {
                     candidates.insert(inst.id, (bi, AllocKind::Object));
+                }
+                Op::NewObjectWithShape { fields, .. } => {
+                    candidates.insert(inst.id, (bi, AllocKind::Object));
+                    preinit_slots.insert(inst.id, fields.to_vec());
                 }
                 Op::NewArray { elems, .. } if elems.len() <= i32::MAX as usize => {
                     candidates.insert(inst.id, (bi, AllocKind::Array(elems.len() as i32)));
@@ -232,7 +238,13 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
                     continue;
                 }
                 if bi == def_bi {
-                    cur_states.insert(obj, ObjState::default());
+                    let mut st = ObjState::default();
+                    if let Some(fields) = preinit_slots.get(&obj) {
+                        for &(slot, val) in fields {
+                            st.slots.insert(slot, SlotVal::Val(val));
+                        }
+                    }
+                    cur_states.insert(obj, st);
                     continue;
                 }
                 let preds = &b.preds;
@@ -802,6 +814,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::GetPrivate { frame, .. }
         | Op::SetPrivate { frame, .. }
         | Op::NewObject { frame, .. }
+        | Op::NewObjectWithShape { frame, .. }
         | Op::NewArray { frame, .. }
         | Op::ArrayNewDense { frame, .. }
         | Op::ArrayPushOne { frame, .. }
@@ -936,4 +949,120 @@ pub fn find_non_escaping_allocs(graph: &OptGraph) -> Vec<ValId> {
 
     allocs.retain(|id| !escaped.contains(id));
     allocs
+}
+
+fn frame_references_val(frame: &FrameState, target: ValId) -> bool {
+    let mut cur = Some(frame);
+    while let Some(f) = cur {
+        if f.live_regs.iter().any(|&(_, v)| v == target) {
+            return true;
+        }
+        cur = f.caller.as_deref();
+    }
+    false
+}
+
+/// Fuses `obj = NewObject` followed within the same basic block by 1..=`INLINE_PROP_SLOTS`
+/// contiguous `SetPropTransition { obj, define_own: true, slot: 0.. }` ops whose shapes chain
+/// cleanly from `ShapeId::ROOT` into a single `Op::NewObjectWithShape` placed at the last fused
+/// `SetPropTransition` (preserving `obj`'s original `ValId` so all field values dominate it).
+fn fuse_new_object_with_shape(graph: &mut OptGraph) {
+    let root_shape = crate::shape::ShapeId::ROOT.0;
+    let frames = &graph.frames;
+
+    for b in &mut graph.blocks {
+        let len = b.insts.len();
+        let mut i = 0;
+        while i < len {
+            let (obj_id, obj_pc, obj_repr, obj_facts) = match b.insts[i].op {
+                Op::NewObject { .. } => (
+                    b.insts[i].id,
+                    b.insts[i].pc,
+                    b.insts[i].repr,
+                    b.insts[i].facts,
+                ),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+
+            let mut cur_shape = root_shape;
+            let mut expected_slot = 0u32;
+            let mut last_frame = 0u32;
+            let mut fields: Vec<(u32, ValId)> = Vec::new();
+            let mut fused_indices: Vec<usize> = Vec::new();
+
+            for (j, inst) in b.insts.iter().enumerate().take(len).skip(i + 1) {
+                if matches!(inst.op, Op::Nop) {
+                    continue;
+                }
+                if let Op::SetPropTransition {
+                    obj: t_obj,
+                    val: t_val,
+                    old_shape,
+                    new_shape,
+                    slot,
+                    define_own: true,
+                    frame: t_frame,
+                    ..
+                } = inst.op
+                    && t_obj == obj_id
+                    && t_val != obj_id
+                    && old_shape == cur_shape
+                    && slot == expected_slot
+                    && (slot as usize) < crate::heap::INLINE_PROP_SLOTS
+                    && crate::shape::ShapeId(new_shape).is_plain()
+                {
+                    fields.push((slot, t_val));
+                    fused_indices.push(j);
+                    cur_shape = new_shape;
+                    expected_slot += 1;
+                    last_frame = t_frame;
+                    if fields.len() == crate::heap::INLINE_PROP_SLOTS {
+                        break;
+                    }
+                    continue;
+                }
+
+                let mut uses_obj = false;
+                visit_op_operands(&inst.op, |v| {
+                    if v == obj_id {
+                        uses_obj = true;
+                    }
+                });
+                if uses_obj || !super::op_effects(&inst.op).is_empty() {
+                    break;
+                }
+                if let Some(f) = op_frame(&inst.op)
+                    && let Some(fs) = frames.get(f as usize)
+                    && frame_references_val(fs, obj_id)
+                {
+                    break;
+                }
+            }
+
+            if !fields.is_empty() {
+                let last_idx = fused_indices[fused_indices.len() - 1];
+                b.insts[i].op = Op::Nop;
+                for &idx in &fused_indices[..fused_indices.len() - 1] {
+                    b.insts[idx].op = Op::Nop;
+                }
+                b.insts[last_idx] = Inst {
+                    id: obj_id,
+                    pc: obj_pc,
+                    op: Op::NewObjectWithShape {
+                        final_shape: cur_shape,
+                        fields: fields.into_boxed_slice(),
+                        frame: last_frame,
+                    },
+                    repr: obj_repr,
+                    facts: obj_facts,
+                };
+                i = last_idx + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
 }

@@ -1217,6 +1217,16 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Allocates a fresh ordinary object with `final_shape` and directly initializes
+    /// inline property slots `0..fields.len()` (all `< INLINE_PROP_SLOTS`).
+    NewObjectWithShape {
+        /// Final hidden-class shape ID after all fused transitions.
+        final_shape: u32,
+        /// Inline `(slot, val)` pairs to store directly into the new object.
+        fields: Box<[(u32, ValId)]>,
+        /// Deopt frame state index for the allocation slow path.
+        frame: u32,
+    },
     /// Allocates an array literal of `elems` via `JitHelpers::new_array`.
     NewArray {
         /// Element values (contiguous in source registers).
@@ -1399,6 +1409,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::AllocClosure { .. }
         | Op::ArrayNewDense { .. }
         | Op::NewObject { .. }
+        | Op::NewObjectWithShape { .. }
         | Op::NewArray { .. } => Effects::MAY_GC,
         Op::ArrayPushOne { .. } => Effects::ELEMENTS | Effects::LENGTHS | Effects::MAY_GC,
         Op::Typeof { .. } => Effects::NONE,
@@ -1524,6 +1535,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
         | Op::NewObject { .. }
+        | Op::NewObjectWithShape { .. }
         | Op::NewArray { .. }
         | Op::Typeof { .. }
         | Op::ArrayNewDense { .. }
@@ -1559,6 +1571,11 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::PushTry { .. }
         | Op::PopTry
         | Op::Nop => {}
+        Op::NewObjectWithShape { fields, .. } => {
+            for &(_, v) in fields.iter() {
+                f(v);
+            }
+        }
         Op::NewArray { elems, .. } => {
             for &e in elems.iter() {
                 f(e);
@@ -1750,6 +1767,11 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::PushTry { .. }
         | Op::PopTry
         | Op::Nop => {}
+        Op::NewObjectWithShape { fields, .. } => {
+            for (_, v) in fields.iter_mut() {
+                *v = f(*v);
+            }
+        }
         Op::NewArray { elems, .. } => {
             for e in elems.iter_mut() {
                 *e = f(*e);
@@ -2554,6 +2576,7 @@ fn general_form_name(op: &Op, code: &[crate::bytecode::OpCode]) -> &'static str 
         Op::PopTry => "PopTry",
         Op::Typeof { .. } => "Typeof",
         Op::NewObject { .. } => "NewObject",
+        Op::NewObjectWithShape { .. } => "NewObjectWithShape",
         Op::NewArray { .. } => "NewArray(large)",
         _ => "Other",
     }
@@ -2580,7 +2603,6 @@ fn op_is_general_form(op: &Op, omit_try_ops: bool) -> bool {
             | Op::PushTry { .. }
             | Op::PopTry
             | Op::Typeof { .. }
-            | Op::NewObject { .. }
     ) || matches!(
         op,
         Op::GenericArith { op, .. } if !matches!(op, ArithOp::Add)
