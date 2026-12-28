@@ -868,11 +868,8 @@ fn substring_utf16(
         return alloc_substring(vm, this, start, end);
     }
     let h = string_handle(this)?;
-    let units = vm.heap.collect_utf16_units(h);
-    let end = end.min(units.len());
-    let start = start.min(end);
     vm.heap
-        .alloc_utf16_string(&units[start..end])
+        .alloc_sliced_utf16_string(h, start, end)
         .map(JsValue::from_handle)
 }
 
@@ -3053,7 +3050,10 @@ pub(crate) fn str_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         return Ok(JsValue::from_int(pos as i32));
     }
     if !this_is_ascii || !needle_is_ascii {
-        let hay = vm.heap.collect_utf16_units(this_h);
+        let hay: Cow<'_, [u16]> = match vm.heap.flat_utf16_units(this_h) {
+            Some(units) => Cow::Borrowed(units),
+            None => Cow::Owned(vm.heap.collect_utf16_units(this_h)),
+        };
         let idx =
             find_u16_subslice(&hay[pos..], &needle_units).map_or(-1, |rel| (pos + rel) as i32);
         return Ok(JsValue::from_int(idx));
@@ -3084,7 +3084,10 @@ fn str_starts_with(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     };
     let pos = clamp_to_len(raw_pos, len);
     if !this_is_ascii || !needle_is_ascii {
-        let hay = vm.heap.collect_utf16_units(this_h);
+        let hay: Cow<'_, [u16]> = match vm.heap.flat_utf16_units(this_h) {
+            Some(units) => Cow::Borrowed(units),
+            None => Cow::Owned(vm.heap.collect_utf16_units(this_h)),
+        };
         return Ok(JsValue::from_bool(hay[pos..].starts_with(&needle_units)));
     }
     let needle_bytes: Vec<u8> = needle_units.iter().map(|&u| u as u8).collect();
@@ -3450,7 +3453,10 @@ fn str_last_index_of(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         return Ok(JsValue::from_int(max_pos as i32));
     }
     if !this_is_ascii || !needle_is_ascii {
-        let hay = vm.heap.collect_utf16_units(this_h);
+        let hay: Cow<'_, [u16]> = match vm.heap.flat_utf16_units(this_h) {
+            Some(units) => Cow::Borrowed(units),
+            None => Cow::Owned(vm.heap.collect_utf16_units(this_h)),
+        };
         if needle_units.len() > hay.len() {
             return Ok(JsValue::from_int(-1));
         }

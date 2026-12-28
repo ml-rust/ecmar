@@ -1614,6 +1614,42 @@ impl Vm {
                 }
                 let res = self.get_proto_property_keyed(proto, obj, name, key);
                 #[cfg(feature = "jit")]
+                if !is_dict
+                    && !is_host_coll
+                    && matches!(&res, Ok(v) if v.is_undefined())
+                    && let Some(PropertyKey::String(atom)) = key
+                    && self.realm_of_global_this(handle).is_none()
+                {
+                    let mut chain_clean = true;
+                    let mut cur = proto;
+                    for _ in 0..64 {
+                        let Some(ph) = cur else {
+                            break;
+                        };
+                        if ph.kind() != HeapKind::Object || self.heap.is_host_collection(ph) {
+                            chain_clean = false;
+                            break;
+                        }
+                        let Some(po) = self.heap.obj(ph) else {
+                            chain_clean = false;
+                            break;
+                        };
+                        cur = po.proto();
+                    }
+                    if chain_clean && cur.is_none() {
+                        let absent_on_proto = match proto {
+                            Some(p) => self
+                                .find_proto_chain_property(p, name, key, 64)
+                                .is_ok_and(|(found, ..)| found == 0),
+                            None => true,
+                        };
+                        if absent_on_proto {
+                            let proto_cell = proto.map_or(0, |p| p.index());
+                            self.record_mega_prop_chain_absent(shape, atom, proto_cell);
+                        }
+                    }
+                }
+                #[cfg(feature = "jit")]
                 if let Some(reason) = pre_ic_reason {
                     let final_reason = if matches!(&res, Ok(v) if v.is_undefined())
                         && matches!(reason, "other" | "shape_miss")
@@ -4123,6 +4159,63 @@ impl Vm {
                     .heap
                     .set_property_key(handle, key, val, &mut self.shapes)?;
                 self.sync_global_this_write(handle, name, val);
+                #[cfg(feature = "jit")]
+                if !is_host_coll
+                    && !frozen
+                    && !is_prototype
+                    && proto_id != u32::MAX
+                    && !self.realm_of_global_this(handle).is_some_and(|r| {
+                        self.realm_state(r)
+                            .is_some_and(|s| s.globals.contains_key(name))
+                    })
+                    && let Some((dict_ptr, version, dict_slot)) =
+                        self.heap.obj(handle).and_then(|o| {
+                            if !o.is_dict() || o.frozen() || o.is_prototype() {
+                                return None;
+                            }
+                            let d = o.dict()?;
+                            let idx = d.get_index(key)?;
+                            let (_, _, desc) = d.entries.get(idx)?;
+                            let writable_data = match desc {
+                                Some(pd) => {
+                                    matches!(pd.kind, PropertyKind::Data) && pd.attrs.writable
+                                }
+                                None => true,
+                            };
+                            writable_data.then_some((
+                                (d as *const crate::heap::DictProperties) as usize,
+                                d.version,
+                                idx as u32,
+                            ))
+                        })
+                    && dict_ptr != 0
+                {
+                    let entry = crate::ic::DictReadIc {
+                        obj_bits: obj.to_bits(),
+                        dict_ptr,
+                        version,
+                        slot: dict_slot,
+                    };
+                    let (changed, added) = self
+                        .protos
+                        .get_mut(proto_id as usize)
+                        .map_or((false, 0), |p| {
+                            p.record_dict_read_ic(u32::from(ic_idx), entry)
+                        });
+                    if added > 0 {
+                        self.add_proto_external_bytes(proto_id as usize, added);
+                    }
+                    if changed {
+                        if let Some(p) = self.protos.get_mut(proto_id as usize) {
+                            p.ic_epoch = p.ic_epoch.wrapping_add(1);
+                        }
+                        self.mark_proto_ic_young(proto_id);
+                    }
+                }
+                let is_synced_global = self.realm_of_global_this(handle).is_some_and(|r| {
+                    self.realm_state(r)
+                        .is_some_and(|s| s.globals.contains_key(name))
+                });
                 let (new_shape, new_slot_len, cacheable, bump_proto, still_plain) =
                     match self.heap.obj(handle) {
                         Some(o) => {
@@ -4132,10 +4225,20 @@ impl Vm {
                                 && o.extensible()
                                 && !o.frozen()
                                 && !o.is_prototype();
+                            let existing_writable = !is_host_coll
+                                && !o.is_dict()
+                                && !o.frozen()
+                                && !is_synced_global
+                                && o.shape() == shape
+                                && self
+                                    .shapes
+                                    .find(o.shape(), key)
+                                    .is_some_and(|(_, attrs)| attrs.is_writable_data());
                             (
                                 o.shape(),
                                 o.slot_len(),
-                                !o.is_dict() && o.shape().is_plain() && !o.frozen(),
+                                (!o.is_dict() && o.shape().is_plain() && !o.frozen())
+                                    || existing_writable,
                                 o.is_prototype(),
                                 plain,
                             )

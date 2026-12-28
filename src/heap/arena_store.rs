@@ -415,13 +415,6 @@ pub const fn flat_ascii_cell_words(byte_len: usize) -> u32 {
     if words < 4 { 4 } else { words as u32 }
 }
 
-/// Cell word count for a flat UTF-8 string of `byte_len` bytes (minimum 4 words).
-#[inline]
-pub const fn flat_utf8_cell_words(byte_len: usize) -> u32 {
-    let words = HEADER_WORDS as usize + 1 + byte_len.div_ceil(8);
-    if words < 4 { 4 } else { words as u32 }
-}
-
 /// Cell word count for a flat UTF-16 string of `unit_len` code units (minimum 4 words).
 #[inline]
 pub const fn flat_utf16_cell_words(unit_len: usize) -> u32 {

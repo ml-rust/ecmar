@@ -4438,7 +4438,7 @@ impl Vm {
         if self.cur_realm.global_this.as_handle() == Some(handle) {
             return Some(self.current_realm);
         }
-        if self.realms.len() <= 1 {
+        if self.realms.len() <= 1 || !self.heap.is_maybe_global_this(handle) {
             return None;
         }
         for (idx, slot) in self.realms.iter().enumerate() {
@@ -6756,6 +6756,25 @@ impl Vm {
             return None;
         }
         let gt = self.cur_realm.global_this.as_handle()?;
+        if name == "globalThis"
+            && self.cur_realm.globals.get("globalThis").copied() == Some(self.cur_realm.global_this)
+            && self
+                .heap
+                .get_own_property(gt, "globalThis", &self.shapes)
+                .is_none()
+        {
+            let gt_key = self.shapes.atoms.key("globalThis");
+            let desc = crate::property::PropertyDescriptor::data(
+                crate::property::PropertyAttributes::new(true, false, true),
+            );
+            let _ = self.heap.define_property_key(
+                gt,
+                gt_key,
+                self.cur_realm.global_this,
+                desc,
+                &mut self.shapes,
+            );
+        }
         let cell = gt.index();
         let key = self.shapes.atoms.lookup_key(name)?;
         let w0 = self.heap.arena().read(cell, 0);

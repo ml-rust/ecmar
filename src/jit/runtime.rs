@@ -2898,10 +2898,9 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                 if vm.heap.string_is_rope(h) && !vm.needs_gc_safepoint() && !vm.heap.over_limit() {
                     let _ = vm.heap.flatten_rope_in_place(h);
                 }
-                if vm.heap.string_is_ascii(h)
-                    && let Some(s) = vm.heap.string_as_flat_str(h)
-                    && let Some(&byte) = s.as_bytes().get(idx as usize)
-                    && let Some(Some(ch_h)) = vm.ascii_chars.get(byte as usize).copied()
+                if let Some(cu) = vm.heap.string_code_unit_at(h, idx as usize)
+                    && cu < 128
+                    && let Some(Some(ch_h)) = vm.ascii_chars.get(cu as usize).copied()
                 {
                     if vm.jit_stats_enabled {
                         vm.record_jit_keyed_access(
@@ -4959,20 +4958,16 @@ pub extern "C" fn jit_resume_child_in_place(
                 })
             });
             if let Some(top) = top_match {
-                let (omit_try_ops, child_used_opt) = vm
+                let omit_try_ops = vm
                     .jit_table
                     .get(child_proto_id as usize)
                     .and_then(Option::as_ref)
                     .and_then(|e| e.compiled.as_ref())
-                    .map_or((false, false), |c| (c.omit_try_ops(), c.used_opt()));
+                    .is_some_and(|c| c.omit_try_ops());
                 if omit_try_ops {
                     // SAFETY: `ctx` is valid and exclusively accessed.
                     let child_resume_pc = unsafe { (*ctx).resume_pc };
-                    let throw_pc = if child_used_opt {
-                        child_resume_pc
-                    } else {
-                        child_resume_pc.saturating_sub(1)
-                    };
+                    let throw_pc = child_resume_pc.saturating_sub(1);
                     vm.sync_omitted_try_stack(top, child_proto_id, throw_pc);
                 }
             }
@@ -5521,6 +5516,7 @@ pub extern "C" fn jit_string_char_code_at(
     if idx < 0 {
         return JsValue::from_f64(f64::NAN).to_bits();
     }
+    let _ = vm.heap.flatten_rope_in_place(h);
     match vm.heap.string_code_unit_at(h, idx as usize) {
         Some(cu) => JsValue::from_int(i32::from(cu)).to_bits(),
         None => JsValue::from_f64(f64::NAN).to_bits(),
@@ -5556,13 +5552,10 @@ pub extern "C" fn jit_string_slice(
     if h.kind() != crate::value::HeapKind::String {
         return fallback;
     }
-    let Some((flat, is_ascii)) = vm.heap.flatten_string_info(h) else {
+    let Some(u16_len) = vm.heap.string_utf16_len(h) else {
         return fallback;
     };
-    if !is_ascii {
-        return fallback;
-    }
-    let len = flat.len() as i64;
+    let len = u16_len as i64;
     let s_idx = if start < 0 {
         (len + i64::from(start)).max(0) as usize
     } else {
@@ -5578,7 +5571,7 @@ pub extern "C" fn jit_string_slice(
     let res = if did_gc {
         let out: crate::error::EcmaResult<u64> = vm.with_temp_roots(&[s_val], |vm| {
             vm.gc_safepoint()?;
-            let new_h = vm.heap.alloc_sliced_string(h, s_idx, e_idx)?;
+            let new_h = vm.heap.alloc_sliced_utf16_string(h, s_idx, e_idx)?;
             Ok(JsValue::from_handle(new_h).to_bits())
         });
         match out {
@@ -5589,7 +5582,7 @@ pub extern "C" fn jit_string_slice(
             }
         }
     } else {
-        match vm.heap.alloc_sliced_string(h, s_idx, e_idx) {
+        match vm.heap.alloc_sliced_utf16_string(h, s_idx, e_idx) {
             Ok(new_h) => Some(JsValue::from_handle(new_h).to_bits()),
             Err(err) => {
                 record_error(ctx, err);
@@ -7438,9 +7431,8 @@ pub(crate) extern "C" fn jit_string_slice_1(
         let start_val = JsValue::from_bits(start_bits);
         if let Some(h) = str_val.as_handle().filter(|h| h.kind() == HeapKind::String)
             && let Some(start) = start_val.as_int()
-            && let Some((flat, true)) = vm.heap.flatten_string_info(h)
+            && let Some(len) = vm.heap.string_utf16_len(h)
         {
-            let len = flat.len();
             let len_i = len as i64;
             let s_idx = if start < 0 {
                 (len_i + i64::from(start)).max(0) as usize
@@ -7450,7 +7442,7 @@ pub(crate) extern "C" fn jit_string_slice_1(
             if vm.needs_gc_safepoint() {
                 vm.with_temp_roots(&[str_val], |vm| vm.gc_safepoint())?;
             }
-            let new_h = vm.heap.alloc_sliced_string(h, s_idx, len)?;
+            let new_h = vm.heap.alloc_sliced_utf16_string(h, s_idx, len)?;
             return Ok(JsValue::from_handle(new_h).to_bits());
         }
         Ok(crate::builtins::str_slice(vm, str_val, &[start_val])?.to_bits())

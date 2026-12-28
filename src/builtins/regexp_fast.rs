@@ -1534,14 +1534,14 @@ pub(crate) fn alloc_encoded_substring(
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    let units = vm.heap.collect_utf16_units(h);
-    let u_end = u_end.min(units.len());
+    let len = vm.heap.string_utf16_len(h).unwrap_or(0);
+    let u_end = u_end.min(len);
     let u_start = u_start.min(u_end);
-    if u_start == 0 && u_end == units.len() {
+    if u_start == 0 && u_end == len {
         return Ok(s_val);
     }
     vm.heap
-        .alloc_utf16_string(&units[u_start..u_end])
+        .alloc_sliced_utf16_string(h, u_start, u_end)
         .map(JsValue::from_handle)
 }
 
@@ -1933,8 +1933,8 @@ fn match_utf16_fast_anchored_class_plus(
     if !vm.heap.string_is_utf16(subject) {
         return None;
     }
-    let units = vm.heap.collect_utf16_units(subject);
-    let matched = match_utf16_anchored_class_plus(&units, ranges, negated);
+    let units = vm.heap.flat_utf16_units(subject)?;
+    let matched = match_utf16_anchored_class_plus(units, ranges, negated);
     if matched {
         spans.push(Some((0, encoded.len())));
     }

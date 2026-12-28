@@ -7575,11 +7575,7 @@ impl Vm {
             }
             crate::jit::JitOutcome::Error { resume_pc } => {
                 if compiled.omit_try_ops() {
-                    let throw_pc = if compiled.used_opt() {
-                        resume_pc
-                    } else {
-                        resume_pc.saturating_sub(1)
-                    };
+                    let throw_pc = resume_pc.saturating_sub(1);
                     self.sync_omitted_try_stack(frame_idx, proto_id, throw_pc);
                 }
                 restore_frame(self, resume_pc);
@@ -10047,7 +10043,7 @@ impl Vm {
             0,
             u64::MAX,
         );
-        let (omit_try_ops, used_opt) = self
+        let (omit_try_ops, _used_opt) = self
             .jit_table
             .get(proto_id as usize)
             .and_then(Option::as_ref)
@@ -10079,11 +10075,7 @@ impl Vm {
             }
             crate::jit::JitOutcome::Error { resume_pc: _ } => {
                 if omit_try_ops {
-                    let throw_pc = if used_opt {
-                        effective_pc
-                    } else {
-                        effective_pc.saturating_sub(1)
-                    };
+                    let throw_pc = effective_pc.saturating_sub(1);
                     self.sync_omitted_try_stack(frame_idx, proto_id, throw_pc);
                 }
                 self.handle_jit_error(
@@ -10631,11 +10623,7 @@ impl Vm {
                 let frame_idx = fast.saved_frames_len;
                 let prev_top = self.reg_top;
                 if omit_try_ops {
-                    let try_pc = if used_opt {
-                        effective_pc
-                    } else {
-                        effective_pc.saturating_sub(1)
-                    };
+                    let try_pc = effective_pc.saturating_sub(1);
                     self.sync_omitted_try_stack(frame_idx, fast.proto_id, try_pc);
                 }
                 let res = self.handle_jit_error(
