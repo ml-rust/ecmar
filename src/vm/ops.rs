@@ -377,7 +377,11 @@ impl Vm {
         None
     }
     /// Checks strict equality (`===`), comparing string and BigInt contents by value.
+    #[inline]
     pub(crate) fn strict_eq(&self, a: JsValue, b: JsValue) -> bool {
+        if let (Some(ia), Some(ib)) = (a.as_int(), b.as_int()) {
+            return ia == ib;
+        }
         if let (Some(ha), Some(hb)) = (a.as_handle(), b.as_handle())
             && ha.kind() == HeapKind::String
             && hb.kind() == HeapKind::String

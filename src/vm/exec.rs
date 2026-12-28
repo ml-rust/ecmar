@@ -2127,6 +2127,10 @@ impl Vm {
     #[inline]
     fn frame_cursor(&self, frame_idx: usize) -> Option<FrameCursor> {
         let f = self.frames.get(frame_idx)?;
+        let reg_end = f
+            .reg_base
+            .checked_add(f.reg_count)
+            .filter(|&end| end <= self.reg_stack.len())?;
         let (code, constants, is_strict) = match self.protos.get(f.proto_id as usize) {
             Some(p) => (
                 std::sync::Arc::clone(&p.code),
@@ -2146,7 +2150,7 @@ impl Vm {
             is_strict,
             ip: f.ip,
             reg_base: f.reg_base,
-            reg_end: f.reg_base + f.reg_count,
+            reg_end,
         })
     }
 
@@ -2365,13 +2369,10 @@ impl Vm {
         else {
             return Ok(FrameExit::Return(JsValue::undefined()));
         };
-        loop {
-            let Some(op) = code.get(ip).copied() else {
-                if frame_idx == entry_idx {
-                    return Ok(FrameExit::Return(JsValue::undefined()));
-                }
-                frame_idx = self.flat_return(frame_idx, JsValue::undefined());
-                match self.frame_cursor(frame_idx) {
+
+        macro_rules! load_cursor {
+            ($idx:expr, $on_none:expr) => {
+                match self.frame_cursor($idx) {
                     Some(c) => {
                         FrameCursor {
                             proto_id,
@@ -2383,340 +2384,451 @@ impl Vm {
                             reg_end,
                         } = c;
                     }
-                    None => return Ok(FrameExit::Return(JsValue::undefined())),
+                    None => $on_none,
                 }
-                continue;
+            };
+        }
+        macro_rules! regs_ref {
+            () => {
+                &self.reg_stack[reg_base..reg_end]
+            };
+        }
+        macro_rules! regs_mut {
+            () => {
+                &mut self.reg_stack[reg_base..reg_end]
+            };
+        }
+        macro_rules! sync_reg_bounds {
+            () => {
+                if reg_end > self.reg_stack.len() {
+                    load_cursor!(
+                        frame_idx,
+                        return Ok(FrameExit::Return(JsValue::undefined()))
+                    );
+                }
+            };
+        }
+        macro_rules! finish_return {
+            ($disp:lifetime, $val:expr) => {{
+                let val = $val;
+                if frame_idx > entry_idx {
+                    frame_idx = self.flat_return(frame_idx, val);
+                    load_cursor!(frame_idx, return Ok(FrameExit::Return(val)));
+                    continue $disp;
+                }
+                return Ok(FrameExit::Return(val));
+            }};
+        }
+        macro_rules! fallback_exec_one {
+            ($disp:lifetime, $step:lifetime, $op:expr) => {{
+                self.frames[frame_idx].ip = ip;
+                let r = self.exec_one(frame_idx, proto_id, $op);
+                ip = self.frames[frame_idx].ip;
+                sync_reg_bounds!();
+                match r {
+                    Ok(None) => continue $disp,
+                    Ok(Some(FrameExit::Return(val))) => finish_return!($disp, val),
+                    Ok(Some(exit)) => {
+                        if frame_idx > entry_idx {
+                            break $step EcmaError::TypeError(
+                                "Cannot suspend a frame entered by a plain call".into(),
+                            );
+                        }
+                        return Ok(exit);
+                    }
+                    Err(err) => break $step err,
+                }
+            }};
+        }
+
+        'dispatch: loop {
+            let op = if let Some(&op) = code.get(ip) {
+                op
+            } else {
+                if frame_idx == entry_idx {
+                    return Ok(FrameExit::Return(JsValue::undefined()));
+                }
+                frame_idx = self.flat_return(frame_idx, JsValue::undefined());
+                load_cursor!(
+                    frame_idx,
+                    return Ok(FrameExit::Return(JsValue::undefined()))
+                );
+                continue 'dispatch;
             };
             let cur_ip = ip;
             ip += 1;
 
-            let step = match op {
-                OpCode::Nop => Ok(None),
-                OpCode::LoadSmi { dst, val } => {
-                    if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize) {
-                        *slot = JsValue::from_int(val);
-                    }
-                    Ok(None)
-                }
-                OpCode::LoadUndef { dst } => {
-                    if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize) {
-                        *slot = JsValue::undefined();
-                    }
-                    Ok(None)
-                }
-                OpCode::LoadNull { dst } => {
-                    if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize) {
-                        *slot = JsValue::null();
-                    }
-                    Ok(None)
-                }
-                OpCode::LoadBool { dst, val } => {
-                    if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize) {
-                        *slot = JsValue::from_bool(val);
-                    }
-                    Ok(None)
-                }
-                OpCode::LoadThis { dst } => {
-                    let frame = &self.frames[frame_idx];
-                    let t = frame.this_val;
-                    if t.is_empty() {
-                        Err(EcmaError::ReferenceError(
-                            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
-                        ))
-                    } else {
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
-                            *slot = t;
+            let err: EcmaError = 'step: {
+                match op {
+                    OpCode::Nop => continue 'dispatch,
+                    OpCode::LoadSmi { dst, val } => {
+                        if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                            *slot = JsValue::from_int(val);
                         }
-                        Ok(None)
+                        continue 'dispatch;
                     }
-                }
-                OpCode::Move { dst, src } => {
-                    let regs = &mut self.reg_stack[reg_base..reg_end];
-                    let v = regs
-                        .get(src as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let Some(slot) = regs.get_mut(dst as usize) {
-                        *slot = v;
-                    }
-                    Ok(None)
-                }
-                OpCode::LoadConst { dst, idx } => match constants.get(idx as usize) {
-                    Some(Constant::Number(n)) => {
-                        let val = JsValue::from_f64(*n);
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
-                            *slot = val;
-                        }
-                        Ok(None)
-                    }
-                    Some(Constant::String(_) | Constant::Utf16String(_) | Constant::BigInt(_)) => {
-                        self.frames[frame_idx].ip = ip;
-                        let res = self.get_or_alloc_const_string(proto_id, u32::from(idx));
-                        res.map(|h| {
-                            let val = JsValue::from_handle(h);
-                            if let Some(slot) =
-                                self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                            {
-                                *slot = val;
-                            }
-                            None
-                        })
-                    }
-                    None => {
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
+                    OpCode::LoadUndef { dst } => {
+                        if let Some(slot) = regs_mut!().get_mut(dst as usize) {
                             *slot = JsValue::undefined();
                         }
-                        Ok(None)
+                        continue 'dispatch;
                     }
-                },
-                OpCode::GetGlobal { dst, name_idx } => {
-                    let p_idx = proto_id as usize;
-                    let n_idx = name_idx as usize;
-                    let epoch = self.heap.global_value_epoch;
-                    let cached = self
-                        .proto_global_ic
-                        .get(p_idx)
-                        .and_then(|row| row.get(n_idx))
-                        .and_then(|s| {
-                            if s.e0.epoch == epoch {
-                                Some(s.e0.value)
-                            } else if s.e1.epoch == epoch {
-                                Some(s.e1.value)
-                            } else {
-                                None
-                            }
-                        });
-                    let res = if let Some(v) = cached {
-                        #[cfg(feature = "ic-check")]
-                        self.ic_check_verify_global_const(
-                            proto_id,
-                            u32::from(name_idx),
-                            v,
-                            "GetGlobal",
-                            "interp_global_ic",
-                        );
-                        Ok(v)
-                    } else {
-                        let allow_missing_for_typeof = matches!(
-                            code.get(ip),
-                            Some(OpCode::Typeof { src, .. }) if *src == dst
-                        );
-                        self.frames[frame_idx].ip = ip;
-                        self.exec_get_global_miss(proto_id, name_idx, allow_missing_for_typeof)
-                    };
-                    match res {
-                        Ok(val) => {
-                            if let Some(slot) =
-                                self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                            {
+                    OpCode::LoadNull { dst } => {
+                        if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                            *slot = JsValue::null();
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::LoadBool { dst, val } => {
+                        if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                            *slot = JsValue::from_bool(val);
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::LoadThis { dst } => {
+                        let t = self.frames[frame_idx].this_val;
+                        if t.is_empty() {
+                            break 'step EcmaError::ReferenceError(
+                                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
+                            );
+                        }
+                        if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                            *slot = t;
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::Move { dst, src } => {
+                        let regs = regs_mut!();
+                        let v = regs
+                            .get(src as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let Some(slot) = regs.get_mut(dst as usize) {
+                            *slot = v;
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::LoadConst { dst, idx } => match constants.get(idx as usize) {
+                        Some(Constant::Number(n)) => {
+                            let val = JsValue::from_f64(*n);
+                            if let Some(slot) = regs_mut!().get_mut(dst as usize) {
                                 *slot = val;
                             }
-                            Ok(None)
+                            continue 'dispatch;
                         }
-                        Err(err) => Err(err),
+                        Some(
+                            Constant::String(_) | Constant::Utf16String(_) | Constant::BigInt(_),
+                        ) => {
+                            self.frames[frame_idx].ip = ip;
+                            match self.get_or_alloc_const_string(proto_id, u32::from(idx)) {
+                                Ok(h) => {
+                                    if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                                        *slot = JsValue::from_handle(h);
+                                    }
+                                    continue 'dispatch;
+                                }
+                                Err(err) => break 'step err,
+                            }
+                        }
+                        None => {
+                            if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                                *slot = JsValue::undefined();
+                            }
+                            continue 'dispatch;
+                        }
+                    },
+                    OpCode::GetGlobal { dst, name_idx } => {
+                        let p_idx = proto_id as usize;
+                        let n_idx = name_idx as usize;
+                        let epoch = self.heap.global_value_epoch;
+                        let cached = self
+                            .proto_global_ic
+                            .get(p_idx)
+                            .and_then(|row| row.get(n_idx))
+                            .and_then(|s| {
+                                if s.e0.epoch == epoch {
+                                    Some(s.e0.value)
+                                } else if s.e1.epoch == epoch {
+                                    Some(s.e1.value)
+                                } else {
+                                    None
+                                }
+                            });
+                        let val = if let Some(v) = cached {
+                            #[cfg(feature = "ic-check")]
+                            self.ic_check_verify_global_const(
+                                proto_id,
+                                u32::from(name_idx),
+                                v,
+                                "GetGlobal",
+                                "interp_global_ic",
+                            );
+                            v
+                        } else {
+                            let allow_missing_for_typeof = matches!(
+                                code.get(ip),
+                                Some(OpCode::Typeof { src, .. }) if *src == dst
+                            );
+                            self.frames[frame_idx].ip = ip;
+                            match self.exec_get_global_miss(
+                                proto_id,
+                                name_idx,
+                                allow_missing_for_typeof,
+                            ) {
+                                Ok(v) => v,
+                                Err(err) => break 'step err,
+                            }
+                        };
+                        if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                            *slot = val;
+                        }
+                        continue 'dispatch;
                     }
-                }
-                OpCode::SetGlobal { name_idx, src } => {
-                    if self.frames.has_with(frame_idx) {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
-                    } else {
-                        let val = self.reg_stack[reg_base..reg_end]
+                    OpCode::SetGlobal { name_idx, src } => {
+                        if self.frames.has_with(frame_idx) {
+                            fallback_exec_one!('dispatch, 'step, op);
+                        }
+                        let val = regs_ref!()
                             .get(src as usize)
                             .copied()
                             .unwrap_or_else(JsValue::undefined);
                         self.frames[frame_idx].ip = ip;
-                        self.exec_set_global_fast(
+                        if let Err(err) = self.exec_set_global_fast(
                             proto_id,
                             name_idx,
                             val,
                             is_strict,
                             frame_idx == 0,
-                        )
-                        .map(|()| None)
-                    }
-                }
-                OpCode::GetPropIc {
-                    dst,
-                    obj,
-                    name_idx,
-                    ic_idx,
-                } => {
-                    let receiver = self.reg_stack[reg_base..reg_end]
-                        .get(obj as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let Some(val) = self.try_get_prop_ic_fast(receiver, proto_id, ic_idx) {
-                        #[cfg(feature = "ic-check")]
-                        self.ic_check_verify_prop_const(
-                            receiver,
-                            proto_id,
-                            u32::from(name_idx),
-                            ic_idx,
-                            val,
-                            "GetPropIc",
-                            "interp_fast_ic",
-                        );
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
-                            *slot = val;
+                        ) {
+                            break 'step err;
                         }
-                        Ok(None)
-                    } else if let Some(h) = receiver.as_handle()
-                        && h.kind() == HeapKind::Proxy
-                    {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_get_prop_ic_proxy(proto_id, name_idx, h, receiver);
-                        ip = self.frames[frame_idx].ip;
-                        r.map(|val| {
-                            if let Some(slot) =
-                                self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                            {
+                        continue 'dispatch;
+                    }
+                    OpCode::GetPropIc {
+                        dst,
+                        obj,
+                        name_idx,
+                        ic_idx,
+                    } => {
+                        let receiver = regs_ref!()
+                            .get(obj as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        #[cfg(not(feature = "ic-check"))]
+                        let fast_val = if let Some(handle) = receiver.as_handle()
+                            && handle.kind() == HeapKind::Object
+                            && !self.heap.is_host_collection(handle)
+                            && let Some(o) = self.heap.obj(handle)
+                            && !o.is_dict()
+                            && !o.shape().has_accessor()
+                            && let Some(slot) = self
+                                .protos
+                                .get(proto_id as usize)
+                                .and_then(|p| p.ic_slot(ic_idx as usize))
+                                .and_then(|ic| match ic {
+                                    crate::ic::IcSlot::MonoOwn(entry) => {
+                                        (entry.shape == o.shape()).then_some(entry.slot)
+                                    }
+                                    crate::ic::IcSlot::Full(full) => full.lookup(o.shape()),
+                                    crate::ic::IcSlot::Empty => None,
+                                })
+                            && let Some(val) = self.heap.get_object_slot(handle, slot)
+                        {
+                            self.stats.ic_hits += 1;
+                            Some(val)
+                        } else {
+                            self.try_get_prop_ic_fast(receiver, proto_id, ic_idx)
+                        };
+                        #[cfg(feature = "ic-check")]
+                        let fast_val = self.try_get_prop_ic_fast(receiver, proto_id, ic_idx);
+                        if let Some(val) = fast_val {
+                            #[cfg(feature = "ic-check")]
+                            self.ic_check_verify_prop_const(
+                                receiver,
+                                proto_id,
+                                u32::from(name_idx),
+                                ic_idx,
+                                val,
+                                "GetPropIc",
+                                "interp_fast_ic",
+                            );
+                            if let Some(slot) = regs_mut!().get_mut(dst as usize) {
                                 *slot = val;
                             }
-                            None
-                        })
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
-                    }
-                }
-                OpCode::SetPropIc {
-                    obj,
-                    name_idx,
-                    val,
-                    ic_idx,
-                } => {
-                    let (receiver, v) = {
-                        let regs = &self.reg_stack[reg_base..reg_end];
-                        (
-                            regs.get(obj as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                            regs.get(val as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                        )
-                    };
-                    if self.try_set_prop_ic_fast(receiver, v, proto_id, ic_idx) {
-                        Ok(None)
-                    } else if let Some(h) = receiver.as_handle()
-                        && h.kind() == HeapKind::Proxy
-                    {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_set_prop_ic_proxy(proto_id, name_idx, h, v, receiver);
-                        ip = self.frames[frame_idx].ip;
-                        r.map(|()| None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
-                    }
-                }
-                OpCode::DefineOwnPropIc { .. } => {
-                    self.frames[frame_idx].ip = ip;
-                    let r = self.exec_one(frame_idx, proto_id, op);
-                    ip = self.frames[frame_idx].ip;
-                    r
-                }
-                OpCode::GetIndex { dst, obj, key } => {
-                    let (o, k) = {
-                        let regs = &self.reg_stack[reg_base..reg_end];
-                        (
-                            regs.get(obj as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                            regs.get(key as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                        )
-                    };
-                    self.record_index_fb(proto_id, cur_ip, o);
-                    if let Some(oh) = o.as_handle()
-                        && oh.kind() == HeapKind::Array
-                        && !(self.array_props_len > 0 && self.array_props.contains_key(&oh))
-                        && let Some(idx_i32) = k.as_int()
-                        && idx_i32 >= 0
-                        && let Some(a) = self.heap.array(oh)
-                        && let Some(slot) = a.get(idx_i32 as usize)
-                        && !slot.is_empty()
-                    {
-                        let val = *slot;
-                        if let Some(dst_slot) =
-                            self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
-                            *dst_slot = val;
+                            continue 'dispatch;
                         }
-                        Ok(None)
-                    } else {
+                        if let Some(h) = receiver.as_handle()
+                            && h.kind() == HeapKind::Proxy
+                        {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_get_prop_ic_proxy(proto_id, name_idx, h, receiver);
+                            ip = self.frames[frame_idx].ip;
+                            sync_reg_bounds!();
+                            match r {
+                                Ok(val) => {
+                                    if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                                        *slot = val;
+                                    }
+                                    continue 'dispatch;
+                                }
+                                Err(err) => break 'step err,
+                            }
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::SetPropIc {
+                        obj,
+                        name_idx,
+                        val,
+                        ic_idx,
+                    } => {
+                        let (receiver, v) = {
+                            let regs = regs_ref!();
+                            (
+                                regs.get(obj as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(val as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        };
+                        #[cfg(not(feature = "ic-check"))]
+                        let fast_ok = if let Some(handle) = receiver.as_handle()
+                            && handle.kind() == HeapKind::Object
+                            && !self.heap.is_host_collection(handle)
+                            && let Some((shape, is_prototype)) =
+                                self.heap.obj(handle).and_then(|o| {
+                                    (!o.is_dict() && o.shape().is_plain() && !o.frozen())
+                                        .then_some((o.shape(), o.is_prototype()))
+                                })
+                            && let Some(crate::ic::IcSlot::MonoOwn(entry)) = self
+                                .protos
+                                .get(proto_id as usize)
+                                .and_then(|p| p.ic_slot(ic_idx as usize))
+                            && entry.shape == shape
+                            && self.heap.set_object_slot_in_place(handle, entry.slot, v)
+                        {
+                            if is_prototype {
+                                self.on_proto_mutated(handle);
+                            }
+                            self.stats.ic_hits += 1;
+                            true
+                        } else {
+                            self.try_set_prop_ic_fast(receiver, v, proto_id, ic_idx)
+                        };
+                        #[cfg(feature = "ic-check")]
+                        let fast_ok = self.try_set_prop_ic_fast(receiver, v, proto_id, ic_idx);
+                        if fast_ok {
+                            continue 'dispatch;
+                        }
+                        if let Some(h) = receiver.as_handle()
+                            && h.kind() == HeapKind::Proxy
+                        {
+                            self.frames[frame_idx].ip = ip;
+                            let r = self.exec_set_prop_ic_proxy(proto_id, name_idx, h, v, receiver);
+                            ip = self.frames[frame_idx].ip;
+                            sync_reg_bounds!();
+                            match r {
+                                Ok(()) => continue 'dispatch,
+                                Err(err) => break 'step err,
+                            }
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::DefineOwnPropIc { .. } => fallback_exec_one!('dispatch, 'step, op),
+                    OpCode::GetIndex { dst, obj, key } => {
+                        let (o, k) = {
+                            let regs = regs_ref!();
+                            (
+                                regs.get(obj as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(key as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        };
+                        self.record_index_fb(proto_id, cur_ip, o);
+                        if let Some(oh) = o.as_handle()
+                            && oh.kind() == HeapKind::Array
+                            && !(self.array_props_len > 0 && self.array_props.contains_key(&oh))
+                            && let Some(idx_i32) = k.as_int()
+                            && idx_i32 >= 0
+                            && let Some(a) = self.heap.array(oh)
+                            && let Some(slot) = a.get(idx_i32 as usize)
+                            && !slot.is_empty()
+                        {
+                            let val = *slot;
+                            if let Some(dst_slot) = regs_mut!().get_mut(dst as usize) {
+                                *dst_slot = val;
+                            }
+                            continue 'dispatch;
+                        }
                         self.frames[frame_idx].ip = ip;
                         let r = self.get_index(o, k);
                         ip = self.frames[frame_idx].ip;
-                        r.map(|v| {
-                            if let Some(dst_slot) =
-                                self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                            {
-                                *dst_slot = v;
+                        sync_reg_bounds!();
+                        match r {
+                            Ok(v) => {
+                                if let Some(dst_slot) = regs_mut!().get_mut(dst as usize) {
+                                    *dst_slot = v;
+                                }
+                                continue 'dispatch;
                             }
-                            None
-                        })
+                            Err(err) => break 'step err,
+                        }
                     }
-                }
-                OpCode::DefineOwnIndex { obj, key, val } => {
-                    let (o, k, v) = {
-                        let regs = &self.reg_stack[reg_base..reg_end];
-                        (
-                            regs.get(obj as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                            regs.get(key as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                            regs.get(val as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                        )
-                    };
-                    self.define_own_index(o, k, v).map(|()| None)
-                }
-                OpCode::SetIndex { obj, key, val } => {
-                    let (o, k, v) = {
-                        let regs = &self.reg_stack[reg_base..reg_end];
-                        (
-                            regs.get(obj as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                            regs.get(key as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                            regs.get(val as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                        )
-                    };
-                    self.record_index_fb(proto_id, cur_ip, o);
-                    if let Some(oh) = o.as_handle()
-                        && oh.kind() == HeapKind::Array
-                        && !(self.array_props_len > 0 && self.array_props.contains_key(&oh))
-                        && self.effective_builtin_proto(oh, self.cur_realm.array_proto)
-                            == self.cur_realm.array_proto
-                        && let Some(idx_i32) = k.as_int()
-                        && idx_i32 >= 0
-                        && let Some(mut a) = self.heap.array_mut(oh)
-                        && let Some(slot) = a.get_mut(idx_i32 as usize)
-                        && !slot.is_empty()
-                    {
-                        *slot = v;
-                        Ok(None)
-                    } else {
+                    OpCode::DefineOwnIndex { obj, key, val } => {
+                        let (o, k, v) = {
+                            let regs = regs_ref!();
+                            (
+                                regs.get(obj as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(key as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(val as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        };
+                        if let Err(err) = self.define_own_index(o, k, v) {
+                            break 'step err;
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::SetIndex { obj, key, val } => {
+                        let (o, k, v) = {
+                            let regs = regs_ref!();
+                            (
+                                regs.get(obj as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(key as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(val as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        };
+                        self.record_index_fb(proto_id, cur_ip, o);
+                        if let Some(oh) = o.as_handle()
+                            && oh.kind() == HeapKind::Array
+                            && !(self.array_props_len > 0 && self.array_props.contains_key(&oh))
+                            && self.effective_builtin_proto(oh, self.cur_realm.array_proto)
+                                == self.cur_realm.array_proto
+                            && let Some(idx_i32) = k.as_int()
+                            && idx_i32 >= 0
+                            && let Some(mut a) = self.heap.array_mut(oh)
+                            && let Some(slot) = a.get_mut(idx_i32 as usize)
+                            && !slot.is_empty()
+                        {
+                            *slot = v;
+                            continue 'dispatch;
+                        }
                         self.frames[frame_idx].ip = ip;
                         let r = if is_strict {
                             self.set_index_strict(o, k, v)
@@ -2724,600 +2836,720 @@ impl Vm {
                             self.set_index(o, k, v)
                         };
                         ip = self.frames[frame_idx].ip;
-                        r.map(|()| None)
-                    }
-                }
-                OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
-                    let regs = &mut self.reg_stack[reg_base..reg_end];
-                    let va = regs
-                        .get(a as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    let vb = regs
-                        .get(b as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        let res = match ia.checked_add(ib) {
-                            Some(sum) => JsValue::from_int(sum),
-                            None => JsValue::from_f64(f64::from(ia) + f64::from(ib)),
-                        };
-                        if let Some(slot) = regs.get_mut(dst as usize) {
-                            *slot = res;
+                        sync_reg_bounds!();
+                        if let Err(err) = r {
+                            break 'step err;
                         }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_add_prim(frame_idx, dst, a, b).map(|()| None);
-                        ip = self.frames[frame_idx].ip;
-                        r
+                        continue 'dispatch;
                     }
-                }
-                OpCode::IncLocal { dst } => {
-                    let v = self.reg_stack[reg_base..reg_end]
-                        .get(dst as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let Some(i) = v.as_int() {
-                        let res = match i.checked_add(1) {
-                            Some(n) => JsValue::from_int(n),
-                            None => JsValue::from_f64(f64::from(i) + 1.0),
-                        };
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
+                    OpCode::Add { dst, a, b } | OpCode::AddInt { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            let res = match ia.checked_add(ib) {
+                                Some(sum) => JsValue::from_int(sum),
+                                None => JsValue::from_f64(f64::from(ia) + f64::from(ib)),
+                            };
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = res;
+                            }
+                            continue 'dispatch;
+                        }
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_add_prim(frame_idx, dst, a, b);
+                        ip = self.frames[frame_idx].ip;
+                        sync_reg_bounds!();
+                        if let Err(err) = r {
+                            break 'step err;
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::IncLocal { dst } => {
+                        let regs = regs_mut!();
+                        let v = regs
+                            .get(dst as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let Some(i) = v.as_int() {
+                            let res = match i.checked_add(1) {
+                                Some(n) => JsValue::from_int(n),
+                                None => JsValue::from_f64(f64::from(i) + 1.0),
+                            };
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = res;
+                            }
+                            continue 'dispatch;
+                        }
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_inc_local(frame_idx, dst);
+                        ip = self.frames[frame_idx].ip;
+                        sync_reg_bounds!();
+                        if let Err(err) = r {
+                            break 'step err;
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::DecLocal { dst } => {
+                        let regs = regs_mut!();
+                        let v = regs
+                            .get(dst as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let Some(i) = v.as_int() {
+                            let res = match i.checked_sub(1) {
+                                Some(n) => JsValue::from_int(n),
+                                None => JsValue::from_f64(f64::from(i) - 1.0),
+                            };
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = res;
+                            }
+                            continue 'dispatch;
+                        }
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_dec_local(frame_idx, dst);
+                        ip = self.frames[frame_idx].ip;
+                        sync_reg_bounds!();
+                        if let Err(err) = r {
+                            break 'step err;
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::ToNumeric { dst, src } => {
+                        let regs = regs_mut!();
+                        let v = regs
+                            .get(src as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if v.is_number() || is_bigint_value(v) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = v;
+                            }
+                            continue 'dispatch;
+                        }
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_to_numeric(frame_idx, dst, src);
+                        ip = self.frames[frame_idx].ip;
+                        sync_reg_bounds!();
+                        if let Err(err) = r {
+                            break 'step err;
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::Sub { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            let res = match ia.checked_sub(ib) {
+                                Some(diff) => JsValue::from_int(diff),
+                                None => JsValue::from_f64(f64::from(ia) - f64::from(ib)),
+                            };
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = res;
+                            }
+                            continue 'dispatch;
+                        }
+                        if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = Self::number_to_value(x - y);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::Mul { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int())
+                            && (ia != 0 || ib >= 0)
+                            && (ib != 0 || ia >= 0)
+                            && let Some(prod) = ia.checked_mul(ib)
                         {
-                            *slot = res;
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_int(prod);
+                            }
+                            continue 'dispatch;
                         }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_inc_local(frame_idx, dst).map(|()| None);
-                        ip = self.frames[frame_idx].ip;
-                        r
+                        if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = Self::number_to_value(x * y);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
                     }
-                }
-                OpCode::DecLocal { dst } => {
-                    let v = self.reg_stack[reg_base..reg_end]
-                        .get(dst as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let Some(i) = v.as_int() {
-                        let res = match i.checked_sub(1) {
-                            Some(n) => JsValue::from_int(n),
-                            None => JsValue::from_f64(f64::from(i) - 1.0),
+                    OpCode::Div { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = Self::number_to_value(x / y);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::Mod { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if ib > 0 && ia >= 0 {
+                                if let Some(slot) = regs.get_mut(dst as usize) {
+                                    *slot = JsValue::from_int(ia % ib);
+                                }
+                                continue 'dispatch;
+                            }
+                            if ib != 0 && !(ia == i32::MIN && ib == -1) {
+                                let r = ia % ib;
+                                let res = if r == 0 && ia < 0 {
+                                    JsValue::from_f64(-0.0)
+                                } else {
+                                    JsValue::from_int(r)
+                                };
+                                if let Some(slot) = regs.get_mut(dst as usize) {
+                                    *slot = res;
+                                }
+                                continue 'dispatch;
+                            }
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::BitOr { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_int(ia | ib);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::BitAnd { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_int(ia & ib);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::BitXor { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_int(ia ^ ib);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::Shl { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_int(ia.wrapping_shl((ib as u32) & 31));
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::Shr { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_int(ia.wrapping_shr((ib as u32) & 31));
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::UShr { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            let u = (ia as u32).wrapping_shr((ib as u32) & 31);
+                            let res = if u <= i32::MAX as u32 {
+                                JsValue::from_int(u as i32)
+                            } else {
+                                JsValue::from_f64(f64::from(u))
+                            };
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = res;
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_bool(ia < ib);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::LtEq { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_bool(ia <= ib);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::Gt { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_bool(ia > ib);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::GtEq { dst, a, b } => {
+                        let regs = regs_mut!();
+                        let va = regs
+                            .get(a as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let vb = regs
+                            .get(b as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            if let Some(slot) = regs.get_mut(dst as usize) {
+                                *slot = JsValue::from_bool(ia >= ib);
+                            }
+                            continue 'dispatch;
+                        }
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::StrictEq { dst, a, b } => {
+                        let (va, vb) = {
+                            let regs = regs_ref!();
+                            (
+                                regs.get(a as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(b as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
                         };
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
-                            *slot = res;
+                        let eq = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            ia == ib
+                        } else {
+                            self.strict_eq(va, vb)
+                        };
+                        if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                            *slot = JsValue::from_bool(eq);
                         }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_dec_local(frame_idx, dst).map(|()| None);
-                        ip = self.frames[frame_idx].ip;
-                        r
+                        continue 'dispatch;
                     }
-                }
-                OpCode::ToNumeric { dst, src } => {
-                    let v = self.reg_stack[reg_base..reg_end]
-                        .get(src as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if v.is_number() || is_bigint_value(v) {
-                        if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                        {
-                            *slot = v;
+                    OpCode::StrictNe { dst, a, b } => {
+                        let (va, vb) = {
+                            let regs = regs_ref!();
+                            (
+                                regs.get(a as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                                regs.get(b as usize)
+                                    .copied()
+                                    .unwrap_or_else(JsValue::undefined),
+                            )
+                        };
+                        let eq = if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
+                            ia == ib
+                        } else {
+                            self.strict_eq(va, vb)
+                        };
+                        if let Some(slot) = regs_mut!().get_mut(dst as usize) {
+                            *slot = JsValue::from_bool(!eq);
                         }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_to_numeric(frame_idx, dst, src).map(|()| None);
-                        ip = self.frames[frame_idx].ip;
-                        r
+                        continue 'dispatch;
                     }
-                }
-                OpCode::Sub { dst, a, b } => {
-                    let regs = &mut self.reg_stack[reg_base..reg_end];
-                    let va = regs
-                        .get(a as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    let vb = regs
-                        .get(b as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
-                        if let Some(slot) = regs.get_mut(dst as usize) {
-                            *slot = Self::number_to_value(x - y);
+                    OpCode::Jump { target } => {
+                        let t = target as usize;
+                        if t <= cur_ip {
+                            if let Err(err) = self.consume_fuel() {
+                                break 'step err;
+                            }
+                            if let Err(err) = self.interp_safepoint(
+                                &mut safepoint_ticks,
+                                &mut last_gc_tick,
+                                &mut gc_interval,
+                            ) {
+                                break 'step err;
+                            }
                         }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
+                        ip = t;
+                        continue 'dispatch;
                     }
-                }
-                OpCode::Mul { dst, a, b } => {
-                    let regs = &mut self.reg_stack[reg_base..reg_end];
-                    let va = regs
-                        .get(a as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    let vb = regs
-                        .get(b as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
-                        if let Some(slot) = regs.get_mut(dst as usize) {
-                            *slot = Self::number_to_value(x * y);
+                    OpCode::JumpIfFalse { cond, target } => {
+                        let val = regs_ref!()
+                            .get(cond as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if !self.is_truthy(val) || self.is_html_dda_value(val) {
+                            let t = target as usize;
+                            if t <= cur_ip {
+                                if let Err(err) = self.consume_fuel() {
+                                    break 'step err;
+                                }
+                                if let Err(err) = self.interp_safepoint(
+                                    &mut safepoint_ticks,
+                                    &mut last_gc_tick,
+                                    &mut gc_interval,
+                                ) {
+                                    break 'step err;
+                                }
+                            }
+                            ip = t;
                         }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
+                        continue 'dispatch;
                     }
-                }
-                OpCode::Div { dst, a, b } => {
-                    let regs = &mut self.reg_stack[reg_base..reg_end];
-                    let va = regs
-                        .get(a as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    let vb = regs
-                        .get(b as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let (Some(x), Some(y)) = (va.as_number(), vb.as_number()) {
-                        if let Some(slot) = regs.get_mut(dst as usize) {
-                            *slot = Self::number_to_value(x / y);
+                    OpCode::JumpIfTrue { cond, target } => {
+                        let val = regs_ref!()
+                            .get(cond as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if self.is_truthy(val) && !self.is_html_dda_value(val) {
+                            let t = target as usize;
+                            if t <= cur_ip {
+                                if let Err(err) = self.consume_fuel() {
+                                    break 'step err;
+                                }
+                                if let Err(err) = self.interp_safepoint(
+                                    &mut safepoint_ticks,
+                                    &mut last_gc_tick,
+                                    &mut gc_interval,
+                                ) {
+                                    break 'step err;
+                                }
+                            }
+                            ip = t;
                         }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
+                        continue 'dispatch;
                     }
-                }
-                OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
-                    let regs = &mut self.reg_stack[reg_base..reg_end];
-                    let va = regs
-                        .get(a as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    let vb = regs
-                        .get(b as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        if let Some(slot) = regs.get_mut(dst as usize) {
-                            *slot = JsValue::from_bool(ia < ib);
+                    OpCode::LoopBack { target } => {
+                        if let Err(err) = self.consume_fuel() {
+                            break 'step err;
                         }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
-                    }
-                }
-                OpCode::LtEq { dst, a, b } => {
-                    let regs = &mut self.reg_stack[reg_base..reg_end];
-                    let va = regs
-                        .get(a as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    let vb = regs
-                        .get(b as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        if let Some(slot) = regs.get_mut(dst as usize) {
-                            *slot = JsValue::from_bool(ia <= ib);
-                        }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
-                    }
-                }
-                OpCode::Gt { dst, a, b } => {
-                    let regs = &mut self.reg_stack[reg_base..reg_end];
-                    let va = regs
-                        .get(a as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    let vb = regs
-                        .get(b as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        if let Some(slot) = regs.get_mut(dst as usize) {
-                            *slot = JsValue::from_bool(ia > ib);
-                        }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
-                    }
-                }
-                OpCode::GtEq { dst, a, b } => {
-                    let regs = &mut self.reg_stack[reg_base..reg_end];
-                    let va = regs
-                        .get(a as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    let vb = regs
-                        .get(b as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if let (Some(ia), Some(ib)) = (va.as_int(), vb.as_int()) {
-                        if let Some(slot) = regs.get_mut(dst as usize) {
-                            *slot = JsValue::from_bool(ia >= ib);
-                        }
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
-                    }
-                }
-                OpCode::StrictEq { dst, a, b } => {
-                    let (va, vb) = {
-                        let regs = &self.reg_stack[reg_base..reg_end];
-                        (
-                            regs.get(a as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                            regs.get(b as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                        )
-                    };
-                    let eq = self.strict_eq(va, vb);
-                    if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize) {
-                        *slot = JsValue::from_bool(eq);
-                    }
-                    Ok(None)
-                }
-                OpCode::StrictNe { dst, a, b } => {
-                    let (va, vb) = {
-                        let regs = &self.reg_stack[reg_base..reg_end];
-                        (
-                            regs.get(a as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                            regs.get(b as usize)
-                                .copied()
-                                .unwrap_or_else(JsValue::undefined),
-                        )
-                    };
-                    let eq = self.strict_eq(va, vb);
-                    if let Some(slot) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize) {
-                        *slot = JsValue::from_bool(!eq);
-                    }
-                    Ok(None)
-                }
-                OpCode::Jump { target } => {
-                    let t = target as usize;
-                    if t <= cur_ip {
-                        self.consume_fuel()?;
-                        self.interp_safepoint(
+                        if let Err(err) = self.interp_safepoint(
                             &mut safepoint_ticks,
                             &mut last_gc_tick,
                             &mut gc_interval,
-                        )?;
-                    }
-                    ip = t;
-                    Ok(None)
-                }
-                OpCode::JumpIfFalse { cond, target } => {
-                    let val = self.reg_stack[reg_base..reg_end]
-                        .get(cond as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if !self.is_truthy(val) || self.is_html_dda_value(val) {
-                        let t = target as usize;
-                        if t <= cur_ip {
-                            self.consume_fuel()?;
-                            self.interp_safepoint(
-                                &mut safepoint_ticks,
-                                &mut last_gc_tick,
-                                &mut gc_interval,
-                            )?;
-                        }
-                        ip = t;
-                    }
-                    Ok(None)
-                }
-                OpCode::JumpIfTrue { cond, target } => {
-                    let val = self.reg_stack[reg_base..reg_end]
-                        .get(cond as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if self.is_truthy(val) && !self.is_html_dda_value(val) {
-                        let t = target as usize;
-                        if t <= cur_ip {
-                            self.consume_fuel()?;
-                            self.interp_safepoint(
-                                &mut safepoint_ticks,
-                                &mut last_gc_tick,
-                                &mut gc_interval,
-                            )?;
-                        }
-                        ip = t;
-                    }
-                    Ok(None)
-                }
-                OpCode::LoopBack { target } => {
-                    self.consume_fuel()?;
-                    self.interp_safepoint(
-                        &mut safepoint_ticks,
-                        &mut last_gc_tick,
-                        &mut gc_interval,
-                    )?;
-                    #[cfg(feature = "jit")]
-                    self.poll_bg_compilations();
-                    #[cfg(feature = "jit")]
-                    let is_hot = {
-                        let (hotness, code_len, worthwhile) = self
-                            .protos
-                            .get_mut(proto_id as usize)
-                            .map_or((0, 0, false), |p| {
-                                p.hotness = p.hotness.saturating_add(1);
-                                (
-                                    p.hotness,
-                                    p.code.len(),
-                                    (p.call_flags & crate::bytecode::CALL_FLAG_BENEFITS_TIER2) != 0,
-                                )
-                            });
-                        let evictions = self
-                            .jit_table
-                            .get(proto_id as usize)
-                            .and_then(|e| e.as_ref())
-                            .map_or(0, |e| e.eviction_count);
-                        let osr_thresh = if self.baseline_threshold == u32::MAX {
-                            self.effective_jit_threshold(code_len, true, evictions)
-                        } else if self.sync_jit && self.hot_threshold < 1_000_000 {
-                            self.effective_baseline_threshold(code_len, evictions)
-                        } else {
-                            self.effective_baseline_threshold(code_len, evictions)
-                                .max(self.hot_threshold)
-                        };
-                        (worthwhile || self.sync_jit || self.baseline_threshold == u32::MAX)
-                            && hotness >= osr_thresh
-                            && !matches!(
-                                self.jit_table.get(proto_id as usize),
-                                Some(Some(e)) if e.compiled.is_none()
-                            )
-                    };
-                    #[cfg(not(feature = "jit"))]
-                    let is_hot = self.maybe_promote_tier1(proto_id);
-                    if let Some(p) = self.protos.get(proto_id as usize)
-                        && !std::sync::Arc::ptr_eq(&code, &p.code)
-                    {
-                        code = std::sync::Arc::clone(&p.code);
-                    }
-                    #[cfg(feature = "jit")]
-                    {
-                        let osr = if is_hot {
-                            self.frames[frame_idx].ip = ip;
-                            self.try_exec_osr(frame_idx, proto_id, target)
-                        } else {
-                            crate::vm::exec_helpers::OsrOutcome::Skip
-                        };
-                        match osr {
-                            crate::vm::exec_helpers::OsrOutcome::Return(val) => {
-                                Ok(Some(FrameExit::Return(val)))
-                            }
-                            crate::vm::exec_helpers::OsrOutcome::Error(err) => {
-                                ip = self.frames[frame_idx].ip;
-                                Err(err)
-                            }
-                            crate::vm::exec_helpers::OsrOutcome::Deopt => {
-                                ip = self.frames[frame_idx].ip;
-                                continue;
-                            }
-                            crate::vm::exec_helpers::OsrOutcome::Skip => {
-                                ip = target as usize;
-                                Ok(None)
-                            }
-                        }
-                    }
-                    #[cfg(not(feature = "jit"))]
-                    {
-                        let _ = is_hot;
-                        ip = target as usize;
-                        Ok(None)
-                    }
-                }
-                OpCode::Return { src } => {
-                    let val = self.reg_stack[reg_base..reg_end]
-                        .get(src as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    if val.is_undefined() {
-                        if self.frames[frame_idx].this_val.is_empty() {
-                            let err = EcmaError::ReferenceError(
-                                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
-                            );
-                            if let Some(caller_realm) =
-                                self.frames.extras(frame_idx).and_then(|e| e.caller_realm)
-                            {
-                                let prev = self.switch_realm(caller_realm);
-                                self.materialize_pending_error_in_current_realm(&err);
-                                self.switch_realm(prev);
-                            }
-                            Err(err)
-                        } else if self.frames[frame_idx].is_derived_ctor() {
-                            Ok(Some(FrameExit::Return(self.frames[frame_idx].this_val)))
-                        } else {
-                            Ok(Some(FrameExit::Return(val)))
-                        }
-                    } else {
-                        Ok(Some(FrameExit::Return(val)))
-                    }
-                }
-                OpCode::Call { .. }
-                | OpCode::CallMethod { .. }
-                | OpCode::CallSpread { .. }
-                | OpCode::CallMethodSpread { .. } => {
-                    self.interp_safepoint(
-                        &mut safepoint_ticks,
-                        &mut last_gc_tick,
-                        &mut gc_interval,
-                    )?;
-                    self.frames[frame_idx].ip = ip;
-                    match self.try_flat_call(frame_idx, op) {
-                        Ok(FlatCall::Pushed(callee_idx)) => {
-                            frame_idx = callee_idx;
-                            match self.frame_cursor(frame_idx) {
-                                Some(c) => {
-                                    FrameCursor {
-                                        proto_id,
-                                        code,
-                                        constants,
-                                        is_strict,
-                                        ip,
-                                        reg_base,
-                                        reg_end,
-                                    } = c;
-                                }
-                                None => return Ok(FrameExit::Return(JsValue::undefined())),
-                            }
-                            continue;
+                        ) {
+                            break 'step err;
                         }
                         #[cfg(feature = "jit")]
-                        Ok(FlatCall::Done) => {
-                            ip = self.frames[frame_idx].ip;
-                            Ok(None)
+                        self.poll_bg_compilations();
+                        #[cfg(feature = "jit")]
+                        let is_hot = {
+                            let (hotness, code_len_p, worthwhile) = self
+                                .protos
+                                .get_mut(proto_id as usize)
+                                .map_or((0, 0, false), |p| {
+                                    p.hotness = p.hotness.saturating_add(1);
+                                    (
+                                        p.hotness,
+                                        p.code.len(),
+                                        (p.call_flags & crate::bytecode::CALL_FLAG_BENEFITS_TIER2)
+                                            != 0,
+                                    )
+                                });
+                            let evictions = self
+                                .jit_table
+                                .get(proto_id as usize)
+                                .and_then(|e| e.as_ref())
+                                .map_or(0, |e| e.eviction_count);
+                            let osr_thresh = if self.baseline_threshold == u32::MAX {
+                                self.effective_jit_threshold(code_len_p, true, evictions)
+                            } else if self.sync_jit && self.hot_threshold < 1_000_000 {
+                                self.effective_baseline_threshold(code_len_p, evictions)
+                            } else {
+                                self.effective_baseline_threshold(code_len_p, evictions)
+                                    .max(self.hot_threshold)
+                            };
+                            (worthwhile || self.sync_jit || self.baseline_threshold == u32::MAX)
+                                && hotness >= osr_thresh
+                                && !matches!(
+                                    self.jit_table.get(proto_id as usize),
+                                    Some(Some(e)) if e.compiled.is_none()
+                                )
+                        };
+                        #[cfg(not(feature = "jit"))]
+                        let is_hot = self.maybe_promote_tier1(proto_id);
+                        if let Some(p) = self.protos.get(proto_id as usize)
+                            && !std::sync::Arc::ptr_eq(&code, &p.code)
+                        {
+                            code = std::sync::Arc::clone(&p.code);
                         }
-                        Ok(FlatCall::Fallback) => {
-                            let r = self.exec_call_op(frame_idx, op).map(|()| None);
-                            ip = self.frames[frame_idx].ip;
-                            r
+                        #[cfg(feature = "jit")]
+                        {
+                            let osr = if is_hot {
+                                self.frames[frame_idx].ip = ip;
+                                self.try_exec_osr(frame_idx, proto_id, target)
+                            } else {
+                                crate::vm::exec_helpers::OsrOutcome::Skip
+                            };
+                            match osr {
+                                crate::vm::exec_helpers::OsrOutcome::Return(val) => {
+                                    finish_return!('dispatch, val);
+                                }
+                                crate::vm::exec_helpers::OsrOutcome::Error(err) => {
+                                    break 'step err;
+                                }
+                                crate::vm::exec_helpers::OsrOutcome::Deopt => {
+                                    ip = self.frames[frame_idx].ip;
+                                    sync_reg_bounds!();
+                                    continue 'dispatch;
+                                }
+                                crate::vm::exec_helpers::OsrOutcome::Skip => {
+                                    ip = target as usize;
+                                    continue 'dispatch;
+                                }
+                            }
                         }
-                        Err(err) => Err(err),
+                        #[cfg(not(feature = "jit"))]
+                        {
+                            let _ = is_hot;
+                            ip = target as usize;
+                            continue 'dispatch;
+                        }
                     }
-                }
-                OpCode::DirectCall { .. }
-                | OpCode::SuperCall { .. }
-                | OpCode::New { .. }
-                | OpCode::DirectCallSpread { .. }
-                | OpCode::SuperCallSpread { .. }
-                | OpCode::NewSpread { .. } => {
-                    self.interp_safepoint(
-                        &mut safepoint_ticks,
-                        &mut last_gc_tick,
-                        &mut gc_interval,
-                    )?;
-                    self.frames[frame_idx].ip = ip;
-                    let r = self.exec_call_op(frame_idx, op).map(|()| None);
-                    ip = self.frames[frame_idx].ip;
-                    r
-                }
-                OpCode::LoadCtx { dst, depth, slot } => {
-                    let ctx = self
-                        .heap
-                        .context_at(self.frames[frame_idx].context(), depth);
-                    match ctx.and_then(|c| self.heap.context_slot(c, slot)) {
-                        Some(v) => {
+                    OpCode::Return { src } => {
+                        let val = regs_ref!()
+                            .get(src as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        if val.is_undefined() {
+                            if self.frames[frame_idx].this_val.is_empty() {
+                                let err = EcmaError::ReferenceError(
+                                    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
+                                );
+                                if let Some(caller_realm) =
+                                    self.frames.extras(frame_idx).and_then(|e| e.caller_realm)
+                                {
+                                    let prev = self.switch_realm(caller_realm);
+                                    self.materialize_pending_error_in_current_realm(&err);
+                                    self.switch_realm(prev);
+                                }
+                                break 'step err;
+                            }
+                            if self.frames[frame_idx].is_derived_ctor() {
+                                finish_return!('dispatch, self.frames[frame_idx].this_val);
+                            }
+                        }
+                        finish_return!('dispatch, val);
+                    }
+                    OpCode::Call { .. }
+                    | OpCode::CallMethod { .. }
+                    | OpCode::CallSpread { .. }
+                    | OpCode::CallMethodSpread { .. } => {
+                        if let Err(err) = self.interp_safepoint(
+                            &mut safepoint_ticks,
+                            &mut last_gc_tick,
+                            &mut gc_interval,
+                        ) {
+                            break 'step err;
+                        }
+                        self.frames[frame_idx].ip = ip;
+                        match self.try_flat_call(frame_idx, op) {
+                            Ok(FlatCall::Pushed(callee_idx)) => {
+                                frame_idx = callee_idx;
+                                load_cursor!(
+                                    frame_idx,
+                                    return Ok(FrameExit::Return(JsValue::undefined()))
+                                );
+                                continue 'dispatch;
+                            }
+                            #[cfg(feature = "jit")]
+                            Ok(FlatCall::Done) => {
+                                ip = self.frames[frame_idx].ip;
+                                sync_reg_bounds!();
+                                continue 'dispatch;
+                            }
+                            Ok(FlatCall::Fallback) => {
+                                let r = self.exec_call_op(frame_idx, op);
+                                ip = self.frames[frame_idx].ip;
+                                sync_reg_bounds!();
+                                if let Err(err) = r {
+                                    break 'step err;
+                                }
+                                continue 'dispatch;
+                            }
+                            Err(err) => break 'step err,
+                        }
+                    }
+                    OpCode::DirectCall { .. }
+                    | OpCode::SuperCall { .. }
+                    | OpCode::New { .. }
+                    | OpCode::DirectCallSpread { .. }
+                    | OpCode::SuperCallSpread { .. }
+                    | OpCode::NewSpread { .. } => {
+                        if let Err(err) = self.interp_safepoint(
+                            &mut safepoint_ticks,
+                            &mut last_gc_tick,
+                            &mut gc_interval,
+                        ) {
+                            break 'step err;
+                        }
+                        self.frames[frame_idx].ip = ip;
+                        let r = self.exec_call_op(frame_idx, op);
+                        ip = self.frames[frame_idx].ip;
+                        sync_reg_bounds!();
+                        if let Err(err) = r {
+                            break 'step err;
+                        }
+                        continue 'dispatch;
+                    }
+                    OpCode::LoadCtx { dst, depth, slot } => {
+                        let ctx = self
+                            .heap
+                            .context_at(self.frames[frame_idx].context(), depth);
+                        if let Some(v) = ctx.and_then(|c| self.heap.context_slot(c, slot)) {
                             let v = if v.is_empty() {
                                 JsValue::undefined()
                             } else {
                                 v
                             };
-                            if let Some(s) = self.reg_stack[reg_base..reg_end].get_mut(dst as usize)
-                            {
+                            if let Some(s) = regs_mut!().get_mut(dst as usize) {
                                 *s = v;
                             }
-                            Ok(None)
+                            continue 'dispatch;
                         }
-                        None => {
-                            self.frames[frame_idx].ip = ip;
-                            let r = self.exec_one(frame_idx, proto_id, op);
-                            ip = self.frames[frame_idx].ip;
-                            r
+                        fallback_exec_one!('dispatch, 'step, op);
+                    }
+                    OpCode::StoreCtx { depth, slot, src } => {
+                        let v = regs_ref!()
+                            .get(src as usize)
+                            .copied()
+                            .unwrap_or_else(JsValue::undefined);
+                        let ctx = self
+                            .heap
+                            .context_at(self.frames[frame_idx].context(), depth);
+                        if ctx.is_some_and(|c| self.heap.set_context_slot(c, slot, v)) {
+                            continue 'dispatch;
                         }
+                        fallback_exec_one!('dispatch, 'step, op);
                     }
-                }
-                OpCode::StoreCtx { depth, slot, src } => {
-                    let v = self.reg_stack[reg_base..reg_end]
-                        .get(src as usize)
-                        .copied()
-                        .unwrap_or_else(JsValue::undefined);
-                    let ctx = self
-                        .heap
-                        .context_at(self.frames[frame_idx].context(), depth);
-                    if ctx.is_some_and(|c| self.heap.set_context_slot(c, slot, v)) {
-                        Ok(None)
-                    } else {
-                        self.frames[frame_idx].ip = ip;
-                        let r = self.exec_one(frame_idx, proto_id, op);
-                        ip = self.frames[frame_idx].ip;
-                        r
-                    }
-                }
-                _ => {
-                    self.frames[frame_idx].ip = ip;
-                    let r = self.exec_one(frame_idx, proto_id, op);
-                    ip = self.frames[frame_idx].ip;
-                    r
+                    _ => fallback_exec_one!('dispatch, 'step, op),
                 }
             };
-            let step = match step {
-                Ok(Some(FrameExit::Return(val))) if frame_idx > entry_idx => {
-                    frame_idx = self.flat_return(frame_idx, val);
-                    match self.frame_cursor(frame_idx) {
-                        Some(c) => {
-                            FrameCursor {
-                                proto_id,
-                                code,
-                                constants,
-                                is_strict,
-                                ip,
-                                reg_base,
-                                reg_end,
-                            } = c;
-                        }
-                        None => return Ok(FrameExit::Return(val)),
-                    }
-                    Ok(None)
-                }
-                Ok(Some(_)) if frame_idx > entry_idx => Err(EcmaError::TypeError(
-                    "Cannot suspend a frame entered by a plain call".into(),
-                )),
-                other => other,
-            };
-            match step {
-                Ok(Some(exit)) => return Ok(exit),
-                Ok(None) => {}
-                Err(err) => {
-                    self.frames[frame_idx].ip = ip;
-                    frame_idx = self.unwind_to_handler(entry_idx, frame_idx, &err)?;
-                    match self.frame_cursor(frame_idx) {
-                        Some(c) => {
-                            FrameCursor {
-                                proto_id,
-                                code,
-                                constants,
-                                is_strict,
-                                ip,
-                                reg_base,
-                                reg_end,
-                            } = c;
-                        }
-                        None => return Err(err),
-                    }
-                }
-            }
+            self.frames[frame_idx].ip = ip;
+            frame_idx = self.unwind_to_handler(entry_idx, frame_idx, &err)?;
+            load_cursor!(frame_idx, return Err(err));
         }
     }
 
