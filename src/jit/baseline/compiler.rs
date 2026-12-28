@@ -305,6 +305,7 @@ mod x86_64_impl {
     const SIZE_DIRECT_TARGET: u32 = std::mem::size_of::<DirectCallTarget>() as u32;
     const OFF_DT_FN_PTR: i32 = offset_of!(DirectCallTarget, fn_ptr) as i32;
     const OFF_DT_REG_COUNT: i32 = offset_of!(DirectCallTarget, reg_count) as i32;
+    const OFF_DT_PARAM_COUNT: i32 = offset_of!(DirectCallTarget, param_count) as i32;
     const OFF_DT_IS_STRICT: i32 = offset_of!(DirectCallTarget, is_strict) as i32;
     const OFF_DT_HAS_REST: i32 = offset_of!(DirectCallTarget, has_rest) as i32;
     const OFF_DT_USES_NEW_TARGET: i32 = offset_of!(DirectCallTarget, uses_new_target) as i32;
@@ -547,7 +548,6 @@ mod x86_64_impl {
         define_own_prop: usize,
         get_index: usize,
         set_index: usize,
-        call: usize,
         direct_call: usize,
         new_obj: usize,
         new_arr: usize,
@@ -609,7 +609,6 @@ mod x86_64_impl {
                 define_own_prop: base + define_own_prop,
                 get_index: base + get_index,
                 set_index: base + set_index,
-                call: base + call,
                 direct_call: base + direct_call,
                 new_obj: base + new_obj,
                 new_arr: base + new_arr,
@@ -733,7 +732,7 @@ mod x86_64_impl {
         emit_imul_rr64(a, Reg::Rax, Reg::R11);
         a.add_rr(Reg::R10, Reg::Rax);
 
-        // 6. Guard `fn_ptr != 0`, no rest/unescaped args, and promote hot Baseline targets at runs >= 64.
+        // 6. Guard `fn_ptr != 0`, no rest/unescaped args, and no `new.target`.
         a.mov_rm(Reg::Rax, Reg::R10, OFF_DT_FN_PTR);
         a.test_rr(Reg::Rax, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::E));
@@ -744,14 +743,6 @@ mod x86_64_impl {
         );
         a.test_rr32(Reg::Rax, Reg::R11);
         miss.push(a.jcc_rel32(Cond::Ne));
-        a.mov_ri32(Reg::R11, crate::jit::runtime::DT_FLAG_IS_BASELINE);
-        a.test_rr32(Reg::Rax, Reg::R11);
-        let j_not_baseline = a.jcc_rel32(Cond::E);
-        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_RUNS);
-        a.cmp_ri32(Reg::Rax, 64);
-        miss.push(a.jcc_rel32(Cond::Ae));
-        let not_baseline_pos = a.pos();
-        a.patch_rel32(j_not_baseline, not_baseline_pos);
         a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_USES_NEW_TARGET);
         a.test_rr32(Reg::Rax, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::Ne));
@@ -796,12 +787,13 @@ mod x86_64_impl {
         a.cmp_rr(Reg::Rsp, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::B));
 
-        // 9. Guard `argc <= target_reg_count` and `caller_top + target_reg_count <= reg_stack_cap` (no wrap).
+        // 9. Guard `argc <= target_param_count` and `caller_top + target_reg_count <= reg_stack_cap` (no wrap).
         a.mov_rm(Reg::R11, CTX, OFF_REG_TOP_PTR);
         a.mov_rm(Reg::R11, Reg::R11, 0);
-        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_REG_COUNT);
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_PARAM_COUNT);
         a.cmp_rr32(Reg::R8, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::A));
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_REG_COUNT);
         a.add_rr(Reg::Rax, Reg::R11);
         miss.push(a.jcc_rel32(Cond::B));
         a.mov_rm(Reg::R11, CTX, OFF_REG_STACK_CAP);
@@ -933,10 +925,12 @@ mod x86_64_impl {
         a.add_rr(Reg::Rax, Reg::R9);
         a.mov_mr(Reg::R11, 0, Reg::Rax);
 
+        a.mov_rm32(Reg::R11, Reg::R10, OFF_DT_RUN_LIMIT);
+        a.cmp_ri32(Reg::R11, u32::MAX as i32);
+        let j_skip_hot_disabled = a.jcc_rel32(Cond::E);
         a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_RUNS);
         a.add_ri32(Reg::Rax, 1);
         a.mov_mr32(Reg::R10, OFF_DT_RUNS, Reg::Rax);
-        a.mov_rm32(Reg::R11, Reg::R10, OFF_DT_RUN_LIMIT);
         a.cmp_rr32(Reg::Rax, Reg::R11);
         let j_skip_hot_report = a.jcc_rel32(Cond::Ne);
         // Cold path: report hot direct call; helper never allocates, GCs, throws, or touches regs.
@@ -956,6 +950,7 @@ mod x86_64_impl {
         a.pop(Reg::Rdx);
         a.pop(Reg::Rcx);
         let skip_hot_report_pos = a.pos();
+        a.patch_rel32(j_skip_hot_disabled, skip_hot_report_pos);
         a.patch_rel32(j_skip_hot_report, skip_hot_report_pos);
 
         // Decrement fuel and update callee fields in `ctx`.
@@ -1406,7 +1401,6 @@ mod x86_64_impl {
         define_own_prop_patches: Vec<usize>,
         get_index_patches: Vec<usize>,
         set_index_patches: Vec<usize>,
-        call_patches: Vec<usize>,
         direct_call_patches: Vec<usize>,
         new_obj_patches: Vec<usize>,
         new_arr_patches: Vec<usize>,
@@ -1441,7 +1435,6 @@ mod x86_64_impl {
                 define_own_prop_patches: Vec::new(),
                 get_index_patches: Vec::new(),
                 set_index_patches: Vec::new(),
-                call_patches: Vec::new(),
                 direct_call_patches: Vec::new(),
                 new_obj_patches: Vec::new(),
                 new_arr_patches: Vec::new(),
@@ -1534,7 +1527,6 @@ mod x86_64_impl {
                 || !self.define_own_prop_patches.is_empty()
                 || !self.get_index_patches.is_empty()
                 || !self.set_index_patches.is_empty()
-                || !self.call_patches.is_empty()
                 || !self.direct_call_patches.is_empty()
                 || !self.new_obj_patches.is_empty()
                 || !self.new_arr_patches.is_empty()
@@ -1598,8 +1590,6 @@ mod x86_64_impl {
             self.emit_stub_trampoline_err(p, stubs.get_index, err_unwind_pos);
             let p = std::mem::take(&mut self.set_index_patches);
             self.emit_stub_trampoline_err(p, stubs.set_index, err_unwind_pos);
-            let p = std::mem::take(&mut self.call_patches);
-            self.emit_stub_trampoline_err(p, stubs.call, err_unwind_pos);
             let p = std::mem::take(&mut self.direct_call_patches);
             self.emit_stub_trampoline_err(p, stubs.direct_call, err_unwind_pos);
             let p = std::mem::take(&mut self.new_obj_patches);
@@ -3112,14 +3102,7 @@ mod x86_64_impl {
             self.a.mov_ri32(Reg::R9, u32::from(call_ic_idx));
             self.a.mov_ri32(Reg::Rbp, pc);
             let call_off = self.a.call_rel32();
-            if matches!(
-                call_target,
-                Some(CallTarget::JsProto { .. } | CallTarget::PolyJs { .. })
-            ) {
-                self.direct_call_patches.push(call_off);
-            } else {
-                self.call_patches.push(call_off);
-            }
+            self.direct_call_patches.push(call_off);
             let j_stub_done = j_after_host.map(|_| self.a.jmp_rel32());
 
             if let Some(ja) = j_after_host {

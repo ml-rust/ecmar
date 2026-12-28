@@ -8260,6 +8260,7 @@ impl Vm {
             && !e.disabled
             && !e.optimized
             && (self.sync_jit || !e.bg_pending)
+            && self.hot_threshold < 10_000_000
         {
             let threshold =
                 self.baseline_tier_up_threshold(proto_id, proto.has_loop, proto.code.len());
