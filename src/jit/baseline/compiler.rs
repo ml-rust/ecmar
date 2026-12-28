@@ -3697,33 +3697,84 @@ mod x86_64_impl {
             self.a.patch_rel32(j_done, done_pos);
         }
 
-        fn emit_branch_truthy(&mut self, cond_reg: u16, target: u32, jump_if_true: bool) {
+        fn emit_branch_truthy(
+            &mut self,
+            cond_reg: u16,
+            target: u32,
+            jump_if_true: bool,
+            is_backedge: bool,
+        ) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(cond_reg));
             let call_off = self.a.call_rel32();
             self.is_truthy_patches.push(call_off);
             self.a.test_rr32(Reg::Rax, Reg::Rax);
-            let j = self
-                .a
-                .jcc_rel32(if jump_if_true { Cond::Ne } else { Cond::E });
-            self.pc_patches.push((j, target));
+            if is_backedge {
+                let skip = self
+                    .a
+                    .jcc_rel32(if jump_if_true { Cond::E } else { Cond::Ne });
+                self.emit_stop_check(target);
+                let j = self.a.jmp_rel32();
+                self.pc_patches.push((j, target));
+                let skip_pos = self.a.pos();
+                self.a.patch_rel32(skip, skip_pos);
+            } else {
+                let j = self
+                    .a
+                    .jcc_rel32(if jump_if_true { Cond::Ne } else { Cond::E });
+                self.pc_patches.push((j, target));
+            }
         }
 
-        fn emit_branch_nullish(&mut self, val_reg: u16, target: u32, include_null: bool) {
+        fn emit_branch_nullish(
+            &mut self,
+            val_reg: u16,
+            target: u32,
+            include_null: bool,
+            is_backedge: bool,
+        ) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(val_reg));
             self.a.mov_ri64(Reg::Rdx, TAG_UNDEFINED);
             self.a.cmp_rr(Reg::Rax, Reg::Rdx);
             let j_undef = self.a.jcc_rel32(Cond::E);
-            self.pc_patches.push((j_undef, target));
-            if include_null {
+            if !is_backedge {
+                self.pc_patches.push((j_undef, target));
+                if include_null {
+                    self.a.mov_ri64(Reg::Rdx, TAG_NULL);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+                    let j_null = self.a.jcc_rel32(Cond::E);
+                    self.pc_patches.push((j_null, target));
+                    self.a.mov_ri64(Reg::Rdx, TAG_EMPTY);
+                    self.a.cmp_rr(Reg::Rax, Reg::Rdx);
+                    let j_empty = self.a.jcc_rel32(Cond::E);
+                    self.pc_patches.push((j_empty, target));
+                }
+                return;
+            }
+            let (j_null, j_empty) = if include_null {
                 self.a.mov_ri64(Reg::Rdx, TAG_NULL);
                 self.a.cmp_rr(Reg::Rax, Reg::Rdx);
                 let j_null = self.a.jcc_rel32(Cond::E);
-                self.pc_patches.push((j_null, target));
                 self.a.mov_ri64(Reg::Rdx, TAG_EMPTY);
                 self.a.cmp_rr(Reg::Rax, Reg::Rdx);
                 let j_empty = self.a.jcc_rel32(Cond::E);
-                self.pc_patches.push((j_empty, target));
+                (Some(j_null), Some(j_empty))
+            } else {
+                (None, None)
+            };
+            let skip = self.a.jmp_rel32();
+            let taken_pos = self.a.pos();
+            self.a.patch_rel32(j_undef, taken_pos);
+            if let Some(j_null) = j_null {
+                self.a.patch_rel32(j_null, taken_pos);
             }
+            if let Some(j_empty) = j_empty {
+                self.a.patch_rel32(j_empty, taken_pos);
+            }
+            self.emit_stop_check(target);
+            let j_target = self.a.jmp_rel32();
+            self.pc_patches.push((j_target, target));
+            let skip_pos = self.a.pos();
+            self.a.patch_rel32(skip, skip_pos);
         }
 
         fn emit_loose_eq(&mut self, pc: u32, dst: u16, a_reg: u16, b_reg: u16, invert: bool) {
@@ -4513,20 +4564,24 @@ mod x86_64_impl {
                     depth, slot, src, ..
                 } => e.emit_store_ctx(pc, depth, slot, src, true),
                 OpCode::Jump { target } => {
-                    let j = e.a.jmp_rel32();
-                    e.pc_patches.push((j, target));
+                    if target <= pc {
+                        e.emit_loop_back(target);
+                    } else {
+                        let j = e.a.jmp_rel32();
+                        e.pc_patches.push((j, target));
+                    }
                 }
                 OpCode::JumpIfFalse { cond, target } => {
-                    e.emit_branch_truthy(cond, target, false);
+                    e.emit_branch_truthy(cond, target, false, target <= pc);
                 }
                 OpCode::JumpIfTrue { cond, target } => {
-                    e.emit_branch_truthy(cond, target, true);
+                    e.emit_branch_truthy(cond, target, true, target <= pc);
                 }
                 OpCode::JumpIfUndef { val, target } => {
-                    e.emit_branch_nullish(val, target, false);
+                    e.emit_branch_nullish(val, target, false, target <= pc);
                 }
                 OpCode::JumpIfNullish { val, target } => {
-                    e.emit_branch_nullish(val, target, true);
+                    e.emit_branch_nullish(val, target, true, target <= pc);
                 }
                 OpCode::LoopBack { target } => {
                     e.emit_loop_back(target);

@@ -334,11 +334,24 @@ fn lower_to_cranelift_inner(
     let loops = LoopInfo::find_loops(graph, &dom);
 
     // Precompute backedge set `(src_bb, dst_bb)` where `dst_bb` is a loop header
-    // and `src_bb` lies in that loop's body.
+    // and `src_bb` lies in that loop's body, plus any RPO backedge so irreducible
+    // loops also receive the cooperative stop check.
     let mut backedges: HashSet<(BlockId, BlockId)> = HashSet::new();
     for lp in &loops.loops {
         for &latch in &lp.latches {
             backedges.insert((latch, lp.header));
+        }
+    }
+    let mut rpo_pos = vec![usize::MAX; graph.blocks.len()];
+    for (pos, &bb) in dom.rpo.iter().enumerate() {
+        rpo_pos[bb.idx()] = pos;
+    }
+    for &bb in &dom.rpo {
+        let src_pos = rpo_pos[bb.idx()];
+        for succ in graph.blocks[bb.idx()].term.succs().into_iter().flatten() {
+            if rpo_pos[succ.idx()] <= src_pos {
+                backedges.insert((bb, succ));
+            }
         }
     }
 
@@ -11946,17 +11959,12 @@ impl<'a> LowerState<'a> {
         let resume_pc = self.graph.blocks[dst_bb.idx()].start_pc;
         let live_regs = self.collect_backedge_live_regs(src_bb, dst_bb);
 
-        let stop_word = if cfg!(target_endian = "little") {
+        // Non-hoistable cooperative stop check: lowers to a plain `mov` on x86_64
+        // and `ldar` on aarch64, while `AtomicLoad` prevents LICM/egraph hoisting.
+        let stop_word =
             builder
                 .ins()
-                .load(types::I8, MemFlagsData::trusted(), self.stop_word_ptr, 0)
-        } else {
-            let w =
-                builder
-                    .ins()
-                    .atomic_load(types::I64, MemFlagsData::trusted(), self.stop_word_ptr);
-            builder.ins().ireduce(types::I8, w)
-        };
+                .atomic_load(types::I64, MemFlagsData::trusted(), self.stop_word_ptr);
         let stop_bit = builder.ins().band_imm_u(stop_word, 1);
         let is_stopped = builder.ins().icmp_imm_s(IntCC::NotEqual, stop_bit, 0);
         let stop_prep = builder.create_block();

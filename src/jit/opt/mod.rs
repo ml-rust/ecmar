@@ -2478,6 +2478,320 @@ impl OptGraph {
             }
         }
     }
+
+    /// Verifies structural and SSA dominance invariants on the graph.
+    pub fn verify(&self) -> Result<(), String> {
+        if self.blocks.is_empty() {
+            return Ok(());
+        }
+        if self.entry.idx() >= self.blocks.len() {
+            return Err(format!(
+                "entry block {:?} out of range (len {})",
+                self.entry,
+                self.blocks.len()
+            ));
+        }
+
+        let dom = DomTree::compute(self);
+        let reachable: HashSet<BlockId> = dom.rpo.iter().copied().collect();
+
+        // 1. Entry block must have no predecessors.
+        if !self.block(self.entry).preds.is_empty() {
+            return Err(format!(
+                "entry block {:?} has predecessors: {:?}",
+                self.entry,
+                self.block(self.entry).preds
+            ));
+        }
+
+        // Collect reachable predecessors from reachable terminators and ensure none target entry.
+        let mut reach_preds: Vec<Vec<BlockId>> = vec![Vec::new(); self.blocks.len()];
+        for &bb in &dom.rpo {
+            for succ in self.block(bb).term.succs().into_iter().flatten() {
+                if succ == self.entry {
+                    return Err(format!(
+                        "reachable block {:?} terminator targets entry block {:?}",
+                        bb, self.entry
+                    ));
+                }
+                if succ.idx() < self.blocks.len() && !reach_preds[succ.idx()].contains(&bb) {
+                    reach_preds[succ.idx()].push(bb);
+                }
+            }
+        }
+
+        // 2. Build def_block map across reachable blocks: position 0 = phi, 1 + idx = inst.
+        let mut def_block: HashMap<ValId, (BlockId, usize)> =
+            HashMap::with_capacity(self.next_val as usize);
+        for &bb in &dom.rpo {
+            let block = self.block(bb);
+            for phi in &block.phis {
+                def_block.insert(phi.id, (bb, 0));
+            }
+            for (idx, inst) in block.insts.iter().enumerate() {
+                def_block.insert(inst.id, (bb, 1 + idx));
+            }
+        }
+
+        let check_val = |val: ValId,
+                         use_bb: BlockId,
+                         use_pos: usize,
+                         allow_same_pos: bool,
+                         ctx: &str|
+         -> Result<(), String> {
+            let Some(&(def_bb, def_pos)) = def_block.get(&val) else {
+                return Err(format!(
+                    "{ctx} in {use_bb:?} uses undefined/unreachable {val:?}"
+                ));
+            };
+            if !dom.dominates(def_bb, use_bb) {
+                return Err(format!(
+                    "{ctx} in {use_bb:?} uses {val:?} defined in non-dominating {def_bb:?}"
+                ));
+            }
+            if def_bb == use_bb {
+                let ordered = if allow_same_pos {
+                    def_pos <= use_pos
+                } else {
+                    def_pos < use_pos
+                };
+                if !ordered {
+                    return Err(format!(
+                        "{ctx} in {use_bb:?} at pos {use_pos} uses {val:?} defined at pos {def_pos}"
+                    ));
+                }
+            }
+            Ok(())
+        };
+
+        let check_frame =
+            |frame_idx: u32, use_bb: BlockId, use_pos: usize, ctx: &str| -> Result<(), String> {
+                let mut cur = self.frames.get(frame_idx as usize);
+                while let Some(frame) = cur {
+                    for &(_, val) in &frame.live_regs {
+                        check_val(val, use_bb, use_pos, true, ctx)?;
+                    }
+                    cur = frame.caller.as_deref();
+                }
+                Ok(())
+            };
+
+        // 3. Check phi predecessor matching and phi operand dominance.
+        for &bb in &dom.rpo {
+            let block = self.block(bb);
+            let rpreds = &reach_preds[bb.idx()];
+            for phi in &block.phis {
+                if rpreds.len() > 1 {
+                    let mut counts: HashMap<BlockId, usize> = HashMap::with_capacity(rpreds.len());
+                    for &(pred, _) in &phi.args {
+                        if !reachable.contains(&pred) || !rpreds.contains(&pred) {
+                            return Err(format!(
+                                "phi {:?} in {bb:?} has unexpected predecessor arg from {pred:?}",
+                                phi.id
+                            ));
+                        }
+                        *counts.entry(pred).or_insert(0) += 1;
+                    }
+                    for &pred in rpreds {
+                        match counts.get(&pred).copied().unwrap_or(0) {
+                            0 => {
+                                return Err(format!(
+                                    "phi {:?} in {bb:?} missing reachable predecessor {pred:?}",
+                                    phi.id
+                                ));
+                            }
+                            1 => {}
+                            n => {
+                                return Err(format!(
+                                    "phi {:?} in {bb:?} has {n} args for predecessor {pred:?}",
+                                    phi.id
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    for &pred in rpreds {
+                        if !phi.args.iter().any(|&(p, _)| p == pred) {
+                            return Err(format!(
+                                "phi {:?} in {bb:?} missing reachable predecessor {pred:?}",
+                                phi.id
+                            ));
+                        }
+                    }
+                }
+
+                for &(pred, val) in &phi.args {
+                    if reachable.contains(&pred) {
+                        let Some(&(def_bb, _)) = def_block.get(&val) else {
+                            return Err(format!(
+                                "phi {:?} in {bb:?} arg from {pred:?} uses undefined/unreachable {val:?}",
+                                phi.id
+                            ));
+                        };
+                        if !dom.dominates(def_bb, pred) {
+                            return Err(format!(
+                                "phi {:?} in {bb:?} arg from {pred:?} uses {val:?} defined in non-dominating {def_bb:?}",
+                                phi.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Check instruction operands, FrameStates, and terminator uses.
+        for &bb in &dom.rpo {
+            let block = self.block(bb);
+            for (idx, inst) in block.insts.iter().enumerate() {
+                let inst_pos = 1 + idx;
+                let mut err: Option<String> = None;
+                visit_op_operands(&inst.op, |val| {
+                    if err.is_none()
+                        && let Err(e) = check_val(val, bb, inst_pos, false, "inst operand")
+                    {
+                        err = Some(e);
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                if let Some(frame_idx) = op_frame(&inst.op) {
+                    check_frame(frame_idx, bb, inst_pos, "FrameState")?;
+                }
+            }
+            match block.term {
+                Terminator::Branch { cond, .. } => {
+                    check_val(cond, bb, usize::MAX, true, "branch cond")?;
+                }
+                Terminator::Return(val) => {
+                    check_val(val, bb, usize::MAX, true, "return value")?;
+                }
+                Terminator::Deopt { frame } => {
+                    check_frame(frame, bb, usize::MAX, "deopt FrameState")?;
+                }
+                Terminator::Jump(_) | Terminator::Unreachable => {}
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Exhaustively returns the `frame: u32` index carried by `op`, if any.
+#[inline]
+fn op_frame(op: &Op) -> Option<u32> {
+    match op {
+        Op::BytecodeOp { frame, .. }
+        | Op::ColdThrow { frame, .. }
+        | Op::CheckInt { frame, .. }
+        | Op::CheckNumber { frame, .. }
+        | Op::CheckBool { frame, .. }
+        | Op::CheckShape { frame, .. }
+        | Op::CheckShapeWritable { frame, .. }
+        | Op::CheckSeq { frame, .. }
+        | Op::CheckDenseArray { frame, .. }
+        | Op::CheckTypedArray { frame, .. }
+        | Op::CheckBounds { frame, .. }
+        | Op::CheckCallee { frame, .. }
+        | Op::CheckValidityCell { frame, .. }
+        | Op::CheckNotHole { frame, .. }
+        | Op::CheckIterationIntact { frame, .. }
+        | Op::CheckArrayMethod { frame, .. }
+        | Op::CheckArrayProtoMethod { frame, .. }
+        | Op::CheckCollectionProtoMethod { frame, .. }
+        | Op::CheckArraySpeciesOk { frame, .. }
+        | Op::TruncF64ToI32 { frame, .. }
+        | Op::ArithI32 { frame, .. }
+        | Op::CmpBoxed { frame, .. }
+        | Op::GenericArith { frame, .. }
+        | Op::GenericBit { frame, .. }
+        | Op::GenericToNumeric { frame, .. }
+        | Op::LoadSeqLen { frame, .. }
+        | Op::LoadSeqDataPtr { frame, .. }
+        | Op::CheckDenseVecArray { frame, .. }
+        | Op::LoadDenseVecLen { frame, .. }
+        | Op::LoadDenseVecDataPtr { frame, .. }
+        | Op::LoadDenseVecElem { frame, .. }
+        | Op::LoadSeqElement { frame, .. }
+        | Op::StoreSeqElement { frame, .. }
+        | Op::GetGlobal { frame, .. }
+        | Op::SetGlobal { frame, .. }
+        | Op::LoadCtx { frame, .. }
+        | Op::LoadCtxFrom { frame, .. }
+        | Op::GetProp { frame, .. }
+        | Op::GetPropPoly { frame, .. }
+        | Op::GetSuperProp { frame, .. }
+        | Op::GetPropMega { frame, .. }
+        | Op::GetArrayProtoProp { frame, .. }
+        | Op::ConcatN { frame, .. }
+        | Op::GetIndexSlow { frame, .. }
+        | Op::GetIndexKeyed { frame, .. }
+        | Op::HasProp { frame, .. }
+        | Op::ObjectKeys { frame, .. }
+        | Op::ForInHasKey { frame, .. }
+        | Op::SetProp { frame, .. }
+        | Op::SetPropPoly { frame, .. }
+        | Op::SetPropMega { frame, .. }
+        | Op::SetPropTransition { frame, .. }
+        | Op::GetPrivate { frame, .. }
+        | Op::SetPrivate { frame, .. }
+        | Op::NewObject { frame, .. }
+        | Op::NewObjectWithShape { frame, .. }
+        | Op::NewArray { frame, .. }
+        | Op::ArrayNewDense { frame, .. }
+        | Op::ArrayPushOne { frame, .. }
+        | Op::CollectionCall { frame, .. }
+        | Op::StoreCtx { frame, .. }
+        | Op::StoreCtxChecked { frame, .. }
+        | Op::StoreCtxFrom { frame, .. }
+        | Op::Call { frame, .. }
+        | Op::DirectNativeCall { frame, .. }
+        | Op::GenericCall { frame, .. } => Some(*frame),
+        Op::ConstI32(_)
+        | Op::ConstF64(_)
+        | Op::ConstBool(_)
+        | Op::ConstUndef
+        | Op::ConstNull
+        | Op::ConstBoxed(_)
+        | Op::Param(_)
+        | Op::LoadReg { .. }
+        | Op::LoadConstStr { .. }
+        | Op::This
+        | Op::UnboxI32(_)
+        | Op::UnboxF64(_)
+        | Op::UnboxBool(_)
+        | Op::BoxI32(_)
+        | Op::BoxF64(_)
+        | Op::BoxBool(_)
+        | Op::I32ToF64(_)
+        | Op::F64ToI32(_)
+        | Op::ArithI32Wrap { .. }
+        | Op::ArithF64 { .. }
+        | Op::BitI32 { .. }
+        | Op::CmpI32 { .. }
+        | Op::CmpF64 { .. }
+        | Op::Truthy(_)
+        | Op::NotBool(_)
+        | Op::ArrayLen { .. }
+        | Op::ArrayDataPtr { .. }
+        | Op::TypedArrayLen { .. }
+        | Op::TypedArrayDataPtr { .. }
+        | Op::LoadSeqTag { .. }
+        | Op::LoadElement { .. }
+        | Op::StoreElement { .. }
+        | Op::LoadFnCtx { .. }
+        | Op::LoadField { .. }
+        | Op::ForInSnapShape { .. }
+        | Op::ForInSnapPacked { .. }
+        | Op::StoreField { .. }
+        | Op::AllocObject { .. }
+        | Op::PushTry { .. }
+        | Op::PopTry
+        | Op::Typeof { .. }
+        | Op::AllocClosure { .. }
+        | Op::Copy(_)
+        | Op::Nop => None,
+    }
 }
 
 /// Dominator tree computed via the Cooper–Harvey–Kennedy iterative algorithm.
@@ -2693,7 +3007,9 @@ impl LoopInfo {
                 .collect();
             let preheader = if outside_preds.len() == 1 {
                 let ph = outside_preds[0];
-                if dom.dominates(ph, header) {
+                if dom.dominates(ph, header)
+                    && graph.blocks[ph.idx()].term == Terminator::Jump(header)
+                {
                     Some(ph)
                 } else {
                     None
@@ -2914,7 +3230,17 @@ pub fn try_build_ir<'a>(
         osr_entry,
         lookup_callee,
     )?;
+    debug_assert_eq!(
+        graph.verify(),
+        Ok(()),
+        "OptGraph SSA verify failed (after build)"
+    );
     optimize(&mut graph);
+    debug_assert_eq!(
+        graph.verify(),
+        Ok(()),
+        "OptGraph SSA verify failed (after optimize)"
+    );
     if graph.needs_virtual_deopt_materialization {
         return Err(OptRefusalReason::GeneralForm {
             op_name: "VirtualObject",

@@ -938,7 +938,14 @@ impl Arm64BaselineEmitter {
         self.patch_b26(j_done, done_pos);
     }
 
-    fn emit_branch_truthy(&mut self, cond_reg: u16, target: u32, jump_if_true: bool) {
+    fn emit_branch_truthy(
+        &mut self,
+        cond_reg: u16,
+        target: u32,
+        jump_if_true: bool,
+        is_backedge: bool,
+    ) {
+        let mut taken_patches = Vec::new();
         self.a.ldr_u64(Reg::X0, REGS, reg_off(cond_reg));
         self.a.mov_imm64(Reg::X9, TAG_MASK);
         self.a.and_rr(Reg::X1, Reg::X0, Reg::X9);
@@ -961,7 +968,11 @@ impl Arm64BaselineEmitter {
             self.patch_b26(skip, after_pos);
             b
         };
-        self.pc_patches.push((j_int_b26, target));
+        if is_backedge {
+            taken_patches.push(j_int_b26);
+        } else {
+            self.pc_patches.push((j_int_b26, target));
+        }
         let done_int = self.a.b_rel26();
 
         let pos_not_int = self.a.pos();
@@ -984,7 +995,11 @@ impl Arm64BaselineEmitter {
             self.patch_b26(skip, after_pos);
             b
         };
-        self.pc_patches.push((j_bool_b26, target));
+        if is_backedge {
+            taken_patches.push(j_bool_b26);
+        } else {
+            self.pc_patches.push((j_bool_b26, target));
+        }
         let done_bool = self.a.b_rel26();
 
         let pos_not_bool = self.a.pos();
@@ -1019,13 +1034,34 @@ impl Arm64BaselineEmitter {
             self.patch_b26(skip, after_pos);
             b
         };
-        self.pc_patches.push((j_slow_b26, target));
+        if is_backedge {
+            taken_patches.push(j_slow_b26);
+        } else {
+            self.pc_patches.push((j_slow_b26, target));
+        }
         let done_slow = self.a.b_rel26();
 
         let nullish_pos = self.a.pos();
         self.patch_b19(is_null, nullish_pos);
         self.patch_b19(is_undef, nullish_pos);
-        if !jump_if_true {
+        if is_backedge {
+            let skip_null = if jump_if_true {
+                Some(self.a.b_rel26())
+            } else {
+                None
+            };
+            let taken_pos = self.a.pos();
+            for p in taken_patches {
+                self.patch_b26(p, taken_pos);
+            }
+            self.emit_stop_check(target);
+            let j_target = self.a.b_rel26();
+            self.pc_patches.push((j_target, target));
+            if let Some(skip) = skip_null {
+                let done_pos = self.a.pos();
+                self.patch_b26(skip, done_pos);
+            }
+        } else if !jump_if_true {
             let j_null = self.a.b_rel26();
             self.pc_patches.push((j_null, target));
         }
@@ -2452,14 +2488,18 @@ pub(crate) fn compile_baseline_arm64_bytes(
                 depth, slot, src, ..
             } => e.emit_store_ctx(pc, depth, slot, src, true),
             OpCode::Jump { target } => {
-                let j = e.a.b_rel26();
-                e.pc_patches.push((j, target));
+                if target <= pc {
+                    e.emit_loop_back(target);
+                } else {
+                    let j = e.a.b_rel26();
+                    e.pc_patches.push((j, target));
+                }
             }
             OpCode::JumpIfFalse { cond, target } => {
-                e.emit_branch_truthy(cond, target, false);
+                e.emit_branch_truthy(cond, target, false, target <= pc);
             }
             OpCode::JumpIfTrue { cond, target } => {
-                e.emit_branch_truthy(cond, target, true);
+                e.emit_branch_truthy(cond, target, true, target <= pc);
             }
             OpCode::LoopBack { target } => {
                 e.emit_loop_back(target);

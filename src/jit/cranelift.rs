@@ -5900,7 +5900,11 @@ fn emit_op(
                 blocks.get(target_usize).copied().flatten()?
             };
             state.record_edge_facts(blk);
-            builder.ins().jump(blk, &[]);
+            if target <= pc {
+                emit_backedge_checks(builder, state, pc, blk);
+            } else {
+                builder.ins().jump(blk, &[]);
+            }
             Some(true)
         }
         OpCode::LoopBack { target } => emit_loop_back(builder, state, pc, blocks, target),
@@ -23911,16 +23915,12 @@ fn emit_eq(
     Some(false)
 }
 
-fn emit_loop_back(
+fn emit_backedge_checks(
     builder: &mut FunctionBuilder<'_>,
     state: &IrState<'_>,
     pc: u32,
-    blocks: &[Option<Block>],
-    target: u32,
-) -> Option<bool> {
-    let blk = blocks.get(target as usize).copied().flatten()?;
-    state.record_edge_facts(blk);
-
+    blk: Block,
+) {
     // Non-hoistable cooperative stop check: lowers to a plain `mov` on x86_64
     // and `ldar` on aarch64, while `AtomicLoad` prevents LICM/egraph hoisting.
     let stop_word =
@@ -23946,7 +23946,7 @@ fn emit_loop_back(
     builder.switch_to_block(after_stop);
     if !state.has_fuel_limit {
         builder.ins().jump(blk, &[]);
-        return Some(true);
+        return;
     }
     let fuel = builder.use_var(state.fuel_var);
     let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, fuel, 0);
@@ -23966,6 +23966,18 @@ fn emit_loop_back(
     let next_fuel = builder.ins().iadd_imm_s(fuel, -1);
     builder.def_var(state.fuel_var, next_fuel);
     builder.ins().jump(blk, &[]);
+}
+
+fn emit_loop_back(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    blocks: &[Option<Block>],
+    target: u32,
+) -> Option<bool> {
+    let blk = blocks.get(target as usize).copied().flatten()?;
+    state.record_edge_facts(blk);
+    emit_backedge_checks(builder, state, pc, blk);
     Some(true)
 }
 
@@ -24007,9 +24019,11 @@ fn emit_cond_branch_with_loop_edges(
         next_block?
     };
 
+    let is_backedge = target <= pc;
+    let target_needs_edge = target_exits || is_backedge;
     state.record_edge_facts(target_dest);
     state.record_edge_facts(fall_dest);
-    if !target_exits && !fall_exits {
+    if !target_needs_edge && !fall_exits {
         if on_true {
             builder.ins().brif(cond, target_dest, &[], fall_dest, &[]);
         } else {
@@ -24018,7 +24032,7 @@ fn emit_cond_branch_with_loop_edges(
         return Some(true);
     }
 
-    let t_blk = if target_exits {
+    let t_blk = if target_needs_edge {
         builder.create_block()
     } else {
         target_dest
@@ -24033,10 +24047,16 @@ fn emit_cond_branch_with_loop_edges(
     } else {
         builder.ins().brif(cond, f_blk, &[], t_blk, &[]);
     }
-    if target_exits {
+    if target_needs_edge {
         builder.switch_to_block(t_blk);
-        state.box_active_modified_to_val_vars(builder);
-        builder.ins().jump(target_dest, &[]);
+        if target_exits {
+            state.box_active_modified_to_val_vars(builder);
+        }
+        if is_backedge {
+            emit_backedge_checks(builder, state, pc, target_dest);
+        } else {
+            builder.ins().jump(target_dest, &[]);
+        }
     }
     if fall_exits {
         builder.switch_to_block(f_blk);

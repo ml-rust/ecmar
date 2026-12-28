@@ -1723,12 +1723,41 @@ pub fn build_graph_with_lookup<'a>(
     leaders.sort_unstable();
     leaders.dedup();
 
+    // Detect if pc 0 has any incoming CFG edge (loop header / jump target) or is an OSR entry.
+    // When true, prepend a synthetic empty entry block BlockId(0) with range (0, 0) so the real
+    // pc 0 block shifts to BlockId(1) and receives block-entry phis and OSR wiring.
+    let mut pc0_has_pred = osr_entry == Some(0) || loop_header_pcs.contains(&0);
+    if !pc0_has_pred {
+        for op in code.iter() {
+            let target = match *op {
+                OpCode::Jump { target }
+                | OpCode::LoopBack { target }
+                | OpCode::JumpIfTrue { target, .. }
+                | OpCode::JumpIfFalse { target, .. }
+                | OpCode::JumpIfNullish { target, .. }
+                | OpCode::JumpIfUndef { target, .. } => Some(target),
+                _ => None,
+            };
+            if target == Some(0) {
+                pc0_has_pred = true;
+                break;
+            }
+        }
+    }
+
     let mut graph = OptGraph::new(proto_id, proto.param_count, proto.reg_count, deopted_pcs);
     graph.index_feedback = index_feedback;
     graph.osr_entry = osr_entry;
     graph.pc_dst = code.iter().map(op_dst_reg).collect();
-    let mut pc_to_block: HashMap<u32, BlockId> = HashMap::with_capacity(leaders.len());
-    let mut block_ranges: Vec<(u32, u32)> = Vec::with_capacity(leaders.len());
+    let mut pc_to_block: HashMap<u32, BlockId> =
+        HashMap::with_capacity(leaders.len() + usize::from(pc0_has_pred));
+    let mut block_ranges: Vec<(u32, u32)> =
+        Vec::with_capacity(leaders.len() + usize::from(pc0_has_pred));
+
+    if pc0_has_pred {
+        let _entry_bb = graph.add_block(0);
+        block_ranges.push((0, 0));
+    }
 
     for (idx, &start) in leaders.iter().enumerate() {
         let end = leaders.get(idx + 1).copied().unwrap_or(code_len);
@@ -1748,6 +1777,15 @@ pub fn build_graph_with_lookup<'a>(
     let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); num_blocks];
     for (bi, &(start, end)) in block_ranges.iter().enumerate() {
         if end == start {
+            if pc0_has_pred && bi == 0 {
+                let tbb = BlockId(1);
+                if !succs[0].contains(&tbb) {
+                    succs[0].push(tbb);
+                }
+                if !preds[tbb.idx()].contains(&BlockId(0)) {
+                    preds[tbb.idx()].push(BlockId(0));
+                }
+            }
             continue;
         }
         let last_pc = end - 1;
@@ -1930,6 +1968,7 @@ pub fn build_graph_with_lookup<'a>(
             init
         } else if preds[bi].len() == 1
             && !graph.blocks[bi].is_loop_header
+            && osr_entry != Some(graph.blocks[bi].start_pc)
             && !preds[bi].iter().any(|p| p.idx() >= bi)
             && !reg_out[preds[bi][0].idx()].is_empty()
         {
@@ -1956,6 +1995,12 @@ pub fn build_graph_with_lookup<'a>(
             }
             init
         };
+
+        if pc0_has_pred && bi == 0 {
+            graph.block_mut(bb).term = Terminator::Jump(BlockId(1));
+            reg_out[0] = cur_regs;
+            continue;
+        }
 
         let mut scalar_ctx_vals: Option<Vec<ValId>> = None;
 
