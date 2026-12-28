@@ -17,6 +17,8 @@ pub const DT_FLAG_HAS_REST: u32 = 1 << 0;
 pub const DT_FLAG_UNESCAPED_ARGS: u32 = 1 << 1;
 /// `DirectCallTarget::has_rest` bit: `fn_ptr` currently points to Baseline code (not Tier 2).
 pub const DT_FLAG_IS_BASELINE: u32 = 1 << 2;
+/// `DirectCallTarget::has_rest` bit: caller may skip `TAG_UNDEFINED` fill for `param_count..reg_count`.
+pub(crate) const DT_FLAG_SKIP_LOCAL_INIT: u32 = 1 << 4;
 
 /// Fixed-layout (`#[repr(C)]`) direct native-to-native call target descriptor.
 #[repr(C)]

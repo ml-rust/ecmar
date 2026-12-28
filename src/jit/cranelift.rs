@@ -11948,18 +11948,12 @@ fn emit_direct_call_sequence_ext(
         state.ctx_ptr,
         offset_of!(JitContext, reg_stack_cap) as i32,
     );
-    let need_rest_flags =
-        callee_has_rest != Some(false) || callee_unescaped_args != Some(false) || !static_argc_fits;
-    let target_has_rest_flags = if need_rest_flags {
-        Some(builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            target_ptr,
-            offset_of!(DirectCallTarget, has_rest) as i32,
-        ))
-    } else {
-        None
-    };
+    let target_has_rest_flags = Some(builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        target_ptr,
+        offset_of!(DirectCallTarget, has_rest) as i32,
+    ));
     let (is_unescaped_args, zero_ptr_guard) = match callee_unescaped_args {
         Some(false) => (None, None),
         _ => {
@@ -12167,7 +12161,10 @@ fn emit_direct_call_sequence_ext(
                 (i * 8) as i32,
             );
         }
-        for i in arg_vals.len()..usize::from(kc.reg_count) {
+        let param_fill_end = usize::from(kc.param_count)
+            .max(arg_vals.len())
+            .min(usize::from(kc.reg_count));
+        for i in arg_vals.len()..param_fill_end {
             builder.ins().store(
                 MemFlagsData::trusted(),
                 undef_v,
@@ -12175,7 +12172,57 @@ fn emit_direct_call_sequence_ext(
                 (i * 8) as i32,
             );
         }
+        if param_fill_end < usize::from(kc.reg_count) {
+            let flags = target_has_rest_flags?;
+            let skip_bit = builder.ins().band_imm_s(
+                flags,
+                i64::from(crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT),
+            );
+            let do_init = builder.ins().icmp_imm_s(IntCC::Equal, skip_bit, 0);
+            let init_locals_blk = builder.create_block();
+            let after_init_blk = builder.create_block();
+            builder.set_cold_block(init_locals_blk);
+            builder
+                .ins()
+                .brif(do_init, init_locals_blk, &[], after_init_blk, &[]);
+            builder.switch_to_block(init_locals_blk);
+            for i in param_fill_end..usize::from(kc.reg_count) {
+                builder.ins().store(
+                    MemFlagsData::trusted(),
+                    undef_v,
+                    callee_regs_ptr,
+                    (i * 8) as i32,
+                );
+            }
+            builder.ins().jump(after_init_blk, &[]);
+            builder.switch_to_block(after_init_blk);
+        }
     } else {
+        let flags = target_has_rest_flags?;
+        let skip_bit = builder.ins().band_imm_s(
+            flags,
+            i64::from(crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT),
+        );
+        let skip_local_init = builder.ins().icmp_imm_s(IntCC::NotEqual, skip_bit, 0);
+        let target_param_count_32 = if let Some(kc) = known_callee {
+            builder.ins().iconst(types::I32, i64::from(kc.param_count))
+        } else {
+            builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                target_ptr,
+                offset_of!(DirectCallTarget, param_count) as i32,
+            )
+        };
+        let target_param_count = if state.ptr_ty == types::I32 {
+            target_param_count_32
+        } else {
+            builder.ins().uextend(state.ptr_ty, target_param_count_32)
+        };
+        let fill_limit =
+            builder
+                .ins()
+                .select(skip_local_init, target_param_count, target_reg_count);
         let fill_idx_var = builder.declare_var(state.ptr_ty);
         builder.def_var(fill_idx_var, argc_ptr);
         let fill_hdr = builder.create_block();
@@ -12267,7 +12314,7 @@ fn emit_direct_call_sequence_ext(
         let cur_fill = builder.use_var(fill_idx_var);
         let more_fill = builder
             .ins()
-            .icmp(IntCC::UnsignedLessThan, cur_fill, target_reg_count);
+            .icmp(IntCC::UnsignedLessThan, cur_fill, fill_limit);
         builder
             .ins()
             .brif(more_fill, fill_body, &[], fill_done, &[]);
@@ -12716,7 +12763,28 @@ fn emit_direct_call_sequence_ext(
         offset_of!(JitContext, global_ics_len) as i32,
     );
 
-    // Count direct calls on the already-hot `DirectCallTarget` cache line.
+    // Count direct calls on the already-hot `DirectCallTarget` cache line only
+    // when `run_limit != u32::MAX` (avoids dirtying the cache line for Tier-2 targets).
+    let run_limit = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        target_ptr,
+        offset_of!(DirectCallTarget, run_limit) as i32,
+    );
+    let runs_enabled =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, run_limit, i64::from(u32::MAX as i32));
+    let count_runs_blk = builder.create_block();
+    builder.set_cold_block(count_runs_blk);
+    let report_hot_blk = builder.create_block();
+    builder.set_cold_block(report_hot_blk);
+    let after_runs_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(runs_enabled, count_runs_blk, &[], after_runs_blk, &[]);
+    builder.switch_to_block(count_runs_blk);
+    builder.seal_block(count_runs_blk);
     let prev_runs = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
@@ -12730,16 +12798,7 @@ fn emit_direct_call_sequence_ext(
         target_ptr,
         offset_of!(DirectCallTarget, runs) as i32,
     );
-    let run_limit = builder.ins().load(
-        types::I32,
-        MemFlagsData::trusted(),
-        target_ptr,
-        offset_of!(DirectCallTarget, run_limit) as i32,
-    );
     let hit_run_limit = builder.ins().icmp(IntCC::Equal, next_runs, run_limit);
-    let report_hot_blk = builder.create_block();
-    builder.set_cold_block(report_hot_blk);
-    let after_runs_blk = builder.create_block();
     builder
         .ins()
         .brif(hit_run_limit, report_hot_blk, &[], after_runs_blk, &[]);

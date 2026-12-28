@@ -8245,14 +8245,21 @@ impl Vm {
         let reg_count = u32::from(proto.reg_count);
         let param_count = u32::from(proto.param_count);
         let is_strict = u32::from(proto.is_strict || proto.is_arrow);
+        let is_baseline = jit_entry.is_some_and(|e| e.tier == JitCodeTier::Baseline);
+        let unescaped_args = (proto.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0;
         let has_rest = u32::from(proto.has_rest)
-            | if (proto.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0 {
+            | if unescaped_args {
                 crate::jit::runtime::DT_FLAG_UNESCAPED_ARGS
             } else {
                 0
             }
-            | if jit_entry.is_some_and(|e| e.tier == JitCodeTier::Baseline) {
+            | if is_baseline {
                 crate::jit::runtime::DT_FLAG_IS_BASELINE
+            } else {
+                0
+            }
+            | if !is_baseline && !unescaped_args && !proto.has_rest {
+                crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT
             } else {
                 0
             };

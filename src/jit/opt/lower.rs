@@ -33,8 +33,9 @@ use crate::jit::cranelift::{
     JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_INT,
 };
 use crate::jit::runtime::{
-    DT_FLAG_HAS_REST, DT_FLAG_IS_BASELINE, DT_FLAG_UNESCAPED_ARGS, DirectCallTarget, JitAllocState,
-    JitContext, JitFrame, JitHelpers, SINGLE_OP_BAILOUT, SINGLE_OP_OK, SINGLE_OP_RETURN,
+    DT_FLAG_HAS_REST, DT_FLAG_IS_BASELINE, DT_FLAG_SKIP_LOCAL_INIT, DT_FLAG_UNESCAPED_ARGS,
+    DirectCallTarget, JitAllocState, JitContext, JitFrame, JitHelpers, SINGLE_OP_BAILOUT,
+    SINGLE_OP_OK, SINGLE_OP_RETURN,
 };
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::FrameStackRaw;
@@ -1168,6 +1169,8 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, regs_ptr) as i32,
         );
+        let reg_count = usize::from(self.graph.reg_count);
+        let mut written = vec![false; reg_count];
         if let Some(fs) = self.graph.frames.get(frame_idx as usize) {
             for &(reg, vid) in &fs.live_regs {
                 if let Some((val, repr)) = self.get_val(vid) {
@@ -1175,6 +1178,22 @@ impl<'a> LowerState<'a> {
                     builder
                         .ins()
                         .store(MemFlagsData::trusted(), boxed, regs_ptr, (reg as i32) * 8);
+                    if let Some(slot) = written.get_mut(reg as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        if written.iter().any(|&w| !w) {
+            let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+            for (reg, &is_written) in written.iter().enumerate() {
+                if !is_written {
+                    builder.ins().store(
+                        MemFlagsData::trusted(),
+                        undef_v,
+                        regs_ptr,
+                        (reg as i32) * 8,
+                    );
                 }
             }
         }
@@ -2589,22 +2608,32 @@ impl<'a> LowerState<'a> {
         }
         let argc_ptr = builder.ins().iconst(self.ptr_ty, arg_vals.len() as i64);
         let one = builder.ins().iconst(self.ptr_ty, 1);
-        let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-        let fill_idx_var = builder.declare_var(self.ptr_ty);
-        builder.def_var(fill_idx_var, argc_ptr);
-        let fill_hdr = builder.create_block();
+        let skip_local_bit = builder
+            .ins()
+            .band_imm_s(has_rest_flags, i64::from(DT_FLAG_SKIP_LOCAL_INIT));
+        let skip_local_init = builder.ins().icmp_imm_s(IntCC::NotEqual, skip_local_bit, 0);
+        let target_param_count = if self.ptr_ty == types::I32 {
+            target_param_count_32
+        } else {
+            builder.ins().uextend(self.ptr_ty, target_param_count_32)
+        };
+        let fill_limit =
+            builder
+                .ins()
+                .select(skip_local_init, target_param_count, target_reg_count);
+        let need_fill = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, argc_ptr, fill_limit);
         let fill_body = builder.create_block();
         let fill_done = builder.create_block();
-        builder.ins().jump(fill_hdr, &[]);
-        builder.switch_to_block(fill_hdr);
-        let cur_fill = builder.use_var(fill_idx_var);
-        let more_fill = builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, cur_fill, target_reg_count);
+        let fill_idx_var = builder.declare_var(self.ptr_ty);
+        builder.def_var(fill_idx_var, argc_ptr);
         builder
             .ins()
-            .brif(more_fill, fill_body, &[], fill_done, &[]);
+            .brif(need_fill, fill_body, &[], fill_done, &[]);
         builder.switch_to_block(fill_body);
+        let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+        let cur_fill = builder.use_var(fill_idx_var);
         let fill_off = builder.ins().imul(cur_fill, eight);
         let fill_addr = builder.ins().iadd(callee_regs_ptr, fill_off);
         builder
@@ -2612,7 +2641,12 @@ impl<'a> LowerState<'a> {
             .store(MemFlagsData::trusted(), undef_v, fill_addr, 0);
         let next_fill = builder.ins().iadd(cur_fill, one);
         builder.def_var(fill_idx_var, next_fill);
-        builder.ins().jump(fill_hdr, &[]);
+        let more_fill = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, next_fill, fill_limit);
+        builder
+            .ins()
+            .brif(more_fill, fill_body, &[], fill_done, &[]);
         builder.switch_to_block(fill_done);
 
         // Push callee JitFrame.
@@ -2703,18 +2737,28 @@ impl<'a> LowerState<'a> {
             .store(MemFlagsData::trusted(), new_top, reg_top_ptr, 0);
 
         // Save caller dynamic fields before swapping JitContext.
-        let caller_proto_id = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            self.ctx_ptr,
-            offset_of!(JitContext, proto_id) as i32,
-        );
-        let caller_reg_count = builder.ins().load(
-            self.ptr_ty,
-            MemFlagsData::trusted(),
-            self.ctx_ptr,
-            offset_of!(JitContext, reg_count) as i32,
-        );
+        // `proto_id` and `reg_count` are compile-time constants except standalone unit-test
+        // compilations where `self.graph.proto_id == u32::MAX`.
+        let saved_caller_proto_id = if self.graph.proto_id == u32::MAX {
+            Some(builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, proto_id) as i32,
+            ))
+        } else {
+            None
+        };
+        let saved_caller_reg_count = if self.graph.proto_id == u32::MAX {
+            Some(builder.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, reg_count) as i32,
+            ))
+        } else {
+            None
+        };
         let caller_frame_idx = builder.ins().load(
             self.ptr_ty,
             MemFlagsData::trusted(),
@@ -2738,18 +2782,6 @@ impl<'a> LowerState<'a> {
             MemFlagsData::trusted(),
             self.ctx_ptr,
             offset_of!(JitContext, reg_base) as i32,
-        );
-        let caller_cur_args_base = builder.ins().load(
-            self.ptr_ty,
-            MemFlagsData::trusted(),
-            self.ctx_ptr,
-            offset_of!(JitContext, cur_args_base) as i32,
-        );
-        let caller_cur_argc = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            self.ctx_ptr,
-            offset_of!(JitContext, cur_argc) as i32,
         );
         let caller_gics_ptr = builder.ins().load(
             self.ptr_ty,
@@ -2788,26 +2820,6 @@ impl<'a> LowerState<'a> {
             target_reg_count,
             self.ctx_ptr,
             offset_of!(JitContext, reg_count) as i32,
-        );
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            caller_top,
-            self.ctx_ptr,
-            offset_of!(JitContext, cur_args_base) as i32,
-        );
-        let child_argc_v32 = builder.ins().iconst(types::I32, arg_vals.len() as i64);
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            child_argc_v32,
-            self.ctx_ptr,
-            offset_of!(JitContext, cur_argc) as i32,
-        );
-        let no_deopt_site = builder.ins().iconst(types::I32, i64::from(u32::MAX));
-        builder.ins().store(
-            MemFlagsData::trusted(),
-            no_deopt_site,
-            self.ctx_ptr,
-            offset_of!(JitContext, deopt_site_id) as i32,
         );
         builder.ins().store(
             MemFlagsData::trusted(),
@@ -2852,8 +2864,28 @@ impl<'a> LowerState<'a> {
             offset_of!(JitContext, global_ics_len) as i32,
         );
 
-        // Count direct calls on the already-hot `DirectCallTarget` cache line so
-        // Baseline callees tier up to Tier-2 `opt`.
+        // Count direct calls on the already-hot `DirectCallTarget` cache line only
+        // when `run_limit != u32::MAX` (avoids dirtying the cache line for Tier-2 targets).
+        let run_limit = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, run_limit) as i32,
+        );
+        let runs_enabled =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, run_limit, i64::from(u32::MAX as i32));
+        let count_runs_blk = builder.create_block();
+        builder.set_cold_block(count_runs_blk);
+        let report_hot_blk = builder.create_block();
+        builder.set_cold_block(report_hot_blk);
+        let after_runs_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(runs_enabled, count_runs_blk, &[], after_runs_blk, &[]);
+        builder.switch_to_block(count_runs_blk);
+        builder.seal_block(count_runs_blk);
         let prev_runs = builder.ins().load(
             types::I32,
             MemFlagsData::trusted(),
@@ -2867,16 +2899,7 @@ impl<'a> LowerState<'a> {
             target_ptr,
             offset_of!(DirectCallTarget, runs) as i32,
         );
-        let run_limit = builder.ins().load(
-            types::I32,
-            MemFlagsData::trusted(),
-            target_ptr,
-            offset_of!(DirectCallTarget, run_limit) as i32,
-        );
         let hit_run_limit = builder.ins().icmp(IntCC::Equal, next_runs, run_limit);
-        let report_hot_blk = builder.create_block();
-        builder.set_cold_block(report_hot_blk);
-        let after_runs_blk = builder.create_block();
         builder
             .ins()
             .brif(hit_run_limit, report_hot_blk, &[], after_runs_blk, &[]);
@@ -2904,6 +2927,10 @@ impl<'a> LowerState<'a> {
         let status = builder.inst_results(call_inst)[0];
 
         let emit_restore = |b: &mut FunctionBuilder<'_>| {
+            let caller_proto_id = saved_caller_proto_id
+                .unwrap_or_else(|| b.ins().iconst(types::I32, i64::from(self.graph.proto_id)));
+            let caller_reg_count = saved_caller_reg_count
+                .unwrap_or_else(|| b.ins().iconst(self.ptr_ty, i64::from(self.graph.reg_count)));
             b.ins().store(
                 MemFlagsData::trusted(),
                 caller_proto_id,
@@ -2939,18 +2966,6 @@ impl<'a> LowerState<'a> {
                 caller_reg_base,
                 self.ctx_ptr,
                 offset_of!(JitContext, reg_base) as i32,
-            );
-            b.ins().store(
-                MemFlagsData::trusted(),
-                caller_cur_args_base,
-                self.ctx_ptr,
-                offset_of!(JitContext, cur_args_base) as i32,
-            );
-            b.ins().store(
-                MemFlagsData::trusted(),
-                caller_cur_argc,
-                self.ctx_ptr,
-                offset_of!(JitContext, cur_argc) as i32,
             );
             b.ins().store(
                 MemFlagsData::trusted(),

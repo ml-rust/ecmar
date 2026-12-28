@@ -988,8 +988,20 @@ mod x86_64_impl {
         let copy_done_pos = a.pos();
         a.patch_rel32(j_copy_done, copy_done_pos);
 
-        // Fill remaining `[argc..target_reg_count]` slots with `TAG_UNDEFINED`.
+        // Fill remaining `[argc..fill_limit]` slots with `TAG_UNDEFINED`, where
+        // `fill_limit` is `param_count` when `DT_FLAG_SKIP_LOCAL_INIT` is set and
+        // `reg_count` otherwise.
+        a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_HAS_REST);
+        a.mov_ri32(Reg::R11, crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT);
+        a.test_rr32(Reg::Rax, Reg::R11);
+        let j_fill_all = a.jcc_rel32(Cond::E);
+        a.mov_rm32(Reg::R8, Reg::R10, OFF_DT_PARAM_COUNT);
+        let j_fill_limit_ready = a.jmp_rel32();
+        let fill_all_pos = a.pos();
+        a.patch_rel32(j_fill_all, fill_all_pos);
         a.mov_rm(Reg::R8, Reg::Rsp, 104);
+        let fill_limit_ready_pos = a.pos();
+        a.patch_rel32(j_fill_limit_ready, fill_limit_ready_pos);
         a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
         let fill_hdr = a.pos();
         a.cmp_rr(Reg::R9, Reg::R8);
