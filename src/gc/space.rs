@@ -200,6 +200,55 @@ impl Space {
         Some(CellInfo { block, rel, bytes })
     }
 
+    /// Finds the live cell containing `word_offset` (0-based 8-byte word index in `arena`).
+    ///
+    /// Supports both exact header offsets and interior pointers inside small or large cells.
+    pub(super) fn find_cell_containing(&self, arena: &Arena, word_offset: u32) -> Option<u32> {
+        let block = block_of(word_offset);
+        let rel = word_offset & (BLOCK_WORDS - 1);
+        let meta = self.meta(block)?;
+        let cell = match meta.usage {
+            BlockUse::Small(c) => {
+                let size_words = (SizeClass::from_index(c)?.bytes() / 8) as u32;
+                let start = (rel / size_words) * size_words;
+                if !meta.is_start(start) {
+                    return None;
+                }
+                block * BLOCK_WORDS + start
+            }
+            BlockUse::LargeHead(_) => {
+                if !meta.is_start(0) {
+                    return None;
+                }
+                block * BLOCK_WORDS
+            }
+            BlockUse::LargeTail => {
+                let mut b = block.checked_sub(1)?;
+                loop {
+                    let m = self.meta(b)?;
+                    match m.usage {
+                        BlockUse::LargeTail => b = b.checked_sub(1)?,
+                        BlockUse::LargeHead(_) => {
+                            if !m.is_start(0) {
+                                return None;
+                            }
+                            break b * BLOCK_WORDS;
+                        }
+                        BlockUse::Reserved | BlockUse::Empty | BlockUse::Small(_) => {
+                            return None;
+                        }
+                    }
+                }
+            }
+            BlockUse::Reserved | BlockUse::Empty => return None,
+        };
+        if arena.state_bits(cell) != CellState::Free.bits() && !self.is_pending_dead(arena, cell) {
+            Some(cell)
+        } else {
+            None
+        }
+    }
+
     /// Returns `true` if the full-GC mark bit of `cell` is set.
     pub(super) fn is_marked(&self, arena: &Arena, cell: u32) -> bool {
         self.cell_info(arena, cell)

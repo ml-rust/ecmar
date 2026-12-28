@@ -12427,7 +12427,6 @@ fn emit_direct_call_sequence_ext(
     if count_ic_hit {
         state.bump_ic_hit(builder);
     }
-    state.emit_flush_regs(builder, state.live_mask(pc));
     if state.has_fuel_limit {
         let fuel = builder.use_var(state.fuel_var);
         let next_fuel = builder.ins().iadd_imm_s(fuel, -1);
@@ -12889,7 +12888,22 @@ fn emit_direct_call_sequence_ext(
         builder
             .ins()
             .store(MemFlagsData::trusted(), cur_rest_arr, rest_dst_addr, 0);
-        // Clear any extra trailing argument slots past `param_count + 1`.
+        // Clear any extra trailing argument slots past `param_count + 1` unless
+        // the callee sets `DT_FLAG_SKIP_LOCAL_INIT`.
+        let rfill_enter_blk = builder.create_block();
+        if let Some(flags) = target_has_rest_flags {
+            let skip_bit = builder.ins().band_imm_s(
+                flags,
+                i64::from(crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT),
+            );
+            let do_rfill = builder.ins().icmp_imm_s(IntCC::Equal, skip_bit, 0);
+            builder
+                .ins()
+                .brif(do_rfill, rfill_enter_blk, &[], after_rest_blk, &[]);
+        } else {
+            builder.ins().jump(rfill_enter_blk, &[]);
+        }
+        builder.switch_to_block(rfill_enter_blk);
         if let Some(kc) = known_callee
             && usize::from(kc.reg_count).saturating_sub(usize::from(kc.param_count) + 1) <= 8
         {
@@ -13378,6 +13392,21 @@ fn emit_direct_call_sequence_ext(
         offset_of!(JitContext, this_bits) as i32,
     );
     emit_restore_caller_ctx(builder);
+    let pre_rs_base = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, reg_stack_base_ptr) as i32,
+    );
+    let pre_reg_off = builder.ins().imul(caller_reg_base, eight);
+    let pre_regs_ptr = builder.ins().iadd(pre_rs_base, pre_reg_off);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        pre_regs_ptr,
+        state.ctx_ptr,
+        offset_of!(JitContext, regs_ptr) as i32,
+    );
+    state.emit_flush_regs(builder, state.live_mask(pc));
     let resume_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, resume_child_in_place));
     let resume_inst = builder.ins().call_indirect(
         state.sigs.resume_child_in_place,

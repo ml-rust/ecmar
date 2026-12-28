@@ -2292,6 +2292,9 @@ pub struct Vm {
     /// Current nesting depth of active native JIT / OSR entries sharing `jit_ctx`.
     #[cfg(feature = "jit")]
     pub(crate) jit_ctx_depth: u32,
+    /// Outer native stack upper bound for conservative JIT stack scanning (`0` when idle).
+    #[cfg(feature = "jit")]
+    pub(crate) jit_stack_top: usize,
     /// Stack of saved outer `JitContext` frames for nested JIT re-entries.
     #[cfg(feature = "jit")]
     pub(crate) saved_jit_entries: Vec<crate::jit::SavedJitEntry>,
@@ -2809,6 +2812,8 @@ impl Vm {
             jit_ctx: None,
             #[cfg(feature = "jit")]
             jit_ctx_depth: 0,
+            #[cfg(feature = "jit")]
+            jit_stack_top: 0,
             #[cfg(feature = "jit")]
             saved_jit_entries: Vec::new(),
             #[cfg(feature = "jit")]
@@ -8311,11 +8316,14 @@ impl Vm {
             } else {
                 0
             }
-            | if jit_entry
-                .and_then(|e| e.compiled.as_ref())
-                .is_some_and(|c| c.used_opt())
+            | if !is_baseline
                 && !unescaped_args
                 && !proto.has_rest
+                && jit_entry
+                    .and_then(|e| e.compiled.as_ref())
+                    .is_some_and(|c| {
+                        c.used_opt() || (proto.reg_count <= 64 && proto.code.len() <= 512)
+                    })
             {
                 crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT
             } else {
@@ -9067,6 +9075,10 @@ impl Vm {
                     }
                 }
             }
+        }
+        #[cfg(feature = "jit")]
+        if self.jit_stack_top != 0 {
+            crate::jit::runtime::scan_jit_native_stack(self.jit_stack_top, &self.heap, &mut f);
         }
     }
 
@@ -14865,6 +14877,146 @@ mod tests {
                 .copied()
                 .unwrap_or(false),
             "overwriting BoundFn call IC with a new bound function must mark proto young"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn gc_with_stack_anchor(vm: &mut Vm, stack_top: usize, minor_first: bool) {
+        let prev = vm.jit_stack_top;
+        vm.jit_stack_top = stack_top;
+        if minor_first {
+            let _ = vm.collect_garbage_auto();
+        }
+        let _ = vm.collect_garbage();
+        vm.jit_stack_top = prev;
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline(never)]
+    fn test_keep_on_stack_and_collect(vm: &mut Vm, word: u64) {
+        let anchor = 0u64;
+        let top = (&raw const anchor) as usize;
+        let slot = std::hint::black_box(word);
+        gc_with_stack_anchor(vm, top, true);
+        let _ = std::hint::black_box(slot);
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn conservative_gc_keeps_cell_in_native_stack_slot() -> EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let vm = realm.vm_mut();
+        let obj = vm.heap.alloc_object(None)?;
+        let cell = obj.index();
+        let bits = JsValue::from_handle(obj).to_bits();
+        test_keep_on_stack_and_collect(vm, bits);
+        assert!(
+            vm.heap.gc().is_live(cell),
+            "cell alive only in native stack slot must survive minor and full GC"
+        );
+        // Once no longer referenced on the stack, full GC reclaims it.
+        let _ = vm.collect_garbage();
+        assert!(
+            !vm.heap.gc().is_live(cell),
+            "unreferenced cell should be reclaimed after leaving stack frame"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn conservative_gc_keeps_small_and_large_cells_via_interior_ptr() -> EcmaResult<()> {
+        struct NoopHost;
+        impl crate::gc::GcHost for NoopHost {
+            fn trace_roots(&mut self, _: &crate::gc::Arena, _: &mut crate::gc::Tracer<'_>) {}
+            fn trace_cell(
+                &mut self,
+                _: &crate::gc::Arena,
+                _: u32,
+                _: u8,
+                _: &mut crate::gc::Tracer<'_>,
+            ) {
+            }
+        }
+
+        let mut realm = crate::Realm::new()?;
+        let vm = realm.vm_mut();
+        let small = vm.heap.alloc_object(None)?;
+        let small_cell = small.index();
+        let (base, _) = vm.heap.gc().arena_byte_range();
+        let small_interior = (base + (small_cell as usize) * 8 + 16) as u64;
+
+        let large_cell = vm
+            .heap
+            .gc_mut()
+            .alloc_without_gc(
+                &mut NoopHost,
+                3000,
+                crate::gc::CellInit {
+                    kind: HeapKind::Object as u8,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| EcmaError::RangeError(format!("large alloc failed: {e}")))?;
+        let large_head_interior = (base + (large_cell as usize) * 8 + 16) as u64;
+        let large_tail_interior = (base + (large_cell as usize + 2048) * 8 + 16) as u64;
+
+        // Verify direct lookup works for small, large head, and large tail.
+        let mut found_small = false;
+        vm.heap
+            .find_live_handle_for_stack_word(small_interior, &mut |h| {
+                if h.index() == small_cell {
+                    found_small = true;
+                }
+            });
+        assert!(found_small, "interior pointer must resolve to small cell");
+
+        let mut found_large_head = false;
+        vm.heap
+            .find_live_handle_for_stack_word(large_head_interior, &mut |h| {
+                if h.index() == large_cell {
+                    found_large_head = true;
+                }
+            });
+        assert!(
+            found_large_head,
+            "interior pointer in LargeHead must resolve to large cell"
+        );
+
+        let mut found_large_tail = false;
+        vm.heap
+            .find_live_handle_for_stack_word(large_tail_interior, &mut |h| {
+                if h.index() == large_cell {
+                    found_large_tail = true;
+                }
+            });
+        assert!(
+            found_large_tail,
+            "interior pointer in LargeTail must resolve to large cell"
+        );
+
+        test_keep_on_stack_and_collect(vm, small_interior);
+        assert!(
+            vm.heap.gc().is_live(small_cell),
+            "small cell alive only via interior pointer must survive minor and full GC"
+        );
+
+        test_keep_on_stack_and_collect(vm, large_tail_interior);
+        assert!(
+            vm.heap.gc().is_live(large_cell),
+            "large cell alive only via LargeTail interior pointer must survive minor and full GC"
+        );
+
+        let _ = vm.collect_garbage();
+        assert!(
+            !vm.heap.gc().is_live(small_cell),
+            "small cell should be reclaimed once interior pointer leaves stack"
+        );
+        assert!(
+            !vm.heap.gc().is_live(large_cell),
+            "large cell should be reclaimed once interior pointer leaves stack"
         );
         Ok(())
     }

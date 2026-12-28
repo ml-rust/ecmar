@@ -7643,4 +7643,113 @@ mod tests {
         );
         Ok(())
     }
+
+    #[cfg(target_arch = "x86_64")]
+    extern "C" fn gc_with_stack_anchor_trampoline(vm: *mut crate::vm::Vm, top: usize) {
+        // SAFETY: called synchronously from `test_keep_in_r12_and_collect` with a valid `&mut Vm`.
+        let vm = unsafe { &mut *vm };
+        let prev = vm.jit_stack_top;
+        vm.jit_stack_top = top;
+        let _ = vm.collect_garbage_auto();
+        let _ = vm.collect_garbage();
+        vm.jit_stack_top = prev;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn test_keep_in_r12_and_collect(vm: &mut crate::vm::Vm, word: u64) {
+        let anchor = 0u64;
+        let top = (&raw const anchor) as usize;
+        unsafe {
+            std::arch::asm!(
+                "push r12",
+                "sub rsp, 8",
+                "mov r12, {w}",
+                "call {gc_fn}",
+                "add rsp, 8",
+                "pop r12",
+                w = in(reg) word,
+                gc_fn = sym gc_with_stack_anchor_trampoline,
+                in("rdi") vm as *mut crate::vm::Vm,
+                in("rsi") top,
+                clobber_abi("C"),
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn conservative_gc_keeps_cell_in_callee_saved_register() -> crate::error::EcmaResult<()> {
+        let mut realm = crate::Realm::new()?;
+        let vm = realm.vm_mut();
+        let obj = vm.heap.alloc_object(None)?;
+        let cell = obj.index();
+        let bits = crate::value::JsValue::from_handle(obj).to_bits();
+        test_keep_in_r12_and_collect(vm, bits);
+        assert!(
+            vm.heap.gc().is_live(cell),
+            "cell alive only in callee-saved register must survive minor and full GC"
+        );
+        let _ = vm.collect_garbage();
+        assert!(
+            !vm.heap.gc().is_live(cell),
+            "unreferenced cell should be reclaimed after register is restored"
+        );
+        Ok(())
+    }
+}
+
+/// Conservatively scans native stack words in `[sp, stack_top)` plus callee-saved registers
+/// for live GC handles, interior arena pointers, and raw cell indices.
+#[inline(never)]
+pub(crate) fn scan_jit_native_stack(
+    stack_top: usize,
+    heap: &crate::heap::Heap,
+    f: &mut impl FnMut(&'static str, JsValue),
+) {
+    let mut saved_regs = [0u64; 12];
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!(
+            "mov [{arr} + 0], rbx",
+            "mov [{arr} + 8], rbp",
+            "mov [{arr} + 16], r12",
+            "mov [{arr} + 24], r13",
+            "mov [{arr} + 32], r14",
+            "mov [{arr} + 40], r15",
+            arr = in(reg) saved_regs.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!(
+            "stp x19, x20, [{arr}, #0]",
+            "stp x21, x22, [{arr}, #16]",
+            "stp x23, x24, [{arr}, #32]",
+            "stp x25, x26, [{arr}, #48]",
+            "stp x27, x28, [{arr}, #64]",
+            "str x29, [{arr}, #80]",
+            arr = in(reg) saved_regs.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        std::hint::black_box(&mut saved_regs);
+    }
+    let sp = (&raw const saved_regs) as usize;
+    if sp < stack_top && stack_top - sp <= 16 * 1024 * 1024 {
+        let mut addr = sp & !7;
+        let end = stack_top & !7;
+        while addr < end {
+            // SAFETY: `[sp, stack_top)` is a valid contiguous range of the current thread's
+            // native stack between this frame's local buffer and the outermost JIT entry anchor.
+            let word = unsafe { (addr as *const u64).read_unaligned() };
+            heap.find_live_handle_for_stack_word(word, &mut |h| {
+                f("jit_native_stack", JsValue::from_handle(h));
+            });
+            addr += 8;
+        }
+    }
 }

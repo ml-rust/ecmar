@@ -41,14 +41,15 @@ out.join('\n');
 "#;
 
 #[test]
-fn lone_surrogates_preserved_across_string_json_symbol_error_regexp_array() {
-    let mut realm = Realm::new().expect("default realm");
-    let res = realm.eval(LONE_SURROGATES_JS).expect("default mode");
+fn lone_surrogates_preserved_across_string_json_symbol_error_regexp_array() -> ecmar::EcmaResult<()>
+{
+    let mut realm = Realm::new()?;
+    let res = realm.eval(LONE_SURROGATES_JS)?;
     let expected = realm.format_value(res);
 
-    let mut nojit = Realm::new().expect("nojit realm");
+    let mut nojit = Realm::new()?;
     nojit.set_jit_enabled(false);
-    let res_nojit = nojit.eval(LONE_SURROGATES_JS).expect("nojit mode");
+    let res_nojit = nojit.eval(LONE_SURROGATES_JS)?;
     assert_eq!(nojit.format_value(res_nojit), expected);
 
     #[cfg(feature = "jit")]
@@ -58,9 +59,9 @@ fn lone_surrogates_preserved_across_string_json_symbol_error_regexp_array() {
             baseline_threshold: 1,
             hot_threshold: 2,
             ..VmConfig::default()
-        })
-        .expect("sync realm");
-        let res_sync = sync.eval(LONE_SURROGATES_JS).expect("sync jit mode");
+        })?;
+        let res_sync = sync.eval(LONE_SURROGATES_JS)?;
         assert_eq!(sync.format_value(res_sync), expected);
     }
+    Ok(())
 }

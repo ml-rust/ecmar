@@ -200,6 +200,26 @@ impl Gc {
         self.arena.len_words() * 8
     }
 
+    /// Returns the `[start, end)` byte address range of the backing word arena.
+    #[inline]
+    pub fn arena_byte_range(&self) -> (usize, usize) {
+        let base = self.arena.base_ptr() as usize;
+        let len_bytes = (self.arena.len_words() as usize).saturating_mul(8);
+        (base, base.saturating_add(len_bytes))
+    }
+
+    /// Finds the live cell containing byte address `addr` inside the arena, if any.
+    #[inline]
+    pub fn find_live_cell_for_ptr(&self, addr: usize) -> Option<u32> {
+        let (base, end) = self.arena_byte_range();
+        if addr < base || addr >= end {
+            return None;
+        }
+        let word_off = ((addr - base) / 8) as u32;
+        let cell = self.space.find_cell_containing(&self.arena, word_off)?;
+        self.is_live(cell).then_some(cell)
+    }
+
     /// Returns the bytes covered by currently active arena blocks.
     #[inline]
     pub fn arena_used_bytes(&self) -> u64 {

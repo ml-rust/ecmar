@@ -2614,7 +2614,6 @@ impl<'a> LowerState<'a> {
         frame: u32,
         done_blk: Block,
     ) {
-        self.emit_frame_flush(builder, frame);
         if self.has_fuel_limit {
             self.flush_fuel(builder);
         }
@@ -2941,7 +2940,6 @@ impl<'a> LowerState<'a> {
         self.branch_if_false(builder, g4_ok, slow_blk);
 
         // Fast path: direct native-to-native call.
-        self.emit_frame_flush(builder, frame);
         if self.has_fuel_limit {
             let fuel = builder.use_var(self.fuel_var);
             let next_fuel = builder.ins().iadd_imm_s(fuel, -1);
@@ -3475,6 +3473,21 @@ impl<'a> LowerState<'a> {
             offset_of!(JitContext, this_bits) as i32,
         );
         emit_restore(builder);
+        let pre_rs_base = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_stack_base_ptr) as i32,
+        );
+        let pre_reg_off = builder.ins().imul(caller_reg_base, eight);
+        let pre_regs_ptr = builder.ins().iadd(pre_rs_base, pre_reg_off);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            pre_regs_ptr,
+            self.ctx_ptr,
+            offset_of!(JitContext, regs_ptr) as i32,
+        );
+        self.emit_frame_flush(builder, frame);
         let resume_fn = builder.ins().load(
             self.ptr_ty,
             MemFlagsData::trusted().with_readonly(),
@@ -3789,7 +3802,6 @@ impl<'a> LowerState<'a> {
                 }
 
                 builder.switch_to_block(slow_blk);
-                self.emit_frame_flush(builder, *frame);
                 if self.has_fuel_limit {
                     self.flush_fuel(builder);
                 }
@@ -3976,7 +3988,6 @@ impl<'a> LowerState<'a> {
                 }
 
                 builder.switch_to_block(slow_blk);
-                self.emit_frame_flush(builder, *frame);
                 if self.has_fuel_limit {
                     self.flush_fuel(builder);
                 }
@@ -4193,7 +4204,6 @@ impl<'a> LowerState<'a> {
                     } else {
                         builder.ins().iconst(self.ptr_ty, 0)
                     };
-                    self.emit_frame_flush(builder, *frame);
                     if self.has_fuel_limit {
                         self.flush_fuel(builder);
                     }
@@ -4237,7 +4247,6 @@ impl<'a> LowerState<'a> {
                     } else {
                         builder.ins().iconst(self.ptr_ty, 0)
                     };
-                    self.emit_frame_flush(builder, *frame);
                     if self.has_fuel_limit {
                         self.flush_fuel(builder);
                     }
@@ -4551,7 +4560,6 @@ impl<'a> LowerState<'a> {
                         .jump(done_blk, &[BlockArg::Value(cached_bits)]);
 
                     builder.switch_to_block(smi_miss_blk);
-                    self.emit_frame_flush(builder, *frame);
                     if self.has_fuel_limit {
                         self.flush_fuel(builder);
                     }
@@ -4575,7 +4583,6 @@ impl<'a> LowerState<'a> {
                     );
 
                     builder.switch_to_block(other_blk);
-                    self.emit_frame_flush(builder, *frame);
                     if self.has_fuel_limit {
                         self.flush_fuel(builder);
                     }
@@ -4598,7 +4605,6 @@ impl<'a> LowerState<'a> {
                         &[BlockArg::Value(other_ret)],
                     );
                 } else {
-                    self.emit_frame_flush(builder, *frame);
                     if self.has_fuel_limit {
                         self.flush_fuel(builder);
                     }
@@ -5020,7 +5026,6 @@ impl<'a> LowerState<'a> {
                         .jump(done_blk, &[BlockArg::Value(leaf_si_res)]);
 
                     builder.switch_to_block(str_add_slow_blk);
-                    self.emit_frame_flush(builder, *frame);
                     if self.has_fuel_limit {
                         self.flush_fuel(builder);
                     }
@@ -6001,7 +6006,6 @@ impl<'a> LowerState<'a> {
                         .load(types::I64, flags_mem, slot_hdr, slot_off);
                     builder.ins().jump(chk_blk, &[BlockArg::Value(loaded)]);
                 } else {
-                    self.emit_frame_flush(builder, *frame);
                     self.flush_fuel(builder);
                     let fn_ptr = builder.ins().load(
                         self.ptr_ty,
@@ -6216,7 +6220,6 @@ impl<'a> LowerState<'a> {
                         return false;
                     };
                     let a1b = self.box_to_i64(builder, a1v, a1r);
-                    self.emit_frame_flush(builder, *frame);
                     if self.has_fuel_limit {
                         self.flush_fuel(builder);
                     }
@@ -6240,7 +6243,6 @@ impl<'a> LowerState<'a> {
                     }
                     res
                 } else if b_id == BuiltinId::SetAdd.index() as u8 {
-                    self.emit_frame_flush(builder, *frame);
                     if self.has_fuel_limit {
                         self.flush_fuel(builder);
                     }
@@ -6273,7 +6275,6 @@ impl<'a> LowerState<'a> {
                     return false;
                 };
                 let cap_i32 = self.convert_repr(builder, cv, cr, Repr::I32);
-                self.emit_frame_flush(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -6383,7 +6384,6 @@ impl<'a> LowerState<'a> {
                     .jump(done_blk, &[BlockArg::Value(new_len_boxed)]);
 
                 builder.switch_to_block(slow_blk);
-                self.emit_frame_flush(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -7269,7 +7269,6 @@ impl<'a> LowerState<'a> {
 
                 builder.set_cold_block(slow_blk);
                 builder.switch_to_block(slow_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let sg_fn = builder.ins().load(
                     self.ptr_ty,
@@ -7559,7 +7558,6 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -7588,7 +7586,6 @@ impl<'a> LowerState<'a> {
                 let kb = self.box_to_i64(builder, kv, kr);
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -7675,7 +7672,6 @@ impl<'a> LowerState<'a> {
                 );
 
                 builder.switch_to_block(miss_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -7704,7 +7700,6 @@ impl<'a> LowerState<'a> {
                 let pc = self.graph.frames.get(*frame as usize).map_or(0, |fs| fs.pc);
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -7834,7 +7829,6 @@ impl<'a> LowerState<'a> {
 
                 builder.switch_to_block(slow_blk);
                 let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -8219,7 +8213,6 @@ impl<'a> LowerState<'a> {
                 }
 
                 builder.switch_to_block(slow_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -8570,7 +8563,6 @@ impl<'a> LowerState<'a> {
                 }
 
                 builder.switch_to_block(miss_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -8823,7 +8815,6 @@ impl<'a> LowerState<'a> {
                 builder.ins().jump(done_blk, &[BlockArg::Value(loaded)]);
 
                 builder.switch_to_block(miss_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -9030,7 +9021,6 @@ impl<'a> LowerState<'a> {
                 }
 
                 builder.switch_to_block(slow_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -9105,7 +9095,6 @@ impl<'a> LowerState<'a> {
                 );
 
                 builder.switch_to_block(miss_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -9219,7 +9208,6 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let vb = self.box_to_i64(builder, vv, vr);
                 let done_blk = builder.create_block();
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let helper_off = if *define_own {
                     offset_of!(JitHelpers, define_own_prop)
@@ -9531,7 +9519,6 @@ impl<'a> LowerState<'a> {
                 builder.ins().jump(done_blk, &[]);
 
                 builder.switch_to_block(miss_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -9804,7 +9791,6 @@ impl<'a> LowerState<'a> {
                 builder.ins().jump(miss_blk, &[]);
 
                 builder.switch_to_block(miss_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let helper_off = if *define_own {
                     offset_of!(JitHelpers, define_own_prop)
@@ -10055,7 +10041,6 @@ impl<'a> LowerState<'a> {
                 }
 
                 builder.switch_to_block(miss_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let helper_off = if *define_own {
                     offset_of!(JitHelpers, define_own_prop)
@@ -10590,7 +10575,6 @@ impl<'a> LowerState<'a> {
                 builder.ins().jump(done_blk, &[BlockArg::Value(ch_bits)]);
 
                 builder.switch_to_block(str_slow_blk);
-                self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
                 let boxed_idx = self.box_i32(builder, idx_i32);
                 let get_idx_fn = builder.ins().load(

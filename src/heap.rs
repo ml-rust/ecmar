@@ -2794,6 +2794,46 @@ impl Heap {
         }
     }
 
+    /// Conservatively identifies any live heap handle referenced by a raw 64-bit native stack or
+    /// register word. Checks boxed `JsValue` handles, interior arena pointers, and raw 32-bit cell
+    /// indices in the low and high halves.
+    #[cfg(any(feature = "jit", test))]
+    pub(crate) fn find_live_handle_for_stack_word(&self, word: u64, out: &mut impl FnMut(Handle)) {
+        if word == 0 {
+            return;
+        }
+        // 1) Boxed JsValue handle.
+        if let Some(h) = JsValue::from_bits(word).as_handle()
+            && self.gc.is_live(h.index())
+            && self.gc.kind(h.index()) == h.kind() as u8
+        {
+            out(h);
+            return;
+        }
+        // 2) Interior pointer into the GC arena.
+        if let Some(cell) = self.gc.find_live_cell_for_ptr(word as usize)
+            && let Some(kind) = arena_store::heap_kind_from_u8(self.gc.kind(cell))
+        {
+            out(Handle::new(kind, cell));
+            return;
+        }
+        // 3) Raw 32-bit cell index in low and/or high half.
+        let lo = word as u32;
+        if lo != 0
+            && self.gc.is_live(lo)
+            && let Some(kind) = arena_store::heap_kind_from_u8(self.gc.kind(lo))
+        {
+            out(Handle::new(kind, lo));
+        }
+        let hi = (word >> 32) as u32;
+        if hi != 0
+            && self.gc.is_live(hi)
+            && let Some(kind) = arena_store::heap_kind_from_u8(self.gc.kind(hi))
+        {
+            out(Handle::new(kind, hi));
+        }
+    }
+
     /// Synchronizes inline arena hot fields for `Array`, `Function`, and `TypedArray` cells.
     #[inline]
     pub(crate) fn refresh_fast_meta(&mut self, handle: Handle) {
@@ -3137,6 +3177,16 @@ impl Heap {
     #[inline]
     pub const fn minor_gc_runs(&self) -> u64 {
         self.minor_gc_runs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gc(&self) -> &crate::gc::Gc {
+        &self.gc
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gc_mut(&mut self) -> &mut crate::gc::Gc {
+        &mut self.gc
     }
 
     /// Returns the number of live `NativeFn` slots with attached GC roots.
