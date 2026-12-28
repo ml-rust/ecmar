@@ -192,6 +192,49 @@ fn collect_poly_set_entries(proto: &FunctionProto, ic_idx: u16) -> Vec<super::Pr
     out
 }
 
+/// Collects up to [`MAX_OPT_POLY_ARMS`] valid shape-transition entries for `SetPropIc` / `DefineOwnPropIc`.
+fn collect_poly_set_transitions(
+    proto: &FunctionProto,
+    ic_idx: u16,
+    validity_cells: &mut Vec<crate::vm::ValidityCellGuard>,
+    record_cells: bool,
+) -> Vec<super::PropTransitionEntry> {
+    let Some(ic) = proto.ic_slot(ic_idx as usize).and_then(IcSlot::as_full) else {
+        return Vec::new();
+    };
+    if ic.state() == IcState::Megamorphic || ic.setter_count() > 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for t_slot in &ic.transition_entries()[..ic.transition_count()] {
+        if out.len() >= MAX_OPT_POLY_ARMS {
+            break;
+        }
+        let Some(t) = t_slot.as_ref() else {
+            continue;
+        };
+        if !t.is_cell_valid() || !t.old_shape.is_plain() || !t.new_shape.is_plain() {
+            continue;
+        }
+        let (validity_cell_ptr, expected_version) =
+            if record_cells && let Some(guard) = t.cell.as_ref() {
+                validity_cells.push(guard.clone());
+                (guard.version_ptr() as usize, guard.version)
+            } else {
+                (0, 0)
+            };
+        out.push(super::PropTransitionEntry {
+            old_shape: t.old_shape.0,
+            new_shape: t.new_shape.0,
+            slot: t.slot,
+            expected_proto_idx: t.proto.map_or(0, |h| h.index()),
+            validity_cell_ptr,
+            expected_version,
+        });
+    }
+    out
+}
+
 /// Returns a cached shape-transition entry (null or ordinary prototype).
 fn mono_proto_transition(
     proto: &FunctionProto,
@@ -2938,27 +2981,32 @@ pub fn build_graph_with_lookup<'a>(
                             Facts::unknown(),
                         );
                     } else {
-                        let has_transitions = proto
-                            .ic_slot(ic_idx as usize)
-                            .is_some_and(|ic| ic.transition_entry().is_some());
-                        let poly_entries = if has_transitions {
-                            Vec::new()
-                        } else {
-                            collect_poly_set_entries(proto, ic_idx)
-                        };
+                        let poly_entries = collect_poly_set_entries(proto, ic_idx);
+                        let poly_transitions = collect_poly_set_transitions(
+                            proto,
+                            ic_idx,
+                            &mut graph.validity_cells,
+                            true,
+                        );
+                        let has_transitions = !poly_transitions.is_empty();
                         let is_mega = !has_transitions
                             && poly_entries.is_empty()
                             && matches!(
                                 proto.ic_slot(ic_idx as usize),
                                 Some(IcSlot::Full(ic)) if ic.state() == IcState::Megamorphic
                             );
-                        let op = if !poly_entries.is_empty() {
+                        let op = if (!poly_entries.is_empty() && has_transitions)
+                            || poly_transitions.len() >= 2
+                            || (!poly_entries.is_empty() && !has_transitions)
+                        {
                             Op::SetPropPoly {
                                 obj: obj_v,
                                 name_idx,
                                 ic_idx,
                                 val: val_v,
                                 entries: poly_entries.into_boxed_slice(),
+                                transitions: poly_transitions.into_boxed_slice(),
+                                define_own: false,
                                 frame,
                             }
                         } else if is_mega && let Some(atom_id) = mega_prop_atom(proto, name_idx) {
@@ -3047,13 +3095,35 @@ pub fn build_graph_with_lookup<'a>(
                             frame,
                         }
                     } else {
-                        Op::SetProp {
-                            obj: obj_v,
-                            name_idx,
+                        let poly_transitions: Vec<_> = collect_poly_set_transitions(
+                            proto,
                             ic_idx,
-                            val: val_v,
-                            define_own: true,
-                            frame,
+                            &mut graph.validity_cells,
+                            false,
+                        )
+                        .into_iter()
+                        .filter(|t| (t.slot as usize) < crate::heap::INLINE_PROP_SLOTS)
+                        .collect();
+                        if !poly_transitions.is_empty() {
+                            Op::SetPropPoly {
+                                obj: obj_v,
+                                name_idx,
+                                ic_idx,
+                                val: val_v,
+                                entries: Box::new([]),
+                                transitions: poly_transitions.into_boxed_slice(),
+                                define_own: true,
+                                frame,
+                            }
+                        } else {
+                            Op::SetProp {
+                                obj: obj_v,
+                                name_idx,
+                                ic_idx,
+                                val: val_v,
+                                define_own: true,
+                                frame,
+                            }
                         }
                     };
                     let _ = emit_inst(&mut graph, bb, pc, op, Repr::Boxed, Facts::unknown());

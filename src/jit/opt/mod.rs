@@ -523,6 +523,23 @@ pub struct PropSetEntry {
     pub slot: u32,
 }
 
+/// Single cached shape-transition entry in a polymorphic property write ([`Op::SetPropPoly`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PropTransitionEntry {
+    /// Receiver shape before transition.
+    pub old_shape: u32,
+    /// Receiver shape after transition.
+    pub new_shape: u32,
+    /// Slot written by the transition (inline or overflow).
+    pub slot: u32,
+    /// Expected direct prototype handle index (`0` for `null` prototype).
+    pub expected_proto_idx: u32,
+    /// Raw pointer to the prototype `ValidityCell` `AtomicU32` version word (`0` if none).
+    pub validity_cell_ptr: usize,
+    /// Expected `ValidityCell` version when `validity_cell_ptr != 0`.
+    pub expected_version: u32,
+}
+
 /// Deoptimization frame snapshot attached to a check or speculative instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameState {
@@ -1226,8 +1243,9 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
-    /// Polymorphic own-property write with inline/overflow slot dispatch,
-    /// falling back directly to `JitHelpers::set_prop` on miss.
+    /// Polymorphic own-property write with inline/overflow slot overwrites and
+    /// shape-transition arms, falling back to `JitHelpers::define_own_prop` /
+    /// `JitHelpers::set_prop` on miss.
     SetPropPoly {
         /// Receiver object value.
         obj: ValId,
@@ -1237,8 +1255,12 @@ pub enum Op {
         ic_idx: u16,
         /// Value to store.
         val: ValId,
-        /// Cached writable own-property shape entries (up to 4).
+        /// Cached writable own-property shape entries.
         entries: Box<[PropSetEntry]>,
+        /// Cached shape-transition entries (mixed with `entries` or polymorphic transitions).
+        transitions: Box<[PropTransitionEntry]>,
+        /// If `true`, calls `define_own_prop` on miss; otherwise calls `set_prop`.
+        define_own: bool,
         /// Deopt frame state index.
         frame: u32,
     },

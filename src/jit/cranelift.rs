@@ -14275,6 +14275,79 @@ fn emit_get_prop(
             .load(types::I32, MemFlagsData::trusted(), recv_hdr, 8);
 
         for entry in &poly_proto_entries {
+            let hit_blk = builder.create_block();
+            let next_blk = builder.create_block();
+            if entry.getter.is_none()
+                && let Some(ps) = entry.proto_shape
+                && !ps.has_accessor()
+            {
+                let want_shape = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(entry.receiver_shape.0));
+                let shape_ok = builder.ins().icmp(IntCC::Equal, recv_shape, want_shape);
+                let has_proto = builder.ins().icmp_imm_s(IntCC::NotEqual, recv_proto, 0);
+                let arena_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
+                let pre_ok = builder.ins().band(shape_ok, has_proto);
+                let pre_ok = builder.ins().band(pre_ok, arena_ok);
+                builder.ins().brif(pre_ok, hit_blk, &[], next_blk, &[]);
+
+                builder.switch_to_block(hit_blk);
+                let holder_hdr = emit_arena_hdr(builder, state, recv_proto);
+                let holder_flags =
+                    builder
+                        .ins()
+                        .load(types::I8, MemFlagsData::trusted(), holder_hdr, 7);
+                let dict_bit = builder.ins().band_imm_s(
+                    holder_flags,
+                    i64::from(crate::gc::header::CellFlags::DICT_MODE.bits()),
+                );
+                let not_dict = builder.ins().icmp_imm_s(IntCC::Equal, dict_bit, 0);
+                let holder_shape =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), holder_hdr, 0);
+                let ps_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, holder_shape, i64::from(ps.0));
+                let holder_len = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    holder_hdr,
+                    (16 + INLINE_PROP_SLOTS * 8) as i32,
+                );
+                let slot_const = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(entry.holder_slot));
+                let slot_ok = builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, slot_const, holder_len);
+                let h_ok = builder.ins().band(not_dict, ps_ok);
+                let h_ok = builder.ins().band(h_ok, slot_ok);
+                let holder_hit = builder.create_block();
+                builder.ins().brif(h_ok, holder_hit, &[], next_blk, &[]);
+
+                builder.switch_to_block(holder_hit);
+                let slot = emit_arena_slot_addr(
+                    builder,
+                    state,
+                    recv_proto,
+                    holder_hdr,
+                    entry.holder_slot,
+                    slow_block,
+                );
+                let loaded_val =
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), slot.hdr, slot.off);
+                state.bump_ic_hit(builder);
+                builder.def_var(state.tmp_i64, loaded_val);
+                builder.ins().jump(done_block, &[]);
+
+                builder.switch_to_block(next_blk);
+                continue;
+            }
             let want_shape = builder
                 .ins()
                 .iconst(types::I32, i64::from(entry.receiver_shape.0));
@@ -14284,8 +14357,6 @@ fn emit_get_prop(
             let proto_ok = builder.ins().icmp(IntCC::Equal, recv_proto, want_proto);
             let match_ok = builder.ins().band(shape_ok, proto_ok);
 
-            let hit_blk = builder.create_block();
-            let next_blk = builder.create_block();
             builder.ins().brif(match_ok, hit_blk, &[], next_blk, &[]);
 
             builder.switch_to_block(hit_blk);
@@ -14361,6 +14432,11 @@ fn emit_get_prop(
                     slow_block,
                     done_block,
                 )?;
+            } else if entry.getter.is_none() && entry.holder_handle.index() == 0 {
+                let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                state.bump_ic_hit(builder);
+                builder.def_var(state.tmp_i64, undef_v);
+                builder.ins().jump(done_block, &[]);
             } else if entry.getter.is_none() {
                 let holder_off_i32 = builder
                     .ins()

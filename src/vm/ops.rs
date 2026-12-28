@@ -1026,7 +1026,7 @@ impl Vm {
         {
             self.heap
                 .obj(holder_handle)
-                .filter(|o| !o.is_dict())
+                .filter(|o| !o.is_dict() && !o.shape().has_accessor())
                 .map(|o| o.shape())
         } else {
             None

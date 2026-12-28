@@ -8353,7 +8353,7 @@ impl<'a> LowerState<'a> {
                             }
                             PropGetEntry::Proto1Hop {
                                 shape,
-                                holder_idx,
+                                holder_idx: _,
                                 proto_shape,
                                 slot,
                             } => {
@@ -8364,15 +8364,13 @@ impl<'a> LowerState<'a> {
                                     builder
                                         .ins()
                                         .load(types::I32, MemFlagsData::trusted(), hdr, 8);
-                                let want_proto =
-                                    builder.ins().iconst(types::I32, i64::from(holder_idx));
-                                let eq_proto =
-                                    builder.ins().icmp(IntCC::Equal, recv_proto, want_proto);
-                                let both = builder.ins().band(eq_shape, eq_proto);
+                                let has_proto =
+                                    builder.ins().icmp_imm_s(IntCC::NotEqual, recv_proto, 0);
+                                let both = builder.ins().band(eq_shape, has_proto);
                                 builder.ins().brif(both, hit_blk, &[], next_blk, &[]);
 
                                 builder.switch_to_block(hit_blk);
-                                let h_off = builder.ins().iconst(types::I32, i64::from(holder_idx));
+                                let h_off = recv_proto;
                                 let h_hdr = self.emit_arena_hdr(builder, h_off);
                                 let h_flags = builder.ins().load(
                                     types::I8,
@@ -8408,7 +8406,7 @@ impl<'a> LowerState<'a> {
                                 let h_ok = builder.ins().band(h_not_dict, h_shape_ok);
                                 let h_ok = builder.ins().band(h_ok, h_slot_ok);
                                 let h_load_blk = builder.create_block();
-                                builder.ins().brif(h_ok, h_load_blk, &[], miss_blk, &[]);
+                                builder.ins().brif(h_ok, h_load_blk, &[], next_blk, &[]);
 
                                 builder.switch_to_block(h_load_blk);
                                 let (_, slot_hdr, slot_off) = self.emit_arena_slot_addr_checked(
@@ -9533,6 +9531,8 @@ impl<'a> LowerState<'a> {
                 ic_idx,
                 val,
                 entries,
+                transitions,
+                define_own,
                 frame,
             } => {
                 let (Some((ov, or)), Some((vv, vr))) = (self.get_val(*obj), self.get_val(*val))
@@ -9593,16 +9593,202 @@ impl<'a> LowerState<'a> {
                     builder.ins().jump(done_blk, &[]);
                     builder.switch_to_block(next_blk);
                 }
+
+                if !transitions.is_empty() {
+                    let global_bits = builder.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        self.ctx_ptr,
+                        offset_of!(JitContext, global_this_bits) as i32,
+                    );
+                    let not_global = builder.ins().icmp(IntCC::NotEqual, ob, global_bits);
+                    let ext_bit = builder
+                        .ins()
+                        .band_imm_s(flags, i64::from(CellFlags::EXTENSIBLE.bits()));
+                    let is_ext = builder.ins().icmp_imm_s(IntCC::NotEqual, ext_bit, 0);
+                    let tr_gate = builder.ins().band(not_global, is_ext);
+                    let tr_dispatch_blk = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(tr_gate, tr_dispatch_blk, &[], miss_blk, &[]);
+
+                    builder.switch_to_block(tr_dispatch_blk);
+                    let actual_proto =
+                        builder
+                            .ins()
+                            .load(types::I32, MemFlagsData::trusted(), hdr, 8);
+                    let slot_len = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        hdr,
+                        (16 + INLINE_PROP_SLOTS * 8) as i32,
+                    );
+                    for tr in transitions.iter() {
+                        let want_shape = builder.ins().iconst(types::I32, i64::from(tr.old_shape));
+                        let shape_ok = builder.ins().icmp(IntCC::Equal, actual_shape, want_shape);
+                        let want_proto = builder
+                            .ins()
+                            .iconst(types::I32, i64::from(tr.expected_proto_idx));
+                        let proto_ok = builder.ins().icmp(IntCC::Equal, actual_proto, want_proto);
+                        let want_len = builder.ins().iconst(types::I32, i64::from(tr.slot));
+                        let len_ok = builder.ins().icmp(IntCC::Equal, slot_len, want_len);
+                        let mut tr_ok = builder.ins().band(shape_ok, proto_ok);
+                        tr_ok = builder.ins().band(tr_ok, len_ok);
+                        if !*define_own && tr.validity_cell_ptr != 0 {
+                            let cell_ptr = builder
+                                .ins()
+                                .iconst(self.ptr_ty, tr.validity_cell_ptr as i64);
+                            let cur_ver = builder.ins().load(
+                                types::I32,
+                                MemFlagsData::trusted(),
+                                cell_ptr,
+                                0,
+                            );
+                            let cell_ok = builder.ins().icmp_imm_s(
+                                IntCC::Equal,
+                                cur_ver,
+                                i64::from(tr.expected_version),
+                            );
+                            tr_ok = builder.ins().band(tr_ok, cell_ok);
+                        }
+
+                        let hit_blk = builder.create_block();
+                        let next_tr_blk = builder.create_block();
+                        if (tr.slot as usize) < INLINE_PROP_SLOTS {
+                            builder.ins().brif(tr_ok, hit_blk, &[], next_tr_blk, &[]);
+
+                            builder.switch_to_block(hit_blk);
+                            let new_shape_v =
+                                builder.ins().iconst(types::I32, i64::from(tr.new_shape));
+                            builder
+                                .ins()
+                                .store(MemFlagsData::trusted(), new_shape_v, hdr, 0);
+                            builder.ins().store(
+                                MemFlagsData::trusted(),
+                                vb,
+                                hdr,
+                                (16 + tr.slot * 8) as i32,
+                            );
+                            let next_len = builder.ins().iconst(types::I32, i64::from(tr.slot + 1));
+                            builder.ins().store(
+                                MemFlagsData::trusted(),
+                                next_len,
+                                hdr,
+                                (16 + INLINE_PROP_SLOTS * 8) as i32,
+                            );
+                            self.emit_arena_write_barrier(builder, cell_off, hdr, vb);
+                            builder.ins().jump(done_blk, &[]);
+                        } else {
+                            let ov_check_blk = builder.create_block();
+                            let ov_cap_blk = builder.create_block();
+                            let ov_call_blk = builder.create_block();
+                            builder
+                                .ins()
+                                .brif(tr_ok, ov_check_blk, &[], next_tr_blk, &[]);
+
+                            builder.switch_to_block(ov_check_blk);
+                            let ov_idx = tr.slot - INLINE_PROP_SLOTS as u32;
+                            let ov =
+                                builder
+                                    .ins()
+                                    .load(types::I32, MemFlagsData::trusted(), hdr, 12);
+                            let ov_nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, ov, 0);
+                            builder
+                                .ins()
+                                .brif(ov_nonzero, ov_cap_blk, &[], ov_call_blk, &[]);
+
+                            builder.switch_to_block(ov_cap_blk);
+                            let ov_hdr = self.emit_arena_hdr(builder, ov);
+                            let ov_len =
+                                builder
+                                    .ins()
+                                    .load(types::I32, MemFlagsData::trusted(), ov_hdr, 16);
+                            let ov_cap =
+                                builder
+                                    .ins()
+                                    .load(types::I32, MemFlagsData::trusted(), ov_hdr, 20);
+                            let len_eq =
+                                builder
+                                    .ins()
+                                    .icmp_imm_s(IntCC::Equal, ov_len, i64::from(ov_idx));
+                            let cap_ok = builder.ins().icmp_imm_s(
+                                IntCC::UnsignedGreaterThan,
+                                ov_cap,
+                                i64::from(ov_idx),
+                            );
+                            let ov_fast_ok = builder.ins().band(len_eq, cap_ok);
+                            builder
+                                .ins()
+                                .brif(ov_fast_ok, hit_blk, &[], ov_call_blk, &[]);
+
+                            builder.switch_to_block(hit_blk);
+                            builder.ins().store(
+                                MemFlagsData::trusted(),
+                                vb,
+                                ov_hdr,
+                                (24 + ov_idx * 8) as i32,
+                            );
+                            let new_ov_len =
+                                builder.ins().iconst(types::I32, i64::from(ov_idx + 1));
+                            builder
+                                .ins()
+                                .store(MemFlagsData::trusted(), new_ov_len, ov_hdr, 16);
+                            let next_len = builder.ins().iconst(types::I32, i64::from(tr.slot + 1));
+                            builder.ins().store(
+                                MemFlagsData::trusted(),
+                                next_len,
+                                hdr,
+                                (16 + INLINE_PROP_SLOTS * 8) as i32,
+                            );
+                            let new_shape_v =
+                                builder.ins().iconst(types::I32, i64::from(tr.new_shape));
+                            builder
+                                .ins()
+                                .store(MemFlagsData::trusted(), new_shape_v, hdr, 0);
+                            self.emit_arena_write_barrier(builder, ov, ov_hdr, vb);
+                            builder.ins().jump(done_blk, &[]);
+
+                            builder.switch_to_block(ov_call_blk);
+                            let t_fn = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, set_prop_transition) as i32,
+                            );
+                            let old_v = builder.ins().iconst(types::I32, i64::from(tr.old_shape));
+                            let new_v = builder.ins().iconst(types::I32, i64::from(tr.new_shape));
+                            let slot_v = builder.ins().iconst(types::I32, i64::from(tr.slot));
+                            let proto_v = builder
+                                .ins()
+                                .iconst(types::I32, i64::from(tr.expected_proto_idx));
+                            let ver_v = builder.ins().iconst(types::I64, 0);
+                            let t_call = builder.ins().call_indirect(
+                                self.set_prop_transition_sig,
+                                t_fn,
+                                &[self.ctx_ptr, ob, vb, old_v, new_v, slot_v, proto_v, ver_v],
+                            );
+                            let ok_byte = builder.inst_results(t_call)[0];
+                            let call_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, ok_byte, 0);
+                            builder.ins().brif(call_ok, done_blk, &[], miss_blk, &[]);
+                        }
+                        builder.switch_to_block(next_tr_blk);
+                    }
+                }
                 builder.ins().jump(miss_blk, &[]);
 
                 builder.switch_to_block(miss_blk);
                 self.emit_frame_flush(builder, *frame);
                 self.flush_fuel(builder);
+                let helper_off = if *define_own {
+                    offset_of!(JitHelpers, define_own_prop)
+                } else {
+                    offset_of!(JitHelpers, set_prop)
+                };
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
                     self.helpers_ptr,
-                    offset_of!(JitHelpers, set_prop) as i32,
+                    helper_off as i32,
                 );
                 let n_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
                 let ic_v = builder.ins().iconst(types::I32, i64::from(*ic_idx));
