@@ -8311,26 +8311,16 @@ fn emit_arena_object_hdr(
     let arena_ok = builder
         .ins()
         .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
-    let prefix_blk = builder.create_block();
-    builder
-        .ins()
-        .brif(arena_ok, prefix_blk, &[], slow_block, &[]);
-    builder.switch_to_block(prefix_blk);
-
     let shift_32 = builder.ins().iconst(types::I64, 32);
     let prefix = builder.ins().ushr(obj_v, shift_32);
     let want_prefix = builder.ins().iconst(types::I64, OBJECT_HANDLE_PREFIX);
     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
-    let cell_blk = builder.create_block();
-    builder
-        .ins()
-        .brif(prefix_ok, cell_blk, &[], slow_block, &[]);
-    builder.switch_to_block(cell_blk);
-
     let cell_off = builder.ins().ireduce(types::I32, obj_v);
     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+    let hdr_ok = builder.ins().band(arena_ok, prefix_ok);
+    let all_ok = builder.ins().band(hdr_ok, cell_ok);
     let hdr_blk = builder.create_block();
-    builder.ins().brif(cell_ok, hdr_blk, &[], slow_block, &[]);
+    builder.ins().brif(all_ok, hdr_blk, &[], slow_block, &[]);
 
     builder.switch_to_block(hdr_blk);
     let hdr = emit_arena_hdr(builder, state, cell_off);
@@ -8428,26 +8418,16 @@ fn emit_arena_kind_hdr(
     let arena_ok = builder
         .ins()
         .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
-    let prefix_blk = builder.create_block();
-    builder
-        .ins()
-        .brif(arena_ok, prefix_blk, &[], slow_block, &[]);
-    builder.switch_to_block(prefix_blk);
-
     let shift_32 = builder.ins().iconst(types::I64, 32);
     let prefix = builder.ins().ushr(val_v, shift_32);
     let want_prefix = builder.ins().iconst(types::I64, expected_prefix);
     let prefix_ok = builder.ins().icmp(IntCC::Equal, prefix, want_prefix);
-    let cell_blk = builder.create_block();
-    builder
-        .ins()
-        .brif(prefix_ok, cell_blk, &[], slow_block, &[]);
-    builder.switch_to_block(cell_blk);
-
     let cell_off = builder.ins().ireduce(types::I32, val_v);
     let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+    let hdr_ok = builder.ins().band(arena_ok, prefix_ok);
+    let all_ok = builder.ins().band(hdr_ok, cell_ok);
     let hdr_blk = builder.create_block();
-    builder.ins().brif(cell_ok, hdr_blk, &[], slow_block, &[]);
+    builder.ins().brif(all_ok, hdr_blk, &[], slow_block, &[]);
 
     builder.switch_to_block(hdr_blk);
     let hdr = emit_arena_hdr(builder, state, cell_off);
@@ -12435,7 +12415,11 @@ fn emit_direct_call_sequence_ext(
         .iconst(state.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
     let dt_off = builder.ins().imul(proto_idx_v, dt_stride);
     let target_ptr = builder.ins().iadd(dt_ptr, dt_off);
-    if !is_construct && dyn_args.is_none() && arg_vals.len() <= 4 {
+    if !is_construct
+        && dyn_args.is_none()
+        && arg_vals.len() <= 4
+        && known_callee.is_some_and(proto_fast_call_eligible)
+    {
         let fast_fn_ptr = builder.ins().load(
             state.ptr_ty,
             MemFlagsData::trusted(),

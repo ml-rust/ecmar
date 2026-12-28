@@ -2813,7 +2813,7 @@ impl Heap {
     /// Conservatively identifies any live heap handle referenced by a raw 64-bit native stack or
     /// register word. Checks boxed `JsValue` handles, interior arena pointers, and raw 32-bit cell
     /// indices in the low and high halves.
-    #[cfg(any(feature = "jit", test))]
+    #[cfg(feature = "jit")]
     pub(crate) fn find_live_handle_for_stack_word(&self, word: u64, out: &mut impl FnMut(Handle)) {
         if word == 0 {
             return;
@@ -3195,12 +3195,12 @@ impl Heap {
         self.minor_gc_runs
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "jit"))]
     pub(crate) fn gc(&self) -> &crate::gc::Gc {
         &self.gc
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "jit"))]
     pub(crate) fn gc_mut(&mut self) -> &mut crate::gc::Gc {
         &mut self.gc
     }

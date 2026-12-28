@@ -3123,6 +3123,65 @@ impl<'a> LowerState<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_helper_call_with_err_blk(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        callee_v: Value,
+        this_v: Value,
+        arg_vals: &[Value],
+        call_ic_idx: Option<u32>,
+        done_blk: Block,
+        err_blk: Block,
+    ) {
+        if self.has_fuel_limit {
+            self.flush_fuel(builder);
+        }
+        let args_ptr = if arg_vals.is_empty() {
+            builder.ins().iconst(self.ptr_ty, 0)
+        } else {
+            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                (arg_vals.len() * 8) as u32,
+                3,
+            ));
+            for (i, &av) in arg_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .stack_store(types::I64, av, slot, (i * 8) as i32);
+            }
+            builder.ins().stack_addr(self.ptr_ty, slot, 0)
+        };
+        let call_fn = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, call) as i32,
+        );
+        let slow_argc = builder.ins().iconst(types::I32, arg_vals.len() as i64);
+        let ic_bits = call_ic_idx.unwrap_or(u32::MAX);
+        let slow_ic = builder.ins().iconst(types::I32, i64::from(ic_bits));
+        let old_pid = self.emit_fast_call_save_proto_id(builder);
+        let slow_call = builder.ins().call_indirect(
+            self.call_sig,
+            call_fn,
+            &[self.ctx_ptr, callee_v, this_v, args_ptr, slow_argc, slow_ic],
+        );
+        let slow_ret = builder.inst_results(slow_call)[0];
+        self.emit_fast_call_restore_proto_id(builder, old_pid);
+        self.reload_fuel(builder);
+        let has_err = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, has_error) as i32,
+        );
+        let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
+        builder
+            .ins()
+            .brif(is_err, err_blk, &[], done_blk, &[BlockArg::Value(slow_ret)]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_call(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -3263,6 +3322,8 @@ impl<'a> LowerState<'a> {
             .iconst(self.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
         let dt_off = builder.ins().imul(proto_idx_v, dt_stride);
         let target_ptr = builder.ins().iadd(dt_ptr, dt_off);
+        let shared_call_err_blk = builder.create_block();
+        builder.set_cold_block(shared_call_err_blk);
         if arg_vals.len() <= 4 {
             let fast_fn_ptr = builder.ins().load(
                 self.ptr_ty,
@@ -3314,12 +3375,9 @@ impl<'a> LowerState<'a> {
                 offset_of!(JitContext, has_error) as i32,
             );
             let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
-            let fc_err_blk = builder.create_block();
-            builder.set_cold_block(fc_err_blk);
-            builder.ins().brif(is_err, fc_err_blk, &[], slow_blk, &[]);
-
-            builder.switch_to_block(fc_err_blk);
-            self.emit_error_exit(builder, frame);
+            builder
+                .ins()
+                .brif(is_err, shared_call_err_blk, &[], slow_blk, &[]);
 
             builder.switch_to_block(normal_direct_blk);
         }
@@ -4111,15 +4169,18 @@ impl<'a> LowerState<'a> {
 
         // Cold fallback: call `JitHelpers::call` directly (avoids `exec_single_op`).
         builder.switch_to_block(slow_blk);
-        self.emit_helper_call(
+        self.emit_helper_call_with_err_blk(
             builder,
             callee_v,
             this_v,
             &arg_vals,
             call_ic_idx,
-            frame,
             done_blk,
+            shared_call_err_blk,
         );
+
+        builder.switch_to_block(shared_call_err_blk);
+        self.emit_error_exit(builder, frame);
 
         builder.switch_to_block(done_blk);
         self.set_val(id, result_param, Repr::Boxed);

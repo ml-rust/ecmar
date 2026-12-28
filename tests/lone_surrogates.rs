@@ -1,6 +1,8 @@
 //! Regression tests for preserving lone UTF-16 surrogates across builtins.
 
-use ecmar::{Realm, VmConfig};
+use ecmar::Realm;
+#[cfg(feature = "jit")]
+use ecmar::VmConfig;
 
 const LONE_SURROGATES_JS: &str = r#"
 var B = ['\ud83d', 'a\ude00b', 'x\ud83d\ud83d\ude00y', '\u00e9\ude00', 'A\ud83dZ ', ' \ud83d '];
