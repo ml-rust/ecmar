@@ -1726,11 +1726,12 @@ mod tests {
         let mut heap = Heap::default();
         let proto = heap.alloc_object(None)?;
         let h = heap.alloc_object(Some(proto))?;
+        let total_slots = crate::heap::INLINE_PROP_SLOTS as u32 + 4;
         {
             let Some(mut o) = heap.obj_mut(h) else {
                 return Err(crate::error::EcmaError::OutOfMemory);
             };
-            for i in 0..8u32 {
+            for i in 0..total_slots {
                 o.set_slot(i, JsValue::from_f64(f64::from(i)));
             }
             o.set_extensible(false);
@@ -1738,15 +1739,21 @@ mod tests {
         let Some(o) = heap.obj(h) else {
             return Err(crate::error::EcmaError::OutOfMemory);
         };
-        assert_eq!(o.slot_len(), 8);
+        assert_eq!(o.slot_len(), total_slots);
         assert!(o.has_overflow());
         assert_eq!(o.slot(2), Some(JsValue::from_f64(2.0)));
-        assert_eq!(o.slot(7), Some(JsValue::from_f64(7.0)));
-        assert_eq!(o.slot(8), None);
+        assert_eq!(
+            o.slot(total_slots - 1),
+            Some(JsValue::from_f64(f64::from(total_slots - 1)))
+        );
+        assert_eq!(o.slot(total_slots), None);
         assert_eq!(o.proto(), Some(proto));
         assert!(!o.extensible());
         assert!(!o.is_dict());
-        assert_eq!(heap.get_object_slot(h, 7), Some(JsValue::from_f64(7.0)));
+        assert_eq!(
+            heap.get_object_slot(h, total_slots - 1),
+            Some(JsValue::from_f64(f64::from(total_slots - 1)))
+        );
         Ok(())
     }
 

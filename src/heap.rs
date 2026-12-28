@@ -6622,26 +6622,38 @@ mod tests {
             assert_eq!(heap.get_string(h).as_deref(), Some("inline-kept"));
         }
 
-        // Grow from 4 -> 5+ properties, transitioning cleanly to overflow.
+        // Fill remaining inline slots up to INLINE_PROP_SLOTS, then transition to overflow.
+        for (idx, name) in ["e", "f", "g", "h"].iter().enumerate() {
+            let _ = heap
+                .set_property(obj, name, JsValue::from_int((5 + idx) as i32), &mut shapes)
+                .expect("set inline prop");
+        }
+        let ov_first = INLINE_PROP_SLOTS as u32;
         let _ = heap
-            .set_property(obj, "e", kept_overflow, &mut shapes)
-            .expect("set e");
+            .set_property(obj, "ov0", kept_overflow, &mut shapes)
+            .expect("set ov0");
         let _ = heap
-            .set_property(obj, "f", JsValue::from_int(6), &mut shapes)
-            .expect("set f");
+            .set_property(obj, "ov1", JsValue::from_int(10), &mut shapes)
+            .expect("set ov1");
         let view = heap.obj(obj).expect("obj view");
-        assert_eq!(view.slot_len(), 6);
+        assert_eq!(view.slot_len(), ov_first + 2);
         assert!(view.has_overflow());
 
         let _ = heap.collect_garbage(&[JsValue::from_handle(obj)]);
         assert_eq!(heap.get_object_slot(obj, 0), Some(kept_inline));
         assert_eq!(heap.get_object_slot(obj, 3), Some(JsValue::from_int(4)));
-        assert_eq!(heap.get_object_slot(obj, 4), Some(kept_overflow));
-        assert_eq!(heap.get_object_slot(obj, 5), Some(JsValue::from_int(6)));
+        assert_eq!(heap.get_object_slot(obj, ov_first), Some(kept_overflow));
+        assert_eq!(
+            heap.get_object_slot(obj, ov_first + 1),
+            Some(JsValue::from_int(10))
+        );
         assert!(heap.set_object_slot_in_place(obj, 1, JsValue::from_int(22)));
-        assert!(heap.set_object_slot_in_place(obj, 5, JsValue::from_int(66)));
+        assert!(heap.set_object_slot_in_place(obj, ov_first + 1, JsValue::from_int(66)));
         assert_eq!(heap.get_object_slot(obj, 1), Some(JsValue::from_int(22)));
-        assert_eq!(heap.get_object_slot(obj, 5), Some(JsValue::from_int(66)));
+        assert_eq!(
+            heap.get_object_slot(obj, ov_first + 1),
+            Some(JsValue::from_int(66))
+        );
     }
 
     #[test]
