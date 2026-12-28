@@ -6574,6 +6574,46 @@ impl Vm {
                     }
                     return Ok(());
                 }
+                if excluded.is_empty()
+                    && dst.kind() == HeapKind::Object
+                    && let (Some(src_o), Some(dst_o)) = (self.heap.obj(sh), self.heap.obj(dst))
+                    && dst_o.shape() == crate::shape::ShapeId::ROOT
+                    && !dst_o.is_dict()
+                    && !dst_o.frozen()
+                    && dst_o.extensible()
+                    && !src_o.is_dict()
+                    && src_o.shape().is_plain_public()
+                {
+                    let src_shape = src_o.shape();
+                    let src_slot_len = src_o.slot_len() as usize;
+                    let keys = self.shapes.keys(src_shape);
+                    let attrs = self.shapes.attrs(src_shape);
+                    let can_bulk_copy = keys.len() >= src_slot_len
+                        && attrs.len() >= src_slot_len
+                        && keys
+                            .iter()
+                            .zip(attrs.iter())
+                            .take(src_slot_len)
+                            .all(|(k, a)| {
+                                !a.is_accessor()
+                                    && a.enumerable()
+                                    && match *k {
+                                        PropertyKey::String(atom) => !self
+                                            .shapes
+                                            .atoms
+                                            .str(atom)
+                                            .as_bytes()
+                                            .first()
+                                            .is_some_and(u8::is_ascii_digit),
+                                        _ => false,
+                                    }
+                            });
+                    if can_bulk_copy {
+                        return self
+                            .heap
+                            .copy_object_slots_with_shape(dst, sh, src_shape, None);
+                    }
+                }
                 let keys = self.collect_object_own_keys_ordered(sh);
                 for k in keys {
                     if excluded.contains(&k) {

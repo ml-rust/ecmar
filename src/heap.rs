@@ -1205,7 +1205,7 @@ impl PrehashedStringMap {
     fn maybe_grow(&mut self) {
         let cap = self.entries.len();
         if cap == 0 {
-            self.rehash(8);
+            self.rehash(16);
             return;
         }
         if (self.len + self.tombstones + 1) * 4 > cap * 3 {
@@ -1336,6 +1336,9 @@ impl CollectionIndex {
     #[cfg(feature = "jit")]
     #[inline]
     pub fn insert_number(&mut self, mixed_bits: u64, slot: usize) {
+        if self.numbers.capacity() == 0 {
+            self.numbers.reserve(16);
+        }
         self.numbers.insert(mixed_bits, slot);
     }
 
@@ -1348,6 +1351,9 @@ impl CollectionIndex {
     #[cfg(feature = "jit")]
     #[inline]
     pub fn insert_bits(&mut self, bits: u64, slot: usize) {
+        if self.bits.capacity() == 0 {
+            self.bits.reserve(16);
+        }
         self.bits.insert(bits, slot);
     }
 
@@ -1372,12 +1378,18 @@ impl CollectionIndex {
                 self.strings.insert(h, s, slot);
             }
             OwnedCollectionKey::Number(bits) => {
+                if self.numbers.capacity() == 0 {
+                    self.numbers.reserve(16);
+                }
                 self.numbers.insert(bits, slot);
             }
             OwnedCollectionKey::BigInt(b) => {
                 self.bigints.insert(b, slot);
             }
             OwnedCollectionKey::Bits(bits) => {
+                if self.bits.capacity() == 0 {
+                    self.bits.reserve(16);
+                }
                 self.bits.insert(bits, slot);
             }
         }
@@ -1492,6 +1504,10 @@ impl<T> CollectionEntries<T> {
     #[inline]
     fn push(&mut self, entry: T) -> usize {
         let slot = self.slots.len();
+        if self.slots.capacity() == 0 {
+            self.slots.reserve(16);
+            self.seqs.reserve(16);
+        }
         self.slots.push(Some(entry));
         self.seqs.push(self.next_seq);
         self.next_seq += 1;

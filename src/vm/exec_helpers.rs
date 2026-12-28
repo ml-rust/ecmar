@@ -10433,27 +10433,52 @@ impl Vm {
         };
         let last_gc_runs = self.heap.gc_runs();
         let last_reg_stack_cap = self.reg_stack.capacity();
-        Some(Box::new(FastJsComparator {
-            proto_id,
-            compiled,
-            reg_count,
-            param_count,
-            this_arg,
-            base,
-            saved_frames_len,
-            frame,
-            last_gc_runs,
-            last_reg_stack_cap,
-            ctx,
-        }))
+        let pooled = FAST_CB_POOL.with(|pool| pool.borrow_mut().pop());
+        let fast = if let Some(mut b) = pooled {
+            b.proto_id = proto_id;
+            b.compiled = Some(compiled);
+            b.reg_count = reg_count;
+            b.param_count = param_count;
+            b.this_arg = this_arg;
+            b.base = base;
+            b.saved_frames_len = saved_frames_len;
+            b.frame = frame;
+            b.last_gc_runs = last_gc_runs;
+            b.last_reg_stack_cap = last_reg_stack_cap;
+            b.ctx = ctx;
+            b
+        } else {
+            Box::new(FastJsComparator {
+                proto_id,
+                compiled: Some(compiled),
+                reg_count,
+                param_count,
+                this_arg,
+                base,
+                saved_frames_len,
+                frame,
+                last_gc_runs,
+                last_reg_stack_cap,
+                ctx,
+            })
+        };
+        Some(fast)
     }
 
     #[cfg(feature = "jit")]
-    pub(crate) fn finish_fast_cmp(&mut self, fast: Box<FastJsComparator>) {
+    pub(crate) fn finish_fast_cmp(&mut self, mut fast: Box<FastJsComparator>) {
         while self.frames.len() > fast.saved_frames_len {
             self.frames.pop();
         }
         self.reg_top = fast.base;
+        fast.compiled = None;
+        fast.ctx.pending_error = None;
+        FAST_CB_POOL.with(|pool| {
+            let mut p = pool.borrow_mut();
+            if p.len() < FAST_CB_POOL_CAP {
+                p.push(fast);
+            }
+        });
     }
 
     #[cfg(feature = "jit")]
@@ -10499,17 +10524,18 @@ impl Vm {
         cb_fn: JsValue,
         args: &[JsValue],
     ) -> EcmaResult<JsValue> {
-        let still_valid = self
-            .jit_table
-            .get(fast.proto_id as usize)
-            .and_then(Option::as_ref)
-            .is_some_and(|entry| {
-                !entry.disabled
-                    && entry
-                        .compiled
-                        .as_ref()
-                        .is_some_and(|c| std::sync::Arc::ptr_eq(c, &fast.compiled))
-            });
+        let still_valid = fast.compiled.as_ref().is_some_and(|fc| {
+            self.jit_table
+                .get(fast.proto_id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| {
+                    !entry.disabled
+                        && entry
+                            .compiled
+                            .as_ref()
+                            .is_some_and(|c| std::sync::Arc::ptr_eq(c, fc))
+                })
+        });
         if !still_valid {
             return self.call_fast_callback_slow(fast, cb_fn, args);
         }
@@ -10563,9 +10589,12 @@ impl Vm {
         fast.ctx.ic_hits = 0;
         fast.ctx.pending_error = None;
 
-        let compiled_ptr = std::sync::Arc::as_ptr(&fast.compiled);
-        let used_opt = fast.compiled.used_opt();
-        let omit_try_ops = fast.compiled.omit_try_ops();
+        let Some(compiled) = fast.compiled.as_ref() else {
+            return self.call_fast_callback_slow(fast, cb_fn, args);
+        };
+        let compiled_ptr = std::sync::Arc::as_ptr(compiled);
+        let used_opt = compiled.used_opt();
+        let omit_try_ops = compiled.omit_try_ops();
         let entry_tier = self
             .jit_table
             .get(fast.proto_id as usize)
@@ -10666,17 +10695,23 @@ struct FastCbEligibilitySlot {
 const FAST_CB_CACHE_LEN: usize = 64;
 
 #[cfg(feature = "jit")]
+const FAST_CB_POOL_CAP: usize = 8;
+
+#[cfg(feature = "jit")]
 thread_local! {
     static FAST_CB_ELIGIBILITY_CACHE: std::cell::RefCell<
         Box<[Option<FastCbEligibilitySlot>; FAST_CB_CACHE_LEN]>,
     > = std::cell::RefCell::new(Box::new(std::array::from_fn(|_| None)));
+    #[allow(clippy::vec_box)]
+    static FAST_CB_POOL: std::cell::RefCell<Vec<Box<FastJsComparator>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Pre-bound native JIT callback state hoisted out of `Array.prototype` HOF loops.
 #[cfg(feature = "jit")]
 pub(crate) struct FastJsComparator {
     proto_id: u32,
-    compiled: std::sync::Arc<crate::jit::CompiledNativeFn>,
+    compiled: Option<std::sync::Arc<crate::jit::CompiledNativeFn>>,
     reg_count: usize,
     param_count: usize,
     this_arg: JsValue,

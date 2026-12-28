@@ -3065,9 +3065,175 @@ impl Drop for JoinGuard {
     }
 }
 
+#[inline]
+fn i32_decimal_len(n: i32) -> usize {
+    let neg = usize::from(n < 0);
+    let mut mag = n.unsigned_abs();
+    let mut digits = 1usize;
+    while mag >= 10 {
+        mag /= 10;
+        digits += 1;
+    }
+    neg + digits
+}
+
+#[inline]
+fn write_i32_ascii(n: i32, out: &mut [u8]) -> usize {
+    let mut tmp = [0u8; 12];
+    let mut pos = tmp.len();
+    let neg = n < 0;
+    let mut mag = n.unsigned_abs();
+    if mag == 0 {
+        pos -= 1;
+        tmp[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            tmp[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+        if neg {
+            pos -= 1;
+            tmp[pos] = b'-';
+        }
+    }
+    let slice = &tmp[pos..];
+    out[..slice.len()].copy_from_slice(slice);
+    slice.len()
+}
+
+fn try_arr_join_ascii_fast(
+    vm: &mut Vm,
+    this: JsValue,
+    len: usize,
+    args: &[JsValue],
+) -> Option<EcmaResult<JsValue>> {
+    let arr_h = dense_array_handle(vm, this)?;
+    if len == 0 {
+        let sep_is_pure = match args.first() {
+            None => true,
+            Some(v) => {
+                v.is_undefined() || v.as_handle().is_some_and(|h| h.kind() == HeapKind::String)
+            }
+        };
+        if sep_is_pure {
+            return Some(vm.heap.alloc_inline_ascii(b"").map(JsValue::from_handle));
+        }
+        return None;
+    }
+    // Check dense backing and compute exact ASCII byte length in pass 1.
+    let mut stack_buf = [0u8; 1024];
+    enum FastBuf {
+        Stack(usize),
+        Heap(Vec<u8>),
+    }
+    let filled = {
+        let sep_bytes: &[u8] = match args.first() {
+            None => b",",
+            Some(v) if v.is_undefined() => b",",
+            Some(v) => {
+                let sh = v.as_handle()?;
+                if sh.kind() != HeapKind::String || !vm.heap.string_is_ascii(sh) {
+                    return None;
+                }
+                vm.heap.string_as_flat_str(sh)?.as_bytes()
+            }
+        };
+        let elems = vm.heap.array(arr_h)?;
+        let mut total_len = 0usize;
+        for i in 0..len {
+            if i > 0 {
+                total_len = total_len.checked_add(sep_bytes.len())?;
+            }
+            let elem = elems.at(i)?;
+            if elem.is_empty() {
+                return None;
+            }
+            if elem.is_null() || elem.is_undefined() {
+                continue;
+            }
+            if let Some(n) = elem.as_int() {
+                total_len = total_len.checked_add(i32_decimal_len(n))?;
+                continue;
+            }
+            if let Some(eh) = elem.as_handle()
+                && eh.kind() == HeapKind::String
+                && vm.heap.string_is_ascii(eh)
+                && let Some(s) = vm.heap.string_as_flat_str(eh)
+            {
+                total_len = total_len.checked_add(s.len())?;
+                continue;
+            }
+            return None;
+        }
+        if total_len <= stack_buf.len() {
+            let mut pos = 0usize;
+            for i in 0..len {
+                if i > 0 && !sep_bytes.is_empty() {
+                    let end = pos + sep_bytes.len();
+                    stack_buf[pos..end].copy_from_slice(sep_bytes);
+                    pos = end;
+                }
+                let elem = elems.at(i)?;
+                if elem.is_null() || elem.is_undefined() {
+                    continue;
+                }
+                if let Some(n) = elem.as_int() {
+                    pos += write_i32_ascii(n, &mut stack_buf[pos..]);
+                    continue;
+                }
+                if let Some(eh) = elem.as_handle()
+                    && let Some(s) = vm.heap.string_as_flat_str(eh)
+                {
+                    let bytes = s.as_bytes();
+                    let end = pos + bytes.len();
+                    stack_buf[pos..end].copy_from_slice(bytes);
+                    pos = end;
+                }
+            }
+            FastBuf::Stack(pos)
+        } else {
+            let mut out = Vec::new();
+            out.try_reserve_exact(total_len).ok()?;
+            for i in 0..len {
+                if i > 0 && !sep_bytes.is_empty() {
+                    out.extend_from_slice(sep_bytes);
+                }
+                let elem = elems.at(i)?;
+                if elem.is_null() || elem.is_undefined() {
+                    continue;
+                }
+                if let Some(n) = elem.as_int() {
+                    let mut num_buf = [0u8; 12];
+                    let nlen = write_i32_ascii(n, &mut num_buf);
+                    out.extend_from_slice(&num_buf[..nlen]);
+                    continue;
+                }
+                if let Some(eh) = elem.as_handle()
+                    && let Some(s) = vm.heap.string_as_flat_str(eh)
+                {
+                    out.extend_from_slice(s.as_bytes());
+                }
+            }
+            FastBuf::Heap(out)
+        }
+    };
+    match filled {
+        FastBuf::Stack(n) => Some(
+            vm.heap
+                .alloc_inline_ascii(&stack_buf[..n])
+                .map(JsValue::from_handle),
+        ),
+        FastBuf::Heap(buf) => Some(vm.heap.alloc_inline_ascii(&buf).map(JsValue::from_handle)),
+    }
+}
+
 pub(crate) fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let this = to_object_value(vm, this)?;
     let len = to_length(vm, this)?;
+    if let Some(res) = try_arr_join_ascii_fast(vm, this, len, args) {
+        return res;
+    }
     let (sep_str, sep_u16): (String, Option<Vec<u16>>) =
         match args.first().filter(|v| !v.is_undefined()) {
             Some(v) => {

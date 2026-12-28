@@ -243,16 +243,17 @@ pub fn promote_inline_array(gc: &mut Gc, tables: &mut SideTables, cell: u32) -> 
     debug_assert_eq!(gc.kind(cell), HeapKind::Array as u8);
     let len = gc.storage(cell) as usize;
     let cap = inline_array_cap(gc, cell);
-    let mut vec = tables.free_array_vecs.pop().unwrap_or_default();
+    let target_cap = (INLINE_ARRAY_CAP * 2).max(16).max(len);
+    let mut vec = tables
+        .free_array_vecs
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(target_cap));
     vec.clear();
-    vec.reserve(len);
-    for i in 0..len {
-        let bits = gc.read(cell, HEADER_WORDS + i as u32);
-        vec.push(JsValue::from_bits(bits));
+    if vec.capacity() < target_cap {
+        vec.reserve(target_cap);
     }
-    for i in 0..cap {
-        gc.write_raw(cell, HEADER_WORDS + i as u32, 0);
-    }
+    vec.extend_from_slice(inline_array_slice(gc, cell));
+    gc.slice_mut(cell, HEADER_WORDS, cap as u32).fill(0);
     let idx = tables.arrays.alloc(vec);
     let flags = gc.flags(cell).without(ARRAY_FLAG_INLINE);
     gc.set_flags(cell, flags);

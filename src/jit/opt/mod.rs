@@ -2857,9 +2857,6 @@ fn op_is_general_form(
                     code.get(*pc as usize),
                     Some(
                         OpCode::ObjectSpread { .. }
-                            | OpCode::InitPrivate { .. }
-                            | OpCode::GetPrivate { .. }
-                            | OpCode::SetPrivate { .. }
                             | OpCode::New { .. }
                             | OpCode::PushContext { .. }
                             | OpCode::PopContext
@@ -2870,9 +2867,7 @@ fn op_is_general_form(
             expected_proto: None,
             ..
         } => in_loop,
-        Op::GetProp {
-            has_getter: true, ..
-        }
+        Op::GetProp { .. }
         | Op::SetProp { .. }
         | Op::GetIndexSlow { .. }
         | Op::GenericBit { .. }

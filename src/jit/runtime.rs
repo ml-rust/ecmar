@@ -2883,29 +2883,87 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
     let key = JsValue::from_bits(key_bits);
     if !ctx.is_null()
         && let Some(h) = obj.as_handle()
-        && h.kind() == HeapKind::String
-        && let Some(idx) = key.as_int()
-        && idx >= 0
     {
         // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
         let vm_ptr = unsafe { (*ctx).vm };
         if !vm_ptr.is_null() {
             let vm = unsafe { &mut *vm_ptr };
-            let proto_id = unsafe { (*ctx).proto_id };
-            let pc = unsafe { (*ctx).resume_pc } as usize;
-            record_str_index_fb(vm, proto_id, pc);
-            if vm.heap.string_is_rope(h) && !vm.needs_gc_safepoint() && !vm.heap.over_limit() {
-                let _ = vm.heap.flatten_rope_in_place(h);
-            }
-            if vm.heap.string_is_ascii(h)
-                && let Some(s) = vm.heap.string_as_flat_str(h)
-                && let Some(&byte) = s.as_bytes().get(idx as usize)
-                && let Some(Some(ch_h)) = vm.ascii_chars.get(byte as usize).copied()
+            if h.kind() == HeapKind::String
+                && let Some(idx) = key.as_int()
+                && idx >= 0
             {
-                if vm.jit_stats_enabled {
-                    vm.record_jit_keyed_access(proto_id, crate::vm::KeyedAccessOp::GetIndex, key);
+                let proto_id = unsafe { (*ctx).proto_id };
+                let pc = unsafe { (*ctx).resume_pc } as usize;
+                record_str_index_fb(vm, proto_id, pc);
+                if vm.heap.string_is_rope(h) && !vm.needs_gc_safepoint() && !vm.heap.over_limit() {
+                    let _ = vm.heap.flatten_rope_in_place(h);
                 }
-                return JsValue::from_handle(ch_h).to_bits();
+                if vm.heap.string_is_ascii(h)
+                    && let Some(s) = vm.heap.string_as_flat_str(h)
+                    && let Some(&byte) = s.as_bytes().get(idx as usize)
+                    && let Some(Some(ch_h)) = vm.ascii_chars.get(byte as usize).copied()
+                {
+                    if vm.jit_stats_enabled {
+                        vm.record_jit_keyed_access(
+                            proto_id,
+                            crate::vm::KeyedAccessOp::GetIndex,
+                            key,
+                        );
+                    }
+                    return JsValue::from_handle(ch_h).to_bits();
+                }
+            } else if h.kind() == HeapKind::Object
+                && let Some(kh) = key.as_handle()
+                && kh.kind() == HeapKind::String
+                && !vm.jit_stats_enabled
+                && !vm.needs_gc_safepoint()
+                && !vm.heap.is_host_collection(h)
+                && vm.realm_of_global_this(h).is_none()
+                && let Some(shape) = vm
+                    .heap
+                    .obj(h)
+                    .and_then(|o| (!o.is_dict()).then(|| o.shape()))
+            {
+                let atom = vm.heap.string_cached_atom(kh).or_else(|| {
+                    let s = vm.heap.string_as_flat_str(kh)?;
+                    if crate::atom::parse_array_index(s).is_some() {
+                        return None;
+                    }
+                    let a = vm.shapes.atoms.lookup(s)?;
+                    vm.heap.set_string_cached_atom(kh, a);
+                    Some(a)
+                });
+                if let Some(atom) = atom
+                    && atom.0 != u32::MAX
+                {
+                    let atom_plus_one = atom.0 + 1;
+                    let idx = crate::vm::mega_prop_hash(shape.0, atom_plus_one);
+                    if let Some(entry) = vm.mega_prop_cache.get(idx)
+                        && entry.shape_id == shape.0
+                        && entry.atom_plus_one == atom_plus_one
+                    {
+                        let flags = entry.slot_and_flags >> crate::vm::MegaPropEntry::FLAGS_SHIFT;
+                        if (flags & crate::vm::MegaPropEntry::FLAG_OWN_DATA) != 0 {
+                            let slot_idx =
+                                entry.slot_and_flags & crate::vm::MegaPropEntry::SLOT_MASK;
+                            if let Some(val) = vm.heap.get_object_slot(h, slot_idx) {
+                                return val.to_bits();
+                            }
+                        }
+                    }
+                    let prop_key = crate::atom::PropertyKey::String(atom);
+                    if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key)
+                        && !vm.shapes.slot_attrs(shape, slot_idx).is_accessor()
+                        && let Some(val) = vm.heap.get_object_slot(h, slot_idx)
+                    {
+                        let allow_writable = vm
+                            .heap
+                            .obj(h)
+                            .is_some_and(|o| !o.frozen() && !o.is_prototype());
+                        vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
+                        return val.to_bits();
+                    }
+                }
             }
         }
     }
