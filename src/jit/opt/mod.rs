@@ -568,6 +568,14 @@ pub enum Op {
         /// Snapshot of all live registers at `pc` flushed before the helper call.
         frame: u32,
     },
+    /// Cold-path `Throw` / `ThrowTypeError` executed via `JitHelpers::exec_single_op`.
+    /// Excluded from `op_is_general_form` so cold throw branches never reject a function.
+    ColdThrow {
+        /// Bytecode PC of the throw opcode.
+        pc: u32,
+        /// Snapshot of all live registers at `pc` flushed before the helper call.
+        frame: u32,
+    },
     /// Constant string loaded from `proto.constants[const_idx]` via `JitHelpers::load_const_str`.
     LoadConstStr {
         /// Constant table index in the caller prototype.
@@ -1018,6 +1026,32 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Monomorphic `super.prop` read guarded by home shape, home proto, validity cell, and
+    /// holder shape/length, falling back to `JitHelpers::exec_single_op` on miss.
+    GetSuperProp {
+        /// Home object value.
+        home: ValId,
+        /// Bytecode PC of the `GetSuperPropIc` op (for slow fallback).
+        pc: u32,
+        /// Destination register index (for slow fallback).
+        dst: u16,
+        /// Expected home object shape id.
+        expected_shape: u32,
+        /// Expected home object prototype arena index (`0` = none).
+        expected_proto_idx: u32,
+        /// Holder prototype arena index.
+        holder_idx: u32,
+        /// Optional expected holder shape id.
+        holder_shape: Option<u32>,
+        /// Holder property slot index.
+        holder_slot: u32,
+        /// Raw pointer to `ValidityCell` version counter.
+        validity_cell_ptr: usize,
+        /// Expected `ValidityCell` version.
+        expected_version: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Megamorphic property read probing the VM-wide direct-mapped cache,
     /// falling back directly to `JitHelpers::get_prop` on miss.
     GetPropMega {
@@ -1284,6 +1318,20 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Stores a boxed value into a closure context slot after verifying the slot is initialized
+    /// (not `TAG_EMPTY`), falling back to `JitHelpers::exec_single_op` on TDZ violation.
+    StoreCtxChecked {
+        /// Context chain depth (`0` = current frame context).
+        depth: u16,
+        /// Slot index within the target context.
+        slot: u16,
+        /// Value to store.
+        val: ValId,
+        /// Bytecode PC of the `StoreCtxChecked` op (for slow TDZ error fallback).
+        pc: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Direct or fallback JS call (may change everything and trigger GC).
     Call {
         /// Callee value.
@@ -1406,6 +1454,7 @@ pub fn op_effects(op: &Op) -> Effects {
         Op::StoreElement { .. } | Op::StoreSeqElement { .. } => Effects::ELEMENTS,
         Op::StoreField { .. } => Effects::SHAPES,
         Op::StoreCtx { .. } => Effects::GLOBALS,
+        Op::StoreCtxChecked { .. } => Effects::ALL,
         Op::SetGlobal { .. } => Effects::ALL,
         Op::AllocObject { .. }
         | Op::AllocClosure { .. }
@@ -1421,6 +1470,7 @@ pub fn op_effects(op: &Op) -> Effects {
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
         | Op::GetPropPoly { .. }
+        | Op::GetSuperProp { .. }
         | Op::GetPropMega { .. }
         | Op::GetIndexSlow { .. }
         | Op::GetIndexKeyed { .. }
@@ -1439,7 +1489,8 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::Call { .. }
         | Op::DirectNativeCall { .. }
         | Op::GenericCall { .. }
-        | Op::BytecodeOp { .. } => Effects::ALL,
+        | Op::BytecodeOp { .. }
+        | Op::ColdThrow { .. } => Effects::ALL,
     }
 }
 
@@ -1476,6 +1527,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
         | Op::GetPropPoly { .. }
+        | Op::GetSuperProp { .. }
         | Op::GetPropMega { .. }
         | Op::GetIndexSlow { .. }
         | Op::GetIndexKeyed { .. }
@@ -1497,6 +1549,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::DirectNativeCall { .. }
         | Op::GenericCall { .. }
         | Op::BytecodeOp { .. }
+        | Op::ColdThrow { .. }
         | Op::PushTry { .. }
         | Op::PopTry
         | Op::LoadReg { .. } => Effects::ALL,
@@ -1543,6 +1596,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::ArrayNewDense { .. }
         | Op::ArrayPushOne { .. }
         | Op::StoreCtx { .. }
+        | Op::StoreCtxChecked { .. }
         | Op::SetGlobal { .. }
         | Op::Copy(_)
         | Op::Nop => Effects::NONE,
@@ -1562,6 +1616,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::Param(_)
         | Op::LoadReg { .. }
         | Op::BytecodeOp { .. }
+        | Op::ColdThrow { .. }
         | Op::This
         | Op::CheckValidityCell { .. }
         | Op::CheckIterationIntact { .. }
@@ -1602,6 +1657,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::LoadField { obj, .. }
         | Op::GetProp { obj, .. }
         | Op::GetPropPoly { obj, .. }
+        | Op::GetSuperProp { home: obj, .. }
         | Op::GetPropMega { obj, .. }
         | Op::GetPrivate { obj, .. } => f(*obj),
         Op::CheckBounds { idx, len, .. } => {
@@ -1635,6 +1691,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             }
         }
         Op::StoreCtx { val, .. } => f(*val),
+        Op::StoreCtxChecked { val, .. } => f(*val),
         Op::SetGlobal { val, .. } => f(*val),
         Op::UnboxI32(v)
         | Op::UnboxF64(v)
@@ -1758,6 +1815,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::Param(_)
         | Op::LoadReg { .. }
         | Op::BytecodeOp { .. }
+        | Op::ColdThrow { .. }
         | Op::This
         | Op::CheckValidityCell { .. }
         | Op::CheckIterationIntact { .. }
@@ -1798,6 +1856,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::LoadField { obj, .. }
         | Op::GetProp { obj, .. }
         | Op::GetPropPoly { obj, .. }
+        | Op::GetSuperProp { home: obj, .. }
         | Op::GetPropMega { obj, .. }
         | Op::GetPrivate { obj, .. } => *obj = f(*obj),
         Op::CheckBounds { idx, len, .. } => {
@@ -1835,6 +1894,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
             }
         }
         Op::StoreCtx { val, .. } => *val = f(*val),
+        Op::StoreCtxChecked { val, .. } => *val = f(*val),
         Op::SetGlobal { val, .. } => *val = f(*val),
         Op::UnboxI32(v)
         | Op::UnboxF64(v)
@@ -2607,7 +2667,6 @@ fn op_is_general_form(op: &Op, omit_try_ops: bool) -> bool {
             | Op::GenericCall { .. }
             | Op::PushTry { .. }
             | Op::PopTry
-            | Op::Typeof { .. }
     ) || matches!(
         op,
         Op::GenericArith { op, .. } if !matches!(op, ArithOp::Add)

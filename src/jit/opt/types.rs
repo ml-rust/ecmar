@@ -171,9 +171,11 @@ fn infer_inst(
         Op::ConstUndef => (None, Repr::Boxed, Facts::undef()),
         Op::ConstNull => (None, Repr::Boxed, Facts::null()),
         Op::LoadConstStr { .. } => (None, Repr::Boxed, Facts::string()),
-        Op::BytecodeOp { .. } | Op::Call { .. } | Op::LoadReg { .. } => {
-            (None, Repr::Boxed, Facts::unknown())
-        }
+        Op::BytecodeOp { .. }
+        | Op::ColdThrow { .. }
+        | Op::GetSuperProp { .. }
+        | Op::Call { .. }
+        | Op::LoadReg { .. } => (None, Repr::Boxed, Facts::unknown()),
         Op::ArithI32Wrap { .. } => (None, Repr::I32, Facts::int32(None)),
         Op::BitI32 { op: bit_op, .. } => {
             if bit_op == BitOp::UShr {
@@ -715,6 +717,14 @@ fn insert_boundary_conversions(
                 Op::StoreCtx { val, frame, .. } => {
                     let f = Some(*frame);
                     *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
+                }
+                Op::StoreCtxChecked { val, frame, .. } => {
+                    let f = Some(*frame);
+                    *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
+                }
+                Op::GetSuperProp { home, frame, .. } => {
+                    let f = Some(*frame);
+                    *home = coerce_for(graph, &mut new_insts, reprs, *home, Repr::Boxed, f);
                 }
                 Op::NewArray { elems, frame } => {
                     let f = Some(*frame);

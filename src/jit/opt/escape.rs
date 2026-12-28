@@ -766,6 +766,7 @@ fn is_eliminated_for_candidate(
 fn op_frame(op: &Op) -> Option<u32> {
     match op {
         Op::BytecodeOp { frame, .. }
+        | Op::ColdThrow { frame, .. }
         | Op::CheckInt { frame, .. }
         | Op::CheckNumber { frame, .. }
         | Op::CheckBool { frame, .. }
@@ -801,6 +802,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::LoadCtx { frame, .. }
         | Op::GetProp { frame, .. }
         | Op::GetPropPoly { frame, .. }
+        | Op::GetSuperProp { frame, .. }
         | Op::GetPropMega { frame, .. }
         | Op::GetIndexSlow { frame, .. }
         | Op::GetIndexKeyed { frame, .. }
@@ -819,6 +821,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::ArrayNewDense { frame, .. }
         | Op::ArrayPushOne { frame, .. }
         | Op::StoreCtx { frame, .. }
+        | Op::StoreCtxChecked { frame, .. }
         | Op::Call { frame, .. }
         | Op::DirectNativeCall { frame, .. }
         | Op::GenericCall { frame, .. } => Some(*frame),

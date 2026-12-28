@@ -2048,6 +2048,26 @@ pub fn build_graph_with_lookup<'a>(
                         );
                     }
                 }
+                OpCode::StoreCtxChecked {
+                    depth, slot, src, ..
+                } => {
+                    let val = get_reg(&cur_regs, src);
+                    let frame = push_frame(&mut graph, pc, &cur_regs);
+                    let _ = emit_inst(
+                        &mut graph,
+                        bb,
+                        pc,
+                        Op::StoreCtxChecked {
+                            depth,
+                            slot,
+                            val,
+                            pc,
+                            frame,
+                        },
+                        Repr::Boxed,
+                        Facts::unknown(),
+                    );
+                }
                 OpCode::Call {
                     dst,
                     callee,
@@ -2318,6 +2338,67 @@ pub fn build_graph_with_lookup<'a>(
                         )
                     });
                     set_reg(&mut cur_regs, dst, ret_v);
+                }
+                OpCode::GetSuperPropIc {
+                    dst, home, ic_idx, ..
+                } => {
+                    let entry_opt = proto
+                        .ic_slot(ic_idx as usize)
+                        .and_then(|ic| ic.proto_entry())
+                        .filter(|e| {
+                            e.getter.is_none()
+                                && e.receiver_kind == HeapKind::Object
+                                && e.holder_handle.index() != 0
+                                && e.is_cell_valid()
+                                && e.cell.is_some()
+                                && e.holder_slot
+                                    .checked_mul(8)
+                                    .and_then(|v| i32::try_from(v).ok())
+                                    .is_some()
+                        });
+                    if let Some(entry) = entry_opt
+                        && let Some(guard) = entry.cell.as_ref()
+                    {
+                        graph.validity_cells.push(guard.clone());
+                        let home_v = get_reg(&cur_regs, home);
+                        let frame = push_frame(&mut graph, pc, &cur_regs);
+                        let id = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::GetSuperProp {
+                                home: home_v,
+                                pc,
+                                dst,
+                                expected_shape: entry.receiver_shape.0,
+                                expected_proto_idx: entry.expected_proto.map_or(0, |h| h.index()),
+                                holder_idx: entry.holder_handle.index(),
+                                holder_shape: entry.proto_shape.map(|s| s.0),
+                                holder_slot: entry.holder_slot,
+                                validity_cell_ptr: guard.version_ptr() as usize,
+                                expected_version: guard.version,
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, dst, id);
+                    } else {
+                        let frame = push_frame(&mut graph, pc, &cur_regs);
+                        let id = emit_inst(
+                            &mut graph,
+                            bb,
+                            pc,
+                            Op::BytecodeOp {
+                                pc,
+                                dst: Some(dst),
+                                frame,
+                            },
+                            Repr::Boxed,
+                            Facts::unknown(),
+                        );
+                        set_reg(&mut cur_regs, dst, id);
+                    }
                 }
                 OpCode::GetPropIc {
                     dst,
@@ -3229,11 +3310,7 @@ pub fn build_graph_with_lookup<'a>(
                         &mut graph,
                         bb,
                         pc,
-                        Op::BytecodeOp {
-                            pc,
-                            dst: None,
-                            frame,
-                        },
+                        Op::ColdThrow { pc, frame },
                         Repr::Boxed,
                         Facts::unknown(),
                     );
