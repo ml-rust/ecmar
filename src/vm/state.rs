@@ -1817,13 +1817,16 @@ pub(crate) struct DirectEvalCtx {
     pub(crate) allow_new_target: bool,
     pub(crate) in_class_field_init: bool,
     pub(crate) param_names: Vec<String>,
-    pub(crate) class_env: Option<std::sync::Arc<crate::bytecode::EvalClassEnv>>,
+    /// Bindings visible at the call, if there are any besides globals.
+    pub(crate) env: Option<std::sync::Arc<crate::bytecode::EvalEnv>>,
     pub(crate) this_val: JsValue,
     pub(crate) new_target: JsValue,
-    /// Calling function, whose closure context `class_env.captures` refer to.
+    /// Calling function.
     pub(crate) callee: JsValue,
-    /// Calling frame's own lexical context (used when `class_env.use_frame_context` is set).
+    /// Calling frame's own lexical context, if it has one.
     pub(crate) frame_context: Option<Handle>,
+    /// Objects of the `with` statements around the call, outermost first.
+    pub(crate) with_stack: Vec<JsValue>,
 }
 
 /// Cached byte offsets from the most recent successful `RegExp` match, backing
@@ -3999,15 +4002,15 @@ impl Vm {
         program.body.push(Stmt::Block(block_body));
     }
 
-    fn run_script_with_this_and_context(
+    fn run_direct_eval(
         &mut self,
         entry_id: u32,
-        this_val: JsValue,
-        new_target: JsValue,
+        caller: &DirectEvalCtx,
         callee: JsValue,
         initial_context: Option<Handle>,
         alloc_eval_id: bool,
     ) -> EcmaResult<JsValue> {
+        let (this_val, new_target) = (caller.this_val, caller.new_target);
         self.pending_exception = None;
         let reg_count = self
             .protos
@@ -4021,6 +4024,11 @@ impl Vm {
             && let Some(extras) = self.frames.extras_or_alloc(frame_idx)
         {
             extras.new_target = new_target;
+        }
+        if !caller.with_stack.is_empty()
+            && let Some(extras) = self.frames.extras_or_alloc(frame_idx)
+        {
+            extras.with_stack.clone_from(&caller.with_stack);
         }
         if alloc_eval_id {
             let eval_id = self.next_script_eval_id;
@@ -4160,7 +4168,7 @@ impl Vm {
             c.is_some_and(|c| c.allow_new_target),
             c.is_some_and(|c| c.in_class_field_init),
             c.map_or(&[], |c| c.param_names.as_slice()),
-            c.and_then(|c| c.class_env.as_deref())
+            c.and_then(|c| c.env.as_deref())
                 .map_or(&[], |env| env.private_names.as_slice()),
         )?;
         if strict && !program.body.is_empty() {
@@ -4182,60 +4190,55 @@ impl Vm {
             let block_body = program.body.split_off(split);
             program.body.push(crate::ast::Stmt::Block(block_body));
         }
-        let class_env = direct.as_ref().and_then(|c| c.class_env.as_deref());
-        let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, class_env)?;
+        let env = direct.as_ref().and_then(|c| c.env.as_deref());
+        let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, env)?;
         let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
         let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
         if !program.is_module && !is_strict_eval {
-            self.predeclare_script_vars(&program, false)?;
+            let mut decls = Self::extract_script_decl_meta(&program, false);
+            if let Some(env) = env.filter(|env| !env.var_names.is_empty()) {
+                // These declarations refer to variables of the calling function.
+                let local: crate::fxhash::FxHashSet<&str> =
+                    env.var_names.iter().map(String::as_str).collect();
+                decls.fn_names.retain(|n| !local.contains(n.as_str()));
+                decls.var_names.retain(|n| !local.contains(n.as_str()));
+                decls
+                    .annex_b_fn_names
+                    .retain(|n| !local.contains(n.as_str()));
+            }
+            self.predeclare_script_decls(&decls, false)?;
         }
         if let Some(c) = direct {
-            let derived_this_slots = c.class_env.as_ref().and_then(|env| env.derived_this_slots);
-            let callee = if c.class_env.is_some() || c.allow_super_call {
+            let callee = if c.env.is_some() || c.allow_super_call {
                 c.callee
             } else {
                 JsValue::undefined()
             };
-            let initial_context = if c.class_env.as_ref().is_some_and(|e| e.use_frame_context) {
-                c.frame_context
-            } else {
+            let initial_context = c.frame_context.or_else(|| {
                 callee
                     .as_handle()
                     .and_then(|h| self.heap.func(h))
                     .and_then(|f| f.context())
-            };
-            let out = self.run_script_with_this_and_context(
+            });
+            let out = self.run_direct_eval(
                 entry_pid,
-                c.this_val,
-                c.new_target,
+                &c,
                 callee,
                 initial_context,
                 eval_src.as_bytes().contains(&b'`'),
             );
-            if c.allow_super_call
-                && c.this_val.is_empty()
-                && let Some((init_reg, init_ctx, this_reg, this_ctx)) = derived_this_slots
-                && let Some(target_fn) = callee.as_handle()
-                && let Some(ctor_idx) = (0..self.frames.len()).rev().find(|&i| {
-                    self.frames.get(i).and_then(|f| f.callee.as_handle()) == Some(target_fn)
-                })
-                && let Some(ut) = self.frames.get(ctor_idx).map(|f| f.this_val)
-                && !ut.is_empty()
+            if c.this_val.is_empty()
+                && let Some([init, this]) = c.env.as_ref().and_then(|env| env.derived_this)
+                && let Some(ctor_idx) = (0..self.frames.len())
+                    .rev()
+                    .find(|&i| self.frames.get(i).map(|f| f.callee) == Some(callee))
+                && let Some(this_val) = self.frames.get(ctor_idx).map(|f| f.this_val)
+                && !this_val.is_empty()
             {
-                let regs = self.frame_regs_mut(ctor_idx);
-                if let Some(slot) = regs.get_mut(init_reg as usize) {
-                    *slot = JsValue::from_bool(true);
-                }
-                if let Some(slot) = regs.get_mut(this_reg as usize) {
-                    *slot = ut;
-                }
-                if let Some(ctx) = self.frames.get(ctor_idx).and_then(|f| f.context()) {
-                    if let Some(s) = init_ctx {
-                        self.heap.set_context_slot(ctx, s, JsValue::from_bool(true));
-                    }
-                    if let Some(s) = this_ctx {
-                        self.heap.set_context_slot(ctx, s, ut);
+                for ((depth, slot), val) in [(init, JsValue::from_bool(true)), (this, this_val)] {
+                    if let Some(ctx) = self.heap.context_at(initial_context, depth) {
+                        self.heap.set_context_slot(ctx, slot, val);
                     }
                 }
             }
@@ -5256,18 +5259,6 @@ impl Vm {
             annex_b_fn_names,
             const_names,
         }
-    }
-
-    /// Implements ECMAScript `GlobalDeclarationInstantiation` for top-level
-    /// classic script bindings (`is_script == true`) and `eval` bindings
-    /// (`is_script == false`).
-    fn predeclare_script_vars(
-        &mut self,
-        program: &crate::ast::Program,
-        is_script: bool,
-    ) -> EcmaResult<()> {
-        let meta = Self::extract_script_decl_meta(program, false);
-        self.predeclare_script_decls(&meta, is_script)
     }
 
     /// Replays `GlobalDeclarationInstantiation` from cached [`ScriptDeclMeta`]

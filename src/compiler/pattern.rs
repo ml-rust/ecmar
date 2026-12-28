@@ -59,15 +59,17 @@ impl Compiler {
             VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
         );
         if self.cur()?.is_script {
-            let name_idx = self.cur_mut()?.add_string_const(name)?;
-            self.cur_mut()?.emit(OpCode::SetGlobal {
-                name_idx,
-                src: val_reg,
-            });
             if is_lexical {
+                let name_idx = self.cur_mut()?.add_string_const(name)?;
+                self.cur_mut()?.emit(OpCode::SetGlobal {
+                    name_idx,
+                    src: val_reg,
+                });
                 self.clear_script_tdz(name);
+                Ok(())
+            } else {
+                self.emit_set_script_var(name, val_reg)
             }
-            Ok(())
         } else {
             let local_reg = if kind == VarKind::Var {
                 let frame_idx = self.funcs.len().saturating_sub(1);

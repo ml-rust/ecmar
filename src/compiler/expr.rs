@@ -536,17 +536,6 @@ impl Compiler {
         self.emit_assign_ident_lexical(name, src)
     }
 
-    fn is_upvalue_strict_only_const(&self, frame_idx: usize, name: &str) -> bool {
-        let mut idx = frame_idx;
-        while idx > 0 {
-            idx -= 1;
-            if let Some((reg, _)) = self.resolve_local_at(idx, name) {
-                return self.is_local_strict_only_const(idx, reg);
-            }
-        }
-        false
-    }
-
     fn is_upvalue_tdz(&self, frame_idx: usize, name: &str) -> bool {
         let mut idx = frame_idx;
         while idx > 0 {
@@ -618,7 +607,7 @@ impl Compiler {
         }
         if let Some(b) = self.resolve_outer_binding(frame_idx, name) {
             if b.is_const {
-                if self.is_upvalue_strict_only_const(frame_idx, name) && !self.cur()?.is_strict {
+                if b.strict_only_const && !self.cur()?.is_strict {
                     return Ok(());
                 }
                 let msg_idx = self
@@ -3042,9 +3031,6 @@ impl Compiler {
                     None
                 };
                 let is_direct_eval = !optional && name == "eval";
-                if is_direct_eval {
-                    self.record_eval_class_env()?;
-                }
                 let base = self.cur()?.next_reg;
                 let (call, eval_call) = if has_spread {
                     let args_arr = self.alloc_temp()?;
@@ -3098,7 +3084,8 @@ impl Compiler {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                     let eval_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_eval, eval_pc);
-                    self.cur_mut()?.emit(eval_call);
+                    let pc = self.cur_mut()?.emit(eval_call);
+                    self.record_eval_env(pc)?;
                     let end_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_end, end_pc);
                 } else {
@@ -3587,9 +3574,6 @@ impl Compiler {
             None
         };
         let is_direct_eval = !optional && matches!(callee, Expr::Ident(name) if name == "eval");
-        if is_direct_eval {
-            self.record_eval_class_env()?;
-        }
         if has_spread {
             let args_arr = self.alloc_temp()?;
             self.compile_call_args_array(args, args_arr)?;
@@ -3606,7 +3590,10 @@ impl Compiler {
                     args_arr,
                 }
             };
-            self.cur_mut()?.emit(op);
+            let pc = self.cur_mut()?.emit(op);
+            if is_direct_eval {
+                self.record_eval_env(pc)?;
+            }
         } else {
             let base = self.cur()?.next_reg;
             for arg in args {
@@ -3633,7 +3620,10 @@ impl Compiler {
                     call_ic_idx,
                 }
             };
-            self.cur_mut()?.emit(op);
+            let pc = self.cur_mut()?.emit(op);
+            if is_direct_eval {
+                self.record_eval_env(pc)?;
+            }
             self.cur_mut()?.restore_regs(base);
         }
         if let Some(j) = j_null {
@@ -4050,7 +4040,6 @@ impl Compiler {
             }
             let is_direct_eval = !*optional && name == "eval";
             if is_direct_eval {
-                self.record_eval_class_env()?;
                 let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
                 let base = self.cur()?.next_reg;
                 let (call, eval_call) = if has_spread {
@@ -4103,7 +4092,8 @@ impl Compiler {
                 let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let eval_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_eval, eval_pc);
-                self.cur_mut()?.emit(eval_call);
+                let pc = self.cur_mut()?.emit(eval_call);
+                self.record_eval_env(pc)?;
                 let end_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_end, end_pc);
                 self.cur_mut()?.restore_regs(base);

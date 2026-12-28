@@ -50,6 +50,8 @@ pub struct LazyCapture {
     pub is_const: bool,
     /// Whether reads must check for the uninitialized hole (TDZ).
     pub tdz: bool,
+    /// Whether assignment throws only in strict mode (the name of a function expression).
+    pub strict_only_const: bool,
 }
 
 /// Compact register-machine instruction.
@@ -1170,22 +1172,26 @@ pub struct EvalPrivateName {
     pub brand_slot: String,
 }
 
-/// `super` and private-name environment of a function that calls direct `eval`.
-#[derive(Debug, Clone)]
-pub struct EvalClassEnv {
+/// Bindings that the code of one direct `eval` call can reach.
+#[derive(Debug, Clone, Default)]
+pub struct EvalEnv {
     /// Binding used to resolve `super` and whether it is a static/home-object binding.
     pub super_ctx: Option<(String, bool)>,
     /// Private names in scope, innermost declaration only.
     pub private_names: Vec<EvalPrivateName>,
-    /// Internal bindings used by the fields above, relative to the function's closure context.
-    /// Bindings missing here are script globals.
+    /// Bindings visible at the call, relative to the calling frame's lexical context there.
+    /// Innermost bindings only. Script globals are not listed.
     pub captures: Vec<LazyCapture>,
-    /// `(init_reg, init_ctx_slot, this_reg, this_ctx_slot)` for the enclosing derived constructor
-    /// frame so direct `eval("super(...)")` updates its derived `this` box.
-    pub derived_this_slots: Option<(u16, Option<u16>, u16, Option<u16>)>,
-    /// True when `captures` are relative to the caller frame's own lexical context
-    /// rather than `callee.context()`.
-    pub use_frame_context: bool,
+    /// Names in `captures` that `var` and `function` declarations of sloppy evaluated code
+    /// refer to: the calling function's own variables and simple parameters.
+    pub var_names: Vec<String>,
+    /// `(depth, slot)` of the initialized flag and of `this` of the enclosing derived
+    /// constructor, so `eval("super(...)")` updates them.
+    pub derived_this: Option<[(u16, u16); 2]>,
+    /// Whether the call is inside a `with` statement.
+    pub in_with: bool,
+    /// Names in `captures` declared inside that statement, which its object does not hide.
+    pub inside_with: Vec<String>,
 }
 
 /// `FunctionProto::call_flags`: function is declared `async`.
@@ -1323,8 +1329,8 @@ pub struct FunctionProto {
     pub eval_param_names: Vec<String>,
     /// Top-level body lexical binding names (`let`/`const`/`class`) for non-strict direct-eval conflict checks.
     pub eval_lex_names: Vec<String>,
-    /// Class or object-literal environment visible to direct `eval` inside this function.
-    pub eval_class_env: Option<std::sync::Arc<EvalClassEnv>>,
+    /// Environment of each direct `eval` call in `code`, as `(pc, env)` sorted by `pc`.
+    pub eval_envs: Vec<(u32, std::sync::Arc<EvalEnv>)>,
     /// Exact source text for dynamic functions (`CreateDynamicFunction` `toString`).
     pub source_text: Option<Box<str>>,
     /// Shared script/module source text backing `source_start..source_end` for `toString`.
@@ -1387,7 +1393,7 @@ impl Default for FunctionProto {
             eval_in_class_field_init: false,
             eval_param_names: Vec::new(),
             eval_lex_names: Vec::new(),
-            eval_class_env: None,
+            eval_envs: Vec::new(),
             source_text: None,
             source_arc: None,
             source_start: 0,
@@ -1791,7 +1797,7 @@ impl FunctionProto {
             eval_in_class_field_init: self.eval_in_class_field_init,
             eval_param_names: Vec::new(),
             eval_lex_names: Vec::new(),
-            eval_class_env: None,
+            eval_envs: Vec::new(),
             source_text: self.source_text.clone(),
             source_arc: None,
             source_start: 0,
@@ -2075,7 +2081,7 @@ impl FunctionProto {
         self.call_flags &= !CALL_FLAG_LAZY;
         self.eval_param_names = Vec::new();
         self.eval_lex_names = Vec::new();
-        self.eval_class_env = None;
+        self.eval_envs = Vec::new();
         self.ic_gc_epoch = 0;
         self.has_ic_handles = false;
         self.compile_countdown = 0;

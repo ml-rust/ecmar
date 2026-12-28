@@ -1778,7 +1778,7 @@ impl Compiler {
                 }
                 let res = self.with_saved_regs(|c| {
                     let tmp = c.alloc_temp()?;
-                    if kind == VarKind::Var && c.cur()?.with_depth > c.cur()?.outer_with_depth {
+                    if kind == VarKind::Var && c.cur()?.with_depth > 0 {
                         let hit_reg = c.alloc_temp()?;
                         let obj_reg = c.alloc_temp()?;
                         let name_idx = c.cur_mut()?.add_string_const(name)?;
@@ -1800,7 +1800,7 @@ impl Compiler {
                         let j_end = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
                         let miss_pc = c.cur()?.code.len() as u32;
                         c.cur_mut()?.patch_jump(j_miss, miss_pc);
-                        c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                        c.emit_set_script_var(name, tmp)?;
                         let end_pc = c.cur()?.code.len() as u32;
                         c.cur_mut()?.patch_jump(j_end, end_pc);
                     } else {
@@ -1809,8 +1809,8 @@ impl Compiler {
                         } else {
                             c.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
                         }
-                        let name_idx = c.cur_mut()?.add_string_const(name)?;
                         if kind == VarKind::Var && c.cur()?.is_strict {
+                            let name_idx = c.cur_mut()?.add_string_const(name)?;
                             let name_str_reg = c.alloc_temp()?;
                             c.cur_mut()?.emit(OpCode::LoadConst {
                                 dst: name_str_reg,
@@ -1836,7 +1836,12 @@ impl Compiler {
                             let after = c.cur()?.code.len() as u32;
                             c.cur_mut()?.patch_jump(j_skip, after);
                         }
-                        c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                        if kind == VarKind::Var {
+                            c.emit_set_script_var(name, tmp)?;
+                        } else {
+                            let name_idx = c.cur_mut()?.add_string_const(name)?;
+                            c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                        }
                     }
                     if c.is_module
                         && let Some(exp) = c.exported_bindings.get(name).cloned()
@@ -1989,11 +1994,7 @@ impl Compiler {
             };
             if is_annex_b {
                 self.emit_load_local(block_reg)?;
-                let name_idx = self.cur_mut()?.add_string_const(&name)?;
-                self.cur_mut()?.emit(OpCode::SetGlobal {
-                    name_idx,
-                    src: block_reg,
-                });
+                self.emit_set_script_var(&name, block_reg)?;
             }
             return Ok(());
         }
@@ -2001,8 +2002,7 @@ impl Compiler {
             self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
                 c.compile_func_value(func, tmp)?;
-                let name_idx = c.cur_mut()?.add_string_const(&name)?;
-                c.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src: tmp });
+                c.emit_set_script_var(&name, tmp)?;
                 if c.is_module
                     && let Some(exp) = c.exported_bindings.get(&name).cloned()
                 {
@@ -2397,13 +2397,7 @@ impl Compiler {
                     continue;
                 }
                 if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
-                    captures.push(LazyCapture {
-                        name: name.to_owned(),
-                        depth: b.depth,
-                        slot: b.slot,
-                        is_const: b.is_const,
-                        tdz: b.tdz,
-                    });
+                    captures.push(b.into_capture(name));
                 }
             }
             let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
@@ -2593,26 +2587,6 @@ impl Compiler {
             return Ok(());
         }
         links.reverse();
-        if self.cur()?.eval_class_env.is_none() {
-            let captures = links
-                .iter()
-                .map(|(_, name, slot)| crate::bytecode::LazyCapture {
-                    name: name.clone(),
-                    depth: 0,
-                    slot: *slot,
-                    is_const: false,
-                    tdz: false,
-                })
-                .collect();
-            self.cur_mut()?.eval_class_env =
-                Some(std::sync::Arc::new(crate::bytecode::EvalClassEnv {
-                    super_ctx: None,
-                    private_names: Vec::new(),
-                    captures,
-                    derived_this_slots: None,
-                    use_frame_context: true,
-                }));
-        }
         let saved_regs = self.cur()?.next_reg;
         let argc_reg = self.alloc_temp()?;
         let idx_reg = self.alloc_temp()?;
