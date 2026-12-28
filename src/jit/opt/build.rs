@@ -1008,6 +1008,49 @@ fn match_simple_for_of(proto: &FunctionProto) -> Option<SimpleForOf> {
     })
 }
 
+/// Returns the monomorphic non-getter prototype IC entry for `GetSuperPropIc` when it is
+/// safe to inline with a validity-cell guard.
+fn mono_super_proto_entry(proto: &FunctionProto, ic_idx: u16) -> Option<&crate::ic::ProtoIcEntry> {
+    proto
+        .ic_slot(ic_idx as usize)
+        .and_then(|ic| ic.proto_entry())
+        .filter(|e| {
+            e.getter.is_none()
+                && e.receiver_kind == HeapKind::Object
+                && e.holder_handle.index() != 0
+                && e.is_cell_valid()
+                && e.cell.is_some()
+                && e.holder_slot
+                    .checked_mul(8)
+                    .and_then(|v| i32::try_from(v).ok())
+                    .is_some()
+        })
+}
+
+/// Returns the monomorphic 1-hop Array prototype data entry (e.g. `Array.prototype.push`)
+/// for `GetPropIc` when it is safe to load directly from the prototype slot.
+fn mono_array_proto_entry(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u32, u32)> {
+    let Some(IcSlot::Full(ic)) = proto.ic_slot(ic_idx as usize) else {
+        return None;
+    };
+    if ic.state() == IcState::Megamorphic || !ic.entries().is_empty() || ic.proto_count() != 1 {
+        return None;
+    }
+    let p = ic.proto_entries().first()?.as_ref()?;
+    if p.receiver_kind != HeapKind::Array
+        || p.getter.is_some()
+        || p.holder_handle.index() == 0
+        || p.expected_proto != Some(p.holder_handle)
+    {
+        return None;
+    }
+    let proto_shape = p.proto_shape?;
+    p.holder_slot
+        .checked_mul(8)
+        .and_then(|v| i32::try_from(v).ok())?;
+    Some((p.holder_handle.index(), proto_shape.0, p.holder_slot))
+}
+
 fn op_supported_in_inline_callee<'a>(
     proto: &FunctionProto,
     op: &OpCode,
@@ -1031,6 +1074,7 @@ fn op_supported_in_inline_callee<'a>(
         OpCode::GetPrivate { ic_idx, .. } | OpCode::SetPrivate { ic_idx, .. } => {
             !collect_poly_private_entries(proto, *ic_idx).is_empty()
         }
+        OpCode::GetSuperPropIc { ic_idx, .. } => mono_super_proto_entry(proto, *ic_idx).is_some(),
         OpCode::NewObject { .. } => true,
         OpCode::DefineOwnPropIc { ic_idx, .. } => matches!(
             mono_proto_transition(proto, *ic_idx),
@@ -2342,21 +2386,7 @@ pub fn build_graph_with_lookup<'a>(
                 OpCode::GetSuperPropIc {
                     dst, home, ic_idx, ..
                 } => {
-                    let entry_opt = proto
-                        .ic_slot(ic_idx as usize)
-                        .and_then(|ic| ic.proto_entry())
-                        .filter(|e| {
-                            e.getter.is_none()
-                                && e.receiver_kind == HeapKind::Object
-                                && e.holder_handle.index() != 0
-                                && e.is_cell_valid()
-                                && e.cell.is_some()
-                                && e.holder_slot
-                                    .checked_mul(8)
-                                    .and_then(|v| i32::try_from(v).ok())
-                                    .is_some()
-                        });
-                    if let Some(entry) = entry_opt
+                    if let Some(entry) = mono_super_proto_entry(proto, ic_idx)
                         && let Some(guard) = entry.cell.as_ref()
                     {
                         graph.validity_cells.push(guard.clone());
@@ -2468,6 +2498,18 @@ pub fn build_graph_with_lookup<'a>(
                                 name_idx,
                                 ic_idx,
                                 entries: poly_entries.into_boxed_slice(),
+                                frame,
+                            }
+                        } else if let Some((holder_idx, proto_shape, holder_slot)) =
+                            mono_array_proto_entry(proto, ic_idx)
+                        {
+                            Op::GetArrayProtoProp {
+                                obj: obj_v,
+                                name_idx,
+                                ic_idx,
+                                holder_idx,
+                                proto_shape,
+                                holder_slot,
                                 frame,
                             }
                         } else if use_mega && let Some(atom_id) = mega_prop_atom(proto, name_idx) {
@@ -3903,6 +3945,36 @@ fn inline_straight_line_callee<'a>(
                 );
                 set_reg(&mut regs, dst, val_v);
             }
+            OpCode::GetSuperPropIc {
+                dst, home, ic_idx, ..
+            } => {
+                let entry = mono_super_proto_entry(callee, ic_idx)?;
+                let guard = entry.cell.as_ref()?;
+                graph.validity_cells.push(guard.clone());
+                let home_v = get_reg(&regs, home);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_inst(
+                    graph,
+                    bb,
+                    caller_pc,
+                    Op::GetSuperProp {
+                        home: home_v,
+                        pc,
+                        dst,
+                        expected_shape: entry.receiver_shape.0,
+                        expected_proto_idx: entry.expected_proto.map_or(0, |h| h.index()),
+                        holder_idx: entry.holder_handle.index(),
+                        holder_shape: entry.proto_shape.map(|s| s.0),
+                        holder_slot: entry.holder_slot,
+                        validity_cell_ptr: guard.version_ptr() as usize,
+                        expected_version: guard.version,
+                        frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut regs, dst, id);
+            }
             OpCode::SetPrivate {
                 obj, val, ic_idx, ..
             } => {
@@ -5160,6 +5232,40 @@ fn emit_inline_callee_nonbranch_op<'a>(
                 Facts::unknown(),
             );
             set_reg(regs, dst, val_v);
+        }
+        OpCode::GetSuperPropIc {
+            dst, home, ic_idx, ..
+        } => {
+            let Some(entry) = mono_super_proto_entry(callee, ic_idx) else {
+                return false;
+            };
+            let Some(guard) = entry.cell.as_ref() else {
+                return false;
+            };
+            graph.validity_cells.push(guard.clone());
+            let home_v = get_reg(regs, home);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_inst(
+                graph,
+                cur_bb,
+                caller_pc,
+                Op::GetSuperProp {
+                    home: home_v,
+                    pc,
+                    dst,
+                    expected_shape: entry.receiver_shape.0,
+                    expected_proto_idx: entry.expected_proto.map_or(0, |h| h.index()),
+                    holder_idx: entry.holder_handle.index(),
+                    holder_shape: entry.proto_shape.map(|s| s.0),
+                    holder_slot: entry.holder_slot,
+                    validity_cell_ptr: guard.version_ptr() as usize,
+                    expected_version: guard.version,
+                    frame,
+                },
+                Repr::Boxed,
+                Facts::unknown(),
+            );
+            set_reg(regs, dst, id);
         }
         OpCode::SetPrivate {
             obj, val, ic_idx, ..

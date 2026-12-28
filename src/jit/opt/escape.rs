@@ -56,6 +56,7 @@ pub fn run_escape(graph: &mut OptGraph) {
         }
     }
     fuse_new_object_with_shape(graph);
+    fuse_concat_n(graph);
 }
 
 fn run_escape_iter(graph: &mut OptGraph) -> bool {
@@ -804,6 +805,8 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::GetPropPoly { frame, .. }
         | Op::GetSuperProp { frame, .. }
         | Op::GetPropMega { frame, .. }
+        | Op::GetArrayProtoProp { frame, .. }
+        | Op::ConcatN { frame, .. }
         | Op::GetIndexSlow { frame, .. }
         | Op::GetIndexKeyed { frame, .. }
         | Op::HasProp { frame, .. }
@@ -1067,5 +1070,182 @@ fn fuse_new_object_with_shape(graph: &mut OptGraph) {
                 i += 1;
             }
         }
+    }
+}
+
+const MIN_CONCAT_N_PARTS: usize = 3;
+const MAX_CONCAT_N_PARTS: usize = 8;
+
+/// Collapses left-associated chains of 3..=8 string `Op::GenericArith { op: ArithOp::Add }`
+/// instructions in the same basic block into a single `Op::ConcatN`.
+fn fuse_concat_n(graph: &mut OptGraph) {
+    // Count data-flow (non-frame) uses for every ValId across the whole graph.
+    let mut use_count: HashMap<ValId, usize> = HashMap::new();
+    let mut facts_map: HashMap<ValId, Facts> = HashMap::new();
+    for b in &graph.blocks {
+        for inst in &b.insts {
+            facts_map.insert(inst.id, inst.facts);
+            visit_op_operands(&inst.op, |v| {
+                *use_count.entry(v).or_insert(0) += 1;
+            });
+        }
+        for phi in &b.phis {
+            for &(_, v) in &phi.args {
+                *use_count.entry(v).or_insert(0) += 1;
+            }
+        }
+        match &b.term {
+            Terminator::Branch { cond, .. } => {
+                *use_count.entry(*cond).or_insert(0) += 1;
+            }
+            Terminator::Return(v) => {
+                *use_count.entry(*v).or_insert(0) += 1;
+            }
+            Terminator::Deopt { frame } => {
+                if let Some(fs) = graph.frames.get(*frame as usize) {
+                    mark_frame_uses(fs, &mut use_count);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Track which ValIds appear in any FrameState across the graph (outside a chain).
+    let mut frame_refs: HashMap<ValId, Vec<ValId>> = HashMap::new();
+    for b in &graph.blocks {
+        for inst in &b.insts {
+            if let Some(f) = op_frame(&inst.op)
+                && let Some(fs) = graph.frames.get(f as usize)
+            {
+                record_frame_vals(fs, inst.id, &mut frame_refs);
+            }
+        }
+    }
+
+    let frames = &graph.frames;
+    for b in &mut graph.blocks {
+        let len = b.insts.len();
+        let mut i = 0;
+        while i < len {
+            let Inst {
+                id: first_id,
+                pc: first_pc,
+                op:
+                    Op::GenericArith {
+                        op: super::ArithOp::Add,
+                        lhs,
+                        rhs: Some(rhs),
+                        frame: first_frame,
+                    },
+                ..
+            } = b.insts[i]
+            else {
+                i += 1;
+                continue;
+            };
+
+            let lhs_is_str = facts_map
+                .get(&lhs)
+                .is_some_and(|f| f.ty == super::ValueType::String);
+            let rhs_is_str = facts_map
+                .get(&rhs)
+                .is_some_and(|f| f.ty == super::ValueType::String);
+            if !lhs_is_str && !rhs_is_str {
+                i += 1;
+                continue;
+            }
+
+            let mut parts: Vec<ValId> = vec![lhs, rhs];
+            let mut chain_indices: Vec<usize> = vec![i];
+            let mut chain_ids: Vec<ValId> = vec![first_id];
+            let mut cur_id = first_id;
+            let mut j = i + 1;
+
+            while j < len && parts.len() < MAX_CONCAT_N_PARTS {
+                if use_count.get(&cur_id).copied().unwrap_or(0) != 1 {
+                    break;
+                }
+                let inst = &b.insts[j];
+                if let Op::GenericArith {
+                    op: super::ArithOp::Add,
+                    lhs: next_lhs,
+                    rhs: Some(next_rhs),
+                    ..
+                } = inst.op
+                    && next_lhs == cur_id
+                    && next_rhs != cur_id
+                {
+                    parts.push(next_rhs);
+                    chain_indices.push(j);
+                    cur_id = inst.id;
+                    chain_ids.push(cur_id);
+                    j += 1;
+                    continue;
+                }
+                if !super::op_effects(&inst.op).is_empty() {
+                    break;
+                }
+                if let Some(f) = op_frame(&inst.op)
+                    && let Some(fs) = frames.get(f as usize)
+                    && chain_ids.iter().any(|&cid| frame_references_val(fs, cid))
+                {
+                    break;
+                }
+                j += 1;
+            }
+
+            if parts.len() < MIN_CONCAT_N_PARTS {
+                i += 1;
+                continue;
+            }
+
+            // Ensure no intermediate ValId is referenced by any frame outside the collapsed chain.
+            let intermediates = &chain_ids[..chain_ids.len() - 1];
+            let last_idx = chain_indices[chain_indices.len() - 1];
+            let last_id = chain_ids[chain_ids.len() - 1];
+            let chain_set: HashSet<ValId> = chain_ids.iter().copied().collect();
+            let escaped_to_frame = intermediates.iter().any(|mid| {
+                frame_refs
+                    .get(mid)
+                    .is_some_and(|owners| owners.iter().any(|owner| !chain_set.contains(owner)))
+            });
+            if escaped_to_frame {
+                i += 1;
+                continue;
+            }
+
+            for &idx in &chain_indices[..chain_indices.len() - 1] {
+                b.insts[idx].op = Op::Nop;
+            }
+            b.insts[last_idx] = Inst {
+                id: last_id,
+                pc: first_pc,
+                op: Op::ConcatN {
+                    parts: parts.into_boxed_slice(),
+                    frame: first_frame,
+                },
+                repr: Repr::Boxed,
+                facts: Facts::string(),
+            };
+            i = last_idx + 1;
+        }
+    }
+}
+
+fn mark_frame_uses(fs: &FrameState, out: &mut HashMap<ValId, usize>) {
+    for &(_, v) in &fs.live_regs {
+        *out.entry(v).or_insert(0) += 1;
+    }
+    if let Some(caller) = fs.caller.as_deref() {
+        mark_frame_uses(caller, out);
+    }
+}
+
+fn record_frame_vals(fs: &FrameState, owner: ValId, out: &mut HashMap<ValId, Vec<ValId>>) {
+    for &(_, v) in &fs.live_regs {
+        out.entry(v).or_default().push(owner);
+    }
+    if let Some(caller) = fs.caller.as_deref() {
+        record_frame_vals(caller, owner, out);
     }
 }

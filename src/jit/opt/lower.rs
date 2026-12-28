@@ -146,6 +146,8 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::GetPropPoly { .. }
                 | Op::GetSuperProp { .. }
                 | Op::GetPropMega { .. }
+                | Op::GetArrayProtoProp { .. }
+                | Op::ConcatN { .. }
                 | Op::GetIndexSlow { .. }
                 | Op::GetIndexKeyed { .. }
                 | Op::HasProp { .. }
@@ -386,6 +388,20 @@ pub fn lower_to_cranelift(
             .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
         sig.params
             .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
+        sig.returns
+            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
+        builder.import_signature(sig)
+    };
+    let concat_n_sig = {
+        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
+        sig.params
+            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
         sig.params
             .push(cranelift_codegen::ir::AbiParam::new(types::I32));
         sig.params
@@ -685,6 +701,7 @@ pub fn lower_to_cranelift(
         ctx_val_3_sig,
         array_slice_sig,
         get_prop_sig,
+        concat_n_sig,
         set_prop_sig,
         set_prop_transition_sig,
         exec_single_op_sig,
@@ -849,6 +866,7 @@ struct LowerState<'a> {
     ctx_val_3_sig: SigRef,
     array_slice_sig: SigRef,
     get_prop_sig: SigRef,
+    concat_n_sig: SigRef,
     set_prop_sig: SigRef,
     set_prop_transition_sig: SigRef,
     exec_single_op_sig: SigRef,
@@ -7593,10 +7611,175 @@ impl<'a> LowerState<'a> {
                 self.bump_ic_hit(builder);
                 builder.ins().jump(done_blk, &[BlockArg::Value(loaded)]);
 
-                builder.switch_to_block(slow_blk);
-                let fallback = self.emit_bytecode_op_inner(builder, *pc, Some(*dst), *frame);
-                builder.ins().jump(done_blk, &[BlockArg::Value(fallback)]);
+                let is_inlined = self
+                    .graph
+                    .frames
+                    .get(*frame as usize)
+                    .is_some_and(|f| f.caller.is_some());
+                if is_inlined {
+                    self.fill_cold_deopt_block_kind(builder, slow_blk, *frame, DeoptKind::Shape);
+                } else {
+                    builder.switch_to_block(slow_blk);
+                    let fallback = self.emit_bytecode_op_inner(builder, *pc, Some(*dst), *frame);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(fallback)]);
+                }
 
+                builder.switch_to_block(done_blk);
+                self.set_val(id, out_param, Repr::Boxed);
+            }
+            Op::GetArrayProtoProp {
+                obj,
+                name_idx,
+                ic_idx,
+                holder_idx,
+                proto_shape,
+                holder_slot,
+                frame,
+            } => {
+                let Some((ov, or)) = self.get_val(*obj) else {
+                    return false;
+                };
+                let ob = self.box_to_i64(builder, ov, or);
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I64);
+                let miss_blk = builder.create_block();
+                builder.set_cold_block(miss_blk);
+
+                let arena_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+                let prefix = builder.ins().ushr_imm_u(ob, 32);
+                let is_arr = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, prefix, ARRAY_HANDLE_PREFIX);
+                let cell_off = builder.ins().ireduce(types::I32, ob);
+                let off_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+                let arr_ok = builder.ins().band(arena_ok, is_arr);
+                let arr_ok = builder.ins().band(arr_ok, off_nz);
+                let arr_hdr_blk = builder.create_block();
+                builder.ins().brif(arr_ok, arr_hdr_blk, &[], miss_blk, &[]);
+
+                builder.switch_to_block(arr_hdr_blk);
+                let hdr = self.emit_arena_hdr(builder, cell_off);
+                let flags_mem = MemFlagsData::trusted();
+                let shape = builder.ins().load(types::I32, flags_mem, hdr, 0);
+                let vec_tag = builder.ins().iconst(types::I32, i64::from(FAST_META_ARRAY));
+                let inline_tag = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(FAST_META_INLINE_ARRAY));
+                let is_vec = builder.ins().icmp(IntCC::Equal, shape, vec_tag);
+                let is_inline = builder.ins().icmp(IntCC::Equal, shape, inline_tag);
+                let shape_ok = builder.ins().bor(is_vec, is_inline);
+
+                let recv_proto = builder.ins().load(types::I32, flags_mem, hdr, 8);
+                let want_proto = builder.ins().iconst(types::I32, i64::from(*holder_idx));
+                let proto_ok = builder.ins().icmp(IntCC::Equal, recv_proto, want_proto);
+                let hdr_ok = builder.ins().band(shape_ok, proto_ok);
+                let holder_blk = builder.create_block();
+                builder.ins().brif(hdr_ok, holder_blk, &[], miss_blk, &[]);
+
+                builder.switch_to_block(holder_blk);
+                let h_off = builder.ins().iconst(types::I32, i64::from(*holder_idx));
+                let h_hdr = self.emit_arena_hdr(builder, h_off);
+                let h_flags = builder.ins().load(types::I8, flags_mem, h_hdr, 7);
+                let h_dict = builder
+                    .ins()
+                    .band_imm_s(h_flags, i64::from(CellFlags::DICT_MODE.bits()));
+                let h_not_dict = builder.ins().icmp_imm_s(IntCC::Equal, h_dict, 0);
+                let h_shape = builder.ins().load(types::I32, flags_mem, h_hdr, 0);
+                let want_h_shape = builder.ins().iconst(types::I32, i64::from(*proto_shape));
+                let h_shape_ok = builder.ins().icmp(IntCC::Equal, h_shape, want_h_shape);
+                let h_len = builder.ins().load(
+                    types::I32,
+                    flags_mem,
+                    h_hdr,
+                    (16 + INLINE_PROP_SLOTS * 8) as i32,
+                );
+                let h_slot_ok = builder.ins().icmp_imm_s(
+                    IntCC::UnsignedGreaterThan,
+                    h_len,
+                    i64::from(*holder_slot),
+                );
+                let h_ok = builder.ins().band(h_not_dict, h_shape_ok);
+                let h_ok = builder.ins().band(h_ok, h_slot_ok);
+                let load_blk = builder.create_block();
+                builder.ins().brif(h_ok, load_blk, &[], miss_blk, &[]);
+
+                builder.switch_to_block(load_blk);
+                let (_, slot_hdr, slot_off) = self.emit_arena_slot_addr_checked(
+                    builder,
+                    h_off,
+                    h_hdr,
+                    *holder_slot,
+                    miss_blk,
+                );
+                let loaded = builder
+                    .ins()
+                    .load(types::I64, flags_mem, slot_hdr, slot_off);
+                self.bump_ic_hit(builder);
+                builder.ins().jump(done_blk, &[BlockArg::Value(loaded)]);
+
+                builder.switch_to_block(miss_blk);
+                self.emit_frame_flush(builder, *frame);
+                self.flush_fuel(builder);
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, get_prop) as i32,
+                );
+                let n_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
+                let ic_v = builder.ins().iconst(types::I32, i64::from(*ic_idx));
+                let call = builder.ins().call_indirect(
+                    self.get_prop_sig,
+                    fn_ptr,
+                    &[self.ctx_ptr, ob, n_v, ic_v],
+                );
+                let res = builder.inst_results(call)[0];
+                self.emit_check_helper_error_to(builder, *frame, done_blk, &[BlockArg::Value(res)]);
+
+                builder.switch_to_block(done_blk);
+                self.set_val(id, out_param, Repr::Boxed);
+            }
+            Op::ConcatN { parts, frame } => {
+                let mut boxed_parts = Vec::with_capacity(parts.len());
+                for &p in parts.iter() {
+                    let Some((pv, pr)) = self.get_val(p) else {
+                        return false;
+                    };
+                    boxed_parts.push(self.box_to_i64(builder, pv, pr));
+                }
+                let slot =
+                    builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                        cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                        (boxed_parts.len() as u32) * 8,
+                        3,
+                    ));
+                let ptr = builder.ins().stack_addr(self.ptr_ty, slot, 0);
+                for (i, &bv) in boxed_parts.iter().enumerate() {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), bv, ptr, (i as i32) * 8);
+                }
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I64);
+                self.emit_frame_flush(builder, *frame);
+                self.flush_fuel(builder);
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, concat_n) as i32,
+                );
+                let count_v = builder.ins().iconst(types::I32, boxed_parts.len() as i64);
+                let flags_v = builder.ins().iconst(types::I32, 0);
+                let call = builder.ins().call_indirect(
+                    self.concat_n_sig,
+                    fn_ptr,
+                    &[self.ctx_ptr, ptr, count_v, flags_v],
+                );
+                let res = builder.inst_results(call)[0];
+                self.emit_check_helper_error_to(builder, *frame, done_blk, &[BlockArg::Value(res)]);
                 builder.switch_to_block(done_blk);
                 self.set_val(id, out_param, Repr::Boxed);
             }

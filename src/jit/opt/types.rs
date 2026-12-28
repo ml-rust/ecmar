@@ -732,6 +732,16 @@ fn insert_boundary_conversions(
                         *e = coerce_for(graph, &mut new_insts, reprs, *e, Repr::Boxed, f);
                     }
                 }
+                Op::ConcatN { parts, frame } => {
+                    let f = Some(*frame);
+                    for p in parts.iter_mut() {
+                        *p = coerce_for(graph, &mut new_insts, reprs, *p, Repr::Boxed, f);
+                    }
+                }
+                Op::GetArrayProtoProp { obj, frame, .. } => {
+                    let f = Some(*frame);
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
+                }
                 Op::Typeof { val } => {
                     *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, None);
                 }

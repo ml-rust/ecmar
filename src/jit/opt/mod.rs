@@ -1066,6 +1066,31 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Fast path for reading a 1-hop data property (e.g. `.push`) from a dense/inline Array's
+    /// prototype (`Array.prototype`), falling back to `JitHelpers::get_prop` on miss.
+    GetArrayProtoProp {
+        /// Receiver array value.
+        obj: ValId,
+        /// Property name constant index.
+        name_idx: u16,
+        /// Inline cache slot index.
+        ic_idx: u16,
+        /// Holder prototype arena cell index (`Array.prototype`).
+        holder_idx: u32,
+        /// Expected `ShapeId` of `holder_idx`.
+        proto_shape: u32,
+        /// Property slot index on `holder_idx`.
+        holder_slot: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
+    /// Multi-part string concatenation (`+` chain) lowered to `JitHelpers::concat_n`.
+    ConcatN {
+        /// Concatenated operand values in left-to-right order.
+        parts: Box<[ValId]>,
+        /// Deopt frame state index (from the start of the chain).
+        frame: u32,
+    },
     /// Computed property read via `JitHelpers::get_index` (avoids `exec_single_op`).
     GetIndexSlow {
         /// Receiver object value.
@@ -1472,6 +1497,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::GetPropPoly { .. }
         | Op::GetSuperProp { .. }
         | Op::GetPropMega { .. }
+        | Op::GetArrayProtoProp { .. }
         | Op::GetIndexSlow { .. }
         | Op::GetIndexKeyed { .. }
         | Op::HasProp { .. }
@@ -1484,6 +1510,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::SetPropTransition { .. }
         | Op::SetPrivate { .. }
         | Op::GenericArith { .. }
+        | Op::ConcatN { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
         | Op::Call { .. }
@@ -1529,6 +1556,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::GetPropPoly { .. }
         | Op::GetSuperProp { .. }
         | Op::GetPropMega { .. }
+        | Op::GetArrayProtoProp { .. }
         | Op::GetIndexSlow { .. }
         | Op::GetIndexKeyed { .. }
         | Op::HasProp { .. }
@@ -1543,6 +1571,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::SetPropTransition { .. }
         | Op::SetPrivate { .. }
         | Op::GenericArith { .. }
+        | Op::ConcatN { .. }
         | Op::GenericBit { .. }
         | Op::GenericToNumeric { .. }
         | Op::Call { .. }
@@ -1659,7 +1688,13 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::GetPropPoly { obj, .. }
         | Op::GetSuperProp { home: obj, .. }
         | Op::GetPropMega { obj, .. }
+        | Op::GetArrayProtoProp { obj, .. }
         | Op::GetPrivate { obj, .. } => f(*obj),
+        Op::ConcatN { parts, .. } => {
+            for p in parts.iter() {
+                f(*p);
+            }
+        }
         Op::CheckBounds { idx, len, .. } => {
             f(*idx);
             f(*len);
@@ -1858,7 +1893,13 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::GetPropPoly { obj, .. }
         | Op::GetSuperProp { home: obj, .. }
         | Op::GetPropMega { obj, .. }
+        | Op::GetArrayProtoProp { obj, .. }
         | Op::GetPrivate { obj, .. } => *obj = f(*obj),
+        Op::ConcatN { parts, .. } => {
+            for p in parts.iter_mut() {
+                *p = f(*p);
+            }
+        }
         Op::CheckBounds { idx, len, .. } => {
             *idx = f(*idx);
             *len = f(*len);
@@ -2645,10 +2686,7 @@ fn general_form_name(op: &Op, code: &[crate::bytecode::OpCode]) -> &'static str 
 }
 
 /// Returns `true` for runtime-call fallback ops where old tier 2 has a faster form.
-fn op_is_general_form(op: &Op, omit_try_ops: bool) -> bool {
-    if omit_try_ops && matches!(op, Op::PushTry { .. } | Op::PopTry) {
-        return false;
-    }
+fn op_is_general_form(op: &Op, _omit_try_ops: bool) -> bool {
     matches!(
         op,
         Op::BytecodeOp { .. }
@@ -2665,8 +2703,6 @@ fn op_is_general_form(op: &Op, omit_try_ops: bool) -> bool {
                 ..
             }
             | Op::GenericCall { .. }
-            | Op::PushTry { .. }
-            | Op::PopTry
     ) || matches!(
         op,
         Op::GenericArith { op, .. } if !matches!(op, ArithOp::Add)
