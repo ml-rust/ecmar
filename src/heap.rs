@@ -1151,22 +1151,213 @@ pub(crate) enum OwnedCollectionKey {
     Bits(u64),
 }
 
+const STR_SLOT_EMPTY: usize = usize::MAX;
+const STR_SLOT_TOMBSTONE: usize = usize::MAX - 1;
+
+#[derive(Debug, Clone)]
+struct PrehashedStrEntry {
+    hash: u32,
+    slot: usize,
+    key: String,
+}
+
+impl PrehashedStrEntry {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            hash: 0,
+            slot: STR_SLOT_EMPTY,
+            key: String::new(),
+        }
+    }
+}
+
+/// Power-of-two open-addressed string map keyed by precomputed 32-bit `hash_str_bytes`.
+#[derive(Debug, Clone, Default)]
+struct PrehashedStringMap {
+    entries: Vec<PrehashedStrEntry>,
+    len: usize,
+    tombstones: usize,
+}
+
+impl PrehashedStringMap {
+    #[inline]
+    fn get(&self, hash: u32, s: &str) -> Option<usize> {
+        let cap = self.entries.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let entry = &self.entries[idx];
+            if entry.slot == STR_SLOT_EMPTY {
+                return None;
+            }
+            if entry.slot != STR_SLOT_TOMBSTONE && entry.hash == hash && entry.key == s {
+                return Some(entry.slot);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn maybe_grow(&mut self) {
+        let cap = self.entries.len();
+        if cap == 0 {
+            self.rehash(8);
+            return;
+        }
+        if (self.len + self.tombstones + 1) * 4 > cap * 3 {
+            let new_cap = if self.len * 2 >= cap { cap * 2 } else { cap };
+            self.rehash(new_cap);
+        }
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        let mut new_entries = Vec::with_capacity(new_cap);
+        new_entries.resize_with(new_cap, PrehashedStrEntry::empty);
+        let mask = new_cap - 1;
+        for entry in std::mem::take(&mut self.entries) {
+            if entry.slot < STR_SLOT_TOMBSTONE {
+                let mut idx = (entry.hash as usize) & mask;
+                while new_entries[idx].slot != STR_SLOT_EMPTY {
+                    idx = (idx + 1) & mask;
+                }
+                new_entries[idx] = entry;
+            }
+        }
+        self.entries = new_entries;
+        self.tombstones = 0;
+    }
+
+    #[inline]
+    fn insert(&mut self, hash: u32, key: String, slot: usize) {
+        self.maybe_grow();
+        let mask = self.entries.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        let mut first_tomb: Option<usize> = None;
+        loop {
+            let entry = &self.entries[idx];
+            if entry.slot == STR_SLOT_EMPTY {
+                let target = first_tomb.unwrap_or(idx);
+                if first_tomb.is_some() {
+                    self.tombstones = self.tombstones.saturating_sub(1);
+                }
+                self.entries[target] = PrehashedStrEntry { hash, slot, key };
+                self.len += 1;
+                return;
+            }
+            if entry.slot == STR_SLOT_TOMBSTONE {
+                if first_tomb.is_none() {
+                    first_tomb = Some(idx);
+                }
+            } else if entry.hash == hash && entry.key == key {
+                self.entries[idx].slot = slot;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, hash: u32, s: &str) -> Option<usize> {
+        let cap = self.entries.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let entry = &mut self.entries[idx];
+            if entry.slot == STR_SLOT_EMPTY {
+                return None;
+            }
+            if entry.slot != STR_SLOT_TOMBSTONE && entry.hash == hash && entry.key == s {
+                let old = entry.slot;
+                entry.slot = STR_SLOT_TOMBSTONE;
+                entry.key.clear();
+                self.len = self.len.saturating_sub(1);
+                self.tombstones += 1;
+                return Some(old);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.len = 0;
+        self.tombstones = 0;
+    }
+
+    fn remap(&mut self, remap: &[usize]) {
+        for entry in &mut self.entries {
+            if entry.slot < STR_SLOT_TOMBSTONE
+                && let Some(&new_idx) = remap.get(entry.slot)
+            {
+                entry.slot = new_idx;
+            }
+        }
+    }
+}
+
 /// Partitioned hash index backing O(1) `SameValueZero` lookups on [`JsMap`] and [`JsSet`].
 ///
-/// Partitioning by primitive category lets string lookups borrow `&str` with zero allocation.
+/// Partitioning by primitive category lets string lookups borrow `&str` with zero allocation
+/// and reuse the cached 32-bit string cell hash without re-hashing string bytes.
 #[derive(Debug, Clone, Default)]
 struct CollectionIndex {
-    strings: FxHashMap<String, usize>,
+    strings: PrehashedStringMap,
     numbers: FxHashMap<u64, usize>,
     bigints: FxHashMap<crate::bigint::JsBigInt, usize>,
     bits: FxHashMap<u64, usize>,
 }
 
 impl CollectionIndex {
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn get_str_with_hash(&self, hash: u32, s: &str) -> Option<usize> {
+        self.strings.get(hash, s)
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn insert_str_with_hash(&mut self, hash: u32, s: String, slot: usize) {
+        self.strings.insert(hash, s, slot);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn get_number(&self, mixed_bits: u64) -> Option<usize> {
+        self.numbers.get(&mixed_bits).copied()
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn insert_number(&mut self, mixed_bits: u64, slot: usize) {
+        self.numbers.insert(mixed_bits, slot);
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn get_bits(&self, bits: u64) -> Option<usize> {
+        self.bits.get(&bits).copied()
+    }
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn insert_bits(&mut self, bits: u64, slot: usize) {
+        self.bits.insert(bits, slot);
+    }
+
     #[inline]
     fn get(&self, key: &CollectionKeyRef<'_>) -> Option<usize> {
         match key {
-            CollectionKeyRef::String(s) => self.strings.get(s.as_ref()).copied(),
+            CollectionKeyRef::String(s) => {
+                let h = crate::atom::hash_str_bytes(s.as_bytes());
+                self.strings.get(h, s.as_ref())
+            }
             CollectionKeyRef::Number(bits) => self.numbers.get(bits).copied(),
             CollectionKeyRef::BigInt(b) => self.bigints.get(b).copied(),
             CollectionKeyRef::Bits(bits) => self.bits.get(bits).copied(),
@@ -1177,7 +1368,8 @@ impl CollectionIndex {
     fn insert(&mut self, key: OwnedCollectionKey, slot: usize) {
         match key {
             OwnedCollectionKey::String(s) => {
-                self.strings.insert(s, slot);
+                let h = crate::atom::hash_str_bytes(s.as_bytes());
+                self.strings.insert(h, s, slot);
             }
             OwnedCollectionKey::Number(bits) => {
                 self.numbers.insert(bits, slot);
@@ -1194,7 +1386,10 @@ impl CollectionIndex {
     #[inline]
     fn remove_ref(&mut self, key: &CollectionKeyRef<'_>) -> Option<usize> {
         match key {
-            CollectionKeyRef::String(s) => self.strings.remove(s.as_ref()),
+            CollectionKeyRef::String(s) => {
+                let h = crate::atom::hash_str_bytes(s.as_bytes());
+                self.strings.remove(h, s.as_ref())
+            }
             CollectionKeyRef::Number(bits) => self.numbers.remove(bits),
             CollectionKeyRef::BigInt(b) => self.bigints.remove(b),
             CollectionKeyRef::Bits(bits) => self.bits.remove(bits),
@@ -1209,11 +1404,7 @@ impl CollectionIndex {
     }
 
     fn remap(&mut self, remap: &[usize]) {
-        for idx in self.strings.values_mut() {
-            if let Some(&new_idx) = remap.get(*idx) {
-                *idx = new_idx;
-            }
-        }
+        self.strings.remap(remap);
         for idx in self.numbers.values_mut() {
             if let Some(&new_idx) = remap.get(*idx) {
                 *idx = new_idx;
@@ -1364,6 +1555,28 @@ impl JsMap {
         self.index.get(key)
     }
 
+    /// Returns the backing slot index for a pre-hashed UTF-8 string key.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn get_slot_str_with_hash(&self, hash: u32, s: &str) -> Option<usize> {
+        self.index.get_str_with_hash(hash, s)
+    }
+
+    /// Returns the backing slot index for a numeric key (`-0.0` == `+0.0`, `NaN` == `NaN`).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn get_slot_number(&self, n: f64) -> Option<usize> {
+        self.index
+            .get_number(mix_number_bits(canonical_number_bits(n)))
+    }
+
+    /// Returns the backing slot index for a raw non-number, non-string, non-BigInt key.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn get_slot_bits(&self, bits: u64) -> Option<usize> {
+        self.index.get_bits(bits)
+    }
+
     /// Looks up the value associated with `key` in O(1).
     #[inline]
     pub(crate) fn get_by_key(&self, key: &CollectionKeyRef<'_>) -> Option<JsValue> {
@@ -1371,10 +1584,90 @@ impl JsMap {
         self.entries.slots.get(slot)?.as_ref().map(|(_, v)| *v)
     }
 
+    /// Looks up the value for a pre-hashed UTF-8 string key in O(1).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn get_by_str_with_hash(&self, hash: u32, s: &str) -> Option<JsValue> {
+        let slot = self.index.get_str_with_hash(hash, s)?;
+        self.entries.slots.get(slot)?.as_ref().map(|(_, v)| *v)
+    }
+
+    /// Looks up the value for a numeric key in O(1).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn get_by_number(&self, n: f64) -> Option<JsValue> {
+        let slot = self
+            .index
+            .get_number(mix_number_bits(canonical_number_bits(n)))?;
+        self.entries.slots.get(slot)?.as_ref().map(|(_, v)| *v)
+    }
+
+    /// Looks up the value for a raw non-number, non-string, non-BigInt key in O(1).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn get_by_bits(&self, bits: u64) -> Option<JsValue> {
+        let slot = self.index.get_bits(bits)?;
+        self.entries.slots.get(slot)?.as_ref().map(|(_, v)| *v)
+    }
+
     /// Returns `true` if `key` is present in the map.
     #[inline]
     pub(crate) fn has_key(&self, key: &CollectionKeyRef<'_>) -> bool {
         self.index.get(key).is_some()
+    }
+
+    /// Returns `true` if a pre-hashed UTF-8 string key is present in the map.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn has_str_with_hash(&self, hash: u32, s: &str) -> bool {
+        self.index.get_str_with_hash(hash, s).is_some()
+    }
+
+    /// Returns `true` if a numeric key is present in the map.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn has_number(&self, n: f64) -> bool {
+        self.index
+            .get_number(mix_number_bits(canonical_number_bits(n)))
+            .is_some()
+    }
+
+    /// Returns `true` if a raw non-number, non-string, non-BigInt key is present in the map.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn has_bits(&self, bits: u64) -> bool {
+        self.index.get_bits(bits).is_some()
+    }
+
+    /// Appends a new `(key, value)` entry for a pre-hashed UTF-8 string key.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn insert_new_str_with_hash(
+        &mut self,
+        hash: u32,
+        key_str: String,
+        key: JsValue,
+        value: JsValue,
+    ) {
+        let slot = self.entries.push((key, value));
+        self.index.insert_str_with_hash(hash, key_str, slot);
+    }
+
+    /// Appends a new `(key, value)` entry for a numeric key.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn insert_new_number(&mut self, n: f64, key: JsValue, value: JsValue) {
+        let slot = self.entries.push((key, value));
+        self.index
+            .insert_number(mix_number_bits(canonical_number_bits(n)), slot);
+    }
+
+    /// Appends a new `(key, value)` entry for a raw non-number, non-string, non-BigInt key.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn insert_new_bits(&mut self, bits: u64, key: JsValue, value: JsValue) {
+        let slot = self.entries.push((key, value));
+        self.index.insert_bits(bits, slot);
     }
 
     /// Overwrites the value stored in an existing live `slot` without changing order.
@@ -1437,11 +1730,59 @@ impl JsSet {
         self.index.get(key).is_some()
     }
 
+    /// Returns `true` if a pre-hashed UTF-8 string key is present in the set.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn has_str_with_hash(&self, hash: u32, s: &str) -> bool {
+        self.index.get_str_with_hash(hash, s).is_some()
+    }
+
+    /// Returns `true` if a numeric key is present in the set.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn has_number(&self, n: f64) -> bool {
+        self.index
+            .get_number(mix_number_bits(canonical_number_bits(n)))
+            .is_some()
+    }
+
+    /// Returns `true` if a raw non-number, non-string, non-BigInt key is present in the set.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn has_bits(&self, bits: u64) -> bool {
+        self.index.get_bits(bits).is_some()
+    }
+
     /// Appends a new unique `value` and registers `owned_key` in the hash index.
     #[inline]
     pub(crate) fn insert_new_with_key(&mut self, owned_key: OwnedCollectionKey, value: JsValue) {
         let slot = self.entries.push(value);
         self.index.insert(owned_key, slot);
+    }
+
+    /// Appends a new unique value for a pre-hashed UTF-8 string key.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn insert_new_str_with_hash(&mut self, hash: u32, key_str: String, value: JsValue) {
+        let slot = self.entries.push(value);
+        self.index.insert_str_with_hash(hash, key_str, slot);
+    }
+
+    /// Appends a new unique value for a numeric key.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn insert_new_number(&mut self, n: f64, value: JsValue) {
+        let slot = self.entries.push(value);
+        self.index
+            .insert_number(mix_number_bits(canonical_number_bits(n)), slot);
+    }
+
+    /// Appends a new unique value for a raw non-number, non-string, non-BigInt key.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn insert_new_bits(&mut self, bits: u64, value: JsValue) {
+        let slot = self.entries.push(value);
+        self.index.insert_bits(bits, slot);
     }
 
     /// Removes the entry identified by `key`, leaving a tombstone and compacting if sparse.

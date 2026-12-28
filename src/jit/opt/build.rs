@@ -87,7 +87,10 @@ fn collect_poly_get_entries(
                     break;
                 }
                 if let Some(p) = p_slot.as_ref()
-                    && p.receiver_kind == HeapKind::Object
+                    && matches!(
+                        p.receiver_kind,
+                        HeapKind::Object | HeapKind::Map | HeapKind::Set
+                    )
                     && p.getter.is_none()
                     && p.is_cell_valid()
                 {
@@ -497,6 +500,9 @@ fn is_direct_native_builtin(builtin_id: BuiltinId, argc: u16, is_method: bool) -
             (builtin_id, argc),
             (BuiltinId::MapGet, 1)
                 | (BuiltinId::MapSet, 2)
+                | (BuiltinId::MapHas, 1)
+                | (BuiltinId::SetHas, 1)
+                | (BuiltinId::SetAdd, 1)
                 | (BuiltinId::ArrayJoin, 0 | 1)
                 | (BuiltinId::ArraySlice, 0..=2)
                 | (BuiltinId::StringIndexOf, 1)
@@ -539,6 +545,169 @@ struct ArrayPushSite {
     call_pc: u32,
     name_idx: u16,
     ic_idx: u16,
+}
+
+#[derive(Clone, Copy)]
+struct CollectionMethodSite {
+    fn_pc: u32,
+    call_pc: u32,
+    expected_kind: u8,
+    holder_idx: u32,
+    proto_shape: u32,
+    holder_slot: u32,
+    builtin_id: u8,
+}
+
+fn mono_collection_proto_entry(
+    proto: &FunctionProto,
+    ic_idx: u16,
+    expected_kind: HeapKind,
+) -> Option<(u32, u32, u32)> {
+    let Some(IcSlot::Full(ic)) = proto.ic_slot(ic_idx as usize) else {
+        return None;
+    };
+    if ic.state() == IcState::Megamorphic || !ic.entries().is_empty() || ic.proto_count() != 1 {
+        return None;
+    }
+    let p = ic.proto_entries().first()?.as_ref()?;
+    if p.receiver_kind != expected_kind
+        || p.getter.is_some()
+        || p.holder_handle.index() == 0
+        || p.expected_proto.is_some_and(|ep| ep != p.holder_handle)
+    {
+        return None;
+    }
+    let proto_shape = p.proto_shape?;
+    p.holder_slot
+        .checked_mul(8)
+        .and_then(|v| i32::try_from(v).ok())?;
+    Some((p.holder_handle.index(), proto_shape.0, p.holder_slot))
+}
+
+fn match_collection_method_sites(
+    proto: &FunctionProto,
+    cb_sites: &[ArrayCbSite],
+    push_sites: &[ArrayPushSite],
+) -> Vec<CollectionMethodSite> {
+    let mut sites = Vec::new();
+    let code = &proto.code;
+    for (i, &op) in code.iter().enumerate() {
+        let OpCode::CallMethod {
+            this_reg,
+            callee,
+            argc,
+            call_ic_idx,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        let Some(CallTarget::NativeBuiltin { id }) =
+            proto.call_ics.get(call_ic_idx as usize).map(|ic| ic.target)
+        else {
+            continue;
+        };
+        let (method_name, expected_kind) = match (id, argc) {
+            (BuiltinId::MapGet, 1) => ("get", HeapKind::Map),
+            (BuiltinId::MapSet, 2) => ("set", HeapKind::Map),
+            (BuiltinId::MapHas, 1) => ("has", HeapKind::Map),
+            (BuiltinId::SetHas, 1) => ("has", HeapKind::Set),
+            (BuiltinId::SetAdd, 1) => ("add", HeapKind::Set),
+            _ => continue,
+        };
+        let win_start = i.saturating_sub(8);
+        let mut found: Option<(usize, u16)> = None;
+        for j in (win_start..i).rev() {
+            if let OpCode::GetPropIc {
+                dst: fd,
+                obj: fo,
+                name_idx,
+                ic_idx,
+            } = code[j]
+                && fd == callee
+                && fo == this_reg
+            {
+                let matches_name = matches!(
+                    proto.constants.get(name_idx as usize),
+                    Some(Constant::String(s)) if s.as_ref() == method_name
+                );
+                if matches_name {
+                    found = Some((j, ic_idx));
+                }
+                break;
+            }
+        }
+        let Some((fn_pc, ic_idx)) = found else {
+            continue;
+        };
+        let Some((holder_idx, proto_shape, holder_slot)) =
+            mono_collection_proto_entry(proto, ic_idx, expected_kind)
+        else {
+            continue;
+        };
+        if cb_sites
+            .iter()
+            .any(|s| s.fn_pc == fn_pc as u32 || s.call_pc == i as u32)
+            || push_sites
+                .iter()
+                .any(|s| s.fn_pc == fn_pc as u32 || s.call_pc == i as u32)
+        {
+            continue;
+        }
+        let fn_used_between = ((fn_pc + 1)..i).any(|k| op_uses(code[k]).any(|r| r == callee));
+        let mut fn_used_after = false;
+        for &kop in &code[(i + 1)..] {
+            if op_uses(kop).any(|r| r == callee) {
+                fn_used_after = true;
+                break;
+            }
+            if op_defs(kop) == Some(callee) {
+                break;
+            }
+            if matches!(
+                kop,
+                OpCode::Jump { .. }
+                    | OpCode::JumpIfFalse { .. }
+                    | OpCode::JumpIfTrue { .. }
+                    | OpCode::JumpIfNullish { .. }
+                    | OpCode::LoopBack { .. }
+                    | OpCode::Return { .. }
+                    | OpCode::Throw { .. }
+                    | OpCode::ThrowTypeError { .. }
+            ) {
+                break;
+            }
+        }
+        let recv_overwritten = ((fn_pc + 1)..i).any(|k| op_defs(code[k]) == Some(this_reg));
+        let span_ok = ((fn_pc + 1)..i).all(|k| {
+            !matches!(
+                code[k],
+                OpCode::Jump { .. }
+                    | OpCode::JumpIfFalse { .. }
+                    | OpCode::JumpIfTrue { .. }
+                    | OpCode::JumpIfNullish { .. }
+                    | OpCode::LoopBack { .. }
+                    | OpCode::Return { .. }
+                    | OpCode::Throw { .. }
+                    | OpCode::ThrowTypeError { .. }
+                    | OpCode::Call { .. }
+                    | OpCode::CallMethod { .. }
+                    | OpCode::New { .. }
+            )
+        });
+        if !fn_used_between && !fn_used_after && !recv_overwritten && span_ok {
+            sites.push(CollectionMethodSite {
+                fn_pc: fn_pc as u32,
+                call_pc: i as u32,
+                expected_kind: expected_kind as u8,
+                holder_idx,
+                proto_shape,
+                holder_slot,
+                builtin_id: id.index() as u8,
+            });
+        }
+    }
+    sites
 }
 
 fn match_array_push_sites(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> Vec<ArrayPushSite> {
@@ -1422,6 +1591,13 @@ pub fn build_graph_with_lookup<'a>(
     } else {
         Vec::new()
     };
+    let collection_sites = if (proto.call_flags & CALL_FLAG_HAS_TRY_OR_WITH) == 0 {
+        let mut sites = match_collection_method_sites(proto, &cb_sites, &push_sites);
+        sites.retain(|s| !deopted_pcs.contains(&s.fn_pc) && !deopted_pcs.contains(&s.call_pc));
+        sites
+    } else {
+        Vec::new()
+    };
     let scalar_ctx_info = if !cb_sites.is_empty() {
         match_scalar_ctx_for_cb(proto, &cb_sites)
     } else {
@@ -1767,6 +1943,30 @@ pub fn build_graph_with_lookup<'a>(
             // Skip `GetPropIc` for a monomorphic `arr.push(x)` call when guarded directly
             // at the call site (any guard miss deopts back to `fn_pc`).
             if push_sites.iter().any(|s| s.fn_pc == pc) {
+                continue;
+            }
+            if let Some(cs) = collection_sites.iter().copied().find(|s| s.fn_pc == pc)
+                && let OpCode::GetPropIc { dst, obj, .. } = op
+            {
+                let obj_v = get_reg(&cur_regs, obj);
+                let fn_frame = push_frame(&mut graph, pc, &cur_regs);
+                let _ = emit_inst(
+                    &mut graph,
+                    bb,
+                    pc,
+                    Op::CheckCollectionProtoMethod {
+                        recv: obj_v,
+                        expected_kind: cs.expected_kind,
+                        holder_idx: cs.holder_idx,
+                        proto_shape: cs.proto_shape,
+                        holder_slot: cs.holder_slot,
+                        builtin_id: cs.builtin_id,
+                        frame: fn_frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                let _ = dst;
                 continue;
             }
             // Lower `arr.<method>(cb[, init])` directly as an indexed loop.
@@ -2463,6 +2663,42 @@ pub fn build_graph_with_lookup<'a>(
                                 Op::ArrayPushOne {
                                     arr: this_v,
                                     val: args[0],
+                                    frame,
+                                },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                        }
+                        if let Some(cs) = collection_sites.iter().copied().find(|s| s.call_pc == pc)
+                        {
+                            // Re-verify at `call_pc` in case argument evaluation mutated
+                            // Map.prototype / Set.prototype; GVN removes this duplicate
+                            // whenever arguments are pure (e.g. dense array GetIndex).
+                            let _ = emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::CheckCollectionProtoMethod {
+                                    recv: this_v,
+                                    expected_kind: cs.expected_kind,
+                                    holder_idx: cs.holder_idx,
+                                    proto_shape: cs.proto_shape,
+                                    holder_slot: cs.holder_slot,
+                                    builtin_id: cs.builtin_id,
+                                    frame,
+                                },
+                                Repr::Boxed,
+                                Facts::unknown(),
+                            );
+                            return emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::CollectionCall {
+                                    recv: this_v,
+                                    arg0: args[0],
+                                    arg1: args.get(1).copied(),
+                                    builtin_id: cs.builtin_id,
                                     frame,
                                 },
                                 Repr::Boxed,

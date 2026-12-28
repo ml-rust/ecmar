@@ -19546,6 +19546,9 @@ fn emit_call(
             (builtin_id, argc),
             (BuiltinId::MapGet, 1)
                 | (BuiltinId::MapSet, 2)
+                | (BuiltinId::MapHas, 1)
+                | (BuiltinId::SetHas, 1)
+                | (BuiltinId::SetAdd, 1)
                 | (BuiltinId::ArrayJoin, 0 | 1)
                 | (BuiltinId::ArraySlice, 0..=2)
                 | (BuiltinId::StringIndexOf, 1)
@@ -19743,6 +19746,36 @@ fn emit_call(
                                 state.sigs.string_replace,
                                 fn_ptr,
                                 &[state.ctx_ptr, this_v, arg_vals[0], arg_vals[1]],
+                            );
+                            *builder.inst_results(call_inst).first()?
+                        }
+                        (BuiltinId::MapHas, 1) => {
+                            let fn_ptr =
+                                state.load_helper_fn(builder, offset_of!(JitHelpers, map_has));
+                            let call_inst = builder.ins().call_indirect(
+                                state.sigs.array_push_one,
+                                fn_ptr,
+                                &[state.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            *builder.inst_results(call_inst).first()?
+                        }
+                        (BuiltinId::SetHas, 1) => {
+                            let fn_ptr =
+                                state.load_helper_fn(builder, offset_of!(JitHelpers, set_has));
+                            let call_inst = builder.ins().call_indirect(
+                                state.sigs.array_push_one,
+                                fn_ptr,
+                                &[state.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            *builder.inst_results(call_inst).first()?
+                        }
+                        (BuiltinId::SetAdd, 1) => {
+                            let fn_ptr =
+                                state.load_helper_fn(builder, offset_of!(JitHelpers, set_add));
+                            let call_inst = builder.ins().call_indirect(
+                                state.sigs.array_push_one,
+                                fn_ptr,
+                                &[state.ctx_ptr, this_v, arg_vals[0]],
                             );
                             *builder.inst_results(call_inst).first()?
                         }

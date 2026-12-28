@@ -705,6 +705,10 @@ fn insert_boundary_conversions(
                     let f = Some(*frame);
                     *arr = coerce_for(graph, &mut new_insts, reprs, *arr, Repr::Boxed, f);
                 }
+                Op::CheckCollectionProtoMethod { recv, frame, .. } => {
+                    let f = Some(*frame);
+                    *recv = coerce_for(graph, &mut new_insts, reprs, *recv, Repr::Boxed, f);
+                }
                 Op::ArrayNewDense { cap, frame } => {
                     let f = Some(*frame);
                     *cap = coerce_for(graph, &mut new_insts, reprs, *cap, Repr::I32, f);
@@ -713,6 +717,20 @@ fn insert_boundary_conversions(
                     let f = Some(*frame);
                     *arr = coerce_for(graph, &mut new_insts, reprs, *arr, Repr::Boxed, f);
                     *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
+                }
+                Op::CollectionCall {
+                    recv,
+                    arg0,
+                    arg1,
+                    frame,
+                    ..
+                } => {
+                    let f = Some(*frame);
+                    *recv = coerce_for(graph, &mut new_insts, reprs, *recv, Repr::Boxed, f);
+                    *arg0 = coerce_for(graph, &mut new_insts, reprs, *arg0, Repr::Boxed, f);
+                    if let Some(a1) = arg1 {
+                        *a1 = coerce_for(graph, &mut new_insts, reprs, *a1, Repr::Boxed, f);
+                    }
                 }
                 Op::StoreCtx { val, frame, .. } => {
                     let f = Some(*frame);

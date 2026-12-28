@@ -628,6 +628,12 @@ pub struct JitHelpers {
     pub map_get: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Fast path + full spec fallback for `Map.prototype.set(key, val)`.
     pub map_set: extern "C" fn(*mut JitContext, u64, u64, u64) -> u64,
+    /// Fast path + full spec fallback for `Map.prototype.has(key)`.
+    pub map_has: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path + full spec fallback for `Set.prototype.has(key)`.
+    pub set_has: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Fast path + full spec fallback for `Set.prototype.add(val)`.
+    pub set_add: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Fast path + full spec fallback for `Array.prototype.join(sep)`.
     pub array_join: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Fast path + full spec fallback for `Array.prototype.slice(start, end)`.
@@ -759,6 +765,9 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     is_string_ctor: jit_is_string_ctor,
     map_get: jit_map_get,
     map_set: jit_map_set,
+    map_has: jit_map_has,
+    set_has: jit_set_has,
+    set_add: jit_set_add,
     array_join: jit_array_join,
     array_slice: jit_array_slice,
     string_index_of: jit_string_index_of,
@@ -6427,21 +6436,57 @@ pub(crate) extern "C" fn jit_map_get(ctx: *mut JitContext, map_bits: u64, key_bi
         // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
         let vm_ptr = unsafe { (*ctx).vm };
         if !vm_ptr.is_null() {
-            let vm = unsafe { &*vm_ptr };
+            let vm = unsafe { &mut *vm_ptr };
             let map_val = JsValue::from_bits(map_bits);
             let key = JsValue::from_bits(key_bits);
             if let Some(h) = map_val.as_handle()
                 && h.kind() == HeapKind::Map
-                && key
-                    .as_handle()
-                    .is_none_or(|kh| kh.kind() != HeapKind::String || !vm.heap.string_is_rope(kh))
-                && let Some(m) = vm.heap.map(h)
             {
-                let lookup = crate::heap::CollectionKeyRef::from_value(&vm.heap, key);
-                return m
-                    .get_by_key(&lookup)
-                    .unwrap_or_else(JsValue::undefined)
-                    .to_bits();
+                if let Some(i) = key.as_int() {
+                    if let Some(m) = vm.heap.map(h) {
+                        return m
+                            .get_by_number(f64::from(i))
+                            .unwrap_or_else(JsValue::undefined)
+                            .to_bits();
+                    }
+                } else if let Some(n) = key.as_number() {
+                    if let Some(m) = vm.heap.map(h) {
+                        return m
+                            .get_by_number(n)
+                            .unwrap_or_else(JsValue::undefined)
+                            .to_bits();
+                    }
+                } else if let Some(kh) = key.as_handle() {
+                    match kh.kind() {
+                        HeapKind::String => {
+                            if !vm.heap.string_is_rope(kh) {
+                                let hash = vm.heap.string_hash_mut(kh);
+                                if let Some(s) = vm.heap.string_as_flat_str(kh)
+                                    && let Some(m) = vm.heap.map(h)
+                                {
+                                    return m
+                                        .get_by_str_with_hash(hash, s)
+                                        .unwrap_or_else(JsValue::undefined)
+                                        .to_bits();
+                                }
+                            }
+                        }
+                        HeapKind::BigInt => {}
+                        _ => {
+                            if let Some(m) = vm.heap.map(h) {
+                                return m
+                                    .get_by_bits(key_bits)
+                                    .unwrap_or_else(JsValue::undefined)
+                                    .to_bits();
+                            }
+                        }
+                    }
+                } else if let Some(m) = vm.heap.map(h) {
+                    return m
+                        .get_by_bits(key_bits)
+                        .unwrap_or_else(JsValue::undefined)
+                        .to_bits();
+                }
             }
         }
     }
@@ -6464,6 +6509,146 @@ pub(crate) extern "C" fn jit_map_get(ctx: *mut JitContext, map_bits: u64, key_bi
             }
         }
         Ok(crate::builtins::map_get(vm, map_val, &[key])?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `Map.prototype.has(key)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_map_has(ctx: *mut JitContext, map_bits: u64, key_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_map_has");
+    if !ctx.is_null() {
+        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+        let vm_ptr = unsafe { (*ctx).vm };
+        if !vm_ptr.is_null() {
+            let vm = unsafe { &mut *vm_ptr };
+            let map_val = JsValue::from_bits(map_bits);
+            let key = JsValue::from_bits(key_bits);
+            if let Some(h) = map_val.as_handle()
+                && h.kind() == HeapKind::Map
+            {
+                if let Some(i) = key.as_int() {
+                    if let Some(m) = vm.heap.map(h) {
+                        return JsValue::from_bool(m.has_number(f64::from(i))).to_bits();
+                    }
+                } else if let Some(n) = key.as_number() {
+                    if let Some(m) = vm.heap.map(h) {
+                        return JsValue::from_bool(m.has_number(n)).to_bits();
+                    }
+                } else if let Some(kh) = key.as_handle() {
+                    match kh.kind() {
+                        HeapKind::String => {
+                            if !vm.heap.string_is_rope(kh) {
+                                let hash = vm.heap.string_hash_mut(kh);
+                                if let Some(s) = vm.heap.string_as_flat_str(kh)
+                                    && let Some(m) = vm.heap.map(h)
+                                {
+                                    return JsValue::from_bool(m.has_str_with_hash(hash, s))
+                                        .to_bits();
+                                }
+                            }
+                        }
+                        HeapKind::BigInt => {}
+                        _ => {
+                            if let Some(m) = vm.heap.map(h) {
+                                return JsValue::from_bool(m.has_bits(key_bits)).to_bits();
+                            }
+                        }
+                    }
+                } else if let Some(m) = vm.heap.map(h) {
+                    return JsValue::from_bool(m.has_bits(key_bits)).to_bits();
+                }
+            }
+        }
+    }
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let map_val = JsValue::from_bits(map_bits);
+        let key = JsValue::from_bits(key_bits);
+        let Some(h) = map_val.as_handle().filter(|h| h.kind() == HeapKind::Map) else {
+            return Err(crate::error::EcmaError::TypeError(
+                "Expected Map receiver".into(),
+            ));
+        };
+        if let Some(kh) = key.as_handle().filter(|kh| kh.kind() == HeapKind::String) {
+            let _ = vm.heap.flatten_string(kh);
+        }
+        let lookup = crate::heap::CollectionKeyRef::from_value(&vm.heap, key);
+        let has = vm
+            .heap
+            .map(h)
+            .ok_or_else(|| crate::error::EcmaError::TypeError("Expected Map receiver".into()))?
+            .has_key(&lookup);
+        Ok(JsValue::from_bool(has).to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `Set.prototype.has(key)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_set_has(ctx: *mut JitContext, set_bits: u64, key_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_set_has");
+    if !ctx.is_null() {
+        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+        let vm_ptr = unsafe { (*ctx).vm };
+        if !vm_ptr.is_null() {
+            let vm = unsafe { &mut *vm_ptr };
+            let set_val = JsValue::from_bits(set_bits);
+            let key = JsValue::from_bits(key_bits);
+            if let Some(h) = set_val.as_handle()
+                && h.kind() == HeapKind::Set
+            {
+                if let Some(i) = key.as_int() {
+                    if let Some(s) = vm.heap.js_set(h) {
+                        return JsValue::from_bool(s.has_number(f64::from(i))).to_bits();
+                    }
+                } else if let Some(n) = key.as_number() {
+                    if let Some(s) = vm.heap.js_set(h) {
+                        return JsValue::from_bool(s.has_number(n)).to_bits();
+                    }
+                } else if let Some(kh) = key.as_handle() {
+                    match kh.kind() {
+                        HeapKind::String => {
+                            if !vm.heap.string_is_rope(kh) {
+                                let hash = vm.heap.string_hash_mut(kh);
+                                if let Some(st) = vm.heap.string_as_flat_str(kh)
+                                    && let Some(s) = vm.heap.js_set(h)
+                                {
+                                    return JsValue::from_bool(s.has_str_with_hash(hash, st))
+                                        .to_bits();
+                                }
+                            }
+                        }
+                        HeapKind::BigInt => {}
+                        _ => {
+                            if let Some(s) = vm.heap.js_set(h) {
+                                return JsValue::from_bool(s.has_bits(key_bits)).to_bits();
+                            }
+                        }
+                    }
+                } else if let Some(s) = vm.heap.js_set(h) {
+                    return JsValue::from_bool(s.has_bits(key_bits)).to_bits();
+                }
+            }
+        }
+    }
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let set_val = JsValue::from_bits(set_bits);
+        let key = JsValue::from_bits(key_bits);
+        let Some(h) = set_val.as_handle().filter(|h| h.kind() == HeapKind::Set) else {
+            return Err(crate::error::EcmaError::TypeError(
+                "Expected Set receiver".into(),
+            ));
+        };
+        if let Some(kh) = key.as_handle().filter(|kh| kh.kind() == HeapKind::String) {
+            let _ = vm.heap.flatten_string(kh);
+        }
+        let lookup = crate::heap::CollectionKeyRef::from_value(&vm.heap, key);
+        let has = vm
+            .heap
+            .js_set(h)
+            .ok_or_else(|| crate::error::EcmaError::TypeError("Expected Set receiver".into()))?
+            .has_key(&lookup);
+        Ok(JsValue::from_bool(has).to_bits())
     })
 }
 
@@ -6491,41 +6676,122 @@ pub(crate) extern "C" fn jit_map_set(
             let val = JsValue::from_bits(val_bits);
             if let Some(h) = map_val.as_handle()
                 && h.kind() == HeapKind::Map
-                && key
-                    .as_handle()
-                    .is_none_or(|kh| kh.kind() != HeapKind::String || !vm.heap.string_is_rope(kh))
             {
-                let can_insert = !vm.needs_gc_safepoint();
-                let (existing_idx, new_key) = {
-                    let lookup = crate::heap::CollectionKeyRef::from_value(&vm.heap, key);
-                    match vm.heap.map(h) {
-                        Some(m) => match m.get_slot(&lookup) {
-                            Some(idx) => (Some(idx), None),
-                            None if can_insert => (None, Some(lookup.to_owned_key())),
-                            None => (None, None),
-                        },
-                        None => (None, None),
+                let can_insert = !vm.needs_gc_safepoint() && !vm.heap.over_limit();
+                if let Some(i) = key.as_int() {
+                    let n = f64::from(i);
+                    let existing = vm.heap.map(h).and_then(|m| m.get_slot_number(n));
+                    if let Some(idx) = existing {
+                        if let Some(m) = vm.heap.map_mut(h) {
+                            m.set_value_at(idx, val);
+                        }
+                        if val.as_handle().is_some() {
+                            vm.heap.write_barrier(h.index() as usize);
+                        }
+                        return map_bits;
                     }
-                };
-                if let Some(idx) = existing_idx {
-                    if let Some(m) = vm.heap.map_mut(h) {
-                        m.set_value_at(idx, val);
+                    if can_insert && vm.heap.grow_accounting(16).is_ok() {
+                        if let Some(m) = vm.heap.map_mut(h) {
+                            m.insert_new_number(n, key, val);
+                        }
+                        if val.as_handle().is_some() {
+                            vm.heap.write_barrier(h.index() as usize);
+                        }
+                        return map_bits;
                     }
-                    if val.as_handle().is_some() {
-                        vm.heap.write_barrier(h.index() as usize);
+                } else if let Some(n) = key.as_number() {
+                    let existing = vm.heap.map(h).and_then(|m| m.get_slot_number(n));
+                    if let Some(idx) = existing {
+                        if let Some(m) = vm.heap.map_mut(h) {
+                            m.set_value_at(idx, val);
+                        }
+                        if val.as_handle().is_some() {
+                            vm.heap.write_barrier(h.index() as usize);
+                        }
+                        return map_bits;
                     }
-                    return map_bits;
-                }
-                if let Some(owned) = new_key
-                    && vm.heap.grow_accounting(16).is_ok()
-                {
-                    if let Some(m) = vm.heap.map_mut(h) {
-                        m.insert_new_with_key(owned, key, val);
+                    if can_insert && vm.heap.grow_accounting(16).is_ok() {
+                        if let Some(m) = vm.heap.map_mut(h) {
+                            m.insert_new_number(n, key, val);
+                        }
+                        if val.as_handle().is_some() {
+                            vm.heap.write_barrier(h.index() as usize);
+                        }
+                        return map_bits;
                     }
-                    if key.as_handle().is_some() || val.as_handle().is_some() {
-                        vm.heap.write_barrier(h.index() as usize);
+                } else if let Some(kh) = key.as_handle() {
+                    match kh.kind() {
+                        HeapKind::String => {
+                            if !vm.heap.string_is_rope(kh) {
+                                let hash = vm.heap.string_hash_mut(kh);
+                                if let Some(s) = vm.heap.string_as_flat_str(kh) {
+                                    let existing = vm
+                                        .heap
+                                        .map(h)
+                                        .and_then(|m| m.get_slot_str_with_hash(hash, s));
+                                    if let Some(idx) = existing {
+                                        if let Some(m) = vm.heap.map_mut(h) {
+                                            m.set_value_at(idx, val);
+                                        }
+                                        if val.as_handle().is_some() {
+                                            vm.heap.write_barrier(h.index() as usize);
+                                        }
+                                        return map_bits;
+                                    }
+                                    if can_insert {
+                                        let owned = s.to_owned();
+                                        if vm.heap.grow_accounting(16).is_ok() {
+                                            if let Some(m) = vm.heap.map_mut(h) {
+                                                m.insert_new_str_with_hash(hash, owned, key, val);
+                                            }
+                                            vm.heap.write_barrier(h.index() as usize);
+                                            return map_bits;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HeapKind::BigInt => {}
+                        _ => {
+                            let existing = vm.heap.map(h).and_then(|m| m.get_slot_bits(key_bits));
+                            if let Some(idx) = existing {
+                                if let Some(m) = vm.heap.map_mut(h) {
+                                    m.set_value_at(idx, val);
+                                }
+                                if val.as_handle().is_some() {
+                                    vm.heap.write_barrier(h.index() as usize);
+                                }
+                                return map_bits;
+                            }
+                            if can_insert && vm.heap.grow_accounting(16).is_ok() {
+                                if let Some(m) = vm.heap.map_mut(h) {
+                                    m.insert_new_bits(key_bits, key, val);
+                                }
+                                vm.heap.write_barrier(h.index() as usize);
+                                return map_bits;
+                            }
+                        }
                     }
-                    return map_bits;
+                } else {
+                    let existing = vm.heap.map(h).and_then(|m| m.get_slot_bits(key_bits));
+                    if let Some(idx) = existing {
+                        if let Some(m) = vm.heap.map_mut(h) {
+                            m.set_value_at(idx, val);
+                        }
+                        if val.as_handle().is_some() {
+                            vm.heap.write_barrier(h.index() as usize);
+                        }
+                        return map_bits;
+                    }
+                    if can_insert && vm.heap.grow_accounting(16).is_ok() {
+                        if let Some(m) = vm.heap.map_mut(h) {
+                            m.insert_new_bits(key_bits, key, val);
+                        }
+                        if val.as_handle().is_some() {
+                            vm.heap.write_barrier(h.index() as usize);
+                        }
+                        return map_bits;
+                    }
                 }
             }
         }
@@ -6577,6 +6843,151 @@ pub(crate) extern "C" fn jit_map_set(
             }
         }
         Ok(crate::builtins::map_set(vm, map_val, &[key, val])?.to_bits())
+    })
+}
+
+/// Fast path + full spec fallback for `Set.prototype.add(val)`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_set_add(ctx: *mut JitContext, set_bits: u64, val_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_set_add");
+    if !ctx.is_null() {
+        // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+        let vm_ptr = unsafe { (*ctx).vm };
+        if !vm_ptr.is_null() {
+            let vm = unsafe { &mut *vm_ptr };
+            let set_val = JsValue::from_bits(set_bits);
+            let raw_val = JsValue::from_bits(val_bits);
+            let val = if raw_val.as_number() == Some(0.0) {
+                JsValue::from_int(0)
+            } else {
+                raw_val
+            };
+            if let Some(h) = set_val.as_handle()
+                && h.kind() == HeapKind::Set
+            {
+                let can_insert = !vm.needs_gc_safepoint() && !vm.heap.over_limit();
+                if let Some(i) = val.as_int() {
+                    let n = f64::from(i);
+                    if let Some(s) = vm.heap.js_set(h)
+                        && s.has_number(n)
+                    {
+                        return set_bits;
+                    }
+                    if can_insert && vm.heap.grow_accounting(8).is_ok() {
+                        if let Some(s) = vm.heap.js_set_mut(h) {
+                            s.insert_new_number(n, val);
+                        }
+                        return set_bits;
+                    }
+                } else if let Some(n) = val.as_number() {
+                    if let Some(s) = vm.heap.js_set(h)
+                        && s.has_number(n)
+                    {
+                        return set_bits;
+                    }
+                    if can_insert && vm.heap.grow_accounting(8).is_ok() {
+                        if let Some(s) = vm.heap.js_set_mut(h) {
+                            s.insert_new_number(n, val);
+                        }
+                        return set_bits;
+                    }
+                } else if let Some(kh) = val.as_handle() {
+                    match kh.kind() {
+                        HeapKind::String => {
+                            if !vm.heap.string_is_rope(kh) {
+                                let hash = vm.heap.string_hash_mut(kh);
+                                if let Some(st) = vm.heap.string_as_flat_str(kh) {
+                                    if let Some(s) = vm.heap.js_set(h)
+                                        && s.has_str_with_hash(hash, st)
+                                    {
+                                        return set_bits;
+                                    }
+                                    if can_insert {
+                                        let owned = st.to_owned();
+                                        if vm.heap.grow_accounting(8).is_ok() {
+                                            if let Some(s) = vm.heap.js_set_mut(h) {
+                                                s.insert_new_str_with_hash(hash, owned, val);
+                                            }
+                                            vm.heap.write_barrier(h.index() as usize);
+                                            return set_bits;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HeapKind::BigInt => {}
+                        _ => {
+                            if let Some(s) = vm.heap.js_set(h)
+                                && s.has_bits(val_bits)
+                            {
+                                return set_bits;
+                            }
+                            if can_insert && vm.heap.grow_accounting(8).is_ok() {
+                                if let Some(s) = vm.heap.js_set_mut(h) {
+                                    s.insert_new_bits(val_bits, val);
+                                }
+                                vm.heap.write_barrier(h.index() as usize);
+                                return set_bits;
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(s) = vm.heap.js_set(h)
+                        && s.has_bits(val_bits)
+                    {
+                        return set_bits;
+                    }
+                    if can_insert && vm.heap.grow_accounting(8).is_ok() {
+                        if let Some(s) = vm.heap.js_set_mut(h) {
+                            s.insert_new_bits(val_bits, val);
+                        }
+                        return set_bits;
+                    }
+                }
+            }
+        }
+    }
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let set_val = JsValue::from_bits(set_bits);
+        let raw_val = JsValue::from_bits(val_bits);
+        let val = if raw_val.as_number() == Some(0.0) {
+            JsValue::from_int(0)
+        } else {
+            raw_val
+        };
+        let Some(h) = set_val.as_handle().filter(|h| h.kind() == HeapKind::Set) else {
+            return Err(crate::error::EcmaError::TypeError(
+                "Expected Set receiver".into(),
+            ));
+        };
+        if let Some(kh) = val.as_handle().filter(|kh| kh.kind() == HeapKind::String) {
+            let _ = vm.heap.flatten_string(kh);
+        }
+        let new_key = {
+            let lookup = crate::heap::CollectionKeyRef::from_value(&vm.heap, val);
+            let s = vm.heap.js_set(h).ok_or_else(|| {
+                crate::error::EcmaError::TypeError("Expected Set receiver".into())
+            })?;
+            if s.has_key(&lookup) {
+                None
+            } else {
+                Some(lookup.to_owned_key())
+            }
+        };
+        if let Some(owned) = new_key {
+            if vm.needs_gc_safepoint() {
+                vm.with_temp_roots(&[set_val, val], |vm| vm.gc_safepoint())?;
+            }
+            vm.heap.grow_accounting(8)?;
+            if let Some(s) = vm.heap.js_set_mut(h) {
+                s.insert_new_with_key(owned, val);
+            }
+            if val.as_handle().is_some() {
+                vm.heap.write_barrier(h.index() as usize);
+            }
+        }
+        Ok(set_bits)
     })
 }
 

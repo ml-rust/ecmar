@@ -1184,6 +1184,12 @@ pub enum BuiltinId {
     MapGet,
     /// `Map.prototype.set`
     MapSet,
+    /// `Map.prototype.has`
+    MapHas,
+    /// `Set.prototype.has`
+    SetHas,
+    /// `Set.prototype.add`
+    SetAdd,
     /// `Array.prototype.join`
     ArrayJoin,
     /// `Array.prototype.slice`
@@ -1223,7 +1229,7 @@ pub enum BuiltinId {
 }
 
 /// Number of variants in [`BuiltinId`].
-pub const BUILTIN_ID_COUNT: usize = 39;
+pub const BUILTIN_ID_COUNT: usize = 42;
 
 impl BuiltinId {
     /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.

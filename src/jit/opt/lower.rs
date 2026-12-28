@@ -63,6 +63,8 @@ const FOR_IN_NO_PROTO: u64 = 0x00FF_FFFF;
 const FOR_IN_MAX_VER: u32 = 0x0FFF_FFFF;
 const OBJECT_HANDLE_PREFIX: i64 = 0xfffd_0001_u32 as i64;
 const ARRAY_HANDLE_PREFIX: i64 = 0xfffd_0002_u32 as i64;
+const MAP_HANDLE_PREFIX: i64 = 0xfffd_0006_u32 as i64;
+const SET_HANDLE_PREFIX: i64 = 0xfffd_0007_u32 as i64;
 const TYPED_ARRAY_HANDLE_PREFIX: i64 =
     0xfffd_0000_u32 as i64 | (crate::value::HeapKind::TypedArray as u8 as i64);
 const STRING_HANDLE_PREFIX: i64 = 0xfffd_0000_u32 as i64;
@@ -128,6 +130,7 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::CheckIterationIntact { .. }
                 | Op::CheckArrayMethod { .. }
                 | Op::CheckArrayProtoMethod { .. }
+                | Op::CheckCollectionProtoMethod { .. }
                 | Op::CheckArraySpeciesOk { .. }
                 | Op::LoadSeqLen { .. }
                 | Op::LoadSeqDataPtr { .. }
@@ -140,6 +143,7 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::StoreSeqElement { .. }
                 | Op::ArrayNewDense { .. }
                 | Op::ArrayPushOne { .. }
+                | Op::CollectionCall { .. }
                 | Op::GetGlobal { .. }
                 | Op::SetGlobal { .. }
                 | Op::LoadCtx { .. }
@@ -4626,6 +4630,48 @@ impl<'a> LowerState<'a> {
                             );
                             builder.inst_results(call)[0]
                         }
+                        (BuiltinId::MapHas, 1) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, map_has) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::SetHas, 1) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, set_has) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::SetAdd, 1) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, set_add) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
                         (BuiltinId::ArrayJoin, argc @ (0 | 1)) => {
                             let sep_v = if argc == 1 { arg_vals[0] } else { undef_v };
                             let fn_ptr = builder.ins().load(
@@ -6010,6 +6056,215 @@ impl<'a> LowerState<'a> {
                 let bad = builder.ins().icmp_imm_s(IntCC::Equal, ok_i32, 0);
                 self.emit_deopt_if(builder, bad, *frame);
                 self.set_val(id, ab, Repr::Boxed);
+            }
+            Op::CheckCollectionProtoMethod {
+                recv,
+                expected_kind,
+                holder_idx,
+                proto_shape,
+                holder_slot,
+                builtin_id,
+                frame,
+            } => {
+                let Some((rv, rr)) = self.get_val(*recv) else {
+                    return false;
+                };
+                let rb = self.box_to_i64(builder, rv, rr);
+                let want_prefix = if *expected_kind == crate::value::HeapKind::Map as u8 {
+                    MAP_HANDLE_PREFIX
+                } else {
+                    SET_HANDLE_PREFIX
+                };
+                let hdr_blk = builder.create_block();
+                let load_blk = builder.create_block();
+                let done_blk = builder.create_block();
+                let fail_blk = builder.create_block();
+                builder.set_cold_block(fail_blk);
+
+                let arena_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+                let prefix = builder.ins().ushr_imm_u(rb, 32);
+                let is_kind = builder.ins().icmp_imm_s(IntCC::Equal, prefix, want_prefix);
+                let cell_off = builder.ins().ireduce(types::I32, rb);
+                let off_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+                let ok0 = builder.ins().band(arena_ok, is_kind);
+                let ok0 = builder.ins().band(ok0, off_nz);
+                builder.ins().brif(ok0, hdr_blk, &[], fail_blk, &[]);
+
+                builder.switch_to_block(hdr_blk);
+                let flags_mem = MemFlagsData::trusted();
+                let hdr = self.emit_arena_hdr(builder, cell_off);
+                let r_shape = builder.ins().load(types::I32, flags_mem, hdr, 0);
+                let no_own = builder.ins().icmp_imm_s(IntCC::Equal, r_shape, 0);
+                let r_proto = builder.ins().load(types::I32, flags_mem, hdr, 8);
+                let h_off = builder.ins().iconst(types::I32, i64::from(*holder_idx));
+                let proto_eq = builder.ins().icmp(IntCC::Equal, r_proto, h_off);
+
+                let h_hdr = self.emit_arena_hdr(builder, h_off);
+                let h_flags = builder.ins().load(types::I8, flags_mem, h_hdr, 7);
+                let h_dict = builder
+                    .ins()
+                    .band_imm_s(h_flags, i64::from(CellFlags::DICT_MODE.bits()));
+                let h_not_dict = builder.ins().icmp_imm_s(IntCC::Equal, h_dict, 0);
+                let h_shape = builder.ins().load(types::I32, flags_mem, h_hdr, 0);
+                let want_h_shape = builder.ins().iconst(types::I32, i64::from(*proto_shape));
+                let h_shape_ok = builder.ins().icmp(IntCC::Equal, h_shape, want_h_shape);
+                let h_len = builder.ins().load(
+                    types::I32,
+                    flags_mem,
+                    h_hdr,
+                    (16 + INLINE_PROP_SLOTS * 8) as i32,
+                );
+                let h_slot_ok = builder.ins().icmp_imm_s(
+                    IntCC::UnsignedGreaterThan,
+                    h_len,
+                    i64::from(*holder_slot),
+                );
+                let h_ok = builder.ins().band(no_own, proto_eq);
+                let h_ok = builder.ins().band(h_ok, h_not_dict);
+                let h_ok = builder.ins().band(h_ok, h_shape_ok);
+                let h_ok = builder.ins().band(h_ok, h_slot_ok);
+                builder.ins().brif(h_ok, load_blk, &[], fail_blk, &[]);
+
+                builder.switch_to_block(load_blk);
+                let (_, slot_hdr, slot_off) = self.emit_arena_slot_addr_checked(
+                    builder,
+                    h_off,
+                    h_hdr,
+                    *holder_slot,
+                    fail_blk,
+                );
+                let loaded = builder
+                    .ins()
+                    .load(types::I64, flags_mem, slot_hdr, slot_off);
+                let off =
+                    (offset_of!(JitContext, builtin_fn_bits) + usize::from(*builtin_id) * 8) as i32;
+                let expected = builder.ins().load(types::I64, flags_mem, self.ctx_ptr, off);
+                let expected_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected, 0);
+                let method_eq = builder.ins().icmp(IntCC::Equal, loaded, expected);
+                let ok_final = builder.ins().band(expected_nz, method_eq);
+                builder.ins().brif(ok_final, done_blk, &[], fail_blk, &[]);
+
+                builder.switch_to_block(fail_blk);
+                self.fill_cold_deopt_block_kind(builder, fail_blk, *frame, DeoptKind::Other);
+
+                builder.switch_to_block(done_blk);
+                self.set_val(id, rb, Repr::Boxed);
+            }
+            Op::CollectionCall {
+                recv,
+                arg0,
+                arg1,
+                builtin_id,
+                frame,
+            } => {
+                let (Some((rv, rr)), Some((a0v, a0r))) = (self.get_val(*recv), self.get_val(*arg0))
+                else {
+                    return false;
+                };
+                let rb = self.box_to_i64(builder, rv, rr);
+                let a0b = self.box_to_i64(builder, a0v, a0r);
+                let flags_mem = MemFlagsData::trusted().with_readonly();
+                let b_id = *builtin_id;
+                let ret = if b_id == BuiltinId::MapGet.index() as u8 {
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        flags_mem,
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, map_get) as i32,
+                    );
+                    let call = builder.ins().call_indirect(
+                        self.array_push_one_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, rb, a0b],
+                    );
+                    builder.inst_results(call)[0]
+                } else if b_id == BuiltinId::MapHas.index() as u8 {
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        flags_mem,
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, map_has) as i32,
+                    );
+                    let call = builder.ins().call_indirect(
+                        self.array_push_one_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, rb, a0b],
+                    );
+                    builder.inst_results(call)[0]
+                } else if b_id == BuiltinId::SetHas.index() as u8 {
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        flags_mem,
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, set_has) as i32,
+                    );
+                    let call = builder.ins().call_indirect(
+                        self.array_push_one_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, rb, a0b],
+                    );
+                    builder.inst_results(call)[0]
+                } else if b_id == BuiltinId::MapSet.index() as u8 {
+                    let Some(a1_id) = arg1 else {
+                        return false;
+                    };
+                    let Some((a1v, a1r)) = self.get_val(*a1_id) else {
+                        return false;
+                    };
+                    let a1b = self.box_to_i64(builder, a1v, a1r);
+                    self.emit_frame_flush(builder, *frame);
+                    if self.has_fuel_limit {
+                        self.flush_fuel(builder);
+                    }
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        flags_mem,
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, map_set) as i32,
+                    );
+                    let call = builder.ins().call_indirect(
+                        self.ctx_val_3_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, rb, a0b, a1b],
+                    );
+                    let res = builder.inst_results(call)[0];
+                    let ok_blk = builder.create_block();
+                    self.emit_check_helper_error_to(builder, *frame, ok_blk, &[]);
+                    builder.switch_to_block(ok_blk);
+                    if self.has_fuel_limit {
+                        self.reload_fuel(builder);
+                    }
+                    res
+                } else if b_id == BuiltinId::SetAdd.index() as u8 {
+                    self.emit_frame_flush(builder, *frame);
+                    if self.has_fuel_limit {
+                        self.flush_fuel(builder);
+                    }
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        flags_mem,
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, set_add) as i32,
+                    );
+                    let call = builder.ins().call_indirect(
+                        self.array_push_one_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, rb, a0b],
+                    );
+                    let res = builder.inst_results(call)[0];
+                    let ok_blk = builder.create_block();
+                    self.emit_check_helper_error_to(builder, *frame, ok_blk, &[]);
+                    builder.switch_to_block(ok_blk);
+                    if self.has_fuel_limit {
+                        self.reload_fuel(builder);
+                    }
+                    res
+                } else {
+                    return false;
+                };
+                self.set_val(id, ret, Repr::Boxed);
             }
             Op::ArrayNewDense { cap, frame } => {
                 let Some((cv, cr)) = self.get_val(*cap) else {

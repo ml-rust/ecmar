@@ -1908,6 +1908,7 @@ pub(crate) fn install_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
         match name {
             "get" => vm.tag_builtin(val, crate::ic::BuiltinId::MapGet),
             "set" => vm.tag_builtin(val, crate::ic::BuiltinId::MapSet),
+            "has" => vm.tag_builtin(val, crate::ic::BuiltinId::MapHas),
             _ => {}
         }
         set_fn_meta(vm, val, name, len)?;
@@ -2315,7 +2316,7 @@ fn map_get_or_insert_computed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> E
     Ok(value)
 }
 
-fn map_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn map_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Map receiver".into()));
     };
@@ -2551,6 +2552,11 @@ pub(crate) fn install_set(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     let mut values_fn = JsValue::undefined();
     for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
+        match name {
+            "has" => vm.tag_builtin(val, crate::ic::BuiltinId::SetHas),
+            "add" => vm.tag_builtin(val, crate::ic::BuiltinId::SetAdd),
+            _ => {}
+        }
         set_fn_meta(vm, val, name, len)?;
         let _ = vm
             .heap
@@ -3123,7 +3129,7 @@ fn set_is_disjoint_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     }
 }
 
-fn set_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn set_add(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };
@@ -3162,7 +3168,7 @@ fn set_size(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
     Ok(i32::try_from(len).map_or_else(|_| JsValue::from_f64(len as f64), JsValue::from_int))
 }
 
-fn set_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
+pub(crate) fn set_has(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = this.as_handle() else {
         return Err(EcmaError::TypeError("Expected Set receiver".into()));
     };

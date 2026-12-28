@@ -717,6 +717,24 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Guard that `recv` is a plain `Map`/`Set` with no own properties, expected prototype,
+    /// unchanged prototype shape, and unmodified builtin method slot.
+    CheckCollectionProtoMethod {
+        /// Receiver `Map` or `Set` value.
+        recv: ValId,
+        /// Expected [`crate::value::HeapKind`] discriminant (`Map` or `Set`).
+        expected_kind: u8,
+        /// Expected prototype holder cell index (`Map.prototype` / `Set.prototype`).
+        holder_idx: u32,
+        /// Expected prototype hidden class shape id.
+        proto_shape: u32,
+        /// Property slot index of the method on the prototype holder.
+        holder_slot: u32,
+        /// [`crate::ic::BuiltinId`] index.
+        builtin_id: u8,
+        /// Deopt frame state index (points at the fused `GetPropIc`).
+        frame: u32,
+    },
 
     // --- Boxing / unboxing / numeric conversions ---
     /// Unbox a known-int32 `Boxed` value to `I32`.
@@ -1367,6 +1385,22 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Direct `Map`/`Set` method call after [`Op::CheckCollectionProtoMethod`].
+    ///
+    /// For `MapGet`, `MapHas`, and `SetHas`, this lowers to a pure leaf C call with no
+    /// frame flush, fuel sync, or error check.
+    CollectionCall {
+        /// Receiver `Map` or `Set` value.
+        recv: ValId,
+        /// First argument (key/value).
+        arg0: ValId,
+        /// Optional second argument (value for `Map.prototype.set`).
+        arg1: Option<ValId>,
+        /// [`crate::ic::BuiltinId`] index.
+        builtin_id: u8,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Stores a boxed value into a closure context slot.
     StoreCtx {
         /// Context chain depth (`0` = current frame context).
@@ -1474,6 +1508,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::CheckIterationIntact { .. }
         | Op::CheckArrayMethod { .. }
         | Op::CheckArrayProtoMethod { .. }
+        | Op::CheckCollectionProtoMethod { .. }
         | Op::CheckArraySpeciesOk { .. }
         | Op::UnboxI32(_)
         | Op::UnboxF64(_)
@@ -1525,6 +1560,17 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::NewObjectWithShape { .. }
         | Op::NewArray { .. } => Effects::MAY_GC,
         Op::ArrayPushOne { .. } => Effects::ELEMENTS | Effects::LENGTHS | Effects::MAY_GC,
+        Op::CollectionCall {
+            arg1: None,
+            builtin_id,
+            ..
+        } if *builtin_id == crate::ic::BuiltinId::MapGet.index() as u8
+            || *builtin_id == crate::ic::BuiltinId::MapHas.index() as u8
+            || *builtin_id == crate::ic::BuiltinId::SetHas.index() as u8 =>
+        {
+            Effects::NONE
+        }
+        Op::CollectionCall { .. } => Effects::ELEMENTS | Effects::MAY_GC,
         Op::Typeof { .. } => Effects::NONE,
         Op::PushTry { .. } | Op::PopTry => Effects::ALL,
         Op::ForInSnapShape { .. } | Op::ForInSnapPacked { .. } => Effects::NONE,
@@ -1586,8 +1632,19 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         Op::CheckIterationIntact { .. }
         | Op::CheckArrayMethod { .. }
         | Op::CheckArrayProtoMethod { .. }
+        | Op::CheckCollectionProtoMethod { .. }
         | Op::CheckArraySpeciesOk { .. }
         | Op::CheckValidityCell { .. } => Effects::SHAPES | Effects::GLOBALS | Effects::CALLS_JS,
+        Op::CollectionCall {
+            arg1: None,
+            builtin_id,
+            ..
+        } if *builtin_id == crate::ic::BuiltinId::MapGet.index() as u8
+            || *builtin_id == crate::ic::BuiltinId::MapHas.index() as u8
+            || *builtin_id == crate::ic::BuiltinId::SetHas.index() as u8 =>
+        {
+            Effects::ELEMENTS | Effects::CALLS_JS
+        }
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
         | Op::GetPropPoly { .. }
@@ -1661,6 +1718,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::Typeof { .. }
         | Op::ArrayNewDense { .. }
         | Op::ArrayPushOne { .. }
+        | Op::CollectionCall { .. }
         | Op::LoadFnCtx { .. }
         | Op::StoreCtx { .. }
         | Op::StoreCtxChecked { .. }
@@ -1740,10 +1798,20 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         }
         Op::CheckCallee { callee, .. } | Op::CheckArrayMethod { callee, .. } => f(*callee),
         Op::CheckArraySpeciesOk { arr, .. } | Op::CheckArrayProtoMethod { arr, .. } => f(*arr),
+        Op::CheckCollectionProtoMethod { recv, .. } => f(*recv),
         Op::ArrayNewDense { cap, .. } => f(*cap),
         Op::ArrayPushOne { arr, val, .. } => {
             f(*arr);
             f(*val);
+        }
+        Op::CollectionCall {
+            recv, arg0, arg1, ..
+        } => {
+            f(*recv);
+            f(*arg0);
+            if let Some(a1) = arg1 {
+                f(*a1);
+            }
         }
         Op::GetIndexSlow { obj, key, .. } | Op::GetIndexKeyed { obj, key, .. } => {
             f(*obj);
@@ -1955,10 +2023,20 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         Op::CheckArraySpeciesOk { arr, .. } | Op::CheckArrayProtoMethod { arr, .. } => {
             *arr = f(*arr)
         }
+        Op::CheckCollectionProtoMethod { recv, .. } => *recv = f(*recv),
         Op::ArrayNewDense { cap, .. } => *cap = f(*cap),
         Op::ArrayPushOne { arr, val, .. } => {
             *arr = f(*arr);
             *val = f(*val);
+        }
+        Op::CollectionCall {
+            recv, arg0, arg1, ..
+        } => {
+            *recv = f(*recv);
+            *arg0 = f(*arg0);
+            if let Some(a1) = arg1 {
+                *a1 = f(*a1);
+            }
         }
         Op::GetIndexSlow { obj, key, .. } | Op::GetIndexKeyed { obj, key, .. } => {
             *obj = f(*obj);

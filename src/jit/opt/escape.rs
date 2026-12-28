@@ -868,6 +868,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::CheckIterationIntact { frame, .. }
         | Op::CheckArrayMethod { frame, .. }
         | Op::CheckArrayProtoMethod { frame, .. }
+        | Op::CheckCollectionProtoMethod { frame, .. }
         | Op::CheckArraySpeciesOk { frame, .. }
         | Op::TruncF64ToI32 { frame, .. }
         | Op::ArithI32 { frame, .. }
@@ -909,6 +910,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::NewArray { frame, .. }
         | Op::ArrayNewDense { frame, .. }
         | Op::ArrayPushOne { frame, .. }
+        | Op::CollectionCall { frame, .. }
         | Op::StoreCtx { frame, .. }
         | Op::StoreCtxChecked { frame, .. }
         | Op::StoreCtxFrom { frame, .. }

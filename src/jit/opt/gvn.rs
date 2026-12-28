@@ -27,6 +27,7 @@ enum ExprKey {
     CheckIterationIntact,
     CheckArrayMethod(ValId, u8),
     CheckArrayProtoMethod(ValId, u8),
+    CheckCollectionProtoMethod(ValId, u8),
     CheckArraySpeciesOk(ValId),
     LoadConstStr(u16),
     ArrayLen(ValId),
@@ -88,6 +89,9 @@ impl ExprKey {
             Op::CheckArrayProtoMethod {
                 arr, builtin_id, ..
             } => Some((Self::CheckArrayProtoMethod(arr, builtin_id), true)),
+            Op::CheckCollectionProtoMethod {
+                recv, builtin_id, ..
+            } => Some((Self::CheckCollectionProtoMethod(recv, builtin_id), true)),
             Op::CheckArraySpeciesOk { arr, .. } => Some((Self::CheckArraySpeciesOk(arr), true)),
             Op::LoadConstStr { const_idx } => Some((Self::LoadConstStr(const_idx), false)),
             Op::ArrayLen { arr } => Some((Self::ArrayLen(arr), false)),
