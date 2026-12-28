@@ -419,21 +419,34 @@ fn array_from_iterable(
     map_fn: Option<JsValue>,
     this_arg: JsValue,
 ) -> EcmaResult<JsValue> {
-    let custom_ctor = is_constructor_value(vm, this) && !is_intrinsic_array_ctor(vm, this);
-    let out = if custom_ctor {
-        vm.exec_new_with_target(this, &[], None)?
-    } else {
-        let out_h = vm.heap.alloc_array(Vec::new())?;
-        JsValue::from_handle(out_h)
-    };
-    let iter_h = make_iterator_handle(vm, iterable)?;
     let outer_mark = vm.save_roots();
-    vm.push_root(JsValue::from_handle(iter_h));
-    vm.push_root(out);
+    vm.push_root(this);
+    vm.push_root(iterable);
     vm.push_root(this_arg);
     if let Some(mf) = map_fn {
         vm.push_root(mf);
     }
+    let custom_ctor = is_constructor_value(vm, this) && !is_intrinsic_array_ctor(vm, this);
+    let out = match if custom_ctor {
+        vm.exec_new_with_target(this, &[], None)
+    } else {
+        vm.heap.alloc_array(Vec::new()).map(JsValue::from_handle)
+    } {
+        Ok(v) => v,
+        Err(err) => {
+            vm.restore_roots(outer_mark);
+            return Err(err);
+        }
+    };
+    vm.push_root(out);
+    let iter_h = match make_iterator_handle(vm, iterable) {
+        Ok(h) => h,
+        Err(err) => {
+            vm.restore_roots(outer_mark);
+            return Err(err);
+        }
+    };
+    vm.push_root(JsValue::from_handle(iter_h));
     let res = (|| -> EcmaResult<()> {
         let mut k = 0usize;
         loop {

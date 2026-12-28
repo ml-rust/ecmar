@@ -683,7 +683,10 @@ impl PropertyIc {
                 .is_some_and(|h| !is_live(h));
             if holder_dead || expected_proto_dead || getter_dead {
                 changed = true;
-                if entry.proto_shape.is_some() && entry.getter.is_none() {
+                if entry.receiver_kind == HeapKind::Object
+                    && entry.proto_shape.is_some()
+                    && entry.getter.is_none()
+                {
                     entry.expected_proto = None;
                     entry.holder_handle = Handle::new(HeapKind::Object, 0);
                     entry.cell = None;

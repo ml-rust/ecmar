@@ -9309,7 +9309,14 @@ impl Vm {
         );
         // Run GC safepoint before `jit_table` lookup so `reclaim_code()` cannot
         // invalidate a fetched `compiled_ptr` and no `Vec` is allocated on the fast path.
-        if has_rest && self.needs_gc_safepoint() {
+        if has_rest
+            && self.needs_gc_safepoint()
+            && self
+                .jit_table
+                .get(proto_id as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|e| !e.disabled && e.compiled.is_some())
+        {
             let saved = self.save_roots();
             self.push_root(callee);
             self.push_root(this_val);
