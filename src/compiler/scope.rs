@@ -65,8 +65,8 @@ pub(super) fn next_super_name() -> String {
 
 use crate::ast::{ClassField, ClassMethod, Expr, Pattern, Program, Stmt, VarKind};
 use crate::bytecode::{
-    Constant, DERIVED_BRAND_PREFIX, EvalClassEnv, EvalPrivateName, FunctionProto, LazyCapture,
-    OpCode, PRIVATE_REQUIRE_PREFIX, PRIVATE_SELECT_PREFIX, TemplateSite, wrong_private_receiver,
+    Constant, DERIVED_BRAND_PREFIX, EvalEnv, EvalPrivateName, FunctionProto, LazyCapture, OpCode,
+    PRIVATE_REQUIRE_PREFIX, PRIVATE_SELECT_PREFIX, TemplateSite, wrong_private_receiver,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::ic::IcSlot;
@@ -128,6 +128,8 @@ pub(super) struct CtxRef {
     pub(super) is_const: bool,
     /// Accesses must check for the TDZ hole.
     pub(super) tdz: bool,
+    /// Assignment throws only in strict mode.
+    pub(super) strict_only_const: bool,
 }
 
 /// Maximum compile passes per function before capture analysis reports an internal error.
@@ -139,6 +141,30 @@ const SCRIPT_TDZ_FLAG_PREFIX: &str = "\0tdz:";
 /// Returns the hidden local name of the script TDZ flag for top-level lexical `name`.
 fn script_tdz_flag_name(name: &str) -> String {
     format!("{SCRIPT_TDZ_FLAG_PREFIX}{name}")
+}
+
+impl CtxRef {
+    /// Turns the location of `name` into an entry of a capture list.
+    pub(super) fn into_capture(self, name: &str) -> LazyCapture {
+        LazyCapture {
+            name: name.to_owned(),
+            depth: self.depth,
+            slot: self.slot,
+            is_const: self.is_const,
+            tdz: self.tdz,
+            strict_only_const: self.strict_only_const,
+        }
+    }
+}
+
+/// Converts a number of parent links to the width used by context opcodes.
+fn ctx_depth(depth: u32) -> EcmaResult<u16> {
+    u16::try_from(depth).map_err(|_| EcmaError::RangeError("Context nesting too deep".into()))
+}
+
+/// Returns `true` for the names of compiler-made locals, which source code cannot use.
+fn is_internal_binding(name: &str) -> bool {
+    name.starts_with('\0') || name.starts_with("__ecmar_") || name.starts_with("__param_")
 }
 
 /// Active loop or switch patch lists for `break` and `continue`.
@@ -230,8 +256,16 @@ pub(super) struct FuncState {
     pub(super) eval_param_names: Vec<String>,
     /// Top-level body lexical binding names (`let`/`const`/`class`) for non-strict direct-eval conflict checks.
     pub(super) eval_lex_names: Vec<String>,
-    /// Class environment recorded when this function contains a direct `eval` call.
-    pub(super) eval_class_env: Option<std::sync::Arc<EvalClassEnv>>,
+    /// Environment of each direct `eval` call emitted so far, as `(pc, env)`.
+    pub(super) eval_envs: Vec<(u32, std::sync::Arc<EvalEnv>)>,
+    /// `(scope id, local count, with depth)` where the last entry of `eval_envs` was recorded.
+    eval_env_key: Option<(u32, usize, u32)>,
+    /// Entry frame of sloppy direct `eval`: captured names that `var` and `function`
+    /// declarations refer to.
+    pub(super) eval_var_names: HashSet<String>,
+    /// Entry frame of direct `eval`: captured names declared inside the caller's `with`
+    /// statement, so its object does not hide them.
+    eval_inside_with: HashSet<String>,
     /// Pending instance field and private method initializers for derived constructors,
     /// emitted immediately after `super(...)` returns.
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
@@ -312,7 +346,10 @@ impl FuncState {
             is_static_init: false,
             eval_param_names: Vec::new(),
             eval_lex_names: Vec::new(),
-            eval_class_env: None,
+            eval_envs: Vec::new(),
+            eval_env_key: None,
+            eval_var_names: HashSet::new(),
+            eval_inside_with: HashSet::new(),
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
             script_tdz_flags: HashMap::new(),
@@ -390,6 +427,29 @@ impl FuncState {
             self.code.push(OpCode::PushContext { slots: 0 });
             root.ctx_push_pc = Some(pc);
         }
+    }
+
+    /// Drops captures that a declaration of the evaluated code replaces.
+    ///
+    /// The declared name is then a script global, unless it is a `var` or `function`
+    /// declaration of a name in `eval_var_names`.
+    fn hide_redeclared_captures(&mut self) {
+        let Self {
+            prebound,
+            script_non_deletable,
+            annex_b_hoisted_names,
+            eval_var_names,
+            script_tdz,
+            ..
+        } = self;
+        prebound.retain(|c| {
+            if script_tdz.contains(&c.name) {
+                return false;
+            }
+            eval_var_names.contains(&c.name)
+                || !(script_non_deletable.contains(&c.name)
+                    || annex_b_hoisted_names.contains(&c.name))
+        });
     }
 
     /// Counts contexts owned by scopes deeper than `depth`.
@@ -573,7 +633,7 @@ impl FuncState {
         proto.eval_in_class_field_init = self.eval_in_class_field_init;
         proto.eval_param_names = self.eval_param_names;
         proto.eval_lex_names = self.eval_lex_names;
-        proto.eval_class_env = self.eval_class_env;
+        proto.eval_envs = self.eval_envs;
         proto.call_flags = code_flags;
         proto.set_ics(self.ics);
         proto.sync_call_flags();
@@ -656,12 +716,12 @@ impl Compiler {
         Ok(steps)
     }
 
-    /// Compiles a direct `eval` [`Program`] inside the caller's class environment.
+    /// Compiles a direct `eval` [`Program`] inside the caller's environment.
     ///
-    /// The entry frame must start in the closure context of the calling function.
+    /// The entry frame must start in the calling frame's current lexical context.
     pub(crate) fn compile_direct_eval(
         program: &Program,
-        env: Option<&EvalClassEnv>,
+        env: Option<&EvalEnv>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
         Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), env, true)
     }
@@ -690,7 +750,7 @@ impl Compiler {
         program: &Program,
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
-        eval_env: Option<&EvalClassEnv>,
+        eval_env: Option<&EvalEnv>,
         is_eval: bool,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
         let (protos, entry_id, _) = Self::compile_with_module_env_counted(
@@ -707,7 +767,7 @@ impl Compiler {
         program: &Program,
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
-        eval_env: Option<&EvalClassEnv>,
+        eval_env: Option<&EvalEnv>,
         is_eval: bool,
     ) -> EcmaResult<(Vec<FunctionProto>, u32, usize)> {
         let is_async = program.is_module && has_top_level_await(&program.body);
@@ -746,7 +806,7 @@ impl Compiler {
             state.open_root_context();
             compiler.funcs.push(state);
             if let Some(env) = eval_env {
-                compiler.enter_eval_class_env(env)?;
+                compiler.enter_eval_env(env)?;
             }
             let entry_state = compiler.compile_program_pass(program, is_strict, is_eval)?;
             if let Some(next) = entry_state.next_capture_plan() {
@@ -814,6 +874,9 @@ impl Compiler {
                     state.annex_b_hoisted_names = names;
                 }
             }
+            if is_eval && let Some(state) = compiler.funcs.last_mut() {
+                state.hide_redeclared_captures();
+            }
         }
 
         let len = prog_body.len();
@@ -837,6 +900,9 @@ impl Compiler {
                 .map(|s| s.annex_b_hoisted_names.clone())
                 .unwrap_or_default();
             for name in annex_b_names {
+                if compiler.cur()?.eval_var_names.contains(&name) {
+                    continue;
+                }
                 compiler.with_saved_regs(|c| {
                     let name_idx = c.cur_mut()?.add_string_const(&name)?;
                     let name_str_reg = c.alloc_temp()?;
@@ -998,6 +1064,10 @@ impl Compiler {
         }
         let frame_idx = self.funcs.len() - 1;
         self.resolve_local_at(frame_idx, name).is_none()
+            && !self
+                .funcs
+                .first()
+                .is_some_and(|root| root.eval_inside_with.contains(name))
     }
 
     pub(super) fn cur(&self) -> EcmaResult<&FuncState> {
@@ -1226,6 +1296,20 @@ impl Compiler {
         Ok(())
     }
 
+    /// Emits the write of a `var` or `function` declaration in script code.
+    ///
+    /// In sloppy direct `eval` the name may belong to the calling function.
+    pub(super) fn emit_set_script_var(&mut self, name: &str, src: u16) -> EcmaResult<()> {
+        if self.cur()?.eval_var_names.contains(name)
+            && let Some(b) = self.resolve_outer_binding(self.funcs.len() - 1, name)
+        {
+            return self.emit_store_ctx_ref(b, src, name);
+        }
+        let name_idx = self.cur_mut()?.add_string_const(name)?;
+        self.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src });
+        Ok(())
+    }
+
     pub(super) fn set_local_strict_only_const(&mut self, reg: u16, value: bool) {
         self.bump_steps(1);
         if let Some(state) = self.funcs.last_mut()
@@ -1243,12 +1327,21 @@ impl Compiler {
             .is_some_and(|l| l.is_strict_only_const)
     }
 
-    /// Installs the caller's class environment on the entry frame of a direct `eval`.
-    fn enter_eval_class_env(&mut self, env: &EvalClassEnv) -> EcmaResult<()> {
+    /// Installs the caller's environment on the entry frame of a direct `eval`.
+    fn enter_eval_env(&mut self, env: &EvalEnv) -> EcmaResult<()> {
         let state = self.cur_mut()?;
         state.super_ctx = env.super_ctx.clone();
         state.eval_allow_super_property = env.super_ctx.is_some();
         state.prebound = env.captures.clone();
+        if !state.is_strict {
+            state.eval_var_names = env.var_names.iter().cloned().collect();
+        }
+        if env.in_with {
+            // The caller's `with` objects are outside every binding of the evaluated code.
+            state.with_depth = 1;
+            state.outer_with_depth = 1;
+            state.eval_inside_with = env.inside_with.iter().cloned().collect();
+        }
         if !env.private_names.is_empty() {
             let names = env
                 .private_names
@@ -1273,19 +1366,27 @@ impl Compiler {
         Ok(())
     }
 
-    /// Records the class environment of the current function for a direct `eval` call,
-    /// capturing the internal bindings that the evaluated code may need.
-    pub(super) fn record_eval_class_env(&mut self) -> EcmaResult<()> {
+    /// Records the environment of the direct `eval` call at `pc`, and captures every
+    /// binding visible there, because the evaluated code may use any of them.
+    pub(super) fn record_eval_env(&mut self, pc: usize) -> EcmaResult<()> {
+        let pc = u32::try_from(pc)
+            .map_err(|_| EcmaError::RangeError("Function code too large".into()))?;
         let state = self.cur()?;
-        if state.eval_class_env.is_some()
-            || (state.super_ctx.is_none()
-                && self.private_scopes.is_empty()
-                && self.class_inner_names.is_empty())
+        let key = (
+            state.scopes.last().map_or(0, |s| s.id),
+            state.locals.len(),
+            state.with_depth,
+        );
+        if state.eval_env_key == Some(key)
+            && let Some((_, env)) = state.eval_envs.last()
         {
+            let env = std::sync::Arc::clone(env);
+            self.cur_mut()?.eval_envs.push((pc, env));
             return Ok(());
         }
         let super_ctx = state.super_ctx.clone();
-        let eval_allow_super_call = state.eval_allow_super_call;
+        let in_with = state.with_depth > 0;
+        let allow_super_call = state.eval_allow_super_call && state.uses_derived_this_box;
         let mut private_names: Vec<EvalPrivateName> = Vec::new();
         let mut seen = HashSet::new();
         for scope in self.private_scopes.iter().rev() {
@@ -1300,60 +1401,128 @@ impl Compiler {
                 }
             }
         }
+        let (mut captures, var_names, complete) = self.capture_visible_bindings()?;
         let frame_idx = self.funcs.len() - 1;
-        let mut captures: Vec<LazyCapture> = Vec::new();
-        let mut seen_captures: FxHashSet<&str> = FxHashSet::default();
-        let inner_names = self.class_inner_names.clone();
-        let bindings = super_ctx
-            .iter()
-            .map(|(name, _)| name)
-            .chain(
-                private_names
-                    .iter()
-                    .filter_map(|p| p.brand_binding.as_ref()),
-            )
-            .chain(inner_names.iter().rev());
-        for name in bindings {
-            self.bump_steps(1);
-            if !seen_captures.insert(name.as_str()) {
+        let internal = super_ctx.iter().map(|(name, _)| name).chain(
+            private_names
+                .iter()
+                .filter_map(|p| p.brand_binding.as_ref()),
+        );
+        for name in internal {
+            if captures.iter().any(|c| c.name == *name) {
                 continue;
             }
-            if let Some(b) = self.resolve_ctx_from(frame_idx.checked_sub(1), 0, name) {
-                captures.push(LazyCapture {
-                    name: name.clone(),
-                    depth: b.depth,
-                    slot: b.slot,
-                    is_const: b.is_const,
-                    tdz: b.tdz,
-                });
+            if let Some(b) = self.resolve_closure_capture(frame_idx, name) {
+                captures.push(b.into_capture(name));
             }
         }
-        let derived_this_slots = if eval_allow_super_call {
-            self.funcs
+        let inside_with = if in_with {
+            captures
                 .iter()
-                .rposition(|f| f.uses_derived_this_box && !f.is_arrow)
-                .and_then(|ctor_idx| {
-                    let (init_reg, _) = self.resolve_local_at(ctor_idx, "__ecmar_super_init")?;
-                    let (this_reg, _) = self.resolve_local_at(ctor_idx, "__ecmar_derived_this")?;
-                    let init_ctx = self.funcs[ctor_idx]
-                        .local_for_reg(init_reg)
-                        .and_then(|l| l.ctx_slot);
-                    let this_ctx = self.funcs[ctor_idx]
-                        .local_for_reg(this_reg)
-                        .and_then(|l| l.ctx_slot);
-                    Some((init_reg, init_ctx, this_reg, this_ctx))
-                })
+                .filter(|c| !self.should_check_with(&c.name))
+                .map(|c| c.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let derived_this = if allow_super_call {
+            let init = self.resolve_closure_capture(frame_idx, "__ecmar_super_init");
+            let this = self.resolve_closure_capture(frame_idx, "__ecmar_derived_this");
+            init.zip(this)
+                .map(|(i, t)| [(i.depth, i.slot), (t.depth, t.slot)])
         } else {
             None
         };
-        self.cur_mut()?.eval_class_env = Some(std::sync::Arc::new(EvalClassEnv {
+        if super_ctx.is_none()
+            && private_names.is_empty()
+            && captures.is_empty()
+            && derived_this.is_none()
+            && !in_with
+        {
+            return Ok(());
+        }
+        let env = std::sync::Arc::new(EvalEnv {
             super_ctx,
             private_names,
             captures,
-            derived_this_slots,
-            use_frame_context: false,
-        }));
+            var_names,
+            derived_this,
+            in_with,
+            inside_with,
+        });
+        let state = self.cur_mut()?;
+        state.eval_envs.push((pc, env));
+        // A left-out parameter may be initialized by the next call.
+        state.eval_env_key = complete.then_some(key);
         Ok(())
+    }
+
+    /// Captures all source-level bindings visible from the current scope.
+    ///
+    /// Returns them relative to the current context, the names of those that `var`
+    /// declarations of sloppy evaluated code refer to, and whether none was left out.
+    fn capture_visible_bindings(&mut self) -> EcmaResult<(Vec<LazyCapture>, Vec<String>, bool)> {
+        let mut complete = true;
+        let mut captures: Vec<LazyCapture> = Vec::new();
+        let mut var_names: Vec<String> = Vec::new();
+        let mut seen: FxHashSet<String> = FxHashSet::default();
+        let mut depth = 0u32;
+        let mut steps = 0usize;
+        let caller_idx = self.funcs.len() - 1;
+        for (frame_idx, state) in self.funcs.iter_mut().enumerate().rev() {
+            for pos in (0..state.locals.len()).rev() {
+                steps += 1;
+                let local = &state.locals[pos];
+                // Top-level script bindings are globals.
+                if (state.is_script && local.depth == 0)
+                    || is_internal_binding(&local.name)
+                    || !seen.insert(local.name.clone())
+                {
+                    continue;
+                }
+                if frame_idx == caller_idx && local.depth == 0 {
+                    if local.is_tdz && state.eval_param_names.contains(&local.name) {
+                        // A parameter that is not initialized yet has no hole in its slot.
+                        // Leaving it out makes the evaluated code throw a ReferenceError.
+                        complete = false;
+                        continue;
+                    }
+                    if !local.lexical && !local.is_const {
+                        var_names.push(local.name.clone());
+                    }
+                }
+                if local.ctx_slot.is_none() {
+                    state.discovered_captures.insert(local.decl_id);
+                }
+                captures.push(LazyCapture {
+                    name: local.name.clone(),
+                    depth: ctx_depth(depth + state.ctx_scopes_above(local.depth))?,
+                    // Without a slot this pass is discarded, so the location does not matter.
+                    slot: local.ctx_slot.unwrap_or(0),
+                    is_const: local.is_const,
+                    tdz: local.lexical,
+                    strict_only_const: local.is_strict_only_const,
+                });
+            }
+            depth += state.active_ctx_count();
+        }
+        if let Some(root) = self.funcs.first() {
+            for cap in &root.prebound {
+                steps += 1;
+                if !seen.insert(cap.name.clone()) {
+                    continue;
+                }
+                if caller_idx == 0 && root.eval_var_names.contains(&cap.name) {
+                    var_names.push(cap.name.clone());
+                }
+                captures.push(LazyCapture {
+                    depth: ctx_depth(depth + u32::from(cap.depth))?,
+                    ..cap.clone()
+                });
+            }
+        }
+        self.bump_steps(steps);
+        Ok((captures, var_names, complete))
     }
 
     pub(super) fn resolve_private_name(&self, name: &str) -> String {
@@ -2168,6 +2337,7 @@ impl Compiler {
                 let local = state.locals.get(pos)?;
                 let (is_const, tdz, decl_id, local_depth) =
                     (local.is_const, local.lexical, local.decl_id, local.depth);
+                let strict_only_const = local.is_strict_only_const;
                 let Some(slot) = local.ctx_slot else {
                     state.discovered_captures.insert(decl_id);
                     return Some(CtxRef {
@@ -2175,6 +2345,7 @@ impl Compiler {
                         slot: 0,
                         is_const,
                         tdz,
+                        strict_only_const,
                     });
                 };
                 depth += state.ctx_scopes_above(local_depth);
@@ -2183,6 +2354,7 @@ impl Compiler {
                     slot,
                     is_const,
                     tdz,
+                    strict_only_const,
                 });
             }
             depth += self.funcs.get(j)?.active_ctx_count();
@@ -2199,6 +2371,7 @@ impl Compiler {
             slot: cap.slot,
             is_const: cap.is_const,
             tdz: cap.tdz,
+            strict_only_const: cap.strict_only_const,
         })
     }
 

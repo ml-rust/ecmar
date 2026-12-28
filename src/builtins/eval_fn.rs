@@ -219,7 +219,14 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
     else {
         return vm.eval_source_with_strict(&source, None);
     };
-    let class_env = proto.eval_class_env.clone();
+    let pc = u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(u32::MAX);
+    let env = proto
+        .eval_envs
+        .binary_search_by_key(&pc, |&(site, _)| site)
+        .ok()
+        .and_then(|i| proto.eval_envs.get(i))
+        .map(|(_, env)| std::sync::Arc::clone(env));
+    let frame_idx = vm.frames.len() - 1;
     let mut param_names = proto.eval_param_names.clone();
     if !proto.is_strict && !proto.eval_lex_names.is_empty() && !body_has_use_strict(&source) {
         param_names.extend(proto.eval_lex_names.iter().cloned());
@@ -231,13 +238,18 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         allow_new_target: proto.eval_allow_new_target,
         in_class_field_init: proto.eval_in_class_field_init,
         param_names,
-        class_env,
+        env,
         this_val: frame.this_val,
-        new_target: vm.frames.new_target(vm.frames.len() - 1),
+        new_target: vm.frames.new_target(frame_idx),
         callee: vm
-            .active_function_of_frame(vm.frames.len() - 1)
+            .active_function_of_frame(frame_idx)
             .map_or(frame.callee, JsValue::from_handle),
         frame_context: frame.context(),
+        with_stack: vm
+            .frames
+            .extras(frame_idx)
+            .map(|f| f.with_stack.clone())
+            .unwrap_or_default(),
     };
     vm.eval_source_with_strict(&source, Some(ctx))
 }
