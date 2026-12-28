@@ -185,10 +185,71 @@ enum ParsedSource {
     },
 }
 
+fn escape_lone_surrogates_for_json(units: &[u16]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(units.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        let was_escaped = escaped;
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if u == b'\\' as u16 {
+                escaped = true;
+            } else if u == b'"' as u16 {
+                in_string = false;
+            }
+        } else if u == b'"' as u16 {
+            in_string = true;
+        }
+        if (0xD800..=0xDBFF).contains(&u) {
+            if let Some(&low) = units.get(i + 1)
+                && (0xDC00..=0xDFFF).contains(&low)
+            {
+                let cp = 0x10000 + (((u32::from(u) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                if let Some(c) = char::from_u32(cp) {
+                    out.push(c);
+                }
+                i += 2;
+                continue;
+            }
+            if in_string && !was_escaped {
+                let _ = write!(out, "\\u{u:04x}");
+            } else {
+                out.push('\u{FFFD}');
+            }
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            if in_string && !was_escaped {
+                let _ = write!(out, "\\u{u:04x}");
+            } else {
+                out.push('\u{FFFD}');
+            }
+        } else if let Some(c) = char::from_u32(u32::from(u)) {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
 fn json_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let text = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let src = vm.to_js_string(text)?;
+    let text_val = vm.to_js_string_value(text)?;
     let reviver = args.get(1).copied().filter(|v| is_callable(vm, *v));
+    let src = if let Some(h) = text_val.as_handle()
+        && vm.heap.string_has_lone_surrogate(h)
+    {
+        let units = vm.heap.collect_utf16_units(h);
+        escape_lone_surrogates_for_json(&units)
+    } else {
+        vm.heap
+            .as_str(text_val)
+            .map(Cow::into_owned)
+            .unwrap_or_default()
+    };
     let (root_val, source_node) = parse_json_internal(vm, &src, reviver.is_some())?;
     if let Some(reviver) = reviver {
         let holder = vm.heap.alloc_object(vm.cur_realm.object_proto)?;

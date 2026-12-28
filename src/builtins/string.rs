@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use crate::builtins::regexp_fast::{expand_replacement, unmodified};
+use crate::builtins::regexp_fast::{expand_replacement, expand_replacement_utf16, unmodified};
 use crate::builtins::{alloc_regexp, ceil_char_boundary, extract_regexp, set_regexp_last_index};
 use crate::error::{EcmaError, EcmaResult};
 use crate::value::{Handle, HeapKind, JsValue};
@@ -218,37 +218,67 @@ fn is_fresh_instance_of(vm: &Vm, this: JsValue, target_proto: Option<Handle>) ->
 fn string_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let is_ctor_call = is_fresh_instance_of(vm, this, vm.cur_realm.string_proto).is_some();
     let s_val = if let Some(&val) = args.first() {
-        if val
-            .as_handle()
-            .is_some_and(|h| h.kind() == HeapKind::Symbol)
-        {
+        if let Some(sym_h) = val.as_handle().filter(|h| h.kind() == HeapKind::Symbol) {
             if is_ctor_call {
                 return Err(EcmaError::TypeError(
                     "Cannot convert a Symbol value to a string".into(),
                 ));
             }
-            let s = vm.format_value(val);
-            vm.heap.alloc_string(s)?
+            match vm
+                .heap
+                .symbol(sym_h)
+                .and_then(|sym| sym.description.clone())
+            {
+                Some(d) => {
+                    if let Some(units) = crate::heap::decode_utf16_key(&d) {
+                        let mut out = Vec::with_capacity(7 + units.len() + 1);
+                        out.extend("Symbol(".encode_utf16());
+                        out.extend_from_slice(&units);
+                        out.push(b')' as u16);
+                        JsValue::from_handle(vm.heap.alloc_utf16_string_vec(out)?)
+                    } else {
+                        vm.heap.alloc_string(format!("Symbol({d})"))?
+                    }
+                }
+                None => vm.heap.alloc_string("Symbol()")?,
+            }
         } else {
-            let s = to_string_checked(vm, val)?;
-            vm.heap.alloc_string(s)?
+            vm.to_js_string_value(val)?
         }
     } else {
         vm.heap.alloc_string(String::new())?
     };
     if let Some(h) = is_fresh_instance_of(vm, this, vm.cur_realm.string_proto) {
         vm.heap.set_host_data(h, Box::new(StringData(s_val)))?;
-        let s = vm
-            .heap
-            .as_str(s_val)
-            .map(Cow::into_owned)
-            .unwrap_or_default();
         let len_desc = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(false, false, false),
         );
         let idx_desc = crate::property::PropertyDescriptor::data(
             crate::property::PropertyAttributes::new(false, true, false),
         );
+        if let Some(sh) = s_val.as_handle().filter(|sh| vm.heap.string_is_utf16(*sh)) {
+            let units = vm.heap.collect_utf16_units(sh);
+            let _ = vm.heap.define_property(
+                h,
+                "length",
+                Vm::number_to_value(units.len() as f64),
+                len_desc,
+                &mut vm.shapes,
+            )?;
+            for (idx, unit) in units.into_iter().enumerate() {
+                let ch_str = JsValue::from_handle(vm.heap.alloc_utf16_string(&[unit])?);
+                let key = idx.to_string();
+                let _ = vm
+                    .heap
+                    .define_property(h, &key, ch_str, idx_desc, &mut vm.shapes)?;
+            }
+            return Ok(this);
+        }
+        let s = vm
+            .heap
+            .as_str(s_val)
+            .map(Cow::into_owned)
+            .unwrap_or_default();
         let utf16_len = s.encode_utf16().count();
         let _ = vm.heap.define_property(
             h,
@@ -470,23 +500,28 @@ fn str_raw(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
         return vm.heap.alloc_string(String::new());
     }
     let substitution_count = args.len().saturating_sub(1);
-    let mut out = String::new();
+    let mut out = Vec::new();
     for next_index in 0..literal_segments {
         let next_key = next_index.to_string();
         let next_seg_val = vm.get_property(raw, &next_key)?;
-        let next_seg = to_string_checked(vm, next_seg_val)?;
-        out.push_str(&next_seg);
+        let (next_seg, _) = to_utf16_units_checked(vm, next_seg_val)?;
+        out.extend_from_slice(&next_seg);
         if next_index + 1 == literal_segments {
-            return vm.heap.alloc_string(out);
+            return vm
+                .heap
+                .alloc_utf16_string_vec(out)
+                .map(JsValue::from_handle);
         }
         if next_index < substitution_count
             && let Some(&sub_val) = args.get(next_index + 1)
         {
-            let next_sub = to_string_checked(vm, sub_val)?;
-            out.push_str(&next_sub);
+            let (next_sub, _) = to_utf16_units_checked(vm, sub_val)?;
+            out.extend_from_slice(&next_sub);
         }
     }
-    vm.heap.alloc_string(out)
+    vm.heap
+        .alloc_utf16_string_vec(out)
+        .map(JsValue::from_handle)
 }
 
 /// ES2024 `RequireObjectCoercible(this)` followed by `ToString(this)`.
@@ -854,10 +889,6 @@ fn to_string_checked(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
     Ok(vm.format_value(prim))
 }
 
-fn to_string_no_symbol(vm: &mut Vm, val: JsValue) -> EcmaResult<String> {
-    to_string_checked(vm, val)
-}
-
 fn create_html(
     vm: &mut Vm,
     this: JsValue,
@@ -866,9 +897,47 @@ fn create_html(
     attr_val: JsValue,
 ) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
+    let this_h = string_handle(this)?;
+    let attr_units = if attr_name.is_some() {
+        Some(to_utf16_units_checked(vm, attr_val)?.0)
+    } else {
+        None
+    };
+    let has_lone = vm.heap.string_has_lone_surrogate(this_h)
+        || attr_units.as_deref().is_some_and(has_lone_surrogate_u16);
+    if has_lone {
+        let s_units = vm.heap.collect_utf16_units(this_h);
+        let mut out = Vec::with_capacity(s_units.len() + tag.len() * 2 + 16);
+        out.push(b'<' as u16);
+        out.extend(tag.bytes().map(u16::from));
+        if let (Some(attr), Some(v_units)) = (attr_name, attr_units.as_deref()) {
+            out.push(b' ' as u16);
+            out.extend(attr.bytes().map(u16::from));
+            out.extend([b'=' as u16, b'"' as u16]);
+            for &u in v_units {
+                if u == b'"' as u16 {
+                    out.extend(b"&quot;".iter().copied().map(u16::from));
+                } else {
+                    out.push(u);
+                }
+            }
+            out.push(b'"' as u16);
+        }
+        out.push(b'>' as u16);
+        out.extend_from_slice(&s_units);
+        out.extend([b'<' as u16, b'/' as u16]);
+        out.extend(tag.bytes().map(u16::from));
+        out.push(b'>' as u16);
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
     let s = receiver_str(vm, this)?;
     let out = if let Some(attr) = attr_name {
-        let v = to_string_no_symbol(vm, attr_val)?;
+        let v = attr_units
+            .map(|u| String::from_utf16_lossy(&u))
+            .unwrap_or_default();
         let escaped = v.replace('"', "&quot;");
         format!("<{tag} {attr}=\"{escaped}\">{s}</{tag}>")
     } else {
@@ -1157,8 +1226,120 @@ fn str_to_upper(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsV
     convert_case(vm, this, true)
 }
 
+fn has_lone_surrogate_u16(units: &[u16]) -> bool {
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if crate::heap::is_high_surrogate(u) {
+            if i + 1 < units.len() && crate::heap::is_low_surrogate(units[i + 1]) {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        if crate::heap::is_low_surrogate(u) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn value_has_lone_surrogate(vm: &Vm, val: JsValue) -> bool {
+    val.as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+        .is_some_and(|h| vm.heap.string_has_lone_surrogate(h))
+}
+
+fn map_utf16_scalar_chunks(units: &[u16], map_fn: impl Fn(&str) -> String) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut chunk = Vec::new();
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if crate::heap::is_high_surrogate(u) {
+            if i + 1 < units.len() && crate::heap::is_low_surrogate(units[i + 1]) {
+                chunk.push(u);
+                chunk.push(units[i + 1]);
+                i += 2;
+                continue;
+            }
+            if !chunk.is_empty() {
+                let mapped = map_fn(&String::from_utf16_lossy(&chunk));
+                out.extend(mapped.encode_utf16());
+                chunk.clear();
+            }
+            out.push(u);
+            i += 1;
+        } else if crate::heap::is_low_surrogate(u) {
+            if !chunk.is_empty() {
+                let mapped = map_fn(&String::from_utf16_lossy(&chunk));
+                out.extend(mapped.encode_utf16());
+                chunk.clear();
+            }
+            out.push(u);
+            i += 1;
+        } else {
+            chunk.push(u);
+            i += 1;
+        }
+    }
+    if !chunk.is_empty() {
+        let mapped = map_fn(&String::from_utf16_lossy(&chunk));
+        out.extend(mapped.encode_utf16());
+    }
+    out
+}
+
+fn escape_lone_surrogates_for_regexp(units: &[u16]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(units.len());
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if crate::heap::is_high_surrogate(u) {
+            if i + 1 < units.len() && crate::heap::is_low_surrogate(units[i + 1]) {
+                let hi = u as u32 - 0xD800;
+                let lo = units[i + 1] as u32 - 0xDC00;
+                if let Some(ch) = char::from_u32(0x10000 + ((hi << 10) | lo)) {
+                    out.push(ch);
+                }
+                i += 2;
+                continue;
+            }
+            let _ = write!(out, "\\u{u:04x}");
+            i += 1;
+        } else if crate::heap::is_low_surrogate(u) {
+            let _ = write!(out, "\\u{u:04x}");
+            i += 1;
+        } else if let Some(ch) = char::from_u32(u as u32) {
+            out.push(ch);
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn convert_case(vm: &mut Vm, this: JsValue, upper: bool) -> EcmaResult<JsValue> {
     let this = require_string_this(vm, this)?;
+    let this_h = string_handle(this)?;
+    if vm.heap.string_has_lone_surrogate(this_h) {
+        let units = vm.heap.collect_utf16_units(this_h);
+        let out = map_utf16_scalar_chunks(&units, |chunk| {
+            if upper {
+                chunk.to_uppercase()
+            } else {
+                chunk.to_lowercase()
+            }
+        });
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
     let (len, is_ascii) = {
         let (bytes, is_ascii) = receiver_bytes(vm, this)?;
         (bytes.len(), is_ascii)
@@ -1439,6 +1620,15 @@ fn str_to_locale_lower(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         .first()
         .and_then(|tag| tag.split('-').next())
         .unwrap_or("und");
+    let this_h = string_handle(this)?;
+    if vm.heap.string_has_lone_surrogate(this_h) {
+        let units = vm.heap.collect_utf16_units(this_h);
+        let out = map_utf16_scalar_chunks(&units, |chunk| to_locale_lower_str(chunk, lang));
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
     let out = {
         let (s, _) = receiver_str_info(vm, this)?;
         to_locale_lower_str(&s, lang)
@@ -1454,6 +1644,15 @@ fn str_to_locale_upper(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         .first()
         .and_then(|tag| tag.split('-').next())
         .unwrap_or("und");
+    let this_h = string_handle(this)?;
+    if vm.heap.string_has_lone_surrogate(this_h) {
+        let units = vm.heap.collect_utf16_units(this_h);
+        let out = map_utf16_scalar_chunks(&units, |chunk| to_locale_upper_str(chunk, lang));
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
     let out = {
         let (s, _) = receiver_str_info(vm, this)?;
         to_locale_upper_str(&s, lang)
@@ -1838,6 +2037,12 @@ pub(crate) fn str_replace_plain(
     {
         return super::date_symbol_regex::regexp_symbol_replace(vm, search, &[this, rep_arg]);
     }
+    if vm.heap.string_has_lone_surrogate(receiver_handle)
+        || value_has_lone_surrogate(vm, search)
+        || (!is_callable(rep_arg) && value_has_lone_surrogate(vm, rep_arg))
+    {
+        return str_replace_plain_utf16(vm, this, receiver_handle, search, rep_arg);
+    }
     if is_callable(rep_arg) {
         let search_is_str = search
             .as_handle()
@@ -1922,6 +2127,18 @@ pub(crate) fn str_replace_plain(
         })?;
         if res == m_val {
             return Ok(this);
+        }
+        if value_has_lone_surrogate(vm, res) {
+            let (rep_u16, _) = to_utf16_units_checked(vm, res)?;
+            let (s, _) = receiver_str_info(vm, this)?;
+            let mut out = Vec::with_capacity(s.len() + rep_u16.len());
+            out.extend(s[..pos].encode_utf16());
+            out.extend_from_slice(&rep_u16);
+            out.extend(s[pos + needle_len..].encode_utf16());
+            return vm
+                .heap
+                .alloc_utf16_string_vec(out)
+                .map(JsValue::from_handle);
         }
         let rep_is_str = res
             .as_handle()
@@ -2121,6 +2338,272 @@ fn str_to_well_formed(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
     vm.heap.alloc_string(s)
 }
 
+fn str_replace_plain_utf16(
+    vm: &mut Vm,
+    this: JsValue,
+    receiver_handle: Handle,
+    search: JsValue,
+    rep_arg: JsValue,
+) -> EcmaResult<JsValue> {
+    let hay = vm.heap.collect_utf16_units(receiver_handle);
+    let (needle, _) = to_utf16_units_checked(vm, search)?;
+    if is_callable(rep_arg) {
+        let Some(pos) = find_u16_subslice(&hay, &needle) else {
+            return Ok(this);
+        };
+        let m_val = if search
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::String)
+        {
+            search
+        } else {
+            vm.heap
+                .alloc_utf16_string(&needle)
+                .map(JsValue::from_handle)?
+        };
+        let call_args = [m_val, JsValue::from_int(pos as i32), this];
+        let res = vm.with_temp_roots(&[this, rep_arg, m_val], |vm| {
+            #[cfg(feature = "jit")]
+            let mut fast_cb = vm.prepare_fast_callback(rep_arg, JsValue::undefined(), 3, 4);
+            let out = call_str_cb(
+                vm,
+                rep_arg,
+                #[cfg(feature = "jit")]
+                &mut fast_cb,
+                &call_args,
+            );
+            #[cfg(feature = "jit")]
+            if let Some(fast) = fast_cb {
+                vm.finish_fast_callback(fast);
+            }
+            out
+        })?;
+        if res == m_val {
+            return Ok(this);
+        }
+        let (rep_u16, _) = to_utf16_units_checked(vm, res)?;
+        let mut out = Vec::with_capacity((hay.len() - needle.len()).saturating_add(rep_u16.len()));
+        out.extend_from_slice(&hay[..pos]);
+        out.extend_from_slice(&rep_u16);
+        out.extend_from_slice(&hay[pos + needle.len()..]);
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
+    let (rep_u16, _) = to_utf16_units_checked(vm, rep_arg)?;
+    let Some(pos) = find_u16_subslice(&hay, &needle) else {
+        return Ok(this);
+    };
+    let max_len = vm.heap.max_heap_bytes();
+    let new_len = (hay.len() - needle.len()).saturating_add(rep_u16.len());
+    if new_len > max_len && !rep_u16.contains(&(b'$' as u16)) {
+        return Err(EcmaError::RangeError("Invalid string length".into()));
+    }
+    let mut out = Vec::with_capacity(new_len);
+    out.extend_from_slice(&hay[..pos]);
+    expand_replacement_utf16(
+        &mut out,
+        &rep_u16,
+        None,
+        false,
+        &hay,
+        &[Some((pos, pos + needle.len()))],
+        None,
+        max_len,
+    )?;
+    out.extend_from_slice(&hay[pos + needle.len()..]);
+    vm.heap
+        .alloc_utf16_string_vec(out)
+        .map(JsValue::from_handle)
+}
+
+fn str_replace_all_utf16(
+    vm: &mut Vm,
+    this: JsValue,
+    this_h: Handle,
+    search: JsValue,
+    rep_arg: JsValue,
+) -> EcmaResult<JsValue> {
+    let hay = vm.heap.collect_utf16_units(this_h);
+    let (needle, _) = to_utf16_units_checked(vm, search)?;
+    if is_callable(rep_arg) {
+        if needle.is_empty() {
+            let empty_val = vm.heap.alloc_string("")?;
+            #[cfg(feature = "jit")]
+            let estimated = hay.len().saturating_add(1);
+            let out = vm.with_temp_roots(&[this, rep_arg, empty_val], |vm| {
+                #[cfg(feature = "jit")]
+                let mut fast_cb =
+                    vm.prepare_fast_callback(rep_arg, JsValue::undefined(), 3, estimated);
+                let res = (|| -> EcmaResult<Vec<u16>> {
+                    let mut out = Vec::with_capacity(hay.len());
+                    for (iter, &u) in hay.iter().enumerate() {
+                        if iter & 0x3FF == 0 {
+                            vm.check_stop_signal()?;
+                        }
+                        let call_args = [empty_val, JsValue::from_int(iter as i32), this];
+                        let val = call_str_cb(
+                            vm,
+                            rep_arg,
+                            #[cfg(feature = "jit")]
+                            &mut fast_cb,
+                            &call_args,
+                        )?;
+                        let (rep_u16, _) = to_utf16_units_checked(vm, val)?;
+                        out.extend_from_slice(&rep_u16);
+                        out.push(u);
+                    }
+                    let call_args = [empty_val, JsValue::from_int(hay.len() as i32), this];
+                    let val = call_str_cb(
+                        vm,
+                        rep_arg,
+                        #[cfg(feature = "jit")]
+                        &mut fast_cb,
+                        &call_args,
+                    )?;
+                    let (rep_u16, _) = to_utf16_units_checked(vm, val)?;
+                    out.extend_from_slice(&rep_u16);
+                    Ok(out)
+                })();
+                #[cfg(feature = "jit")]
+                if let Some(fast) = fast_cb {
+                    vm.finish_fast_callback(fast);
+                }
+                res
+            })?;
+            return vm
+                .heap
+                .alloc_utf16_string_vec(out)
+                .map(JsValue::from_handle);
+        }
+        let Some(first_rel) = find_u16_subslice(&hay, &needle) else {
+            return Ok(this);
+        };
+        let m_val = if search
+            .as_handle()
+            .is_some_and(|h| h.kind() == HeapKind::String)
+        {
+            search
+        } else {
+            vm.heap
+                .alloc_utf16_string(&needle)
+                .map(JsValue::from_handle)?
+        };
+        #[cfg(feature = "jit")]
+        let estimated = (hay.len() / needle.len()).max(4);
+        let out = vm.with_temp_roots(&[this, rep_arg, m_val], |vm| {
+            #[cfg(feature = "jit")]
+            let mut fast_cb = vm.prepare_fast_callback(rep_arg, JsValue::undefined(), 3, estimated);
+            let res = (|| -> EcmaResult<Vec<u16>> {
+                let mut out = Vec::with_capacity(hay.len());
+                let mut pos = 0usize;
+                let mut iter = 0usize;
+                let mut next_rel = Some(first_rel);
+                while let Some(rel) = next_rel {
+                    if iter & 0x3FF == 0 {
+                        vm.check_stop_signal()?;
+                    }
+                    iter += 1;
+                    let abs = pos + rel;
+                    out.extend_from_slice(&hay[pos..abs]);
+                    let call_args = [m_val, JsValue::from_int(abs as i32), this];
+                    let val = call_str_cb(
+                        vm,
+                        rep_arg,
+                        #[cfg(feature = "jit")]
+                        &mut fast_cb,
+                        &call_args,
+                    )?;
+                    let (rep_u16, _) = to_utf16_units_checked(vm, val)?;
+                    out.extend_from_slice(&rep_u16);
+                    pos = abs + needle.len();
+                    next_rel = find_u16_subslice(&hay[pos..], &needle);
+                }
+                out.extend_from_slice(&hay[pos..]);
+                Ok(out)
+            })();
+            #[cfg(feature = "jit")]
+            if let Some(fast) = fast_cb {
+                vm.finish_fast_callback(fast);
+            }
+            res
+        })?;
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
+    let (rep_u16, _) = to_utf16_units_checked(vm, rep_arg)?;
+    let max_len = vm.heap.max_heap_bytes();
+    let has_dollar = rep_u16.contains(&(b'$' as u16));
+    let mut out = Vec::with_capacity(hay.len());
+    if needle.is_empty() {
+        for idx in 0..hay.len() {
+            if has_dollar {
+                expand_replacement_utf16(
+                    &mut out,
+                    &rep_u16,
+                    None,
+                    false,
+                    &hay,
+                    &[Some((idx, idx))],
+                    None,
+                    max_len,
+                )?;
+            } else {
+                out.extend_from_slice(&rep_u16);
+            }
+            out.push(hay[idx]);
+        }
+        if has_dollar {
+            expand_replacement_utf16(
+                &mut out,
+                &rep_u16,
+                None,
+                false,
+                &hay,
+                &[Some((hay.len(), hay.len()))],
+                None,
+                max_len,
+            )?;
+        } else {
+            out.extend_from_slice(&rep_u16);
+        }
+    } else {
+        let mut pos = 0usize;
+        let mut iters = 0usize;
+        while let Some(rel) = find_u16_subslice(&hay[pos..], &needle) {
+            if iters & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
+            iters += 1;
+            let abs = pos + rel;
+            let end = abs + needle.len();
+            out.extend_from_slice(&hay[pos..abs]);
+            if has_dollar {
+                expand_replacement_utf16(
+                    &mut out,
+                    &rep_u16,
+                    None,
+                    false,
+                    &hay,
+                    &[Some((abs, end))],
+                    None,
+                    max_len,
+                )?;
+            } else {
+                out.extend_from_slice(&rep_u16);
+            }
+            pos = end;
+        }
+        out.extend_from_slice(&hay[pos..]);
+    }
+    vm.heap
+        .alloc_utf16_string_vec(out)
+        .map(JsValue::from_handle)
+}
+
 fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if this.is_null() || this.is_undefined() {
         return Err(EcmaError::TypeError(
@@ -2138,6 +2621,13 @@ fn str_replace_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         }
     }
     let this = require_string_this(vm, this)?;
+    let this_h = string_handle(this)?;
+    if vm.heap.string_has_lone_surrogate(this_h)
+        || value_has_lone_surrogate(vm, search)
+        || (!is_callable(rep_arg) && value_has_lone_surrogate(vm, rep_arg))
+    {
+        return str_replace_all_utf16(vm, this, this_h, search, rep_arg);
+    }
     let needle = to_string_checked(vm, search)?;
     if is_callable(rep_arg) {
         let (s, is_ascii) = {
@@ -2471,7 +2961,12 @@ fn str_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
     let pat = if arg.is_undefined() {
         String::new()
     } else {
-        to_string_checked(vm, arg)?
+        let (units, _) = to_utf16_units_checked(vm, arg)?;
+        if has_lone_surrogate_u16(&units) {
+            escape_lone_surrogates_for_regexp(&units)
+        } else {
+            String::from_utf16_lossy(&units)
+        }
     };
     let rx_val = alloc_regexp(vm, &pat, "g")?;
     let Some(matcher) = lookup_symbol_method(vm, rx_val, "matchAll")? else {
@@ -2509,7 +3004,12 @@ fn str_search(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
         let pat = if arg.is_undefined() {
             String::new()
         } else {
-            to_string_checked(vm, arg)?
+            let (units, _) = to_utf16_units_checked(vm, arg)?;
+            if has_lone_surrogate_u16(&units) {
+                escape_lone_surrogates_for_regexp(&units)
+            } else {
+                String::from_utf16_lossy(&units)
+            }
         };
         alloc_regexp(vm, &pat, "")?
     };

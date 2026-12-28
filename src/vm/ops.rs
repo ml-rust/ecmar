@@ -1845,7 +1845,7 @@ impl Vm {
                         _ => None,
                     };
                     return match desc {
-                        Some(s) => self.heap.alloc_string(s),
+                        Some(s) => self.heap.alloc_string_from_key(&s),
                         None => Ok(JsValue::undefined()),
                     };
                 }
@@ -2301,6 +2301,13 @@ impl Vm {
                 if let Some(re) = self.heap.regexp(handle) {
                     match name {
                         "source" => {
+                            if let Some(units) = crate::heap::decode_utf16_key(&re.source) {
+                                let escaped = crate::builtins::escape_regexp_pattern_u16(&units);
+                                return self
+                                    .heap
+                                    .alloc_utf16_string_vec(escaped)
+                                    .map(JsValue::from_handle);
+                            }
                             let s = crate::builtins::escape_regexp_pattern(&re.source);
                             return self.heap.alloc_string(s);
                         }
@@ -6521,16 +6528,13 @@ impl Vm {
                 }
             }
             HeapKind::String => {
-                let Some(s) = self.heap.flatten_string(sh) else {
-                    return Ok(());
-                };
-                let units: Vec<u16> = s.encode_utf16().collect();
+                let units = self.heap.collect_utf16_units(sh);
                 for (i, unit) in units.into_iter().enumerate() {
                     let k = i.to_string();
                     if excluded.contains(&k) {
                         continue;
                     }
-                    let v = self.heap.alloc_string(String::from_utf16_lossy(&[unit]))?;
+                    let v = JsValue::from_handle(self.heap.alloc_utf16_string(&[unit])?);
                     let _ = self.heap.define_property(
                         dst,
                         &k,

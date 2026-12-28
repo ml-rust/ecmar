@@ -2799,8 +2799,8 @@ fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    if let Some(s) = vm.heap.as_str(src) {
-        let units: Vec<u16> = s.encode_utf16().collect();
+    if let Some(str_h) = src.as_handle().filter(|sh| sh.kind() == HeapKind::String) {
+        let units = vm.heap.collect_utf16_units(str_h);
         if offset
             .checked_add(units.len())
             .is_none_or(|end| end > target_len)
@@ -2808,8 +2808,7 @@ fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
             return Err(EcmaError::RangeError("Offset is out of bounds".into()));
         }
         for (i, u) in units.into_iter().enumerate() {
-            let ch_str = String::from_utf16_lossy(&[u]);
-            let ch_val = vm.heap.alloc_string(&ch_str)?;
+            let ch_val = JsValue::from_handle(vm.heap.alloc_utf16_string(&[u])?);
             write_element_value(vm, h, offset + i, ch_val)?;
         }
         return Ok(JsValue::undefined());

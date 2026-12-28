@@ -197,7 +197,13 @@ pub(crate) fn install_symbol(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
 }
 
 fn symbol_for(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let key = vm.format_value(args.first().copied().unwrap_or_else(JsValue::undefined));
+    let arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let key_val = vm.to_js_string_value(arg)?;
+    let key = key_val
+        .as_handle()
+        .and_then(|h| vm.heap.get_string_key(h))
+        .map(Cow::into_owned)
+        .unwrap_or_else(|| vm.format_value(key_val));
     if let Some(&existing) = vm.symbol_registry.get(&key) {
         return Ok(JsValue::from_handle(existing));
     }
@@ -225,7 +231,7 @@ fn symbol_key_for(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         ));
     };
     match vm.symbol_reverse_registry.get(&sym.id) {
-        Some(k) => vm.heap.alloc_string(k.clone()),
+        Some(k) => vm.heap.alloc_string_from_key(k),
         None => Ok(JsValue::undefined()),
     }
 }
@@ -235,7 +241,15 @@ fn symbol_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
         return Err(EcmaError::TypeError("Symbol is not a constructor".into()));
     }
     let description = match args.first().copied() {
-        Some(v) if !v.is_undefined() => Some(vm.to_js_string(v)?),
+        Some(v) if !v.is_undefined() => {
+            let desc_val = vm.to_js_string_value(v)?;
+            let key = desc_val
+                .as_handle()
+                .and_then(|h| vm.heap.get_string_key(h))
+                .map(Cow::into_owned)
+                .unwrap_or_else(|| vm.format_value(desc_val));
+            Some(key)
+        }
         _ => None,
     };
     let id = NEXT_SYMBOL_ID.fetch_add(1, Ordering::Relaxed);
@@ -249,14 +263,26 @@ fn symbol_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 
 fn symbol_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let sym_h = this_symbol_value(vm, this)?;
-    let text = match vm.heap.symbol(sym_h) {
-        Some(sym) => match &sym.description {
-            Some(desc) => format!("Symbol({desc})"),
-            None => "Symbol()".into(),
-        },
+    let desc = match vm.heap.symbol(sym_h) {
+        Some(sym) => sym.description.clone(),
         _ => return Err(EcmaError::TypeError("Expected Symbol receiver".into())),
     };
-    vm.heap.alloc_string(text)
+    match desc {
+        Some(d) => {
+            if let Some(units) = crate::heap::decode_utf16_key(&d) {
+                let mut out = Vec::with_capacity(7 + units.len() + 1);
+                out.extend("Symbol(".encode_utf16());
+                out.extend_from_slice(&units);
+                out.push(b')' as u16);
+                vm.heap
+                    .alloc_utf16_string_vec(out)
+                    .map(JsValue::from_handle)
+            } else {
+                vm.heap.alloc_string(format!("Symbol({d})"))
+            }
+        }
+        None => vm.heap.alloc_string("Symbol()"),
+    }
 }
 
 fn symbol_value_of(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -276,7 +302,7 @@ fn symbol_get_description(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> Ecma
         _ => return Err(EcmaError::TypeError("Expected Symbol receiver".into())),
     };
     match desc {
-        Some(d) => vm.heap.alloc_string(d),
+        Some(d) => vm.heap.alloc_string_from_key(&d),
         None => Ok(JsValue::undefined()),
     }
 }
@@ -568,17 +594,107 @@ pub(crate) fn escape_regexp_pattern(source: &str) -> String {
     out
 }
 
+pub(crate) fn escape_regexp_pattern_u16(units: &[u16]) -> Vec<u16> {
+    if units.is_empty() {
+        return "(?:)".encode_utf16().collect();
+    }
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0;
+    let mut in_class = false;
+    while i < units.len() {
+        let u = units[i];
+        i += 1;
+        match u {
+            0x005C => {
+                out.push(0x005C);
+                if i < units.len() {
+                    let next = units[i];
+                    i += 1;
+                    match next {
+                        0x000A => out.push(b'n' as u16),
+                        0x000D => out.push(b'r' as u16),
+                        0x2028 => out.extend("u2028".encode_utf16()),
+                        0x2029 => out.extend("u2029".encode_utf16()),
+                        other => out.push(other),
+                    }
+                }
+            }
+            0x002F if !in_class => {
+                out.push(0x005C);
+                out.push(0x002F);
+            }
+            0x000A => out.extend("\\n".encode_utf16()),
+            0x000D => out.extend("\\r".encode_utf16()),
+            0x2028 => out.extend("\\u2028".encode_utf16()),
+            0x2029 => out.extend("\\u2029".encode_utf16()),
+            0x005B if !in_class => {
+                in_class = true;
+                out.push(u);
+            }
+            0x005D if in_class => {
+                in_class = false;
+                out.push(u);
+            }
+            _ => out.push(u),
+        }
+    }
+    out
+}
+
+fn decode_utf16_key_to_regex_pattern(source: &str) -> Option<String> {
+    use std::fmt::Write;
+    let units = crate::heap::decode_utf16_key(source)?;
+    let mut out = String::with_capacity(units.len() * 2);
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u) {
+            if let Some(&lo) = units.get(i + 1)
+                && (0xDC00..=0xDFFF).contains(&lo)
+            {
+                let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
+                }
+                i += 2;
+                continue;
+            }
+            let _ = write!(out, "\\u{u:04x}");
+            i += 1;
+            continue;
+        }
+        if (0xDC00..=0xDFFF).contains(&u) {
+            let _ = write!(out, "\\u{u:04x}");
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = char::from_u32(u as u32) {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
 fn regexp_get_source(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let h = require_object_this(this, "source")?;
-    let src = match vm.heap.regexp(h) {
-        Some(re) => escape_regexp_pattern(&re.source),
-        _ if is_regexp_proto(vm, h) => "(?:)".to_owned(),
+    let raw_src = match vm.heap.regexp(h) {
+        Some(re) => re.source.clone(),
+        _ if is_regexp_proto(vm, h) => return vm.heap.alloc_string("(?:)"),
         _ => {
             return Err(EcmaError::TypeError(
                 "get RegExp.prototype.source called on incompatible receiver".into(),
             ));
         }
     };
+    if let Some(units) = crate::heap::decode_utf16_key(&raw_src) {
+        let escaped = escape_regexp_pattern_u16(&units);
+        return vm
+            .heap
+            .alloc_utf16_string_vec(escaped)
+            .map(JsValue::from_handle);
+    }
+    let src = escape_regexp_pattern(&raw_src);
     vm.heap.alloc_string(&src)
 }
 
@@ -653,12 +769,14 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.get(&cache_key).map(Arc::clone)
         };
+        let decoded_compile_source = decode_utf16_key_to_regex_pattern(source);
+        let compile_source = decoded_compile_source.as_deref().unwrap_or(source);
         let shared = match existing {
             Some(shared) => shared,
             None => {
-                let (effective, ast) = prepare_and_validate_regex(source, &parsed)?;
+                let (effective, ast) = prepare_and_validate_regex(compile_source, &parsed)?;
                 let fast = crate::builtins::regexp_fast::FastMatcher::compile(
-                    source,
+                    compile_source,
                     ignore_case,
                     multiline,
                     dot_all,
@@ -668,7 +786,7 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
                 )
                 .or_else(|| {
                     crate::builtins::regexp_fast::FastMatcher::from_ast(
-                        source,
+                        compile_source,
                         &ast,
                         ignore_case,
                         multiline,
@@ -697,7 +815,7 @@ fn compile_js_regexp(vm: &mut Vm, source: &str, raw_flags: &str) -> EcmaResult<J
             }
         };
         let info = Arc::new(RegExpInfo {
-            groups: named_groups(vm, source),
+            groups: named_groups(vm, compile_source),
         });
         if vm.regex_cache.len() < REGEX_CACHE_LIMIT {
             vm.regex_cache
@@ -1028,7 +1146,13 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     let source = match pre_source {
         Some(s) => s,
         None if p_val.is_undefined() => String::new(),
-        None => to_string_checked(vm, p_val)?,
+        None => {
+            let sv = vm.to_js_string_value(p_val)?;
+            sv.as_handle()
+                .and_then(|h| vm.heap.get_string_key(h))
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_else(|| vm.format_value(sv))
+        }
     };
     let raw_flags = match pre_flags {
         Some(s) => s,
@@ -1107,6 +1231,19 @@ fn advance_string_index(s: &str, index: usize, unicode: bool) -> usize {
         u16_pos += len;
     }
     index.saturating_add(1)
+}
+
+fn advance_string_index_u16(units: &[u16], index: usize, unicode: bool) -> usize {
+    if !unicode || index.saturating_add(1) >= units.len() {
+        return index.saturating_add(1);
+    }
+    let first = units[index];
+    let second = units[index + 1];
+    if (0xD800..=0xDBFF).contains(&first) && (0xDC00..=0xDFFF).contains(&second) {
+        index.saturating_add(2)
+    } else {
+        index.saturating_add(1)
+    }
 }
 
 fn utf16_slice(s: &str, start_u16: usize, end_u16: usize) -> &str {
@@ -1461,8 +1598,7 @@ fn subject_string(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
         let _ = vm.heap.flatten_string(h);
         return Ok(val);
     }
-    let s = to_string_checked(vm, val)?;
-    vm.heap.alloc_string(s)
+    vm.to_js_string_value(val)
 }
 
 fn regexp_exec_abstract(vm: &mut Vm, rx: JsValue, s_val: JsValue) -> EcmaResult<JsValue> {
@@ -1898,8 +2034,16 @@ pub(super) fn regexp_string_iterator_next(
     if empty {
         let li_val = get_regexp_last_index_value(vm, matcher)?;
         let this_index = to_length_checked(vm, li_val)?;
-        let s_str = to_string_checked(vm, s_val)?;
-        let next_index = advance_string_index(&s_str, this_index, full_unicode);
+        let next_index = match s_val.as_handle().filter(|sh| vm.heap.string_is_utf16(*sh)) {
+            Some(sh) => {
+                let units = vm.heap.collect_utf16_units(sh);
+                advance_string_index_u16(&units, this_index, full_unicode)
+            }
+            None => {
+                let s_str = to_string_checked(vm, s_val)?;
+                advance_string_index(&s_str, this_index, full_unicode)
+            }
+        };
         set_last_index_strict(vm, matcher, Vm::number_to_value(next_index as f64))?;
     }
     crate::builtins::make_iter_result(vm, match_val, false)

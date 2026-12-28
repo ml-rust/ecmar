@@ -112,6 +112,19 @@ fn alloc_error_object_opt_msg(
     message: Option<&str>,
     cause: Option<JsValue>,
 ) -> EcmaResult<JsValue> {
+    let msg_val = match message {
+        Some(msg) => Some(vm.heap.alloc_string(msg)?),
+        None => None,
+    };
+    alloc_error_object_opt_msg_val(vm, name, msg_val, cause)
+}
+
+fn alloc_error_object_opt_msg_val(
+    vm: &mut Vm,
+    name: &str,
+    message_val: Option<JsValue>,
+    cause: Option<JsValue>,
+) -> EcmaResult<JsValue> {
     let proto = vm
         .cur_realm
         .error_protos
@@ -119,31 +132,42 @@ fn alloc_error_object_opt_msg(
         .copied()
         .or(vm.cur_realm.error_proto)
         .or(vm.cur_realm.object_proto);
-    let obj = vm.heap.alloc_object(proto)?;
-    let stack_str = format_stack(vm, name, message.unwrap_or(""));
-    let _ = vm
-        .heap
-        .set_host_data(obj, Box::new(ErrorBrand { stack: stack_str }));
-
-    let name_val = vm.heap.alloc_string(name)?;
-    let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
-    let _ = vm
-        .heap
-        .define_property(obj, "name", name_val, non_enum, &mut vm.shapes)?;
-    if let Some(msg) = message {
-        let msg_val = vm.heap.alloc_string(msg)?;
-        let _ = vm
-            .heap
-            .define_property(obj, "message", msg_val, non_enum, &mut vm.shapes)?;
+    let root_mark = vm.save_roots();
+    if let Some(m) = message_val {
+        vm.push_root(m);
     }
-
     if let Some(c) = cause {
+        vm.push_root(c);
+    }
+    let res = (|| -> EcmaResult<JsValue> {
+        let obj = vm.heap.alloc_object(proto)?;
+        let stack_msg = message_val.map(|v| vm.format_value(v)).unwrap_or_default();
+        let stack_str = format_stack(vm, name, &stack_msg);
         let _ = vm
             .heap
-            .define_property(obj, "cause", c, non_enum, &mut vm.shapes)?;
-    }
+            .set_host_data(obj, Box::new(ErrorBrand { stack: stack_str }));
 
-    Ok(JsValue::from_handle(obj))
+        let name_val = vm.heap.alloc_string(name)?;
+        let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+        let _ = vm
+            .heap
+            .define_property(obj, "name", name_val, non_enum, &mut vm.shapes)?;
+        if let Some(msg_val) = message_val {
+            let _ = vm
+                .heap
+                .define_property(obj, "message", msg_val, non_enum, &mut vm.shapes)?;
+        }
+
+        if let Some(c) = cause {
+            let _ = vm
+                .heap
+                .define_property(obj, "cause", c, non_enum, &mut vm.shapes)?;
+        }
+
+        Ok(JsValue::from_handle(obj))
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn extract_cause(vm: &mut Vm, options: Option<&JsValue>) -> EcmaResult<Option<JsValue>> {
@@ -171,26 +195,53 @@ fn error_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
             "Error.prototype.toString called on non-object".into(),
         ));
     }
+    let root_mark = vm.save_roots();
     let name_val = vm.get_property(this, "name")?;
-    let name = if name_val.is_undefined() {
-        "Error".to_owned()
+    let name_js = if name_val.is_undefined() {
+        vm.heap.alloc_string("Error")?
     } else {
-        vm.to_js_string(name_val)?
+        vm.to_js_string_value(name_val)?
     };
-    let msg_val = vm.get_property(this, "message")?;
-    let msg = if msg_val.is_undefined() {
-        String::new()
-    } else {
-        vm.to_js_string(msg_val)?
-    };
-    let out = if name.is_empty() {
-        msg
-    } else if msg.is_empty() {
-        name
-    } else {
-        format!("{name}: {msg}")
-    };
-    vm.heap.alloc_string(out)
+    vm.push_root(name_js);
+    let msg_res = (|| -> EcmaResult<JsValue> {
+        let msg_val = vm.get_property(this, "message")?;
+        if msg_val.is_undefined() {
+            vm.heap.alloc_string(String::new())
+        } else {
+            vm.to_js_string_value(msg_val)
+        }
+    })();
+    vm.restore_roots(root_mark);
+    let msg_js = msg_res?;
+    let name_h = name_js.as_handle();
+    let msg_h = msg_js.as_handle();
+    let name_empty = name_h.is_none_or(|h| vm.heap.string_utf16_len(h) == Some(0));
+    let msg_empty = msg_h.is_none_or(|h| vm.heap.string_utf16_len(h) == Some(0));
+    if name_empty {
+        return Ok(msg_js);
+    }
+    if msg_empty {
+        return Ok(name_js);
+    }
+    let has_lone = name_h.is_some_and(|h| vm.heap.string_has_lone_surrogate(h))
+        || msg_h.is_some_and(|h| vm.heap.string_has_lone_surrogate(h));
+    if has_lone {
+        let mut out = Vec::new();
+        if let Some(h) = name_h {
+            vm.heap.append_utf16_to(h, &mut out);
+        }
+        out.extend_from_slice(&[b':' as u16, b' ' as u16]);
+        if let Some(h) = msg_h {
+            vm.heap.append_utf16_to(h, &mut out);
+        }
+        return vm
+            .heap
+            .alloc_utf16_string_vec(out)
+            .map(JsValue::from_handle);
+    }
+    let name = vm.format_value(name_js);
+    let msg = vm.format_value(msg_js);
+    vm.heap.alloc_string(format!("{name}: {msg}"))
 }
 
 fn error_is_error(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -319,12 +370,12 @@ fn error_stack_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 }
 
 fn make_standard_error(vm: &mut Vm, error_name: &str, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let message = match args.first().copied() {
-        Some(v) if !v.is_undefined() => Some(vm.to_js_string(v)?),
+    let message_val = match args.first().copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_js_string_value(v)?),
         _ => None,
     };
     let cause = extract_cause(vm, args.get(1))?;
-    alloc_error_object_opt_msg(vm, error_name, message.as_deref(), cause)
+    alloc_error_object_opt_msg_val(vm, error_name, message_val, cause)
 }
 
 fn iterable_to_list(vm: &mut Vm, val: JsValue) -> EcmaResult<Vec<JsValue>> {
@@ -379,13 +430,16 @@ fn iterable_to_list(vm: &mut Vm, val: JsValue) -> EcmaResult<Vec<JsValue>> {
 }
 
 fn make_aggregate_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
-    let message = match args.get(1).copied() {
-        Some(v) if !v.is_undefined() => Some(vm.to_js_string(v)?),
+    let message_val = match args.get(1).copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_js_string_value(v)?),
         _ => None,
     };
     let cause = extract_cause(vm, args.get(2))?;
     let errors_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let root_mark = vm.save_roots();
+    if let Some(m) = message_val {
+        vm.push_root(m);
+    }
     if let Some(c) = cause {
         vm.push_root(c);
     }
@@ -393,7 +447,7 @@ fn make_aggregate_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
     vm.restore_roots(root_mark);
     let items = items_res?;
     let errors_val = JsValue::from_handle(vm.heap.alloc_array(items)?);
-    let err_val = alloc_error_object_opt_msg(vm, "AggregateError", message.as_deref(), cause)?;
+    let err_val = alloc_error_object_opt_msg_val(vm, "AggregateError", message_val, cause)?;
     if let Some(h) = err_val.as_handle() {
         let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
         let _ = vm
@@ -406,12 +460,12 @@ fn make_aggregate_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
 fn make_suppressed_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
     let error_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let suppressed_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
-    let message = match args.get(2).copied() {
-        Some(v) if !v.is_undefined() => Some(vm.to_js_string(v)?),
+    let message_val = match args.get(2).copied() {
+        Some(v) if !v.is_undefined() => Some(vm.to_js_string_value(v)?),
         _ => None,
     };
     let cause = extract_cause(vm, args.get(3))?;
-    let err_val = alloc_error_object_opt_msg(vm, "SuppressedError", message.as_deref(), cause)?;
+    let err_val = alloc_error_object_opt_msg_val(vm, "SuppressedError", message_val, cause)?;
     if let Some(h) = err_val.as_handle() {
         let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
         let _ = vm

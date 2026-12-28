@@ -1595,7 +1595,7 @@ fn push_utf16_slice(out: &mut Vec<u16>, part: &[u16], max_len: usize) -> EcmaRes
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expand_replacement_utf16(
+pub(crate) fn expand_replacement_utf16(
     out: &mut Vec<u16>,
     template_u16: &[u16],
     subject_pua: Option<&str>,

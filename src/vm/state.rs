@@ -12362,6 +12362,33 @@ impl Vm {
         Ok(self.format_value(prim))
     }
 
+    /// Coerces `val` to a JS string [`JsValue`] using ES2024 `ToString`, preserving lone surrogates.
+    #[allow(clippy::wrong_self_convention)]
+    pub(crate) fn to_js_string_value(&mut self, val: JsValue) -> EcmaResult<JsValue> {
+        let prim = if let Some(h) = val.as_handle()
+            && !matches!(
+                h.kind(),
+                HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+            ) {
+            self.to_primitive_hint(val, "string")?
+        } else {
+            val
+        };
+        if let Some(h) = prim.as_handle() {
+            match h.kind() {
+                HeapKind::String => return Ok(prim),
+                HeapKind::Symbol => {
+                    return Err(EcmaError::TypeError(
+                        "Cannot convert a Symbol value to a string".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let s = self.format_value(prim);
+        self.heap.alloc_string(s)
+    }
+
     /// Returns a cached GC-rooted 1-character string for ASCII byte `byte` (`< 128`),
     /// allocating and caching it on first miss.
     pub(crate) fn get_or_alloc_ascii_char(&mut self, byte: u8) -> EcmaResult<JsValue> {
@@ -12774,7 +12801,13 @@ impl Vm {
                 Some(CellRef::Map(_)) => "[object Map]".into(),
                 Some(CellRef::Set(_)) => "[object Set]".into(),
                 Some(CellRef::Symbol(sym)) => match &sym.description {
-                    Some(desc) => format!("Symbol({desc})"),
+                    Some(desc) => {
+                        if let Some(units) = crate::heap::decode_utf16_key(desc) {
+                            format!("Symbol({})", String::from_utf16_lossy(&units))
+                        } else {
+                            format!("Symbol({desc})")
+                        }
+                    }
                     None => "Symbol()".into(),
                 },
                 Some(CellRef::ArrayBuffer(_)) => "[object ArrayBuffer]".into(),

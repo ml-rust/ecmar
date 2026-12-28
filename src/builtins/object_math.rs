@@ -2186,12 +2186,11 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             continue;
         }
         let Some(src_h) = src.as_handle().filter(|h| is_object_like_handle(*h)) else {
-            if let Some(s) = vm.heap.as_str(*src).map(std::borrow::Cow::into_owned) {
-                let units: Vec<u16> = s.encode_utf16().collect();
+            if let Some(str_h) = src.as_handle().filter(|h| h.kind() == HeapKind::String) {
+                let units = vm.heap.collect_utf16_units(str_h);
                 for (i, unit) in units.into_iter().enumerate() {
                     let k = i.to_string();
-                    let ch = String::from_utf16_lossy(&[unit]);
-                    let v = vm.heap.alloc_string(ch)?;
+                    let v = JsValue::from_handle(vm.heap.alloc_utf16_string(&[unit])?);
                     if target_h.kind() == HeapKind::Object {
                         let prop_key = vm.shapes.atoms.key(&k);
                         match vm.lookup_for_set(target_h, prop_key) {

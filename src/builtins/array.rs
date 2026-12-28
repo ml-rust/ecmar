@@ -3071,12 +3071,13 @@ pub(crate) fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
     let (sep_str, sep_u16): (String, Option<Vec<u16>>) =
         match args.first().filter(|v| !v.is_undefined()) {
             Some(v) => {
-                if let Some(h) = v.as_handle().filter(|h| h.kind() == HeapKind::String)
+                let sv = vm.to_js_string_value(*v)?;
+                if let Some(h) = sv.as_handle()
                     && vm.heap.string_has_lone_surrogate(h)
                 {
                     (String::new(), Some(vm.heap.collect_utf16_units(h)))
                 } else {
-                    (vm.to_js_string(*v)?, None)
+                    (vm.format_value(sv), None)
                 }
             }
             None => (",".into(), None),
@@ -3145,7 +3146,23 @@ pub(crate) fn arr_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
                 continue;
             }
         }
-        let s = vm.to_js_string(val)?;
+        let sv = vm.to_js_string_value(val)?;
+        if let Some(h) = sv.as_handle() {
+            if vm.heap.string_has_lone_surrogate(h) {
+                let buf = out_u16.get_or_insert_with(|| out_utf8.encode_utf16().collect());
+                vm.heap.append_utf16_to(h, buf);
+                continue;
+            }
+            if let Some(buf) = out_u16.as_mut() {
+                vm.heap.append_utf16_to(h, buf);
+                continue;
+            }
+            if let Some(s) = vm.heap.as_str(sv) {
+                out_utf8.push_str(&s);
+                continue;
+            }
+        }
+        let s = vm.format_value(sv);
         if let Some(buf) = out_u16.as_mut() {
             buf.extend(s.encode_utf16());
         } else {
@@ -4275,19 +4292,41 @@ fn sort_elements(vm: &mut Vm, elems: &mut [JsValue], cmp: Option<JsValue>) -> Ec
             for &v in &elems[..def_len] {
                 vm.push_root(v);
             }
-            let mut keyed: Vec<(String, JsValue)> = Vec::with_capacity(def_len);
+            enum SortKey {
+                Utf8(String),
+                Utf16(Vec<u16>),
+            }
+            impl SortKey {
+                fn cmp_utf16(&self, other: &Self) -> std::cmp::Ordering {
+                    match (self, other) {
+                        (Self::Utf8(a), Self::Utf8(b)) => a.encode_utf16().cmp(b.encode_utf16()),
+                        (Self::Utf16(a), Self::Utf16(b)) => a.cmp(b),
+                        (Self::Utf8(a), Self::Utf16(b)) => a.encode_utf16().cmp(b.iter().copied()),
+                        (Self::Utf16(a), Self::Utf8(b)) => a.iter().copied().cmp(b.encode_utf16()),
+                    }
+                }
+            }
+            let mut keyed: Vec<(SortKey, JsValue)> = Vec::with_capacity(def_len);
             let res = (|| -> EcmaResult<()> {
                 for (i, &v) in elems[..def_len].iter().enumerate() {
                     if i & 0x3FF == 0 {
                         vm.check_stop_signal()?;
                     }
-                    keyed.push((vm.to_js_string(v)?, v));
+                    let sv = vm.to_js_string_value(v)?;
+                    let key = if let Some(h) = sv.as_handle()
+                        && vm.heap.string_has_lone_surrogate(h)
+                    {
+                        SortKey::Utf16(vm.heap.collect_utf16_units(h))
+                    } else {
+                        SortKey::Utf8(vm.format_value(sv))
+                    };
+                    keyed.push((key, v));
                 }
                 Ok(())
             })();
             vm.restore_roots(mark);
             res?;
-            keyed.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            keyed.sort_by(|a, b| a.0.cmp_utf16(&b.0));
             for (slot, (_, v)) in elems[..def_len].iter_mut().zip(keyed) {
                 *slot = v;
             }
