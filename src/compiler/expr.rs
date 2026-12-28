@@ -1284,6 +1284,7 @@ impl Compiler {
         let saved_regs = self.cur()?.next_reg;
         let old = self.alloc_temp()?;
         let res = match target {
+            Expr::Call { .. } => self.emit_call_assign_target(target),
             Expr::Member {
                 object, property, ..
             } => {
@@ -1627,8 +1628,19 @@ impl Compiler {
                 self.compile_expr(value, dst)?;
                 self.emit_assign_object_target(props, dst)
             }
+            Expr::Call { .. } => self.emit_call_assign_target(target),
             _ => Err(EcmaError::SyntaxError("Invalid assignment target".into())),
         }
+    }
+
+    /// Emits a call used as an assignment target (`f() = 1`, `f()++`). Sloppy code
+    /// makes the call, then throws a `ReferenceError` before anything else runs.
+    fn emit_call_assign_target(&mut self, call: &Expr) -> EcmaResult<()> {
+        self.with_saved_regs(|c| {
+            let tmp = c.alloc_temp()?;
+            c.compile_expr(call, tmp)?;
+            c.emit_throw_ref_error("Invalid left-hand side in assignment")
+        })
     }
 
     fn emit_assign_array_target(&mut self, elems: &[ArrayElem], arr_reg: u16) -> EcmaResult<()> {
@@ -2318,6 +2330,7 @@ impl Compiler {
         // ECMA-262 13.15.2: evaluate reference base (and key + ToPropertyKey)
         // exactly once before reading, evaluating RHS, and writing back.
         match target {
+            Expr::Call { .. } if !is_logical => return self.emit_call_assign_target(target),
             Expr::Ident(name) if self.should_check_with(name) => {
                 let saved_regs = self.cur()?.next_reg;
                 let hit_reg = self.alloc_temp()?;

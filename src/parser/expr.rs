@@ -306,6 +306,13 @@ impl<'a> Parser<'a> {
             ));
         }
         self.validate_assign_target(&left)?;
+        if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish)
+            && matches!(&left, Expr::Call { .. })
+        {
+            return Err(EcmaError::SyntaxError(
+                "Invalid left-hand side in assignment".into(),
+            ));
+        }
         if lhs_start_is_lparen || matches!(&left, Expr::Object(_) | Expr::Array(_)) {
             let lhs_end_byte = self.current_byte_pos();
             self.check_lhs_rest_trailing_comma(lhs_start_byte, lhs_end_byte)?;
@@ -456,11 +463,14 @@ impl<'a> Parser<'a> {
             Expr::Assign { target, .. } if in_pattern => {
                 self.validate_assign_target_inner(target, in_pattern)
             }
+            // Web-compat: a sloppy call target parses and throws a ReferenceError at runtime.
             Expr::Call {
                 optional: false,
+                callee,
                 args,
-                ..
             } if !in_pattern
+                && !self.is_strict
+                && !matches!(callee.as_ref(), Expr::Super)
                 && !matches!(args.first(), Some(CallArg::Value(Expr::TemplateObject(_)))) =>
             {
                 Ok(())
