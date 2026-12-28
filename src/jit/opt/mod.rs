@@ -2843,30 +2843,45 @@ fn general_form_name(op: &Op, code: &[crate::bytecode::OpCode]) -> &'static str 
 }
 
 /// Returns `true` for runtime-call fallback ops where old tier 2 has a faster form.
-fn op_is_general_form(op: &Op, _omit_try_ops: bool) -> bool {
-    matches!(
-        op,
-        Op::BytecodeOp { .. }
-            | Op::GetProp {
-                has_getter: true,
-                ..
-            }
-            | Op::SetProp { .. }
-            | Op::GetIndexSlow { .. }
-            | Op::GenericBit { .. }
-            | Op::GenericToNumeric { .. }
-            | Op::Call {
-                expected_proto: None,
-                ..
-            }
-            | Op::GenericCall { .. }
-    ) || matches!(
-        op,
-        Op::GenericArith { op, .. } if !matches!(op, ArithOp::Add)
-    ) || matches!(
-        op,
-        Op::NewArray { elems, .. } if elems.len() > crate::heap::arena_store::INLINE_ARRAY_CAP
-    )
+fn op_is_general_form(
+    op: &Op,
+    code: &[crate::bytecode::OpCode],
+    in_loop: bool,
+    _omit_try_ops: bool,
+) -> bool {
+    use crate::bytecode::OpCode;
+    match op {
+        Op::BytecodeOp { pc, .. } => {
+            in_loop
+                || !matches!(
+                    code.get(*pc as usize),
+                    Some(
+                        OpCode::ObjectSpread { .. }
+                            | OpCode::InitPrivate { .. }
+                            | OpCode::GetPrivate { .. }
+                            | OpCode::SetPrivate { .. }
+                            | OpCode::New { .. }
+                            | OpCode::PushContext { .. }
+                            | OpCode::PopContext
+                    )
+                )
+        }
+        Op::Call {
+            expected_proto: None,
+            ..
+        } => in_loop,
+        Op::GetProp {
+            has_getter: true, ..
+        }
+        | Op::SetProp { .. }
+        | Op::GetIndexSlow { .. }
+        | Op::GenericBit { .. }
+        | Op::GenericToNumeric { .. }
+        | Op::GenericCall { .. } => true,
+        Op::GenericArith { op, .. } => !matches!(op, ArithOp::Add),
+        Op::NewArray { elems, .. } => elems.len() > crate::heap::arena_store::INLINE_ARRAY_CAP,
+        _ => false,
+    }
 }
 
 /// Output tuple returned by [`try_build_ir`]: deopt sites, embedded proto IDs, and pinned
@@ -2927,7 +2942,7 @@ pub fn try_build_ir<'a>(
             if matches!(inst.op, Op::Nop) {
                 continue;
             }
-            let is_general = op_is_general_form(&inst.op, omit_try_ops);
+            let is_general = op_is_general_form(&inst.op, &proto.code, in_loop, omit_try_ops);
             if in_loop {
                 if is_general {
                     return Err(OptRefusalReason::GeneralForm {
