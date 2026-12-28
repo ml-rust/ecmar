@@ -5076,6 +5076,7 @@ impl Vm {
                     no_room_cleanup_epoch: Some(epoch),
                     opt_disabled: false,
                     opt_deopt_count: 0,
+                    tier_up_disabled: false,
                 },
             );
             self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
@@ -5116,6 +5117,7 @@ impl Vm {
                     no_room_cleanup_epoch: Some(epoch),
                     opt_disabled: false,
                     opt_deopt_count: 0,
+                    tier_up_disabled: false,
                 },
             );
             self.code_reclaim_wait_ms = CODE_RECLAIM_INITIAL_WAIT_MS;
@@ -5967,6 +5969,7 @@ impl Vm {
                                     no_room_cleanup_epoch: None,
                                     opt_disabled: false,
                                     opt_deopt_count: 0,
+                                    tier_up_disabled: false,
                                 },
                             );
                         }
@@ -6027,6 +6030,7 @@ impl Vm {
                                     no_room_cleanup_epoch: None,
                                     opt_disabled: false,
                                     opt_deopt_count: 0,
+                                    tier_up_disabled: false,
                                 },
                             );
                         }
@@ -6049,10 +6053,13 @@ impl Vm {
         if !self.sync_jit {
             self.poll_bg_compilations();
         }
-        if matches!(
-            self.jit_table.get(proto_id as usize),
-            Some(Some(e)) if e.compiled.is_none() && (e.disabled || e.bg_pending)
-        ) {
+        if let Some(Some(e)) = self.jit_table.get(proto_id as usize)
+            && e.compiled.is_none()
+            && (e.disabled || e.bg_pending)
+        {
+            if e.disabled {
+                self.record_jit_osr_event(proto_id, target, "proto_disabled");
+            }
             return OsrOutcome::Skip;
         }
         if self.frames.get(frame_idx).is_none() {
@@ -6082,7 +6089,7 @@ impl Vm {
         let virtual_alloc_clean = self.is_virtual_alloc_proto_clean();
         const BASELINE_OSR_TIER_UP_SLICE: u64 = 2_048;
         let osr_tier_up_threshold = if is_large_fn && self.sync_jit { 8 } else { 1 };
-        let (compiled, is_unopt_osr) = if let Some(boxed) = &boxed_key {
+        let (compiled, is_unopt_osr, is_tier_up_disabled) = if let Some(boxed) = &boxed_key {
             let key = (proto_id, target, boxed.clone());
             if self
                 .osr_boxed_cache
@@ -6102,6 +6109,7 @@ impl Vm {
             let needs_tier_up = !no_room_this_epoch
                 && self.osr_boxed_cache.get(&key).is_some_and(|entry| {
                     !entry.disabled
+                        && !entry.tier_up_disabled
                         && !entry.bg_pending
                         && entry.compiled.is_some()
                         && !entry.optimized
@@ -6200,6 +6208,7 @@ impl Vm {
                     && self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
                         >= MAX_OSR_CACHE_ENTRIES
                 {
+                    self.record_jit_osr_event(proto_id, target, "cache_full");
                     return OsrOutcome::Skip;
                 }
                 let op_count = self
@@ -6214,6 +6223,7 @@ impl Vm {
                     let estimate = self.estimate_baseline_code_bytes(op_count);
                     if !self.check_jit_code_room(estimate) {
                         self.mark_osr_boxed_no_room(&key);
+                        self.record_jit_osr_event(proto_id, target, "no_room");
                         return OsrOutcome::Skip;
                     }
                     self.ensure_proto_const_strs(proto_id);
@@ -6254,18 +6264,20 @@ impl Vm {
                             prev_evict,
                             prev_opt_disabled,
                             prev_opt_deopt_count,
-                        ) = self
-                            .osr_boxed_cache
-                            .get(&key)
-                            .map_or((0, 0, 0, false, 0), |e| {
+                            prev_tier_up_disabled,
+                        ) = self.osr_boxed_cache.get(&key).map_or(
+                            (0, 0, 0, false, 0, false),
+                            |e| {
                                 (
                                     e.deopt_count,
                                     e.recompile_count,
                                     e.eviction_count,
                                     e.opt_disabled,
                                     e.opt_deopt_count,
+                                    e.tier_up_disabled,
                                 )
-                            });
+                            },
+                        );
                         self.osr_boxed_cache.insert(
                             key.clone(),
                             OsrCacheEntry {
@@ -6285,15 +6297,29 @@ impl Vm {
                                 no_room_cleanup_epoch: None,
                                 opt_disabled: prev_opt_disabled,
                                 opt_deopt_count: prev_opt_deopt_count,
+                                tier_up_disabled: prev_tier_up_disabled,
                             },
                         );
                     }
                     crate::jit::CompileOutcome::NoRoom => {
                         self.note_jit_no_room();
                         self.mark_osr_boxed_no_room(&key);
+                        self.record_jit_osr_event(proto_id, target, "no_room");
                         return OsrOutcome::Skip;
                     }
                     crate::jit::CompileOutcome::Unsupported => {
+                        if self
+                            .osr_boxed_cache
+                            .get(&key)
+                            .is_some_and(|e| e.tier_up_disabled)
+                        {
+                            if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
+                                entry.disabled = true;
+                                entry.bg_pending = false;
+                            }
+                            self.record_jit_osr_event(proto_id, target, "unsupported");
+                            return OsrOutcome::Skip;
+                        }
                         if !self.sync_jit {
                             let kind = crate::jit::bg::BgJobKind::Osr {
                                 proto_id,
@@ -6391,24 +6417,29 @@ impl Vm {
                         };
                         let disabled = compiled.is_none();
                         let last_used_epoch = if !disabled { self.code_age_epoch } else { 0 };
+                        if disabled {
+                            self.record_jit_osr_event(proto_id, target, "unsupported");
+                        }
                         let (
                             prev_deopt,
                             prev_recompile,
                             prev_evict,
                             prev_opt_disabled,
                             prev_opt_deopt_count,
-                        ) = self
-                            .osr_boxed_cache
-                            .get(&key)
-                            .map_or((0, 0, 0, false, 0), |e| {
+                            prev_tier_up_disabled,
+                        ) = self.osr_boxed_cache.get(&key).map_or(
+                            (0, 0, 0, false, 0, false),
+                            |e| {
                                 (
                                     e.deopt_count,
                                     e.recompile_count,
                                     e.eviction_count,
                                     e.opt_disabled,
                                     e.opt_deopt_count,
+                                    e.tier_up_disabled,
                                 )
-                            });
+                            },
+                        );
                         self.osr_boxed_cache.insert(
                             key.clone(),
                             OsrCacheEntry {
@@ -6428,6 +6459,7 @@ impl Vm {
                                 no_room_cleanup_epoch: None,
                                 opt_disabled: prev_opt_disabled,
                                 opt_deopt_count: prev_opt_deopt_count,
+                                tier_up_disabled: prev_tier_up_disabled,
                             },
                         );
                     }
@@ -6705,10 +6737,11 @@ impl Vm {
             if is_unopt {
                 entry.fast_execs = entry.fast_execs.saturating_add(1);
             }
+            let is_tier_up_disabled = entry.tier_up_disabled;
             if self.jit_stats_enabled {
                 self.record_jit_osr_run(proto_id, target, Some(boxed));
             }
-            (compiled, is_unopt)
+            (compiled, is_unopt, is_tier_up_disabled)
         } else {
             let key = (proto_id, target);
             let no_room_this_epoch = self.is_proto_no_room(proto_id)
@@ -6722,6 +6755,7 @@ impl Vm {
             let needs_tier_up = !no_room_this_epoch
                 && self.osr_unboxed_cache.get(&key).is_some_and(|entry| {
                     !entry.disabled
+                        && !entry.tier_up_disabled
                         && !entry.bg_pending
                         && entry.compiled.is_some()
                         && !entry.optimized
@@ -6826,6 +6860,7 @@ impl Vm {
                     && self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
                         >= MAX_OSR_CACHE_ENTRIES
                 {
+                    self.record_jit_osr_event(proto_id, target, "cache_full");
                     return OsrOutcome::Skip;
                 }
                 let op_count = self
@@ -6839,6 +6874,7 @@ impl Vm {
                     let estimate = self.estimate_baseline_code_bytes(op_count);
                     if !self.check_jit_code_room(estimate) {
                         self.mark_osr_unboxed_no_room(&key);
+                        self.record_jit_osr_event(proto_id, target, "no_room");
                         return OsrOutcome::Skip;
                     }
                     self.ensure_proto_const_strs(proto_id);
@@ -6879,18 +6915,20 @@ impl Vm {
                             prev_evict,
                             prev_opt_disabled,
                             prev_opt_deopt_count,
-                        ) = self
-                            .osr_unboxed_cache
-                            .get(&key)
-                            .map_or((0, 0, 0, false, 0), |e| {
+                            prev_tier_up_disabled,
+                        ) = self.osr_unboxed_cache.get(&key).map_or(
+                            (0, 0, 0, false, 0, false),
+                            |e| {
                                 (
                                     e.deopt_count,
                                     e.recompile_count,
                                     e.eviction_count,
                                     e.opt_disabled,
                                     e.opt_deopt_count,
+                                    e.tier_up_disabled,
                                 )
-                            });
+                            },
+                        );
                         self.osr_unboxed_cache.insert(
                             key,
                             OsrCacheEntry {
@@ -6910,15 +6948,29 @@ impl Vm {
                                 no_room_cleanup_epoch: None,
                                 opt_disabled: prev_opt_disabled,
                                 opt_deopt_count: prev_opt_deopt_count,
+                                tier_up_disabled: prev_tier_up_disabled,
                             },
                         );
                     }
                     crate::jit::CompileOutcome::NoRoom => {
                         self.note_jit_no_room();
                         self.mark_osr_unboxed_no_room(&key);
+                        self.record_jit_osr_event(proto_id, target, "no_room");
                         return OsrOutcome::Skip;
                     }
                     crate::jit::CompileOutcome::Unsupported => {
+                        if self
+                            .osr_unboxed_cache
+                            .get(&key)
+                            .is_some_and(|e| e.tier_up_disabled)
+                        {
+                            if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
+                                entry.disabled = true;
+                                entry.bg_pending = false;
+                            }
+                            self.record_jit_osr_event(proto_id, target, "unsupported");
+                            return OsrOutcome::Skip;
+                        }
                         if !self.sync_jit {
                             let kind = crate::jit::bg::BgJobKind::Osr {
                                 proto_id,
@@ -7015,24 +7067,29 @@ impl Vm {
                         };
                         let disabled = compiled.is_none();
                         let last_used_epoch = if !disabled { self.code_age_epoch } else { 0 };
+                        if disabled {
+                            self.record_jit_osr_event(proto_id, target, "unsupported");
+                        }
                         let (
                             prev_deopt,
                             prev_recompile,
                             prev_evict,
                             prev_opt_disabled,
                             prev_opt_deopt_count,
-                        ) = self
-                            .osr_unboxed_cache
-                            .get(&key)
-                            .map_or((0, 0, 0, false, 0), |e| {
+                            prev_tier_up_disabled,
+                        ) = self.osr_unboxed_cache.get(&key).map_or(
+                            (0, 0, 0, false, 0, false),
+                            |e| {
                                 (
                                     e.deopt_count,
                                     e.recompile_count,
                                     e.eviction_count,
                                     e.opt_disabled,
                                     e.opt_deopt_count,
+                                    e.tier_up_disabled,
                                 )
-                            });
+                            },
+                        );
                         self.osr_unboxed_cache.insert(
                             key,
                             OsrCacheEntry {
@@ -7052,6 +7109,7 @@ impl Vm {
                                 no_room_cleanup_epoch: None,
                                 opt_disabled: prev_opt_disabled,
                                 opt_deopt_count: prev_opt_deopt_count,
+                                tier_up_disabled: prev_tier_up_disabled,
                             },
                         );
                     }
@@ -7315,10 +7373,11 @@ impl Vm {
             if is_unopt {
                 entry.fast_execs = entry.fast_execs.saturating_add(1);
             }
+            let is_tier_up_disabled = entry.tier_up_disabled;
             if self.jit_stats_enabled {
                 self.record_jit_osr_run(proto_id, target, None);
             }
-            (compiled, is_unopt)
+            (compiled, is_unopt, is_tier_up_disabled)
         };
         if self.ensure_jit_ctx_initialized().is_none() {
             return OsrOutcome::Skip;
@@ -7348,7 +7407,7 @@ impl Vm {
                 }
             }
         }
-        let tier_up_capped = is_unopt_osr && !is_large_fn;
+        let tier_up_capped = is_unopt_osr && !is_large_fn && !is_tier_up_disabled;
         let baseline_osr_budget = if tier_up_capped {
             BASELINE_OSR_TIER_UP_SLICE
         } else {
@@ -7398,6 +7457,7 @@ impl Vm {
                             .get(&(proto_id, target, boxed.clone()))
                             .is_some_and(|e| {
                                 !e.disabled
+                                    && !e.tier_up_disabled
                                     && !e.bg_pending
                                     && e.compiled.is_some()
                                     && !e.optimized
@@ -7408,6 +7468,7 @@ impl Vm {
                             .get(&(proto_id, target))
                             .is_some_and(|e| {
                                 !e.disabled
+                                    && !e.tier_up_disabled
                                     && !e.bg_pending
                                     && e.compiled.is_some()
                                     && !e.optimized
@@ -7452,6 +7513,7 @@ impl Vm {
                                 .get(&(proto_id, target, boxed.clone()))
                                 .is_some_and(|e| {
                                     !e.disabled
+                                        && !e.tier_up_disabled
                                         && !e.bg_pending
                                         && e.compiled.is_some()
                                         && !e.optimized
@@ -7462,6 +7524,7 @@ impl Vm {
                                     .get(&(proto_id, target))
                                     .is_some_and(|e| {
                                         !e.disabled
+                                            && !e.tier_up_disabled
                                             && !e.bg_pending
                                             && e.compiled.is_some()
                                             && !e.optimized
@@ -7513,9 +7576,22 @@ impl Vm {
                         (s.check_pc.unwrap_or(resume_pc), s.kind)
                     });
                 let frame_reg_base = self.frames.get(frame_idx).map_or(0, |f| f.reg_base);
-                let _ = self.record_index_feedback(proto_id, check_pc, frame_reg_base, check_kind);
+                let new_index_fb =
+                    self.record_index_feedback(proto_id, check_pc, frame_reg_base, check_kind);
+                let idx = proto_id as usize;
+                if self.jit_table.len() <= idx {
+                    self.jit_table.resize_with(idx + 1, || None);
+                }
+                let new_deopt_pc = self.jit_table[idx]
+                    .get_or_insert_with(JitTableEntry::default)
+                    .deopted_pcs
+                    .insert(check_pc);
+                let new_feedback = new_index_fb || new_deopt_pc;
                 let used_opt = compiled.used_opt();
+                let baseline_enabled =
+                    self.baseline_threshold > 0 && self.baseline_threshold < u32::MAX;
                 let mut retired = None;
+                let mut osr_event_reason: Option<&'static str> = None;
                 let entry = if let Some(boxed) = boxed_key {
                     self.osr_boxed_cache.get_mut(&(proto_id, target, boxed))
                 } else {
@@ -7523,26 +7599,49 @@ impl Vm {
                 };
                 if let Some(entry) = entry {
                     if used_opt {
-                        entry.opt_deopt_count = entry.opt_deopt_count.saturating_add(1);
-                        if entry.opt_deopt_count >= 2 {
-                            entry.opt_disabled = true;
+                        if new_feedback {
                             entry.optimized = false;
                             entry.bg_pending = false;
-                            entry.deopt_count = 0;
-                            entry.disabled = false;
                             retired = entry.compiled.take();
+                            osr_event_reason = Some("bailout");
                         } else {
-                            entry.deopt_count = entry.deopt_count.saturating_add(1);
-                            if entry.deopt_count >= MAX_JIT_DEOPTS {
-                                entry.disabled = true;
+                            entry.opt_deopt_count = entry.opt_deopt_count.saturating_add(1);
+                            if entry.opt_deopt_count >= 2 {
+                                entry.opt_disabled = true;
+                                entry.optimized = false;
+                                entry.bg_pending = false;
+                                entry.deopt_count = 0;
+                                entry.disabled = false;
+                                retired = entry.compiled.take();
+                                osr_event_reason = Some("opt_deopt_fallback");
+                            } else {
+                                osr_event_reason = Some("bailout");
                             }
                         }
                     } else {
                         entry.deopt_count = entry.deopt_count.saturating_add(1);
                         if entry.deopt_count >= MAX_JIT_DEOPTS {
-                            entry.disabled = true;
+                            if !is_unopt_osr && baseline_enabled && !self.sync_jit {
+                                entry.opt_disabled = true;
+                                entry.tier_up_disabled = true;
+                                entry.optimized = false;
+                                entry.bg_pending = false;
+                                entry.deopt_count = 0;
+                                entry.disabled = false;
+                                retired = entry.compiled.take();
+                                osr_event_reason = Some("deopt_to_baseline");
+                            } else {
+                                entry.disabled = true;
+                                retired = entry.compiled.take();
+                                osr_event_reason = Some("deopt_disabled");
+                            }
+                        } else {
+                            osr_event_reason = Some("bailout");
                         }
                     }
+                }
+                if let Some(reason) = osr_event_reason {
+                    self.record_jit_osr_event(proto_id, target, reason);
                 }
                 if let Some(old) = retired {
                     self.jit_retired_code.push(old);
@@ -9733,9 +9832,11 @@ impl Vm {
         } else if is_ta_other {
             fb.insert(IndexFeedback::ELEM_I32);
         }
-        let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) else {
-            return false;
-        };
+        let idx = proto_id as usize;
+        if self.jit_table.len() <= idx {
+            self.jit_table.resize_with(idx + 1, || None);
+        }
+        let entry = self.jit_table[idx].get_or_insert_with(JitTableEntry::default);
         if fb.has_other_obj()
             || fb.has_other_key()
             || entry.deopted_pcs.contains(&check_pc)

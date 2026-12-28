@@ -621,6 +621,8 @@ pub struct JitDetailStatsSnapshot {
     pub opt_refused_fns: Vec<OptRefusedFnEntry>,
     /// Hot functions with an un-disabled JIT table slot, no compiled code, and no queued bg job.
     pub jit_hot_no_entry_no_queue: usize,
+    /// Per `(proto_id, pc, reason)` OSR refusal and lifecycle events.
+    pub osr_events: std::collections::BTreeMap<(u32, u32, String), u64>,
 }
 
 /// Per-function refusal record from the typed SSA optimiser for `JITSTATS=1`.
@@ -830,6 +832,16 @@ impl JitDetailStatsSnapshot {
                 r.proto_id, r.name, r.reason, r.pc, r.in_loop, r.runs,
             );
         }
+        for ((proto_id, pc, reason), count) in &self.osr_events {
+            let name = self
+                .proto_names
+                .get(proto_id)
+                .map_or("<anon>", String::as_str);
+            let _ = writeln!(
+                out,
+                "jit_osr_event proto={proto_id}({name}) pc={pc} reason={reason} count={count}",
+            );
+        }
         out
     }
 }
@@ -850,6 +862,7 @@ pub(crate) struct JitDetailStats {
     ic_miss_by_reason: FxHashMap<&'static str, u64>,
     runtime_helper_calls: FxHashMap<&'static str, u64>,
     jit_add_slow_pairs: FxHashMap<(&'static str, &'static str), u64>,
+    osr_events: FxHashMap<(u32, u32, &'static str), u64>,
 }
 
 #[cfg(feature = "jit")]
@@ -1024,7 +1037,17 @@ impl JitDetailStats {
             .iter()
             .map(|(k, v)| (*k, *v))
             .collect();
+        snap.osr_events = self
+            .osr_events
+            .iter()
+            .map(|((pid, pc, reason), count)| ((*pid, *pc, (*reason).to_owned()), *count))
+            .collect();
         snap
+    }
+
+    fn record_osr_event(&mut self, proto_id: u32, name: &str, pc: u32, reason: &'static str) {
+        self.note_proto_name(proto_id, name);
+        *self.osr_events.entry((proto_id, pc, reason)).or_insert(0) += 1;
     }
 }
 
@@ -2471,6 +2494,35 @@ pub(crate) struct JitTableEntry {
     pub(crate) opt_refusal: Option<crate::jit::opt::OptRefusalReason>,
 }
 
+#[cfg(feature = "jit")]
+impl Default for JitTableEntry {
+    fn default() -> Self {
+        Self {
+            compiled: None,
+            tier: JitCodeTier::Baseline,
+            deopt_count: 0,
+            disabled: false,
+            compiled_ic_epoch: 0,
+            recompile_count: 0,
+            optimized: false,
+            fast_execs: 0,
+            bg_pending: false,
+            bg_cancel: None,
+            eviction_count: 0,
+            used: false,
+            last_used_epoch: 0,
+            evicted_in_cleanup_epoch: None,
+            no_room_cleanup_epoch: None,
+            baseline_unsupported: false,
+            deopted_pcs: FxHashSet::default(),
+            index_feedback: crate::fxhash::FxHashMap::default(),
+            opt_disabled: false,
+            opt_deopt_count: 0,
+            opt_refusal: None,
+        }
+    }
+}
+
 /// Node in `Vm::proto_cells` tracking a prototype's validity cell and direct dependants.
 pub(crate) struct ProtoCellNode {
     pub(crate) cell: std::sync::Arc<crate::vm::ValidityCell>,
@@ -2514,6 +2566,8 @@ pub(crate) struct OsrCacheEntry {
     pub(crate) opt_disabled: bool,
     /// Number of bailouts recorded from optimizing (`opt`) tier code.
     pub(crate) opt_deopt_count: u8,
+    /// `true` once Tier-2 deopted too many times and this entry is pinned in Baseline OSR.
+    pub(crate) tier_up_disabled: bool,
 }
 
 impl std::fmt::Debug for Vm {
@@ -11011,6 +11065,16 @@ impl Vm {
         if let Some(d) = self.jit_detail_stats.as_deref_mut() {
             d.record_osr_run(proto_id, entry_pc, boxed_key);
         }
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_jit_osr_event(&mut self, proto_id: u32, pc: u32, reason: &'static str) {
+        if !self.jit_stats_enabled {
+            return;
+        }
+        let name = self.proto_display_name(proto_id);
+        self.jit_detail_mut()
+            .record_osr_event(proto_id, &name, pc, reason);
     }
 
     #[cfg(feature = "jit")]
