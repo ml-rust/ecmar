@@ -5165,7 +5165,8 @@ impl Vm {
                         || self.is_eviction_blocked(entry.evicted_in_cleanup_epoch)
                         || entry.no_room_cleanup_epoch == Some(self.code_cleanup_epoch)
                         || (entry.optimized && !optimize)
-                        || (entry.optimized && ic_epoch < entry.compiled_ic_epoch)
+                        || (entry.optimized && optimize && !entry.used)
+                        || (entry.optimized && optimize && ic_epoch <= entry.compiled_ic_epoch)
                 }),
             crate::jit::bg::BgJobKind::Osr {
                 proto_id,
@@ -5186,7 +5187,8 @@ impl Vm {
                         || self.is_eviction_blocked(e.evicted_in_cleanup_epoch)
                         || e.no_room_cleanup_epoch == Some(self.code_cleanup_epoch)
                         || (e.optimized && !optimize)
-                        || (e.optimized && ic_epoch < e.compiled_ic_epoch)
+                        || (e.optimized && optimize && !e.used)
+                        || (e.optimized && optimize && ic_epoch <= e.compiled_ic_epoch)
                 })
             }
         }
@@ -5789,8 +5791,10 @@ impl Vm {
                                 entry.compiled.is_none() || (res.optimize && !entry.optimized);
                             if let Some(new_fn) = installed {
                                 let new_bytes = new_fn.code_size();
-                                let replace_reason = if res.optimize {
+                                let replace_reason = if res.optimize && !entry.optimized {
                                     crate::vm::ReplaceReason::Tier2Upgrade
+                                } else if res.optimize {
+                                    crate::vm::ReplaceReason::Invalidation
                                 } else {
                                     crate::vm::ReplaceReason::Superseded
                                 };
@@ -6055,14 +6059,22 @@ impl Vm {
             return OsrOutcome::Skip;
         };
         let boxed_key: Option<Box<[u16]>> = None;
-        let Some((proto_ic_epoch, is_large_fn)) = self
-            .protos
-            .get(proto_id as usize)
-            .map(|p| (p.ic_epoch, p.code.len() > 512 || p.reg_count > 64))
+        let Some((proto_ic_epoch, is_large_fn, code_len)) =
+            self.protos.get(proto_id as usize).map(|p| {
+                (
+                    p.ic_epoch,
+                    p.code.len() > 512 || p.reg_count > 64,
+                    p.code.len(),
+                )
+            })
         else {
             return OsrOutcome::Skip;
         };
-        let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
+        let max_recompiles = if is_large_fn || code_len > 256 {
+            1
+        } else {
+            MAX_JIT_RECOMPILES
+        };
         let scalar_repl_guard = self.scalar_repl_guard();
         let string_proto_guard = self
             .string_proto_cell()
@@ -8022,7 +8034,11 @@ impl Vm {
         {
             return;
         }
-        let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
+        let max_recompiles = if is_large_fn || code_len > 256 {
+            1
+        } else {
+            MAX_JIT_RECOMPILES
+        };
         let scalar_repl_guard = self.scalar_repl_guard();
         let string_proto_guard = self
             .string_proto_cell()
@@ -8041,7 +8057,8 @@ impl Vm {
                 let fast_execs = entry.fast_execs;
                 let ic_stale = !is_baseline
                     && entry.compiled_ic_epoch != proto_ic_epoch
-                    && entry.recompile_count < max_recompiles;
+                    && entry.recompile_count < max_recompiles
+                    && (!entry.optimized || entry.used);
                 let tier_up = if is_baseline {
                     !entry.optimized
                         && self.baseline_tier_up_ready(proto_id, has_loop, code_len, fast_execs)
@@ -8063,7 +8080,8 @@ impl Vm {
             let fast_execs = entry.fast_execs;
             let ic_stale = !is_baseline
                 && entry.compiled_ic_epoch != proto_ic_epoch
-                && entry.recompile_count < max_recompiles;
+                && entry.recompile_count < max_recompiles
+                && (!entry.optimized || entry.used);
             let tier_up = if is_baseline {
                 !entry.optimized
                     && self.baseline_tier_up_ready(proto_id, has_loop, code_len, fast_execs)
@@ -9332,7 +9350,11 @@ impl Vm {
             res?;
         }
         let is_large_fn = reg_count > 64 || code_len > 512;
-        let max_recompiles = if is_large_fn { 1 } else { MAX_JIT_RECOMPILES };
+        let max_recompiles = if is_large_fn || code_len > 256 {
+            1
+        } else {
+            MAX_JIT_RECOMPILES
+        };
         let tier_up_threshold = Self::tier_up_threshold(has_loop, is_large_fn);
         let sync_jit = self.sync_jit;
         let mut was_used = true;
@@ -9363,7 +9385,8 @@ impl Vm {
             } else if entry.tier == JitCodeTier::Baseline && !entry.optimized {
                 (Some(entry.fast_execs), None)
             } else if (entry.compiled_ic_epoch != proto_ic_epoch
-                && entry.recompile_count < max_recompiles)
+                && entry.recompile_count < max_recompiles
+                && (!entry.optimized || entry.used))
                 || (!entry.optimized && entry.fast_execs >= tier_up_threshold)
             {
                 needs_recompile = true;
