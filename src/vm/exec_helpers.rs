@@ -5707,6 +5707,14 @@ impl Vm {
                             Some(&mut self.code_arena),
                         )
                         .map(|f| {
+                            let f = if let Some(fbytes) = &res.fast_code_bytes
+                                && self.code_arena.has_room(fbytes.len())
+                                && let Ok(fmem) = self.code_arena.alloc_checked(fbytes, slot_count)
+                            {
+                                f.with_fast_entry(Some(fmem), fbytes.len())
+                            } else {
+                                f
+                            };
                             std::sync::Arc::new(
                                 f.with_embedded_proto_ids(res.embedded_proto_ids)
                                     .with_validity_cells(
@@ -10361,6 +10369,7 @@ impl Vm {
             reg_count,
             cur_args_base: base + reg_count,
             cur_argc: 0,
+            fast_call_depth: 0,
             fuel: self.fuel,
             out_bits: JsValue::undefined().to_bits(),
             resume_pc: 0,
@@ -13817,6 +13826,7 @@ mod jit_deopt_tests {
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: None,
+            fast_code_bytes: None,
             embedded_proto_ids: Vec::new(),
             validity_cells: Vec::new(),
             compile_ns: 0,
@@ -15132,6 +15142,7 @@ mod code_cache_limit_tests {
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: None,
+            fast_code_bytes: None,
             embedded_proto_ids: Vec::new(),
             validity_cells: vec![guard.clone()],
             compile_ns: 0,
@@ -15176,6 +15187,7 @@ mod code_cache_limit_tests {
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: None,
+            fast_code_bytes: None,
             embedded_proto_ids: Vec::new(),
             validity_cells: vec![guard],
             compile_ns: 0,
@@ -15283,6 +15295,7 @@ mod code_cache_limit_tests {
             main_live_proto_ics_base: 0,
             callee_live_bases: Vec::new(),
             compiled: None,
+            fast_code_bytes: None,
             embedded_proto_ids: Vec::new(),
             validity_cells: Vec::new(),
             compile_ns: 0,

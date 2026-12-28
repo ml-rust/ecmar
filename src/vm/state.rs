@@ -8291,6 +8291,13 @@ impl Vm {
         } else {
             std::ptr::null()
         };
+        let fast_fn_ptr = if !proto.is_class_ctor {
+            jit_entry
+                .and_then(|e| e.compiled.as_ref())
+                .map_or(std::ptr::null(), |c| c.fast_fn_ptr())
+        } else {
+            std::ptr::null()
+        };
         let construct_fn_ptr = if !proto.is_arrow && !has_new_target {
             entry_ptr
         } else {
@@ -8345,6 +8352,7 @@ impl Vm {
         if let Some(slot) = self.jit_direct_targets.get_mut(idx) {
             *slot = DirectCallTarget {
                 fn_ptr,
+                fast_fn_ptr,
                 construct_fn_ptr,
                 reg_count,
                 param_count,

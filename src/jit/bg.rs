@@ -134,6 +134,8 @@ pub struct BgCompileResult {
     pub callee_live_bases: Vec<(u32, u32, usize)>,
     /// Raw compiled machine-code bytes, boxed register list, and deopt table, or `None` if ineligible/failed.
     pub compiled: Option<(Vec<u8>, Vec<u16>, Vec<DeoptSite>)>,
+    /// Optional register-passing fast-call entry machine-code bytes.
+    pub fast_code_bytes: Option<Vec<u8>>,
     /// Function `proto_id` constants embedded in the compiled machine code.
     pub embedded_proto_ids: Vec<u32>,
     /// Exact `(cell, version)` dependencies recorded while compiling this job.
@@ -237,6 +239,7 @@ impl BgCompilePool {
                 main_live_proto_ics_base: evicted_job.main_live_proto_ics_base,
                 callee_live_bases: Vec::new(),
                 compiled: None,
+                fast_code_bytes: None,
                 embedded_proto_ids: Vec::new(),
                 validity_cells: Vec::new(),
                 compile_ns: 0,
@@ -386,6 +389,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             main_live_proto_ics_base: job.main_live_proto_ics_base,
             callee_live_bases,
             compiled,
+            fast_code_bytes: compiler.take_last_fast_code_bytes(),
             embedded_proto_ids,
             validity_cells,
             compile_ns,

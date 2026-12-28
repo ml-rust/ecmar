@@ -289,6 +289,8 @@ pub struct InlineCompileStats {
 pub struct CompiledNativeFn {
     mem: ExecMem,
     code_size: usize,
+    fast_mem: Option<ExecMem>,
+    fast_code_size: usize,
     boxed_regs: Vec<u16>,
     deopt_sites: Vec<DeoptSite>,
     embedded_proto_ids: Box<[u32]>,
@@ -352,6 +354,8 @@ impl CompiledNativeFn {
         CompileOutcome::Compiled(Self {
             mem,
             code_size,
+            fast_mem: None,
+            fast_code_size: 0,
             boxed_regs,
             deopt_sites,
             embedded_proto_ids: Box::new([]),
@@ -368,6 +372,22 @@ impl CompiledNativeFn {
     pub fn code_bytes(&self) -> &[u8] {
         // SAFETY: `mem` owns `code_size` initialized bytes for the lifetime of `self`.
         unsafe { std::slice::from_raw_parts(self.mem.as_ptr(), self.code_size) }
+    }
+    /// Attaches an optional register-passing fast direct call entry allocation.
+    #[inline]
+    pub fn with_fast_entry(mut self, fast_mem: Option<ExecMem>, fast_code_size: usize) -> Self {
+        self.fast_mem = fast_mem;
+        self.fast_code_size = fast_code_size;
+        self
+    }
+
+    /// Returns the raw entry pointer for the register-passing fast direct call ABI,
+    /// or null if this function has no fast-call entry.
+    #[inline]
+    pub fn fast_fn_ptr(&self) -> *const u8 {
+        self.fast_mem
+            .as_ref()
+            .map_or(std::ptr::null(), ExecMem::as_ptr)
     }
 
     /// Attaches the list of function `proto_id` constants embedded in this machine code.
@@ -532,6 +552,7 @@ pub struct JitCompiler {
     fb_ctx: FunctionBuilderContext,
     has_native_floor: bool,
     last_inline_stats: InlineCompileStats,
+    last_fast_code_bytes: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for JitCompiler {
@@ -542,6 +563,30 @@ impl std::fmt::Debug for JitCompiler {
     }
 }
 
+fn proto_fast_call_eligible(proto: &FunctionProto) -> bool {
+    proto.param_count <= 4
+        && !proto.has_rest
+        && proto.arguments_reg.is_none()
+        && (proto.call_flags & crate::bytecode::CALL_FLAG_HAS_ARGUMENTS) == 0
+        && (proto.call_flags & crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH) == 0
+        && !proto.is_async
+        && !proto.is_generator
+        && !proto.is_class_ctor
+        && !proto.code.iter().any(|op| {
+            matches!(
+                op,
+                crate::bytecode::OpCode::LoadCtx { .. }
+                    | crate::bytecode::OpCode::StoreCtx { .. }
+                    | crate::bytecode::OpCode::PushContext { .. }
+                    | crate::bytecode::OpCode::PopContext
+                    | crate::bytecode::OpCode::CopyContext
+                    | crate::bytecode::OpCode::PushTry { .. }
+                    | crate::bytecode::OpCode::PopTry
+                    | crate::bytecode::OpCode::PushWith { .. }
+                    | crate::bytecode::OpCode::PopWith
+            ) || (!proto.is_strict && matches!(op, crate::bytecode::OpCode::LoadThis { .. }))
+        })
+}
 fn build_host_isa(triple: &Triple, opt_level: &str) -> Result<Arc<dyn TargetIsa>, String> {
     let mut isa_builder = isa::lookup(triple.clone())
         .map_err(|err| format!("unsupported JIT host target {triple}: {err}"))?;
@@ -617,6 +662,7 @@ impl JitCompiler {
             fb_ctx: FunctionBuilderContext::new(),
             has_native_floor: *has_native_floor,
             last_inline_stats: InlineCompileStats::default(),
+            last_fast_code_bytes: None,
         })
     }
 
@@ -624,6 +670,72 @@ impl JitCompiler {
     #[inline]
     pub fn last_inline_stats(&self) -> InlineCompileStats {
         self.last_inline_stats
+    }
+
+    /// Takes the optional register-passing fast-call machine-code bytes from the most recent compile.
+    #[inline]
+    pub fn take_last_fast_code_bytes(&mut self) -> Option<Vec<u8>> {
+        self.last_fast_code_bytes.take()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn compile_opt_fast_call<'a>(
+        proto: &FunctionProto,
+        caller_proto_id: u32,
+        deopted_pcs: &crate::fxhash::FxHashSet<u32>,
+        index_feedback: &crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
+        lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+        isa: &dyn TargetIsa,
+        ptr_ty: types::Type,
+        call_conv: cranelift_codegen::isa::CallConv,
+        has_fuel_limit: bool,
+        omit_try_ops: bool,
+    ) -> Option<Vec<u8>> {
+        let mut fast_graph = crate::jit::opt::build::build_graph_with_lookup(
+            caller_proto_id,
+            proto,
+            deopted_pcs.iter().copied().collect(),
+            index_feedback.iter().map(|(&k, &v)| (k, v)).collect(),
+            None,
+            lookup_callee,
+        )
+        .ok()?;
+        crate::jit::opt::optimize(&mut fast_graph);
+        if !crate::jit::opt::lower::is_graph_fast_call_eligible(&fast_graph) {
+            return None;
+        }
+        let mut fast_ctx = Context::new();
+        let mut fast_fb_ctx = FunctionBuilderContext::new();
+        let mut sig = Signature::new(call_conv);
+        sig.params.push(AbiParam::new(ptr_ty)); // ctx
+        sig.params.push(AbiParam::new(types::I64)); // this_bits
+        sig.params.push(AbiParam::new(types::I64)); // a0
+        sig.params.push(AbiParam::new(types::I64)); // a1
+        sig.params.push(AbiParam::new(types::I64)); // a2
+        sig.params.push(AbiParam::new(types::I64)); // a3
+        sig.returns.push(AbiParam::new(types::I64));
+        fast_ctx.func.signature = sig;
+        let lowered = {
+            let mut builder = FunctionBuilder::new(&mut fast_ctx.func, &mut fast_fb_ctx);
+            let res = crate::jit::opt::lower::lower_to_cranelift_fast_call(
+                &mut builder,
+                &fast_graph,
+                ptr_ty,
+                call_conv,
+                has_fuel_limit,
+                omit_try_ops,
+            );
+            if res.is_some() {
+                builder.seal_all_blocks();
+                builder.finalize(isa.frontend_config());
+            }
+            res
+        };
+        lowered?;
+        let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
+        fast_ctx
+            .compile(isa, &mut trap_sink)
+            .ok()
+            .map(|c| c.code_buffer().to_vec())
     }
 
     /// Releases retained Cranelift IR and regalloc2 buffers while keeping target ISAs intact.
@@ -693,7 +805,7 @@ impl JitCompiler {
         has_fuel_limit: bool,
         optimize: bool,
         allow_opt: bool,
-        arena: Option<&mut crate::jit::CodeArena>,
+        mut arena: Option<&mut crate::jit::CodeArena>,
     ) -> CompileOutcome<CompiledNativeFn> {
         if !is_eligible(proto) {
             return CompileOutcome::Unsupported;
@@ -723,6 +835,20 @@ impl JitCompiler {
         else {
             return CompileOutcome::Unsupported;
         };
+        let fast_code_bytes = self.last_fast_code_bytes.take();
+        let (fast_mem, fast_code_size) = if let Some(fbytes) = &fast_code_bytes {
+            let fsize = fbytes.len();
+            let fres = match arena.as_deref_mut() {
+                Some(a) => a.alloc_checked(fbytes, proto.param_count as usize),
+                None => ExecMem::from_code_checked(fbytes, proto.param_count as usize),
+            };
+            match fres {
+                Ok(m) => (Some(m), fsize),
+                Err(_) => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
         let compiled = match CompiledNativeFn::from_bytes_with_deopt_checked(
             &code_bytes,
             proto.param_count as usize,
@@ -731,6 +857,7 @@ impl JitCompiler {
             arena,
         ) {
             CompileOutcome::Compiled(c) => c
+                .with_fast_entry(fast_mem, fast_code_size)
                 .with_embedded_proto_ids(embedded_proto_ids)
                 .with_validity_cells(validity_cells.into_iter().map(|g| g.cell).collect())
                 .with_inline_stats(self.last_inline_stats),
@@ -932,6 +1059,7 @@ impl JitCompiler {
     )> {
         self.ctx.clear();
         self.last_inline_stats = InlineCompileStats::default();
+        self.last_fast_code_bytes = None;
         let isa = if optimize
             && crate::vm::Vm::proto_benefits_from_tier2(main.proto)
             && !is_fallback_heavy(main.proto)
@@ -978,6 +1106,24 @@ impl JitCompiler {
                         Err(_) => None,
                     };
                     if let Some(code_bytes) = code_bytes {
+                        if osr_entry.is_none()
+                            && caller_proto_id != u32::MAX
+                            && proto_fast_call_eligible(main.proto)
+                        {
+                            let fast_bytes = Self::compile_opt_fast_call(
+                                main.proto,
+                                caller_proto_id,
+                                deopted_pcs,
+                                index_feedback,
+                                lookup_callee,
+                                isa,
+                                ptr_ty,
+                                call_conv,
+                                has_fuel_limit,
+                                main.proto.can_omit_jit_try(),
+                            );
+                            self.last_fast_code_bytes = fast_bytes;
+                        }
                         if ir_insts > CRANELIFT_SHRINK_IR_INST_THRESHOLD {
                             self.shrink_buffers();
                         }
@@ -1477,6 +1623,7 @@ struct HelperSigs {
     resume_child_in_place: SigRef,
     release_frame_extras: SigRef,
     direct_fn: SigRef,
+    fast_call: SigRef,
     array_push_one: SigRef,
     array_pop: SigRef,
     object_assign_one: SigRef,
@@ -1634,6 +1781,17 @@ impl HelperSigs {
             )),
             release_frame_extras: builder.import_signature(mk_void(&[ptr_ty, ptr_ty])),
             direct_fn: builder.import_signature(mk(&[ptr_ty], types::I32)),
+            fast_call: builder.import_signature(mk(
+                &[
+                    ptr_ty,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                    types::I64,
+                ],
+                types::I64,
+            )),
             array_push_one: builder
                 .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
             array_pop: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
@@ -12196,6 +12354,64 @@ fn emit_direct_call_sequence_ext(
         .iconst(state.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
     let dt_off = builder.ins().imul(proto_idx_v, dt_stride);
     let target_ptr = builder.ins().iadd(dt_ptr, dt_off);
+    if !is_construct && dyn_args.is_none() && arg_vals.len() <= 4 {
+        let fast_fn_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, fast_fn_ptr) as i32,
+        );
+        let fast_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, fast_fn_ptr, 0);
+        let fast_call_blk = builder.create_block();
+        let normal_direct_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(fast_nz, fast_call_blk, &[], normal_direct_blk, &[]);
+
+        builder.switch_to_block(fast_call_blk);
+        let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+        let a0 = arg_vals.first().copied().unwrap_or(undef);
+        let a1 = arg_vals.get(1).copied().unwrap_or(undef);
+        let a2 = arg_vals.get(2).copied().unwrap_or(undef);
+        let a3 = arg_vals.get(3).copied().unwrap_or(undef);
+        let fc_inst = builder.ins().call_indirect(
+            state.sigs.fast_call,
+            fast_fn_ptr,
+            &[state.ctx_ptr, this_v, a0, a1, a2, a3],
+        );
+        let fc_ret = builder.inst_results(fc_inst)[0];
+        let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, fc_ret, TAG_EMPTY);
+        let fc_empty_blk = builder.create_block();
+        builder.set_cold_block(fc_empty_blk);
+        let fc_ok_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(is_empty, fc_empty_blk, &[], fc_ok_blk, &[]);
+        builder.switch_to_block(fc_ok_blk);
+        builder.def_var(state.tmp_i64, fc_ret);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(fc_empty_blk);
+        let has_err = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, has_error) as i32,
+        );
+        let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
+        let fc_err_blk = builder.create_block();
+        builder.set_cold_block(fc_err_blk);
+        builder.ins().brif(is_err, fc_err_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(fc_err_blk);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+        builder
+            .ins()
+            .jump(state.error_block, &[BlockArg::Value(pc_v)]);
+
+        builder.switch_to_block(normal_direct_blk);
+    }
     let target_fn_ptr_off = if is_construct {
         offset_of!(DirectCallTarget, construct_fn_ptr)
     } else {
@@ -23933,6 +24149,7 @@ mod tests {
             reg_count,
             cur_args_base: 0,
             cur_argc: 0,
+            fast_call_depth: 0,
             fuel: 1000,
             out_bits: 0,
             resume_pc: 0,
@@ -24421,6 +24638,7 @@ mod tests {
             reg_count,
             cur_args_base: 0,
             cur_argc: 0,
+            fast_call_depth: 0,
             fuel: 1000,
             out_bits: 0,
             resume_pc: 0,

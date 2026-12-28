@@ -27,6 +27,9 @@ pub struct DirectCallTarget {
     /// Compiled native entry pointer for plain calls, or null when ineligible,
     /// disabled, or a class constructor (which requires `new`).
     pub fn_ptr: *const u8,
+    /// Register-passing fast direct call entry pointer `(ctx, this, a0, a1, a2, a3) -> u64`,
+    /// or null when ineligible or disabled.
+    pub fast_fn_ptr: *const u8,
     /// Compiled native entry pointer for `new` construction, or null when
     /// ineligible, disabled, non-constructor, or derived constructor.
     pub construct_fn_ptr: *const u8,
@@ -55,6 +58,7 @@ impl Default for DirectCallTarget {
     fn default() -> Self {
         Self {
             fn_ptr: std::ptr::null(),
+            fast_fn_ptr: std::ptr::null(),
             construct_fn_ptr: std::ptr::null(),
             reg_count: 0,
             param_count: 0,
@@ -190,6 +194,8 @@ pub struct JitContext {
     pub realm_index: u32,
     /// Active `Vm::frames.len()` at entry to this native JIT frame.
     pub vm_frames_depth: u32,
+    /// Active recursion depth of register-passing fast direct calls.
+    pub fast_call_depth: u32,
     /// Raw NaN-boxed bits of the closure's captured `Context` handle (`0` when none).
     pub context_bits: u64,
     /// Status returned by the last `call_fast_host` / `call_fast_getter` invocation (`0` = ok).
@@ -295,6 +301,8 @@ pub struct SavedJitEntry {
     pub ic_hits: u64,
     /// Active `Vm::frames.len()` at entry to this native JIT frame.
     pub vm_frames_depth: u32,
+    /// Active recursion depth of register-passing fast direct calls.
+    pub fast_call_depth: u32,
     /// Raw NaN-boxed bits of the closure's captured `Context` handle (`0` when none).
     pub context_bits: u64,
     /// Status returned by the last `call_fast_host` / `call_fast_getter` invocation (`0` = ok).
@@ -390,6 +398,7 @@ impl JitContext {
             global_this_bits,
             realm_index: 0,
             vm_frames_depth: 0,
+            fast_call_depth: 0,
             context_bits: 0,
             fast_status: 0,
             deopt_site_id: u32::MAX,
@@ -425,6 +434,7 @@ impl JitContext {
             this_bits: self.this_bits,
             ic_hits: self.ic_hits,
             vm_frames_depth: self.vm_frames_depth,
+            fast_call_depth: self.fast_call_depth,
             context_bits: self.context_bits,
             fast_status: self.fast_status,
             deopt_site_id: self.deopt_site_id,
@@ -448,6 +458,7 @@ impl JitContext {
         self.this_bits = saved.this_bits;
         self.ic_hits = saved.ic_hits;
         self.vm_frames_depth = saved.vm_frames_depth;
+        self.fast_call_depth = saved.fast_call_depth;
         self.context_bits = saved.context_bits;
         self.fast_status = saved.fast_status;
         self.deopt_site_id = saved.deopt_site_id;
@@ -534,6 +545,9 @@ pub struct JitHelpers {
     pub to_int32: extern "C" fn(f64) -> i32,
     /// Resumes or propagates status when an in-place direct native-to-native child returns non-OK.
     pub resume_child_in_place: extern "C" fn(*mut JitContext, i32, u32, usize, u32, u64) -> u64,
+    /// Handles a cold exit (bailout, fuel exhaustion, or error) from a register-passing fast direct call.
+    pub fast_call_exit:
+        extern "C" fn(*mut JitContext, u32, u32, u32, i32, u64, *const u64, u32) -> u64,
     /// Releases any pooled `FrameExtras` attached to a direct-called frame on return.
     pub release_frame_extras: extern "C" fn(*mut JitContext, usize),
     /// Reports that a direct-call target reached `DirectCallTarget::run_limit`.
@@ -720,6 +734,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     is_truthy: jit_is_truthy,
     to_int32: jit_to_int32,
     resume_child_in_place: jit_resume_child_in_place,
+    fast_call_exit: jit_fast_call_exit,
     release_frame_extras: jit_release_frame_extras,
     report_direct_call_hot: jit_report_direct_call_hot,
     array_push_one: jit_array_push_one,
@@ -5033,6 +5048,166 @@ pub extern "C" fn jit_resume_child_in_place(
         }
     }
 }
+/// Handles a cold exit (bailout, fuel exhaustion, or error) from a register-passing
+/// fast direct call.
+///
+/// Materializes the callee's register snapshot from `regs_buf_ptr[..reg_count]` onto
+/// `Vm::reg_stack` when resuming a bailout in the interpreter, restores `ctx` fields,
+/// and returns the normal NaN-boxed result bits or `JsValue::empty().to_bits()` (`TAG_EMPTY`)
+/// on uncaught error (with `ctx.has_error = 1` and `ctx.pending_error` populated).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_fast_call_exit(
+    ctx: *mut JitContext,
+    child_proto_id: u32,
+    resume_pc: u32,
+    deopt_site_id: u32,
+    status: i32,
+    child_this_bits: u64,
+    regs_buf_ptr: *const u64,
+    reg_count: u32,
+) -> u64 {
+    const TAG_EMPTY_BITS: u64 = 0xfffe_0000_0000_0000;
+    if ctx.is_null() {
+        return TAG_EMPTY_BITS;
+    }
+    record_rt_call_ctx(ctx, "jit_fast_call_exit");
+    // SAFETY: `ctx` is valid and exclusively accessed for this synchronous trampoline call.
+    let (
+        vm_ptr,
+        saved_proto_id,
+        saved_reg_base,
+        saved_regs_ptr,
+        saved_reg_count,
+        saved_this_bits,
+        saved_resume_pc,
+        saved_deopt_site_id,
+        child_fuel,
+        child_ic_hits,
+    ) = unsafe {
+        (
+            (*ctx).vm,
+            (*ctx).proto_id,
+            (*ctx).reg_base,
+            (*ctx).regs_ptr,
+            (*ctx).reg_count,
+            (*ctx).this_bits,
+            (*ctx).resume_pc,
+            (*ctx).deopt_site_id,
+            (*ctx).fuel,
+            (*ctx).ic_hits,
+        )
+    };
+    if vm_ptr.is_null() {
+        return TAG_EMPTY_BITS;
+    }
+    // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
+    let vm = unsafe { &mut *vm_ptr };
+    vm.fuel = child_fuel;
+    vm.stats.ic_hits += child_ic_hits;
+    // SAFETY: Reset `ic_hits` so child hits are not double-counted on caller exit.
+    unsafe {
+        (*ctx).ic_hits = 0;
+    }
+
+    match status {
+        crate::jit::JIT_STATUS_FUEL_EXHAUSTED => {
+            let err = if vm.is_stop_requested() {
+                EcmaError::Timeout
+            } else {
+                EcmaError::FuelExhausted
+            };
+            record_error(ctx, err);
+            TAG_EMPTY_BITS
+        }
+        crate::jit::JIT_STATUS_ERROR => {
+            // SAFETY: Ensure an error is recorded on `ctx` before returning `TAG_EMPTY`.
+            unsafe {
+                if (*ctx).pending_error.is_none() {
+                    (*ctx).pending_error = Some(EcmaError::TypeError("JIT runtime error".into()));
+                }
+                (*ctx).has_error = 1;
+            }
+            TAG_EMPTY_BITS
+        }
+        _ => {
+            let rc = reg_count as usize;
+            let child_base = vm.reg_top;
+            let needed = child_base.saturating_add(rc);
+            if vm.reg_stack.len() < needed {
+                vm.reg_stack.resize(needed, JsValue::undefined());
+            }
+            if !regs_buf_ptr.is_null() && rc > 0 {
+                // SAFETY: Caller guarantees `regs_buf_ptr` points to `rc` valid `u64` slots.
+                let src = unsafe { std::slice::from_raw_parts(regs_buf_ptr, rc) };
+                for (dst, &bits) in vm.reg_stack[child_base..child_base + rc]
+                    .iter_mut()
+                    .zip(src.iter())
+                {
+                    *dst = JsValue::from_bits(bits);
+                }
+            }
+            vm.reg_top = child_base + rc;
+            let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+            let rs_cap = vm.reg_stack.len();
+            // SAFETY: Refresh buffer pointers and set child bailout metadata.
+            unsafe {
+                (*ctx).resume_pc = resume_pc;
+                (*ctx).deopt_site_id = deopt_site_id;
+                (*ctx).reg_stack_base_ptr = rs_base;
+                (*ctx).reg_stack_cap = rs_cap;
+            }
+            let res = vm.resume_direct_child_bailout(
+                child_proto_id,
+                child_base,
+                rc,
+                resume_pc,
+                JsValue::from_bits(child_this_bits),
+            );
+            vm.reg_top = child_base;
+            let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
+            let inline_slots_ptr = vm.heap.inline_slots_raw();
+            let slot_gen_ptr = vm.heap.slot_gen_raw();
+            let (gic_ptr, gic_len) = vm.global_ic_raw(saved_proto_id);
+            let dt_ptr = vm.jit_direct_targets.as_ptr();
+            let dt_len = vm.jit_direct_targets.len();
+            let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+            let rs_cap = vm.reg_stack.len();
+            // SAFETY: Restore caller's `ctx` fields and refresh cached VM pointers.
+            unsafe {
+                (*ctx).proto_id = saved_proto_id;
+                (*ctx).reg_base = saved_reg_base;
+                (*ctx).reg_count = saved_reg_count;
+                (*ctx).this_bits = saved_this_bits;
+                (*ctx).resume_pc = saved_resume_pc;
+                (*ctx).deopt_site_id = saved_deopt_site_id;
+                (*ctx).fuel = vm.fuel;
+                (*ctx).fast_meta_ptr = fm_ptr;
+                (*ctx).fast_meta_len = fm_len;
+                (*ctx).inline_slots_ptr = inline_slots_ptr;
+                (*ctx).slot_gen_ptr = slot_gen_ptr;
+                (*ctx).global_ics_ptr = gic_ptr;
+                (*ctx).global_ics_len = gic_len;
+                (*ctx).direct_targets_ptr = dt_ptr;
+                (*ctx).direct_targets_len = dt_len;
+                (*ctx).reg_stack_base_ptr = rs_base;
+                (*ctx).reg_stack_cap = rs_cap;
+                (*ctx).regs_ptr = if saved_reg_base <= rs_cap {
+                    rs_base.add(saved_reg_base)
+                } else {
+                    saved_regs_ptr
+                };
+            }
+            match res {
+                Ok(v) => v.to_bits(),
+                Err(e) => {
+                    record_error(ctx, e);
+                    TAG_EMPTY_BITS
+                }
+            }
+        }
+    }
+}
+
 /// Releases any pooled `FrameExtras` attached to `frame_idx` on direct-call return.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_release_frame_extras(ctx: *mut JitContext, frame_idx: usize) {
