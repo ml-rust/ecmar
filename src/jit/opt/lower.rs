@@ -3420,9 +3420,13 @@ impl<'a> LowerState<'a> {
         );
         let bad_flags = builder.ins().band_imm_s(
             has_rest_flags,
-            i64::from(DT_FLAG_HAS_REST | DT_FLAG_UNESCAPED_ARGS | DT_FLAG_IS_BASELINE),
+            i64::from(DT_FLAG_HAS_REST | DT_FLAG_IS_BASELINE),
         );
         let no_rest_or_uargs = builder.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
+        let uargs_bit = builder
+            .ins()
+            .band_imm_s(has_rest_flags, i64::from(DT_FLAG_UNESCAPED_ARGS));
+        let is_unescaped_args = builder.ins().icmp_imm_s(IntCC::NotEqual, uargs_bit, 0);
         let g3_ok = builder.ins().band(fn_ptr_nz, no_rest_or_uargs);
         self.branch_if_false(builder, g3_ok, slow_blk);
 
@@ -3491,7 +3495,15 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, reg_stack_cap) as i32,
         );
-        let new_top = builder.ins().iadd(caller_top, target_reg_count);
+        let argc_v32 = builder.ins().iconst(types::I32, arg_vals.len() as i64);
+        let argc_ptr_guard = builder.ins().iconst(self.ptr_ty, arg_vals.len() as i64);
+        let zero_ptr_guard = builder.ins().iconst(self.ptr_ty, 0);
+        let frame_end = builder.ins().iadd(caller_top, target_reg_count);
+        let extra_args_slots =
+            builder
+                .ins()
+                .select(is_unescaped_args, argc_ptr_guard, zero_ptr_guard);
+        let new_top = builder.ins().iadd(frame_end, extra_args_slots);
         let no_wrap = builder
             .ins()
             .icmp(IntCC::UnsignedGreaterThanOrEqual, new_top, caller_top);
@@ -3504,7 +3516,6 @@ impl<'a> LowerState<'a> {
             target_ptr,
             offset_of!(DirectCallTarget, param_count) as i32,
         );
-        let argc_v32 = builder.ins().iconst(types::I32, arg_vals.len() as i64);
         let argc_fits_regs = builder.ins().icmp(
             IntCC::UnsignedGreaterThanOrEqual,
             target_reg_count_32,
@@ -3647,6 +3658,29 @@ impl<'a> LowerState<'a> {
             .brif(more_fill, fill_body, &[], fill_done, &[]);
         builder.switch_to_block(fill_done);
 
+        // Populate the callee's unescaped-arguments tail (`reg_base + reg_count .. +argc`)
+        // when `DT_FLAG_UNESCAPED_ARGS` is set.
+        if !arg_vals.is_empty() {
+            let uargs_blk = builder.create_block();
+            builder.set_cold_block(uargs_blk);
+            let after_uargs_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(is_unescaped_args, uargs_blk, &[], after_uargs_blk, &[]);
+            builder.switch_to_block(uargs_blk);
+            builder.seal_block(uargs_blk);
+            let uargs_off = builder.ins().imul(target_reg_count, eight);
+            let uargs_dst_ptr = builder.ins().iadd(callee_regs_ptr, uargs_off);
+            for (i, &av) in arg_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), av, uargs_dst_ptr, (i * 8) as i32);
+            }
+            builder.ins().jump(after_uargs_blk, &[]);
+            builder.switch_to_block(after_uargs_blk);
+            builder.seal_block(after_uargs_blk);
+        }
+
         // Push callee JitFrame.
         let jf_ptr = builder.ins().load(
             self.ptr_ty,
@@ -3781,6 +3815,25 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, reg_base) as i32,
         );
+        let caller_cur_args_base = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, cur_args_base) as i32,
+        );
+        let caller_cur_argc = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, cur_argc) as i32,
+        );
+        let child_cur_args_base =
+            builder
+                .ins()
+                .select(is_unescaped_args, frame_end, caller_cur_args_base);
+        let child_cur_argc = builder
+            .ins()
+            .select(is_unescaped_args, argc_v32, caller_cur_argc);
         let caller_gics_ptr = builder.ins().load(
             self.ptr_ty,
             MemFlagsData::trusted(),
@@ -3830,6 +3883,18 @@ impl<'a> LowerState<'a> {
             child_context_bits,
             self.ctx_ptr,
             offset_of!(JitContext, context_bits) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            child_cur_args_base,
+            self.ctx_ptr,
+            offset_of!(JitContext, cur_args_base) as i32,
+        );
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            child_cur_argc,
+            self.ctx_ptr,
+            offset_of!(JitContext, cur_argc) as i32,
         );
         builder.ins().store(
             MemFlagsData::trusted(),
@@ -3964,6 +4029,18 @@ impl<'a> LowerState<'a> {
                 caller_reg_base,
                 self.ctx_ptr,
                 offset_of!(JitContext, reg_base) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_cur_args_base,
+                self.ctx_ptr,
+                offset_of!(JitContext, cur_args_base) as i32,
+            );
+            b.ins().store(
+                MemFlagsData::trusted(),
+                caller_cur_argc,
+                self.ctx_ptr,
+                offset_of!(JitContext, cur_argc) as i32,
             );
             b.ins().store(
                 MemFlagsData::trusted(),

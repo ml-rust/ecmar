@@ -5828,6 +5828,9 @@ impl Vm {
                                 entry.tier = new_tier;
                                 entry.last_used_epoch = self.code_age_epoch;
                                 entry.no_room_cleanup_epoch = None;
+                                if res.optimize {
+                                    entry.used = false;
+                                }
                                 if self.jit_stats_enabled {
                                     bg_installed_stats = Some((kind, new_bytes, replace_reason));
                                 }
@@ -5838,6 +5841,7 @@ impl Vm {
                                     entry.opt_refusal = None;
                                 } else if let Some(refusal) = res.inline_stats.opt_refusal {
                                     entry.opt_refusal = Some(refusal);
+                                    entry.opt_disabled = true;
                                 }
                             }
                             if failed {
@@ -5876,7 +5880,9 @@ impl Vm {
                                 baseline_unsupported: false,
                                 deopted_pcs: crate::fxhash::FxHashSet::default(),
                                 index_feedback: crate::fxhash::FxHashMap::default(),
-                                opt_disabled: false,
+                                opt_disabled: res.optimize
+                                    && !res.inline_stats.used_opt
+                                    && res.inline_stats.opt_refusal.is_some(),
                                 opt_deopt_count: 0,
                                 opt_refusal: if res.optimize && !res.inline_stats.used_opt {
                                     res.inline_stats.opt_refusal
@@ -5940,11 +5946,19 @@ impl Vm {
                                     jit_active,
                                     &mut self.jit_retired_code,
                                 );
+                                if res.optimize {
+                                    entry.used = false;
+                                }
                                 entry.last_used_epoch = self.code_age_epoch;
                                 entry.no_room_cleanup_epoch = None;
                             }
                             if res.optimize {
                                 entry.optimized = true;
+                                if !res.inline_stats.used_opt
+                                    && res.inline_stats.opt_refusal.is_some()
+                                {
+                                    entry.opt_disabled = true;
+                                }
                             }
                             if failed {
                                 entry.recompile_count = u8::MAX;
@@ -5981,7 +5995,9 @@ impl Vm {
                                     last_used_epoch,
                                     evicted_in_cleanup_epoch: None,
                                     no_room_cleanup_epoch: None,
-                                    opt_disabled: false,
+                                    opt_disabled: res.optimize
+                                        && !res.inline_stats.used_opt
+                                        && res.inline_stats.opt_refusal.is_some(),
                                     opt_deopt_count: 0,
                                     tier_up_disabled: false,
                                 },
@@ -6001,11 +6017,19 @@ impl Vm {
                                     jit_active,
                                     &mut self.jit_retired_code,
                                 );
+                                if res.optimize {
+                                    entry.used = false;
+                                }
                                 entry.last_used_epoch = self.code_age_epoch;
                                 entry.no_room_cleanup_epoch = None;
                             }
                             if res.optimize {
                                 entry.optimized = true;
+                                if !res.inline_stats.used_opt
+                                    && res.inline_stats.opt_refusal.is_some()
+                                {
+                                    entry.opt_disabled = true;
+                                }
                             }
                             if failed {
                                 entry.recompile_count = u8::MAX;
@@ -6042,7 +6066,9 @@ impl Vm {
                                     last_used_epoch,
                                     evicted_in_cleanup_epoch: None,
                                     no_room_cleanup_epoch: None,
-                                    opt_disabled: false,
+                                    opt_disabled: res.optimize
+                                        && !res.inline_stats.used_opt
+                                        && res.inline_stats.opt_refusal.is_some(),
                                     opt_deopt_count: 0,
                                     tier_up_disabled: false,
                                 },
@@ -6093,6 +6119,8 @@ impl Vm {
         };
         let max_recompiles = if is_large_fn || code_len > 256 {
             1
+        } else if code_len > 200 {
+            2
         } else {
             MAX_JIT_RECOMPILES
         };
@@ -8151,6 +8179,8 @@ impl Vm {
         }
         let max_recompiles = if is_large_fn || code_len > 256 {
             1
+        } else if code_len > 200 {
+            2
         } else {
             MAX_JIT_RECOMPILES
         };
@@ -9467,6 +9497,8 @@ impl Vm {
         let is_large_fn = reg_count > 64 || code_len > 512;
         let max_recompiles = if is_large_fn || code_len > 256 {
             1
+        } else if code_len > 200 {
+            2
         } else {
             MAX_JIT_RECOMPILES
         };

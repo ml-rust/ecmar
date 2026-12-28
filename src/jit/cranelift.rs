@@ -1633,6 +1633,8 @@ struct HelperSigs {
     regexp_test: SigRef,
     array_slice: SigRef,
     array_index_of: SigRef,
+    array_splice_1: SigRef,
+    array_concat_1: SigRef,
     regexp_exec: SigRef,
     string_replace: SigRef,
     barrier_cell: SigRef,
@@ -1819,6 +1821,14 @@ impl HelperSigs {
                     types::I32,
                     types::I64,
                 ],
+                types::I64,
+            )),
+            array_splice_1: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I64, types::I64, types::I64],
+                types::I64,
+            )),
+            array_concat_1: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I64, types::I64],
                 types::I64,
             )),
             regexp_test: builder
@@ -13900,6 +13910,10 @@ fn emit_get_prop(
         state.proto.constants.get(name_idx as usize),
         Some(crate::bytecode::Constant::String(s)) if s.as_ref() == "prototype"
     );
+    let is_call_prop = matches!(
+        state.proto.constants.get(name_idx as usize),
+        Some(crate::bytecode::Constant::String(s)) if s.as_ref() == "call"
+    );
     let is_array_index = matches!(
         state.proto.constants.get(name_idx as usize),
         Some(crate::bytecode::Constant::String(s)) if crate::atom::parse_array_index(s).is_some()
@@ -14433,6 +14447,39 @@ fn emit_get_prop(
         builder.ins().jump(done_block, &[]);
 
         builder.switch_to_block(hc_miss);
+        if ic_entries.is_empty() && !has_any_proto {
+            builder.ins().jump(slow_block, &[]);
+        }
+    }
+
+    if is_call_prop {
+        let call_miss = builder.create_block();
+        let expected_ho = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, obj_has_own_prop_bits) as i32,
+        );
+        let expected_call = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, fn_call_bits) as i32,
+        );
+        let ho_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_ho, 0);
+        let call_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_call, 0);
+        let obj_eq_ho = builder.ins().icmp(IntCC::Equal, obj_v, expected_ho);
+        let ok = builder.ins().band(ho_nz, call_nz);
+        let ok = builder.ins().band(ok, obj_eq_ho);
+        let call_hit = builder.create_block();
+        builder.ins().brif(ok, call_hit, &[], call_miss, &[]);
+
+        builder.switch_to_block(call_hit);
+        state.bump_ic_hit(builder);
+        builder.def_var(state.tmp_i64, expected_call);
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(call_miss);
         if ic_entries.is_empty() && !has_any_proto {
             builder.ins().jump(slow_block, &[]);
         }
@@ -20091,6 +20138,128 @@ fn emit_call(
                     has_from_v,
                     from_v,
                 ],
+            );
+            let fast_ret = *builder.inst_results(call_inst).first()?;
+            let fast_ok = builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, fast_ret, TAG_EMPTY);
+            builder.ins().brif(
+                fast_ok,
+                hit_blk,
+                &[BlockArg::Value(fast_ret)],
+                slow_blk,
+                &[],
+            );
+
+            builder.switch_to_block(hit_blk);
+            state.write_reg(builder, dst, hit_val, pc + 1)?;
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(slow_blk);
+            let args_ptr = {
+                let slot = state.args_slot?;
+                let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+                for (i, arg_v) in arg_vals.iter().copied().enumerate() {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), arg_v, ptr, (i * 8) as i32);
+                }
+                ptr
+            };
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            state.flush_fuel(builder);
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+            let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+            let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.call,
+                fn_ptr,
+                &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v, ic_v],
+            );
+            let slow_ret = *builder.inst_results(call_inst).first()?;
+            state.reload_fuel(builder);
+            state.reload_fast_meta(builder);
+            state.check_helper_error_flushed(builder, pc + 1);
+            state.write_reg(builder, dst, slow_ret, pc + 1)?;
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            return Some(false);
+        }
+
+        if argc == 2 && prev_prop_name == Some("splice") {
+            let hit_blk = builder.create_block();
+            let hit_val = builder.append_block_param(hit_blk, types::I64);
+            let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
+            let done_blk = builder.create_block();
+
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, array_splice_1));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.array_splice_1,
+                fn_ptr,
+                &[state.ctx_ptr, this_v, callee_v, arg_vals[0], arg_vals[1]],
+            );
+            let fast_ret = *builder.inst_results(call_inst).first()?;
+            let fast_ok = builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, fast_ret, TAG_EMPTY);
+            builder.ins().brif(
+                fast_ok,
+                hit_blk,
+                &[BlockArg::Value(fast_ret)],
+                slow_blk,
+                &[],
+            );
+
+            builder.switch_to_block(hit_blk);
+            state.write_reg(builder, dst, hit_val, pc + 1)?;
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(slow_blk);
+            let args_ptr = {
+                let slot = state.args_slot?;
+                let ptr = builder.ins().stack_addr(state.ptr_ty, slot, 0);
+                for (i, arg_v) in arg_vals.iter().copied().enumerate() {
+                    builder
+                        .ins()
+                        .store(MemFlagsData::trusted(), arg_v, ptr, (i * 8) as i32);
+                }
+                ptr
+            };
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            state.flush_fuel(builder);
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
+            let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
+            let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.call,
+                fn_ptr,
+                &[state.ctx_ptr, callee_v, this_v, args_ptr, argc_v, ic_v],
+            );
+            let slow_ret = *builder.inst_results(call_inst).first()?;
+            state.reload_fuel(builder);
+            state.reload_fast_meta(builder);
+            state.check_helper_error_flushed(builder, pc + 1);
+            state.write_reg(builder, dst, slow_ret, pc + 1)?;
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            return Some(false);
+        }
+
+        if argc == 1 && prev_prop_name == Some("concat") {
+            let hit_blk = builder.create_block();
+            let hit_val = builder.append_block_param(hit_blk, types::I64);
+            let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
+            let done_blk = builder.create_block();
+
+            let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, array_concat_1));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.array_concat_1,
+                fn_ptr,
+                &[state.ctx_ptr, this_v, callee_v, arg_vals[0]],
             );
             let fast_ret = *builder.inst_results(call_inst).first()?;
             let fast_ok = builder

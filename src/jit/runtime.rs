@@ -660,6 +660,10 @@ pub struct JitHelpers {
     pub string_trim: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Fast path for `Array.prototype.indexOf(x[, from])` (returns `TAG_EMPTY` on slow path).
     pub array_index_of: extern "C" fn(*mut JitContext, u64, u64, u64, i32, u64) -> u64,
+    /// Fast path for `Array.prototype.splice(start, 1)` (returns `TAG_EMPTY` on slow path).
+    pub array_splice_1: extern "C" fn(*mut JitContext, u64, u64, u64, u64) -> u64,
+    /// Fast path for `Array.prototype.concat(other)` (returns `TAG_EMPTY` on slow path).
+    pub array_concat_1: extern "C" fn(*mut JitContext, u64, u64, u64) -> u64,
     /// Fast path + full spec fallback for 1-arg `String.prototype.slice(start)`.
     pub string_slice_1: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Fast path + full spec fallback for 1-arg `String.prototype.split(sep)`.
@@ -797,6 +801,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     string_to_lower_case: jit_string_to_lower_case,
     string_trim: jit_string_trim,
     array_index_of: jit_array_index_of,
+    array_splice_1: jit_array_splice_1,
+    array_concat_1: jit_array_concat_1,
     string_slice_1: jit_string_slice_1,
     string_split_1: jit_string_split_1,
     parse_int_2: jit_parse_int_2,
@@ -7716,6 +7722,305 @@ pub(crate) extern "C" fn jit_array_index_of(
         }
     }
     JsValue::from_int(-1).to_bits()
+}
+
+/// Returns `true` when neither `Array.prototype` nor `Object.prototype` has an own
+/// `Symbol.isConcatSpreadable` property (or the symbol key has never been interned).
+#[inline]
+fn proto_has_no_concat_spreadable_jit(vm: &Vm) -> bool {
+    let Some((id, _)) = vm
+        .symbol_descriptions
+        .iter()
+        .find(|(_, d)| d.as_deref() == Some("Symbol.isConcatSpreadable"))
+    else {
+        return true;
+    };
+    let prefix = crate::vm::SYMBOL_KEY_PREFIX.as_bytes();
+    let mut buf = [0u8; 40];
+    if prefix.len() >= buf.len() {
+        return false;
+    }
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    let mut n = *id;
+    if n == 0 {
+        pos -= 1;
+        tmp[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            tmp[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    let digits = &tmp[pos..];
+    let total = prefix.len() + digits.len();
+    if total > buf.len() {
+        return false;
+    }
+    buf[prefix.len()..total].copy_from_slice(digits);
+    let Ok(key_str) = std::str::from_utf8(&buf[..total]) else {
+        return false;
+    };
+    let Some(atom) = vm.shapes.atoms.lookup(key_str) else {
+        return true;
+    };
+    let key = crate::atom::PropertyKey::String(atom);
+    let Some(arr_proto) = vm.array_proto() else {
+        return false;
+    };
+    let Some(arr_proto_obj) = vm.heap.obj(arr_proto) else {
+        return false;
+    };
+    if arr_proto_obj.is_dict()
+        || vm
+            .heap
+            .get_own_property_key(arr_proto, key, &vm.shapes)
+            .is_some()
+    {
+        return false;
+    }
+    let Some(obj_proto) = arr_proto_obj.proto() else {
+        return true;
+    };
+    let Some(obj_proto_obj) = vm.heap.obj(obj_proto) else {
+        return false;
+    };
+    !obj_proto_obj.is_dict()
+        && obj_proto_obj.proto().is_none()
+        && vm
+            .heap
+            .get_own_property_key(obj_proto, key, &vm.shapes)
+            .is_none()
+}
+
+/// Fast path for `Array.prototype.splice(start, 1)` bypassing `with_ctx_vm_rooted`.
+/// Returns `TAG_EMPTY` on guard failure, holes, OOM, or pending GC safepoint.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_array_splice_1(
+    ctx: *mut JitContext,
+    recv_bits: u64,
+    callee_bits: u64,
+    start_bits: u64,
+    del_bits: u64,
+) -> u64 {
+    let empty = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty;
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty;
+    }
+    // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
+    let vm = unsafe { &mut *vm_ptr };
+    if vm.needs_gc_safepoint() {
+        return empty;
+    }
+    let Some(ch) = JsValue::from_bits(callee_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::NativeFn)
+    else {
+        return empty;
+    };
+    let Some(id) = vm.heap.native_fn(ch) else {
+        return empty;
+    };
+    // `Array.prototype.install` allocates `push` (id-22), `pop` (id-21), `some` (id-2),
+    // `every` (id-1), and `splice` (id) consecutively without intervening native allocations.
+    let id_idx = id.0 as usize;
+    if id_idx < 22
+        || !matches!(
+            vm.natives.get(id_idx),
+            Some(NativeCallable::Builtin(_, None))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 22),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArrayPush)
+            ))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 21),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArrayPop)
+            ))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 2),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArraySome)
+            ))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 1),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArrayEvery)
+            ))
+        )
+    {
+        return empty;
+    }
+    let Some(ah) = JsValue::from_bits(recv_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::Array)
+    else {
+        return empty;
+    };
+    if (!vm.array_props.is_empty() && vm.array_props.contains_key(&ah))
+        || vm.heap.is_maybe_global_this(ah)
+        || !array_species_ok_inner(vm, recv_bits)
+    {
+        return empty;
+    }
+    let (Some(start_i), Some(1)) = (
+        JsValue::from_bits(start_bits).as_int(),
+        JsValue::from_bits(del_bits).as_int(),
+    ) else {
+        return empty;
+    };
+    if start_i < 0 {
+        return empty;
+    }
+    let start = start_i as usize;
+    let Some(elems) = vm.heap.array(ah) else {
+        return empty;
+    };
+    if start >= elems.len() || elems[start..].iter().any(|v| v.is_empty()) {
+        return empty;
+    }
+    let removed_bits = elems[start].to_bits();
+    // Allocate before mutating `ah` so OOM falls back to `jit_call` without double-splicing.
+    let Ok(res) = vm.heap.alloc_inline_array_bits(&[removed_bits]) else {
+        return empty;
+    };
+    let _ = vm.heap.update_array_elems(ah, |a| {
+        let _ = a.remove(start);
+    });
+    JsValue::from_handle(res).to_bits()
+}
+
+/// Fast path for `Array.prototype.concat(other)` bypassing `with_ctx_vm_rooted`.
+/// Returns `TAG_EMPTY` on guard failure, holes, OOM, or pending GC safepoint.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_array_concat_1(
+    ctx: *mut JitContext,
+    recv_bits: u64,
+    callee_bits: u64,
+    arg0_bits: u64,
+) -> u64 {
+    let empty = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty;
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty;
+    }
+    // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
+    let vm = unsafe { &mut *vm_ptr };
+    if vm.needs_gc_safepoint() {
+        return empty;
+    }
+    let Some(ch) = JsValue::from_bits(callee_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::NativeFn)
+    else {
+        return empty;
+    };
+    let Some(id) = vm.heap.native_fn(ch) else {
+        return empty;
+    };
+    // `Array.prototype.install` allocates `push` (id-29), `pop` (id-28), `some` (id-9),
+    // `every` (id-8), and `concat` (id) consecutively without intervening native allocations.
+    let id_idx = id.0 as usize;
+    if id_idx < 29
+        || !matches!(
+            vm.natives.get(id_idx),
+            Some(NativeCallable::Builtin(_, None))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 29),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArrayPush)
+            ))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 28),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArrayPop)
+            ))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 9),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArraySome)
+            ))
+        )
+        || !matches!(
+            vm.natives.get(id_idx - 8),
+            Some(NativeCallable::Builtin(
+                _,
+                Some(crate::ic::BuiltinId::ArrayEvery)
+            ))
+        )
+    {
+        return empty;
+    }
+    let Some(ah1) = JsValue::from_bits(recv_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::Array)
+    else {
+        return empty;
+    };
+    let Some(ah2) = JsValue::from_bits(arg0_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::Array)
+    else {
+        return empty;
+    };
+    if (!vm.array_props.is_empty()
+        && (vm.array_props.contains_key(&ah1) || vm.array_props.contains_key(&ah2)))
+        || vm.heap.is_maybe_global_this(ah1)
+        || vm.heap.is_maybe_global_this(ah2)
+        || vm.heap.cell_proto_index(ah2) != 0
+        || (!vm.instance_protos.is_empty() && vm.instance_protos.contains_key(&ah2))
+        || !array_species_ok_inner(vm, recv_bits)
+        || !proto_has_no_concat_spreadable_jit(vm)
+    {
+        return empty;
+    }
+    let (Some(e1), Some(e2)) = (vm.heap.array(ah1), vm.heap.array(ah2)) else {
+        return empty;
+    };
+    let s1 = e1.as_slice();
+    let s2 = e2.as_slice();
+    if s1.iter().any(|v| v.is_empty()) || s2.iter().any(|v| v.is_empty()) {
+        return empty;
+    }
+    let Some(total_len) = s1.len().checked_add(s2.len()) else {
+        return empty;
+    };
+    if total_len > u32::MAX as usize {
+        return empty;
+    }
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(s1);
+    out.extend_from_slice(s2);
+    let Ok(res) = vm.heap.alloc_array(out) else {
+        return empty;
+    };
+    JsValue::from_handle(res).to_bits()
 }
 
 /// Fast path + full spec fallback for 1-arg `String.prototype.slice(start)`.
