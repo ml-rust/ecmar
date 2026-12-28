@@ -1667,6 +1667,7 @@ pub fn build_graph_with_lookup<'a>(
                             obj: arr_v,
                             name_idx: site.fn_name_idx,
                             ic_idx: site.fn_ic_idx,
+                            has_getter: false,
                             frame: fn_frame,
                         },
                         Repr::Boxed,
@@ -1719,6 +1720,7 @@ pub fn build_graph_with_lookup<'a>(
                                 obj: obj_v,
                                 name_idx,
                                 ic_idx,
+                                has_getter: false,
                                 frame,
                             },
                             Repr::Boxed,
@@ -2396,10 +2398,16 @@ pub fn build_graph_with_lookup<'a>(
                                 frame,
                             }
                         } else {
+                            let has_getter = matches!(
+                                proto.ic_slot(ic_idx as usize),
+                                Some(IcSlot::Full(ic))
+                                    if ic.proto_entries().iter().flatten().any(|p| p.getter.is_some())
+                            );
                             Op::GetProp {
                                 obj: obj_v,
                                 name_idx,
                                 ic_idx,
+                                has_getter,
                                 frame,
                             }
                         };
@@ -2662,8 +2670,7 @@ pub fn build_graph_with_lookup<'a>(
                                 Repr::Boxed,
                                 Facts::unknown(),
                             )
-                        } else if fb.has_other_obj()
-                            || fb.has_other_key()
+                        } else if fb.has_other_key()
                             || fb.has_string_key()
                             || fb.seq_failed()
                             || (is_deopted && fb.is_empty())

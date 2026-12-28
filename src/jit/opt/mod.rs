@@ -999,6 +999,8 @@ pub enum Op {
         name_idx: u16,
         /// Inline cache slot index.
         ic_idx: u16,
+        /// True when the IC has recorded getter entries (routed to old tier 2 until inline getters land).
+        has_getter: bool,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -2590,7 +2592,10 @@ fn op_is_general_form(op: &Op, omit_try_ops: bool) -> bool {
     matches!(
         op,
         Op::BytecodeOp { .. }
-            | Op::GetProp { .. }
+            | Op::GetProp {
+                has_getter: true,
+                ..
+            }
             | Op::SetProp { .. }
             | Op::GetIndexSlow { .. }
             | Op::GenericBit { .. }
