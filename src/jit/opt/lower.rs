@@ -5382,10 +5382,12 @@ impl<'a> LowerState<'a> {
                 let flag = builder
                     .ins()
                     .load(types::I8, MemFlagsData::trusted(), ptr, 0);
-                let arr_bit = builder
+                let want_mask =
+                    i64::from(crate::vm::Vm::ITER_INTACT_ARRAY | crate::vm::Vm::ITER_INTACT_STRING);
+                let intact_bits = builder.ins().band_imm_s(flag, want_mask);
+                let not_intact = builder
                     .ins()
-                    .band_imm_s(flag, i64::from(crate::vm::Vm::ITER_INTACT_ARRAY));
-                let not_intact = builder.ins().icmp_imm_s(IntCC::Equal, arr_bit, 0);
+                    .icmp_imm_s(IntCC::NotEqual, intact_bits, want_mask);
                 self.emit_deopt_if(builder, not_intact, *frame);
                 let true_v = builder.ins().iconst(types::I8, 1);
                 self.set_val(id, true_v, Repr::Bool);
