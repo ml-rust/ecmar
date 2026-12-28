@@ -246,6 +246,10 @@ pub fn is_graph_fast_call_eligible(graph: &OptGraph) -> bool {
                     | Op::PopTry
                     | Op::GetPrivate { .. }
                     | Op::SetPrivate { .. }
+                    | Op::GetGlobal { .. }
+                    | Op::SetGlobal { .. }
+                    | Op::LoadConstStr { .. }
+                    | Op::GetSuperProp { .. }
             ) {
                 return false;
             }
