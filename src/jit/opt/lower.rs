@@ -4661,7 +4661,89 @@ impl<'a> LowerState<'a> {
                     self.set_val(id, res, Repr::I32);
                 }
             }
-            Op::GenericArith { frame, .. } | Op::GenericToNumeric { frame, .. } => {
+            Op::GenericArith {
+                op: ArithOp::Neg,
+                lhs,
+                rhs: None,
+                frame,
+            } => {
+                let Some((lv, lr)) = self.get_val(*lhs) else {
+                    return false;
+                };
+                let lb = self.box_to_i64(builder, lv, lr);
+                let int_blk = builder.create_block();
+                let int_ok_blk = builder.create_block();
+                let int_f64_blk = builder.create_block();
+                let f64_blk = builder.create_block();
+                let check_f64_blk = builder.create_block();
+                let deopt_blk = builder.create_block();
+                builder.set_cold_block(deopt_blk);
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I64);
+
+                let l_is_i = self.is_int(builder, lb);
+                builder.ins().brif(l_is_i, int_blk, &[], check_f64_blk, &[]);
+
+                builder.switch_to_block(int_blk);
+                let li = builder.ins().ireduce(types::I32, lb);
+                let is_zero = builder.ins().icmp_imm_s(IntCC::Equal, li, 0);
+                let is_min = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, li, i64::from(i32::MIN));
+                let need_f64 = builder.ins().bor(is_zero, is_min);
+                builder
+                    .ins()
+                    .brif(need_f64, int_f64_blk, &[], int_ok_blk, &[]);
+
+                builder.switch_to_block(int_ok_blk);
+                let neg_i = builder.ins().ineg(li);
+                let neg_i_boxed = self.box_i32(builder, neg_i);
+                builder
+                    .ins()
+                    .jump(done_blk, &[BlockArg::Value(neg_i_boxed)]);
+
+                builder.switch_to_block(int_f64_blk);
+                let li_f = builder.ins().fcvt_from_sint(types::F64, li);
+                let neg_li_f = builder.ins().fneg(li_f);
+                let neg_li_f_boxed = self.box_f64(builder, neg_li_f);
+                builder
+                    .ins()
+                    .jump(done_blk, &[BlockArg::Value(neg_li_f_boxed)]);
+
+                builder.switch_to_block(check_f64_blk);
+                let l_is_f = self.is_f64(builder, lb);
+                builder.ins().brif(l_is_f, f64_blk, &[], deopt_blk, &[]);
+
+                builder.switch_to_block(f64_blk);
+                let lf = builder.ins().bitcast(types::F64, MemFlagsData::new(), lb);
+                let neg_f = builder.ins().fneg(lf);
+                let neg_f_boxed = self.box_f64(builder, neg_f);
+                builder
+                    .ins()
+                    .jump(done_blk, &[BlockArg::Value(neg_f_boxed)]);
+
+                builder.switch_to_block(deopt_blk);
+                let always = builder.ins().iconst(types::I8, 1);
+                self.emit_deopt_if(builder, always, *frame);
+                let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                builder.ins().jump(done_blk, &[BlockArg::Value(undef)]);
+
+                builder.switch_to_block(done_blk);
+                self.set_val(id, out_param, Repr::Boxed);
+            }
+            Op::GenericToNumeric { src, frame } => {
+                let Some((sv, sr)) = self.get_val(*src) else {
+                    return false;
+                };
+                let sb = self.box_to_i64(builder, sv, sr);
+                let is_i = self.is_int(builder, sb);
+                let is_f = self.is_f64(builder, sb);
+                let is_num = builder.ins().bor(is_i, is_f);
+                let not_num = builder.ins().bxor_imm_u(is_num, 1);
+                self.emit_deopt_if(builder, not_num, *frame);
+                self.set_val(id, sb, Repr::Boxed);
+            }
+            Op::GenericArith { frame, .. } => {
                 let is_inlined = self
                     .graph
                     .frames
@@ -5487,8 +5569,16 @@ impl<'a> LowerState<'a> {
                     .icmp_imm_s(IntCC::Equal, prefix, ARRAY_HANDLE_PREFIX);
                 let cell_off = builder.ins().ireduce(types::I32, ab);
                 let off_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off, 0);
+                let proto_clean = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, object_proto_clean) as i32,
+                );
+                let clean_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, proto_clean, 0);
                 let arr_ok = builder.ins().band(arena_ok, is_arr);
                 let arr_ok = builder.ins().band(arr_ok, off_nz);
+                let arr_ok = builder.ins().band(arr_ok, clean_ok);
                 builder.ins().brif(arr_ok, kind_blk, &[], slow_blk, &[]);
 
                 builder.switch_to_block(kind_blk);
@@ -5707,11 +5797,8 @@ impl<'a> LowerState<'a> {
                 lhs,
                 rhs,
                 frame,
-            } => {
-                if !matches!(kind, CmpKind::StrictEq | CmpKind::StrictNe) {
-                    let dst = self.graph.pc_dst.get(inst_pc as usize).copied().flatten();
-                    self.emit_bytecode_op(builder, id, inst_pc, dst, *frame, result_repr);
-                } else {
+            } => match kind {
+                CmpKind::StrictEq | CmpKind::StrictNe => {
                     let (Some((lv, lr)), Some((rv, rr))) = (self.get_val(*lhs), self.get_val(*rhs))
                     else {
                         return false;
@@ -5726,7 +5813,86 @@ impl<'a> LowerState<'a> {
                     };
                     self.set_val(id, res, Repr::Bool);
                 }
-            }
+                CmpKind::Eq | CmpKind::Ne => {
+                    let (Some((lv, lr)), Some((rv, rr))) = (self.get_val(*lhs), self.get_val(*rhs))
+                    else {
+                        return false;
+                    };
+                    let lb = self.box_to_i64(builder, lv, lr);
+                    let rb = self.box_to_i64(builder, rv, rr);
+                    let done_blk = builder.create_block();
+                    let out_p = builder.append_block_param(done_blk, types::I8);
+                    let check_same_kind_blk = builder.create_block();
+                    let same_kind_blk = builder.create_block();
+                    let deopt_blk = builder.create_block();
+                    builder.set_cold_block(deopt_blk);
+
+                    let l_is_null = builder.ins().icmp_imm_s(IntCC::Equal, lb, TAG_NULL);
+                    let l_is_undef = builder.ins().icmp_imm_s(IntCC::Equal, lb, TAG_UNDEFINED);
+                    let l_is_nullish = builder.ins().bor(l_is_null, l_is_undef);
+                    let r_is_null = builder.ins().icmp_imm_s(IntCC::Equal, rb, TAG_NULL);
+                    let r_is_undef = builder.ins().icmp_imm_s(IntCC::Equal, rb, TAG_UNDEFINED);
+                    let r_is_nullish = builder.ins().bor(r_is_null, r_is_undef);
+                    let either_nullish = builder.ins().bor(l_is_nullish, r_is_nullish);
+                    let both_nullish = builder.ins().band(l_is_nullish, r_is_nullish);
+                    builder.ins().brif(
+                        either_nullish,
+                        done_blk,
+                        &[BlockArg::Value(both_nullish)],
+                        check_same_kind_blk,
+                        &[],
+                    );
+
+                    builder.switch_to_block(check_same_kind_blk);
+                    let l_is_num = {
+                        let li = self.is_int(builder, lb);
+                        let lf = self.is_f64(builder, lb);
+                        builder.ins().bor(li, lf)
+                    };
+                    let r_is_num = {
+                        let ri = self.is_int(builder, rb);
+                        let rf = self.is_f64(builder, rb);
+                        builder.ins().bor(ri, rf)
+                    };
+                    let both_num = builder.ins().band(l_is_num, r_is_num);
+                    let l_is_bool = self.is_bool(builder, lb);
+                    let r_is_bool = self.is_bool(builder, rb);
+                    let both_bool = builder.ins().band(l_is_bool, r_is_bool);
+                    let lp = builder.ins().ushr_imm_u(lb, 32);
+                    let rp = builder.ins().ushr_imm_u(rb, 32);
+                    let str_pref = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+                    let l_is_str = builder.ins().icmp(IntCC::Equal, lp, str_pref);
+                    let r_is_str = builder.ins().icmp(IntCC::Equal, rp, str_pref);
+                    let both_str = builder.ins().band(l_is_str, r_is_str);
+                    let same_kind = builder.ins().bor(both_num, both_bool);
+                    let same_kind = builder.ins().bor(same_kind, both_str);
+                    builder
+                        .ins()
+                        .brif(same_kind, same_kind_blk, &[], deopt_blk, &[]);
+
+                    builder.switch_to_block(same_kind_blk);
+                    let eq = self.emit_strict_eq_boxed(builder, lb, rb);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(eq)]);
+
+                    builder.switch_to_block(deopt_blk);
+                    let always = builder.ins().iconst(types::I8, 1);
+                    self.emit_deopt_if(builder, always, *frame);
+                    let false_i8 = builder.ins().iconst(types::I8, 0);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(false_i8)]);
+
+                    builder.switch_to_block(done_blk);
+                    let res = if matches!(kind, CmpKind::Ne) {
+                        builder.ins().bxor_imm_u(out_p, 1)
+                    } else {
+                        out_p
+                    };
+                    self.set_val(id, res, Repr::Bool);
+                }
+                _ => {
+                    let dst = self.graph.pc_dst.get(inst_pc as usize).copied().flatten();
+                    self.emit_bytecode_op(builder, id, inst_pc, dst, *frame, result_repr);
+                }
+            },
             Op::Truthy(src) => {
                 let Some((v, repr)) = self.get_val(*src) else {
                     return false;
@@ -7869,6 +8035,7 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let cell_off = builder.ins().ireduce(types::I32, ob);
                 let hdr = self.emit_arena_hdr(builder, cell_off);
+                self.bump_ic_hit(builder);
                 if (*slot as usize) < INLINE_PROP_SLOTS {
                     let val = builder.ins().load(
                         types::I64,
@@ -7905,6 +8072,7 @@ impl<'a> LowerState<'a> {
                 let vb = self.box_to_i64(builder, vv, vr);
                 let cell_off = builder.ins().ireduce(types::I32, ob);
                 let hdr = self.emit_arena_hdr(builder, cell_off);
+                self.bump_ic_hit(builder);
                 if (*slot as usize) < INLINE_PROP_SLOTS {
                     builder
                         .ins()

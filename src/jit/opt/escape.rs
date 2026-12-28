@@ -57,6 +57,72 @@ pub fn run_escape(graph: &mut OptGraph) {
     }
     fuse_new_object_with_shape(graph);
     fuse_concat_n(graph);
+    detect_uneliminated_loop_virtual_objects(graph);
+}
+
+fn detect_uneliminated_loop_virtual_objects(graph: &mut OptGraph) {
+    if graph.needs_virtual_deopt_materialization {
+        return;
+    }
+    let dom = DomTree::compute(graph);
+    let loop_info = super::LoopInfo::find_loops(graph, &dom);
+    if loop_info.loops.is_empty() {
+        return;
+    }
+    let mut loop_objs: HashSet<ValId> = HashSet::new();
+    for (bi, b) in graph.blocks.iter().enumerate() {
+        let bb = BlockId(bi as u32);
+        if !loop_info.loops.iter().any(|lp| lp.body_set.contains(&bb)) {
+            continue;
+        }
+        for inst in &b.insts {
+            if matches!(
+                inst.op,
+                Op::NewObject { .. } | Op::NewObjectWithShape { .. } | Op::AllocObject { .. }
+            ) {
+                loop_objs.insert(inst.id);
+            }
+        }
+    }
+    if loop_objs.is_empty() {
+        return;
+    }
+    for b in &graph.blocks {
+        match b.term {
+            Terminator::Return(v) => {
+                loop_objs.remove(&v);
+            }
+            Terminator::Branch { cond, .. } => {
+                loop_objs.remove(&cond);
+            }
+            Terminator::Jump(_) | Terminator::Deopt { .. } | Terminator::Unreachable => {}
+        }
+        for inst in &b.insts {
+            match &inst.op {
+                Op::CheckShape { .. }
+                | Op::CheckShapeWritable { .. }
+                | Op::LoadField { .. }
+                | Op::GetProp { .. }
+                | Op::GetPropPoly { .. }
+                | Op::GetPropMega { .. } => {}
+                Op::StoreField { val, .. }
+                | Op::SetProp { val, .. }
+                | Op::SetPropPoly { val, .. }
+                | Op::SetPropMega { val, .. }
+                | Op::SetPropTransition { val, .. } => {
+                    loop_objs.remove(val);
+                }
+                _ => {
+                    visit_op_operands(&inst.op, |v| {
+                        loop_objs.remove(&v);
+                    });
+                }
+            }
+        }
+    }
+    if !loop_objs.is_empty() {
+        graph.needs_virtual_deopt_materialization = true;
+    }
 }
 
 fn run_escape_iter(graph: &mut OptGraph) -> bool {
@@ -396,6 +462,7 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
 
     if !frame_cands.is_empty() {
         let mut newly_escaped: Vec<ValId> = Vec::new();
+        let mut frame_escaped_objs: Vec<(ValId, usize)> = Vec::new();
         loop {
             let mut surviving_frames: HashSet<u32> = HashSet::new();
             for (bi, b) in graph.blocks.iter().enumerate() {
@@ -416,7 +483,10 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
             for &frame in &surviving_frames {
                 if let Some(cands) = frame_cands.get(&frame) {
                     for &c in cands {
-                        if candidates.contains_key(&c) {
+                        if let Some(&(def_bi, kind)) = candidates.get(&c) {
+                            if kind == AllocKind::Object {
+                                frame_escaped_objs.push((c, def_bi));
+                            }
                             newly_escaped.push(c);
                         }
                     }
@@ -429,8 +499,23 @@ fn run_escape_iter(graph: &mut OptGraph) -> bool {
                 candidates.remove(&c);
             }
             if candidates.is_empty() {
-                return false;
+                break;
             }
+        }
+        if !frame_escaped_objs.is_empty() {
+            let loop_info = super::LoopInfo::find_loops(graph, &dom);
+            if frame_escaped_objs.iter().any(|&(_, def_bi)| {
+                let def_bb = BlockId(def_bi as u32);
+                loop_info
+                    .loops
+                    .iter()
+                    .any(|lp| lp.body_set.contains(&def_bb))
+            }) {
+                graph.needs_virtual_deopt_materialization = true;
+            }
+        }
+        if candidates.is_empty() {
+            return false;
         }
     }
 

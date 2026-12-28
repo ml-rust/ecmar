@@ -2164,6 +2164,9 @@ pub struct OptGraph {
     pub pc_dst: Vec<Option<u16>>,
     /// Validity cells pinned by prototype-chain IC guards embedded as raw pointers in code.
     pub validity_cells: Vec<crate::vm::ValidityCellGuard>,
+    /// Set by `escape` when a non-escaping loop-local object could not be eliminated solely
+    /// because of a surviving `FrameState` reference (needs virtual-object deopt materialization).
+    pub needs_virtual_deopt_materialization: bool,
 }
 
 impl OptGraph {
@@ -2182,6 +2185,7 @@ impl OptGraph {
             osr_entry: None,
             pc_dst: Vec::new(),
             validity_cells: Vec::new(),
+            needs_virtual_deopt_materialization: false,
         }
     }
 
@@ -2748,6 +2752,13 @@ pub fn try_build_ir<'a>(
         lookup_callee,
     )?;
     optimize(&mut graph);
+    if graph.needs_virtual_deopt_materialization {
+        return Err(OptRefusalReason::GeneralForm {
+            op_name: "VirtualObject",
+            pc: 0,
+            in_loop: true,
+        });
+    }
     let dom = DomTree::compute(&graph);
     let loop_info = LoopInfo::find_loops(&graph, &dom);
     let mut loop_blocks: HashSet<BlockId> = HashSet::new();
