@@ -1640,6 +1640,12 @@ impl<'a> LowerState<'a> {
             return;
         }
         self.emit_frame_flush(builder, frame);
+        self.emit_error_return(builder, frame);
+    }
+
+    /// Returns `JIT_STATUS_ERROR` after recording where the error happened. The VM looks up the
+    /// active `try` handlers by that PC, so it must not keep the value of an earlier exit.
+    fn emit_error_return(&mut self, builder: &mut FunctionBuilder<'_>, frame: u32) {
         let (site_idx, resume_pc) = self.record_deopt_site(frame, DeoptKind::Other);
         let pc_v = builder.ins().iconst(types::I32, i64::from(resume_pc));
         builder.ins().store(
@@ -3053,10 +3059,7 @@ impl<'a> LowerState<'a> {
         if self.has_fuel_limit {
             self.flush_fuel(builder);
         }
-        let err_code = builder
-            .ins()
-            .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
-        builder.ins().return_(&[err_code]);
+        self.emit_error_return(builder, frame);
 
         builder.switch_to_block(ok_blk);
         let fresh_regs_ptr = builder.ins().load(
@@ -4272,6 +4275,10 @@ impl<'a> LowerState<'a> {
                         DeoptKind::Other,
                         JIT_STATUS_BAILOUT,
                     );
+                    // The exit returned; anything after the throw is unreachable.
+                    let dead_blk = builder.create_block();
+                    builder.set_cold_block(dead_blk);
+                    builder.switch_to_block(dead_blk);
                     let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
                     self.set_val(id, undef, Repr::Boxed);
                 } else {
