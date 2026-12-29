@@ -7,9 +7,9 @@ use crate::ast::{
 };
 use crate::bytecode::{DERIVED_BRAND_PREFIX, LazyCapture, OpCode, PRIVATE_CLAIM_PREFIX};
 use crate::compiler::scope::{
-    CapturePlan, Compiler, FuncState, LoopCtx, MAX_CAPTURE_PASSES, PrivateNameInfo, PrivateScope,
-    TryCtx, capture_hint_key, expr_mentions_ident, next_super_name, params_mention_ident,
-    pattern_binds_name, stmts_mention_ident,
+    CapturePlan, Compiler, FuncState, LoopCtx, MAX_CAPTURE_PASSES, ObjectScope, PrivateNameInfo,
+    PrivateScope, TryCtx, capture_hint_key, expr_mentions_ident, next_super_name,
+    params_mention_ident, pattern_binds_name, stmts_mention_ident,
 };
 use crate::error::{EcmaError, EcmaResult};
 
@@ -1792,12 +1792,7 @@ impl Compiler {
                         let hit_reg = c.alloc_temp()?;
                         let obj_reg = c.alloc_temp()?;
                         let name_idx = c.cur_mut()?.add_string_const(name)?;
-                        c.cur_mut()?.emit(OpCode::HasWithProp {
-                            dst: hit_reg,
-                            name_idx,
-                            out_obj: obj_reg,
-                            max_depth,
-                        });
+                        c.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
                         if let Some(e) = init {
                             c.compile_expr_named(e, tmp, name)?;
                         } else {
@@ -1892,7 +1887,7 @@ impl Compiler {
                 VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
             );
             if let Some(e) = init {
-                if kind == VarKind::Var && self.cur()?.with_depth > self.cur()?.outer_with_depth {
+                if kind == VarKind::Var && self.cur()?.with_depth() > self.cur()?.outer_with_depth {
                     if !existed {
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                     }
@@ -1902,12 +1897,7 @@ impl Compiler {
                         let hit_reg = c.alloc_temp()?;
                         let obj_reg = c.alloc_temp()?;
                         let name_idx = c.cur_mut()?.add_string_const(name)?;
-                        c.cur_mut()?.emit(OpCode::HasWithProp {
-                            dst: hit_reg,
-                            name_idx,
-                            out_obj: obj_reg,
-                            max_depth,
-                        });
+                        c.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
                         c.compile_expr_named(e, tmp, name)?;
                         let j_miss = c.cur_mut()?.emit(OpCode::JumpIfFalse {
                             cond: hit_reg,
@@ -2007,7 +1997,7 @@ impl Compiler {
             };
             if is_annex_b {
                 self.emit_load_local(block_reg)?;
-                self.emit_set_script_var(&name, block_reg)?;
+                self.emit_set_script_func(&name, block_reg)?;
             }
             return Ok(());
         }
@@ -2015,7 +2005,7 @@ impl Compiler {
             self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
                 c.compile_func_value(func, tmp)?;
-                c.emit_set_script_var(&name, tmp)?;
+                c.emit_set_script_func(&name, tmp)?;
                 if c.is_module
                     && let Some(exp) = c.exported_bindings.get(&name).cloned()
                 {
@@ -2394,7 +2384,7 @@ impl Compiler {
             && bind_this_as.is_none()
             && effective_super.is_none()
             && self.private_scopes.is_empty()
-            && self.cur()?.with_depth == 0
+            && self.cur()?.with_depth() == 0
             && func.body.len() >= 3;
         if can_defer
             && let Some(candidate_names) =
@@ -2460,7 +2450,9 @@ impl Compiler {
             return Ok(());
         }
 
-        let outer_with = self.cur().map_or(0, |s| s.with_depth);
+        let outer_scopes = self
+            .cur()
+            .map_or_else(|_| Vec::new(), |s| s.object_scopes.clone());
         let hint_key = capture_hint_key(func);
         let finished_mark = self.finished.len();
         let private_mark = self.private_scopes.len();
@@ -2491,8 +2483,8 @@ impl Compiler {
             state.is_static_init = func.name.as_deref() == Some("<static_init>");
             state.eval_param_names = eval_param_names.clone();
             state.eval_lex_names = eval_lex_names.clone();
-            state.with_depth = outer_with;
-            state.outer_with_depth = outer_with;
+            state.outer_with_depth = outer_scopes.len() as u32;
+            state.object_scopes.clone_from(&outer_scopes);
             state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
             state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
             state.capture_plan = plan;
@@ -2745,7 +2737,11 @@ impl Compiler {
             }
         }
 
+        if self.cur()?.capture_plan.eval_params {
+            self.emit_push_eval_scope()?;
+        }
         if has_param_inits {
+            self.cur_mut()?.in_params = true;
             for &(reg, _, _, _) in &param_inits {
                 self.set_local_tdz(reg, true);
             }
@@ -2759,6 +2755,7 @@ impl Compiler {
                 }
                 self.set_local_tdz(reg, false);
             }
+            self.cur_mut()?.in_params = false;
         }
 
         if func.is_generator {
@@ -2828,6 +2825,10 @@ impl Compiler {
                 }
                 self.pop_scope()?;
             }
+        }
+
+        if self.cur()?.capture_plan.eval_body {
+            self.emit_push_eval_scope()?;
         }
 
         let desugared_body = desugar_using_stmts(&func.body);
@@ -4942,8 +4943,7 @@ impl Compiler {
         self.cur_mut()?.emit(OpCode::PushWith { obj: obj_reg });
         let loop_depth = self.cur()?.loops.len();
         let state = self.cur_mut()?;
-        state.with_depth += 1;
-        state.with_scope_depths.push(state.scope_depth);
+        state.object_scopes.push(ObjectScope::With);
         state.try_stack.push(TryCtx {
             finally_body: None,
             iter_close: None,
@@ -4956,8 +4956,7 @@ impl Compiler {
         };
         let state = self.cur_mut()?;
         state.try_stack.pop();
-        state.with_scope_depths.pop();
-        state.with_depth = state.with_depth.saturating_sub(1);
+        state.object_scopes.pop();
         state.emit(OpCode::PopWith);
         res
     }

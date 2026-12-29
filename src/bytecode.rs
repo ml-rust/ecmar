@@ -52,6 +52,8 @@ pub struct LazyCapture {
     pub tdz: bool,
     /// Whether assignment throws only in strict mode (the name of a function expression).
     pub strict_only_const: bool,
+    /// Number of [`EvalScope`]s outside the binding's scope.
+    pub with_level: u32,
 }
 
 /// Compact register-machine instruction.
@@ -997,7 +999,9 @@ pub enum OpCode {
         name_idx: u16,
         /// Destination register receiving the matching scope object on hit.
         out_obj: u16,
-        /// Maximum number of innermost `with` objects to search (`0` = all).
+        /// Number of innermost `with` objects to skip.
+        min_depth: u16,
+        /// End of the search, as a number of innermost `with` objects (`0` = all).
         max_depth: u16,
     },
     /// Completes a `finally` block, rethrowing any pending exception targeting it.
@@ -1174,6 +1178,21 @@ pub struct EvalPrivateName {
     pub brand_slot: String,
 }
 
+/// Object around a direct `eval` call whose properties are variables there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvalScope {
+    /// Next entry of the `with` scope stack.
+    With,
+    /// Variables that direct `eval` declared in a function. The context slot is `undefined`
+    /// until there is one.
+    Vars {
+        /// Parent links to walk from the calling frame's lexical context.
+        depth: u16,
+        /// Slot index inside the target context.
+        slot: u16,
+    },
+}
+
 /// Bindings that the code of one direct `eval` call can reach.
 #[derive(Debug, Clone, Default)]
 pub struct EvalEnv {
@@ -1190,12 +1209,14 @@ pub struct EvalEnv {
     /// `(depth, slot)` of the initialized flag and of `this` of the enclosing derived
     /// constructor, so `eval("super(...)")` updates them.
     pub derived_this: Option<[(u16, u16); 2]>,
-    /// Whether the call is inside a `with` statement.
-    pub in_with: bool,
-    /// Per-name `with` search limits (`0` = check no enclosing `with`s; `k > 0` = check
-    /// at most `k` innermost enclosing `with`s) for bindings in `captures` declared
-    /// inside at least one enclosing `with`.
-    pub with_limits: Vec<(String, u16)>,
+    /// Objects around the call, outermost first.
+    pub scopes: Vec<EvalScope>,
+    /// Index in `scopes` of the variables that sloppy evaluated code declares. They are
+    /// globals without it.
+    pub var_scope: Option<u32>,
+    /// Names of block-scoped lexical bindings between the call and the calling function's
+    /// variables. `var` declarations of sloppy evaluated code must not repeat them.
+    pub block_names: Vec<String>,
 }
 
 /// `FunctionProto::call_flags`: function is declared `async`.
