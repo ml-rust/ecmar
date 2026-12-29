@@ -3322,7 +3322,6 @@ impl Heap {
     #[inline]
     pub(crate) fn can_minor_collect(&self) -> bool {
         self.max_heap_bytes > 0
-            && !self.gc.gc_stress()
             && self.full_trigger_bytes() < self.next_full_trigger
             && !self.arena_pressure()
             && self.nursery_full()

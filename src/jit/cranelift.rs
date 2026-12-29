@@ -1246,7 +1246,7 @@ pub fn is_eligible(proto: &FunctionProto) -> bool {
     if reg_count > 64 || code_len > 512 {
         has_loop_back && trampoline_ops * 10 < code_len
     } else {
-        has_loop_back || trampoline_ops * 2 < code_len || single_op_count == 0
+        has_loop_back || trampoline_ops * 2 < code_len
     }
 }
 

@@ -1038,6 +1038,7 @@ struct Utf8SubjectCache {
     gc_runs: u64,
     unicode: bool,
     encoded: bool,
+    pua_surrogates: bool,
     /// When `encoded && unicode`, only cached if `!has_lone` (marker is fixed `'\u{FDD0}'`,
     /// independent of `pattern_source`).
     text: Arc<str>,
@@ -1051,16 +1052,19 @@ pub(crate) enum CachedSubject {
     /// Subject is flat ASCII (byte offset == UTF-16 offset, O(1) borrowed from heap).
     Ascii,
     /// Subject is non-ASCII (either plain UTF-8 or Plane-16/UTF-8 encoded) stored in `Arc<str>`.
-    /// When `encoded` is `true`, byte offsets are indexed via `pua_char_utf16_len(ch, unicode)`.
+    /// When `encoded` is `true`, byte offsets are indexed via
+    /// `pua_char_utf16_len(ch, unicode, pua_surrogates)`.
     /// When `encoded` is `false`, byte offsets are standard UTF-8.
     NonAscii {
         text: Arc<str>,
         encoded: bool,
+        pua_surrogates: bool,
         is_utf16_storage: bool,
     },
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn step_u16_to_byte(
     text: &str,
     mut u16_pos: usize,
@@ -1068,12 +1072,13 @@ fn step_u16_to_byte(
     target_u16: usize,
     unicode: bool,
     encoded: bool,
+    pua_surrogates: bool,
     floor: bool,
 ) -> (usize, usize) {
     let tail = text.get(byte_pos..).unwrap_or("");
     for (rel_byte, ch) in tail.char_indices() {
         let w = if encoded {
-            pua_char_utf16_len(ch, unicode)
+            pua_char_utf16_len(ch, unicode, pua_surrogates)
         } else {
             ch.len_utf16()
         };
@@ -1097,6 +1102,7 @@ fn step_byte_to_u16(
     target_byte: usize,
     unicode: bool,
     encoded: bool,
+    pua_surrogates: bool,
 ) -> (usize, usize) {
     let clamped = target_byte.min(text.len());
     if clamped <= byte_pos {
@@ -1105,7 +1111,7 @@ fn step_byte_to_u16(
     let slice = text.get(byte_pos..clamped).unwrap_or("");
     for ch in slice.chars() {
         u16_pos += if encoded {
-            pua_char_utf16_len(ch, unicode)
+            pua_char_utf16_len(ch, unicode, pua_surrogates)
         } else {
             ch.len_utf16()
         };
@@ -1147,8 +1153,8 @@ impl RegExpFast {
     }
 
     /// Converts a UTF-16 code-unit offset to a byte offset in `text`, reusing the incremental
-    /// cursor when `utf8_subject` matches `(handle, gc_runs, unicode, encoded)` and
-    /// `target_u16 >= cursor_u16`.
+    /// cursor when `utf8_subject` matches `(handle, gc_runs, unicode, encoded, pua_surrogates)`
+    /// and `target_u16 >= cursor_u16`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn utf16_to_byte_cached(
         &mut self,
@@ -1158,6 +1164,7 @@ impl RegExpFast {
         target_u16: usize,
         unicode: bool,
         encoded: bool,
+        pua_surrogates: bool,
         floor: bool,
     ) -> usize {
         if target_u16 == 0 {
@@ -1168,6 +1175,7 @@ impl RegExpFast {
                 && c.gc_runs == gc_runs
                 && c.unicode == unicode
                 && c.encoded == encoded
+                && c.pua_surrogates == pua_surrogates
         }) {
             Some(c) if target_u16 >= c.cursor_u16 && c.cursor_byte <= text.len() => {
                 (c.cursor_u16, c.cursor_byte)
@@ -1175,13 +1183,21 @@ impl RegExpFast {
             _ => (0, 0),
         };
         let (new_u16, new_byte) = step_u16_to_byte(
-            text, start_u16, start_byte, target_u16, unicode, encoded, floor,
+            text,
+            start_u16,
+            start_byte,
+            target_u16,
+            unicode,
+            encoded,
+            pua_surrogates,
+            floor,
         );
         if let Some(c) = self.utf8_subject.as_mut().filter(|c| {
             c.handle == handle
                 && c.gc_runs == gc_runs
                 && c.unicode == unicode
                 && c.encoded == encoded
+                && c.pua_surrogates == pua_surrogates
         }) {
             c.cursor_u16 = new_u16;
             c.cursor_byte = new_byte;
@@ -1190,8 +1206,8 @@ impl RegExpFast {
     }
 
     /// Converts a byte offset in `text` to a UTF-16 code-unit offset, reusing the incremental
-    /// cursor when `utf8_subject` matches `(handle, gc_runs, unicode, encoded)` and
-    /// `target_byte >= cursor_byte`.
+    /// cursor when `utf8_subject` matches `(handle, gc_runs, unicode, encoded, pua_surrogates)`
+    /// and `target_byte >= cursor_byte`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn byte_to_utf16_cached(
         &mut self,
@@ -1201,6 +1217,7 @@ impl RegExpFast {
         target_byte: usize,
         unicode: bool,
         encoded: bool,
+        pua_surrogates: bool,
     ) -> usize {
         if target_byte == 0 {
             return 0;
@@ -1211,19 +1228,28 @@ impl RegExpFast {
                 && c.gc_runs == gc_runs
                 && c.unicode == unicode
                 && c.encoded == encoded
+                && c.pua_surrogates == pua_surrogates
         }) {
             Some(c) if clamped >= c.cursor_byte && c.cursor_byte <= text.len() => {
                 (c.cursor_u16, c.cursor_byte)
             }
             _ => (0, 0),
         };
-        let (new_u16, new_byte) =
-            step_byte_to_u16(text, start_u16, start_byte, clamped, unicode, encoded);
+        let (new_u16, new_byte) = step_byte_to_u16(
+            text,
+            start_u16,
+            start_byte,
+            clamped,
+            unicode,
+            encoded,
+            pua_surrogates,
+        );
         if let Some(c) = self.utf8_subject.as_mut().filter(|c| {
             c.handle == handle
                 && c.gc_runs == gc_runs
                 && c.unicode == unicode
                 && c.encoded == encoded
+                && c.pua_surrogates == pua_surrogates
         }) {
             c.cursor_u16 = new_u16;
             c.cursor_byte = new_byte;
@@ -1404,6 +1430,7 @@ fn record_statics_encoded(
     s_val: JsValue,
     encoded: &str,
     unicode: bool,
+    pua_surrogates: bool,
     caps: &[Span],
 ) {
     let (Some(h), Some(&Some((raw_start, raw_end)))) = (s_val.as_handle(), caps.first()) else {
@@ -1419,9 +1446,15 @@ fn record_statics_encoded(
         {
             len
         } else {
-            vm.cur_realm
-                .regexp_fast
-                .byte_to_utf16_cached(h, gc_runs, encoded, b, unicode, true)
+            vm.cur_realm.regexp_fast.byte_to_utf16_cached(
+                h,
+                gc_runs,
+                encoded,
+                b,
+                unicode,
+                true,
+                pua_surrogates,
+            )
         }
     };
     let start_u16 = to_u16(vm, raw_start);
@@ -1593,7 +1626,7 @@ fn encode_subject_inner(
     s_val: JsValue,
     unicode: bool,
     pattern_source: &str,
-) -> Option<(String, bool)> {
+) -> Option<(String, bool, bool)> {
     let sh = s_val.as_handle()?;
     if sh.kind() != HeapKind::String || vm.heap.string_is_ascii(sh) {
         return None;
@@ -1651,10 +1684,10 @@ fn encode_subject_inner(
             }
             i += 1;
         }
-        return Some((out, !has_lone));
+        return Some((out, !has_lone, use_pua));
     }
     if let Some(s) = vm.heap.string_as_flat_str(sh) {
-        return encode_str_to_pua_if_astral(s).map(|out| (out, true));
+        return encode_str_to_pua_if_astral(s).map(|out| (out, true, true));
     }
     if let Some(units) = vm.heap.flat_utf16_units(sh) {
         if !units.iter().any(|&u| (0xD800..=0xDFFF).contains(&u)) {
@@ -1664,7 +1697,7 @@ fn encode_subject_inner(
         for &u in units {
             out.push(utf16_unit_to_pua_char(u));
         }
-        return Some((out, true));
+        return Some((out, true, true));
     }
     let units = vm.heap.collect_utf16_units(sh);
     if !units.iter().any(|&u| (0xD800..=0xDFFF).contains(&u)) {
@@ -1674,7 +1707,7 @@ fn encode_subject_inner(
     for &u in &units {
         out.push(utf16_unit_to_pua_char(u));
     }
-    Some((out, true))
+    Some((out, true, true))
 }
 
 pub(crate) fn encode_subject_if_needed(
@@ -1682,8 +1715,8 @@ pub(crate) fn encode_subject_if_needed(
     s_val: JsValue,
     unicode: bool,
     pattern_source: &str,
-) -> Option<String> {
-    encode_subject_inner(vm, s_val, unicode, pattern_source).map(|(s, _)| s)
+) -> Option<(String, bool)> {
+    encode_subject_inner(vm, s_val, unicode, pattern_source).map(|(s, _, pua)| (s, pua))
 }
 
 /// Returns `(unicode, CachedSubject)` for `rx` and `s_val`, reusing the per-realm
@@ -1718,6 +1751,7 @@ pub(crate) fn cached_subject_for_regexp(
             CachedSubject::NonAscii {
                 text: Arc::clone(&cache.text),
                 encoded: cache.encoded,
+                pua_surrogates: cache.pua_surrogates,
                 is_utf16_storage,
             },
         ));
@@ -1730,22 +1764,26 @@ pub(crate) fn cached_subject_for_regexp(
     } else {
         String::new()
     };
-    let (text, encoded, cacheable) = match encode_subject_inner(vm, s_val, unicode, &source) {
-        Some((s, cacheable)) => (Arc::<str>::from(s), true, cacheable),
-        None => {
-            let s = vm
-                .heap
-                .get_string_lossy(sh)
-                .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-            (Arc::<str>::from(s.into_owned()), false, true)
-        }
-    };
+    let (text, encoded, cacheable, pua_surrogates) =
+        match encode_subject_inner(vm, s_val, unicode, &source) {
+            Some((s, cacheable, pua_surrogates)) => {
+                (Arc::<str>::from(s), true, cacheable, pua_surrogates)
+            }
+            None => {
+                let s = vm
+                    .heap
+                    .get_string_lossy(sh)
+                    .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+                (Arc::<str>::from(s.into_owned()), false, true, false)
+            }
+        };
     if cacheable {
         vm.cur_realm.regexp_fast.utf8_subject = Some(Utf8SubjectCache {
             handle: sh,
             gc_runs,
             unicode,
             encoded,
+            pua_surrogates,
             text: Arc::clone(&text),
             cursor_u16: 0,
             cursor_byte: 0,
@@ -1756,32 +1794,33 @@ pub(crate) fn cached_subject_for_regexp(
         CachedSubject::NonAscii {
             text,
             encoded,
+            pua_surrogates,
             is_utf16_storage,
         },
     ))
 }
 
 #[inline]
-fn pua_char_utf16_len(ch: char, unicode: bool) -> usize {
-    if unicode {
-        let cp = ch as u32;
-        if (0x10_0000..=0x10_07FF).contains(&cp) {
-            1
-        } else {
-            ch.len_utf16()
-        }
-    } else {
+fn pua_char_utf16_len(ch: char, unicode: bool, pua_surrogates: bool) -> usize {
+    if !unicode || (pua_surrogates && (0x10_0000..=0x10_07FF).contains(&(ch as u32))) {
         1
+    } else {
+        ch.len_utf16()
     }
 }
 
-pub(crate) fn pua_utf16_to_byte(enc: &str, target_u16: usize, unicode: bool) -> usize {
+pub(crate) fn pua_utf16_to_byte(
+    enc: &str,
+    target_u16: usize,
+    unicode: bool,
+    pua_surrogates: bool,
+) -> usize {
     if target_u16 == 0 {
         return 0;
     }
     let mut u16_pos = 0usize;
     for (byte_idx, ch) in enc.char_indices() {
-        let w = pua_char_utf16_len(ch, unicode);
+        let w = pua_char_utf16_len(ch, unicode, pua_surrogates);
         if u16_pos + w > target_u16 {
             return byte_idx;
         }
@@ -1790,32 +1829,39 @@ pub(crate) fn pua_utf16_to_byte(enc: &str, target_u16: usize, unicode: bool) -> 
     enc.len()
 }
 
-pub(crate) fn pua_byte_to_utf16(enc: &str, byte_idx: usize, unicode: bool) -> usize {
+pub(crate) fn pua_byte_to_utf16(
+    enc: &str,
+    byte_idx: usize,
+    unicode: bool,
+    pua_surrogates: bool,
+) -> usize {
     if byte_idx == 0 {
         return 0;
     }
     let clamped = byte_idx.min(enc.len());
     enc[..clamped]
         .chars()
-        .map(|ch| pua_char_utf16_len(ch, unicode))
+        .map(|ch| pua_char_utf16_len(ch, unicode, pua_surrogates))
         .sum()
 }
 
 /// Maps byte range `start..end` in `enc` back to UTF-16 code-unit offsets in the original
 /// subject string `s_val`, then allocates that substring directly from `s_val`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn alloc_encoded_substring(
     vm: &mut Vm,
     s_val: JsValue,
     enc: &str,
     unicode: bool,
+    pua_surrogates: bool,
     start: usize,
     end: usize,
 ) -> EcmaResult<JsValue> {
     if start >= end {
         return vm.heap.alloc_str("").map(JsValue::from_handle);
     }
-    let u_start = pua_byte_to_utf16(enc, start, unicode);
-    let u_end = pua_byte_to_utf16(enc, end, unicode);
+    let u_start = pua_byte_to_utf16(enc, start, unicode, pua_surrogates);
+    let u_end = pua_byte_to_utf16(enc, end, unicode, pua_surrogates);
     let h = s_val
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
@@ -1831,11 +1877,13 @@ pub(crate) fn alloc_encoded_substring(
         .map(JsValue::from_handle)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_encoded_slice_to_utf16(
     out: &mut Vec<u16>,
     enc: &str,
     subject_u16: &[u16],
     unicode: bool,
+    pua_surrogates: bool,
     start: usize,
     end: usize,
     max_len: usize,
@@ -1843,8 +1891,8 @@ fn push_encoded_slice_to_utf16(
     if start >= end {
         return Ok(());
     }
-    let u_start = pua_byte_to_utf16(enc, start, unicode).min(subject_u16.len());
-    let u_end = pua_byte_to_utf16(enc, end, unicode).min(subject_u16.len());
+    let u_start = pua_byte_to_utf16(enc, start, unicode, pua_surrogates).min(subject_u16.len());
+    let u_end = pua_byte_to_utf16(enc, end, unicode, pua_surrogates).min(subject_u16.len());
     if u_start >= u_end {
         return Ok(());
     }
@@ -1886,6 +1934,7 @@ pub(crate) fn expand_replacement_utf16(
     template_u16: &[u16],
     subject_pua: Option<&str>,
     unicode: bool,
+    pua_surrogates: bool,
     subject_u16: &[u16],
     caps: &[Span],
     groups: Option<&NamedGroups>,
@@ -1894,7 +1943,16 @@ pub(crate) fn expand_replacement_utf16(
     let (start, end) = caps.first().copied().flatten().unwrap_or_default();
     let push_span = |out: &mut Vec<u16>, a: usize, b: usize| -> EcmaResult<()> {
         if let Some(enc) = subject_pua {
-            push_encoded_slice_to_utf16(out, enc, subject_u16, unicode, a, b, max_len)
+            push_encoded_slice_to_utf16(
+                out,
+                enc,
+                subject_u16,
+                unicode,
+                pua_surrogates,
+                a,
+                b,
+                max_len,
+            )
         } else {
             push_utf16_slice(out, subject_u16.get(a..b).unwrap_or_default(), max_len)
         }
@@ -2383,17 +2441,21 @@ pub(crate) fn builtin_exec_encoded(
     } else {
         match subject_cache {
             CachedSubject::Ascii => last_index,
-            CachedSubject::NonAscii { text, encoded, .. } => {
-                vm.cur_realm.regexp_fast.utf16_to_byte_cached(
-                    subject,
-                    gc_runs,
-                    text,
-                    last_index,
-                    pat.unicode,
-                    *encoded,
-                    pat.unicode,
-                )
-            }
+            CachedSubject::NonAscii {
+                text,
+                encoded,
+                pua_surrogates,
+                ..
+            } => vm.cur_realm.regexp_fast.utf16_to_byte_cached(
+                subject,
+                gc_runs,
+                text,
+                last_index,
+                pat.unicode,
+                *encoded,
+                *pua_surrogates,
+                pat.unicode,
+            ),
         }
     };
     let cached = if stateful || encoded {
@@ -2485,10 +2547,20 @@ pub(crate) fn builtin_exec_encoded(
         let next = match spans.first() {
             Some(&Some((_, end))) if matched => match subject_cache {
                 CachedSubject::Ascii => end,
-                CachedSubject::NonAscii { text, encoded, .. } => vm
-                    .cur_realm
-                    .regexp_fast
-                    .byte_to_utf16_cached(subject, gc_runs, text, end, pat.unicode, *encoded),
+                CachedSubject::NonAscii {
+                    text,
+                    encoded,
+                    pua_surrogates,
+                    ..
+                } => vm.cur_realm.regexp_fast.byte_to_utf16_cached(
+                    subject,
+                    gc_runs,
+                    text,
+                    end,
+                    pat.unicode,
+                    *encoded,
+                    *pua_surrogates,
+                ),
             },
             _ => 0,
         };
@@ -2499,8 +2571,9 @@ pub(crate) fn builtin_exec_encoded(
             CachedSubject::NonAscii {
                 text,
                 encoded: true,
+                pua_surrogates,
                 ..
-            } => record_statics_encoded(vm, s_val, text, pat.unicode, spans),
+            } => record_statics_encoded(vm, s_val, text, pat.unicode, *pua_surrogates, spans),
             _ if captures => record_statics(vm, s_val, spans),
             _ => {
                 if let Some(Ok(regex)) = pat.shared.compiled.get() {
@@ -2516,12 +2589,14 @@ pub(crate) fn builtin_exec_encoded(
 
 /// Runs every `exec` that `replace` or global `match` performs, collects the spans, writes
 /// `lastIndex`, and records the statics. Returns the number of spans per match, or 0.
+#[allow(clippy::too_many_arguments)]
 fn collect(
     vm: &mut Vm,
     rx: Handle,
     pat: &Pattern,
     s_val: JsValue,
     encoded: Option<&str>,
+    pua_surrogates: bool,
     spans: &mut Vec<Span>,
 ) -> EcmaResult<usize> {
     let anchored = pat.anchored()?;
@@ -2534,9 +2609,9 @@ fn collect(
     let mut in_range = true;
     if pat.sticky && !pat.global {
         if let Some(enc) = encoded {
-            let max_u16 = pua_byte_to_utf16(enc, len, pat.unicode);
+            let max_u16 = pua_byte_to_utf16(enc, len, pat.unicode, pua_surrogates);
             in_range = pat.last_index <= max_u16;
-            pos = pua_utf16_to_byte(enc, pat.last_index, pat.unicode);
+            pos = pua_utf16_to_byte(enc, pat.last_index, pat.unicode, pua_surrogates);
         } else {
             in_range = pat.last_index <= byte_to_utf16_offset(&s, ascii, len);
             pos = if ascii {
@@ -2639,7 +2714,7 @@ fn collect(
         let next = if pat.global || spans.is_empty() {
             0
         } else if let Some(enc) = encoded {
-            pua_byte_to_utf16(enc, last_end, pat.unicode)
+            pua_byte_to_utf16(enc, last_end, pat.unicode, pua_surrogates)
         } else {
             byte_to_utf16_offset(&text(vm, s_val)?, ascii, last_end)
         };
@@ -2648,7 +2723,7 @@ fn collect(
     if stride > 0 {
         let last_caps = &spans[spans.len() - stride..];
         if let Some(enc) = encoded {
-            record_statics_encoded(vm, s_val, enc, pat.unicode, last_caps);
+            record_statics_encoded(vm, s_val, enc, pat.unicode, pua_surrogates, last_caps);
         } else {
             record_statics(vm, s_val, last_caps);
         }
@@ -2790,13 +2865,24 @@ pub(crate) fn replace(
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let encoded = {
+    let (encoded, pua_surrogates) = {
         let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
-        encode_subject_if_needed(vm, s_val, pat.unicode, src)
+        match encode_subject_if_needed(vm, s_val, pat.unicode, src) {
+            Some((s, pua)) => (Some(s), pua),
+            None => (None, false),
+        }
     };
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
-    let stride = collect(vm, rx, &pat, s_val, encoded.as_deref(), &mut spans)?;
+    let stride = collect(
+        vm,
+        rx,
+        &pat,
+        s_val,
+        encoded.as_deref(),
+        pua_surrogates,
+        &mut spans,
+    )?;
     if stride == 0 {
         vm.cur_realm.regexp_fast.spans = spans;
         return Ok(Some(s_val));
@@ -2809,6 +2895,7 @@ pub(crate) fn replace(
                 vm,
                 pat.info.groups.as_ref(),
                 pat.unicode,
+                pua_surrogates,
                 s_val,
                 encoded.as_deref(),
                 replacement,
@@ -2832,6 +2919,7 @@ pub(crate) fn replace(
                         enc,
                         &subject_u16,
                         pat.unicode,
+                        pua_surrogates,
                         copied,
                         start,
                         max_len,
@@ -2848,6 +2936,7 @@ pub(crate) fn replace(
                     &template_u16,
                     encoded.as_deref(),
                     pat.unicode,
+                    pua_surrogates,
                     &subject_u16,
                     caps,
                     pat.info.groups.as_ref(),
@@ -2862,6 +2951,7 @@ pub(crate) fn replace(
                 enc,
                 &subject_u16,
                 pat.unicode,
+                pua_surrogates,
                 copied,
                 enc.len(),
                 max_len,
@@ -2924,6 +3014,7 @@ fn replace_with_function(
     vm: &mut Vm,
     names: Option<&NamedGroups>,
     unicode: bool,
+    pua_surrogates: bool,
     s_val: JsValue,
     encoded: Option<&str>,
     function: JsValue,
@@ -2964,8 +3055,17 @@ fn replace_with_function(
                         continue;
                     };
                     let result = if simple_match {
-                        let m_val = alloc_encoded_substring(vm, s_val, enc, unicode, start, end)?;
-                        unit += pua_byte_to_utf16(&enc[byte..], start - byte, unicode);
+                        let m_val = alloc_encoded_substring(
+                            vm,
+                            s_val,
+                            enc,
+                            unicode,
+                            pua_surrogates,
+                            start,
+                            end,
+                        )?;
+                        unit +=
+                            pua_byte_to_utf16(&enc[byte..], start - byte, unicode, pua_surrogates);
                         byte = start;
                         let fixed = [m_val, Vm::number_to_value(unit as f64), s_val];
                         call_replace_cb(
@@ -2980,15 +3080,22 @@ fn replace_with_function(
                         args.clear();
                         for span in caps {
                             let v = match *span {
-                                Some((a, b)) => {
-                                    alloc_encoded_substring(vm, s_val, enc, unicode, a, b)?
-                                }
+                                Some((a, b)) => alloc_encoded_substring(
+                                    vm,
+                                    s_val,
+                                    enc,
+                                    unicode,
+                                    pua_surrogates,
+                                    a,
+                                    b,
+                                )?,
                                 None => JsValue::undefined(),
                             };
                             vm.push_root(v);
                             args.push(v);
                         }
-                        unit += pua_byte_to_utf16(&enc[byte..], start - byte, unicode);
+                        unit +=
+                            pua_byte_to_utf16(&enc[byte..], start - byte, unicode, pua_surrogates);
                         byte = start;
                         let groups = match names {
                             Some(named) => Some(groups_object(vm, named, &args)?),
@@ -3025,6 +3132,7 @@ fn replace_with_function(
                             enc,
                             &subject_u16,
                             unicode,
+                            pua_surrogates,
                             copied,
                             start,
                             max_len,
@@ -3039,6 +3147,7 @@ fn replace_with_function(
                     enc,
                     &subject_u16,
                     unicode,
+                    pua_surrogates,
                     copied,
                     enc.len(),
                     max_len,
@@ -3166,19 +3275,32 @@ pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResul
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let encoded = {
+    let (encoded, pua_surrogates) = {
         let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
-        encode_subject_if_needed(vm, s_val, pat.unicode, src)
+        match encode_subject_if_needed(vm, s_val, pat.unicode, src) {
+            Some((s, pua)) => (Some(s), pua),
+            None => (None, false),
+        }
     };
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
-    let stride = collect(vm, rx, &pat, s_val, encoded.as_deref(), &mut spans)?;
+    let stride = collect(
+        vm,
+        rx,
+        &pat,
+        s_val,
+        encoded.as_deref(),
+        pua_surrogates,
+        &mut spans,
+    )?;
     let result = if let Some(count) = spans.len().checked_div(stride) {
         let mut items = vm.rooted_vec_with_capacity(count);
         for caps in spans.chunks_exact(stride) {
             let (a, b) = caps.first().copied().flatten().unwrap_or_default();
             let part = match encoded.as_deref() {
-                Some(enc) => alloc_encoded_substring(vm, s_val, enc, pat.unicode, a, b)?,
+                Some(enc) => {
+                    alloc_encoded_substring(vm, s_val, enc, pat.unicode, pua_surrogates, a, b)?
+                }
                 None => alloc_substring(vm, s_val, a, b)?,
             };
             items.push(vm, part);
@@ -3199,9 +3321,12 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let encoded = {
+    let (encoded, pua_surrogates) = {
         let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
-        encode_subject_if_needed(vm, s_val, pat.unicode, src)
+        match encode_subject_if_needed(vm, s_val, pat.unicode, src) {
+            Some((s, pua)) => (Some(s), pua),
+            None => (None, false),
+        }
     };
     let mut spans = std::mem::take(&mut vm.cur_realm.regexp_fast.spans);
     spans.clear();
@@ -3227,11 +3352,11 @@ pub(crate) fn search(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Opti
         };
         let idx = if matched {
             let at = spans.first().copied().flatten().map_or(0, |m| m.0);
-            pua_byte_to_utf16(enc, at, pat.unicode) as f64
+            pua_byte_to_utf16(enc, at, pat.unicode, pua_surrogates) as f64
         } else {
             -1.0
         };
-        record_statics_encoded(vm, s_val, enc, pat.unicode, &spans);
+        record_statics_encoded(vm, s_val, enc, pat.unicode, pua_surrogates, &spans);
         idx
     } else {
         let (s, ascii) = text_and_ascii(vm, s_val)?;
@@ -3270,9 +3395,12 @@ pub(crate) fn split(
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let encoded = {
+    let (encoded, pua_surrogates) = {
         let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
-        encode_subject_if_needed(vm, s_val, pat.unicode, src)
+        match encode_subject_if_needed(vm, s_val, pat.unicode, src) {
+            Some((s, pua)) => (Some(s), pua),
+            None => (None, false),
+        }
     };
     let size = encoded.as_deref().map_or(raw_size, str::len);
     let limit = limit as usize;
@@ -3321,7 +3449,7 @@ pub(crate) fn split(
             break;
         }
         if let Some(enc) = encoded.as_deref() {
-            record_statics_encoded(vm, s_val, enc, pat.unicode, &spans);
+            record_statics_encoded(vm, s_val, enc, pat.unicode, pua_surrogates, &spans);
         } else {
             record_statics(vm, s_val, &spans);
         }
@@ -3341,7 +3469,7 @@ pub(crate) fn split(
         spans.clear();
         if let Some(enc) = encoded.as_deref() {
             let matched = match_into(&pat.shared, None, enc, 0, false, true, true, &mut spans)?;
-            record_statics_encoded(vm, s_val, enc, pat.unicode, &spans);
+            record_statics_encoded(vm, s_val, enc, pat.unicode, pua_surrogates, &spans);
             matched
         } else {
             let matched = match_into(
@@ -3366,7 +3494,9 @@ pub(crate) fn split(
     for part in parts {
         let val = match part {
             Some((a, b)) => match encoded.as_deref() {
-                Some(enc) => alloc_encoded_substring(vm, s_val, enc, pat.unicode, a, b)?,
+                Some(enc) => {
+                    alloc_encoded_substring(vm, s_val, enc, pat.unicode, pua_surrogates, a, b)?
+                }
                 None => alloc_substring(vm, s_val, a, b)?,
             },
             None => JsValue::undefined(),

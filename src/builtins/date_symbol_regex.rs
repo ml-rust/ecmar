@@ -8377,6 +8377,7 @@ fn exec_to_array(
         crate::builtins::regexp_fast::CachedSubject::NonAscii {
             text,
             encoded,
+            pua_surrogates,
             is_utf16_storage,
         } => {
             let sh = s_val
@@ -8400,14 +8401,24 @@ fn exec_to_array(
                     Some((a, b)) => {
                         let gc_runs = vm.heap.gc_runs();
                         if use_utf16_slice || has_indices || i == 0 {
-                            let u_start = vm
-                                .cur_realm
-                                .regexp_fast
-                                .byte_to_utf16_cached(sh, gc_runs, text, a, unicode, *encoded);
-                            let u_end = vm
-                                .cur_realm
-                                .regexp_fast
-                                .byte_to_utf16_cached(sh, gc_runs, text, b, unicode, *encoded);
+                            let u_start = vm.cur_realm.regexp_fast.byte_to_utf16_cached(
+                                sh,
+                                gc_runs,
+                                text,
+                                a,
+                                unicode,
+                                *encoded,
+                                *pua_surrogates,
+                            );
+                            let u_end = vm.cur_realm.regexp_fast.byte_to_utf16_cached(
+                                sh,
+                                gc_runs,
+                                text,
+                                b,
+                                unicode,
+                                *encoded,
+                                *pua_surrogates,
+                            );
                             if i == 0 {
                                 index = u_start;
                             }

@@ -11876,7 +11876,8 @@ impl Vm {
     /// Runs a young-generation minor GC when eligible, otherwise falls back to major GC,
     /// attributing the cycle to `reason` in [`VmStats`].
     pub(crate) fn collect_garbage_auto_with_reason(&mut self, reason: GcReason) -> usize {
-        if self.heap.can_minor_collect() {
+        if !(cfg!(feature = "gc-poison") && self.heap.gc_stress()) && self.heap.can_minor_collect()
+        {
             self.bump_global_struct_epoch();
             self.remember_root_global_this();
             self.record_gc_reason(reason);
