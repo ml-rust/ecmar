@@ -3310,7 +3310,8 @@ impl Heap {
     /// Returns `true` when the young-generation nursery has reached its budget (or stress mode is on).
     #[inline]
     fn nursery_full(&self) -> bool {
-        self.gc.gc_stress() || self.gc.allocated_since_gc() >= self.gc.policy().nursery_budget()
+        (self.gc.gc_stress() && self.gc.allocated_since_gc() > 0)
+            || self.gc.allocated_since_gc() >= self.gc.policy().nursery_budget()
     }
 
     /// Returns `true` when arena live bytes reach half of the arena capacity

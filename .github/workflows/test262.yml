@@ -154,4 +154,4 @@ jobs:
           fi
 
       - name: Run Test262 with --jit --gc-stress (shard ${{ matrix.shard }})
-        run: ./tools/test262/target/release/ecmar-test262 run --jit --jit-threshold 4 --gc-stress --shard ${{ matrix.shard }} --timeout-ms 15000 --expectations tools/test262/expectations.txt
+        run: ./tools/test262/target/release/ecmar-test262 run --jit --jit-threshold 4 --gc-stress --shard ${{ matrix.shard }} --timeout-ms 10000 --expectations tools/test262/expectations.txt
