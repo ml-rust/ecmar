@@ -1,7 +1,9 @@
-#![cfg(feature = "jit")]
 //! Regression and fuzz tests for try/catch/finally exception handling,
 //! unwinding, getters/Proxy traps, inlined array callbacks, generators,
 //! async functions, and deopt-time throws across all execution tiers.
+
+#![cfg(feature = "jit")]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use ecmar::{EcmaResult, Realm, VmConfig};
 
@@ -133,11 +135,7 @@ fn assert_matches_interp(label: &str, script: &str) {
     let expected = eval_captured(INTERP, script);
     for mode in JIT_MODES {
         let actual = eval_captured(mode, script);
-        assert_eq!(
-            actual, expected,
-            "{label}: mismatch in mode {}",
-            mode.name
-        );
+        assert_eq!(actual, expected, "{label}: mismatch in mode {}", mode.name);
     }
 }
 
@@ -145,11 +143,7 @@ fn assert_matches_interp_async(label: &str, script: &str) {
     let expected = eval_captured_async(INTERP, script);
     for mode in JIT_MODES {
         let actual = eval_captured_async(mode, script);
-        assert_eq!(
-            actual, expected,
-            "{label}: mismatch in mode {}",
-            mode.name
-        );
+        assert_eq!(actual, expected, "{label}: mismatch in mode {}", mode.name);
     }
 }
 

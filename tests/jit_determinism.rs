@@ -1,10 +1,12 @@
-#![cfg(feature = "jit")]
 //! Cross-process determinism test for optimized JIT machine code.
 //!
 //! Spawns 10 fresh worker processes with `sync_jit = true`, `hot_threshold = 8`,
 //! and `baseline_threshold = u32::MAX`, compiles four representative programs,
 //! normalizes canonical 48-bit user-space pointer immediates, and asserts that
 //! every process emits byte-for-byte identical optimized machine code.
+
+#![cfg(feature = "jit")]
+#![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
 
 use std::process::Command;
 
@@ -21,16 +23,18 @@ function min95_try_catch(k) {
   var r = 1;
   if (k === 5) throw new Error("e17");
   try {
-    if ((k & 1) !== 0) {
-      r = (r + 1) | 0;
-    } else {
-      r = (r + 2) | 0;
+    for (var i = 0; i < 2; i++) {
+      if (((k + i) & 1) !== 0) {
+        r = (r + 1) | 0;
+      } else {
+        r = (r + 2) | 0;
+      }
     }
   } catch (e) {}
   return r;
 }
 "#,
-        "for (var w = 0; w < 300; w++) min95_try_catch(w % 4);",
+        "for (var w = 0; w < 200; w++) min95_try_catch(w % 4);",
     ),
     (
         "e2_multi_branch",
@@ -50,10 +54,12 @@ function e2_multi_branch(k, t) {
     }
   }
   if (t) throw 3;
-  return 0;
+  var acc = 0;
+  for (var i = 0; i < 2; i++) acc = (acc + k + i) | 0;
+  return acc;
 }
 "#,
-        "for (var w = 0; w < 300; w++) e2_multi_branch(w % 6, false);",
+        "for (var w = 0; w < 200; w++) e2_multi_branch(w % 6, false);",
     ),
     (
         "min155_nested_try_loop",
@@ -84,7 +90,7 @@ function min155_nested_try_loop(t) {
   return r;
 }
 "#,
-        "for (var w = 0; w < 300; w++) min155_nested_try_loop(w);",
+        "for (var w = 0; w < 2000; w++) min155_nested_try_loop(w);",
     ),
     (
         "esc_obj_loop",
@@ -103,7 +109,7 @@ function esc_obj_loop(a, n) {
 }
 var arr_det = [1, 2, 3, 4, 5, 6, 7, 8];
 "#,
-        "for (let k = 0; k < 300; k++) esc_obj_loop(arr_det, 8);",
+        "for (let k = 0; k < 2000; k++) esc_obj_loop(arr_det, 8);",
     ),
 ];
 
@@ -180,7 +186,10 @@ fn run_worker() {
         let bytes = realm
             .compiled_opt_bytes_for_test(name)
             .unwrap_or_else(|| panic!("program `{name}` did not compile with opt JIT"));
-        assert!(!bytes.is_empty(), "program `{name}` emitted empty opt bytes");
+        assert!(
+            !bytes.is_empty(),
+            "program `{name}` emitted empty opt bytes"
+        );
         let norm = normalize_code_bytes(&bytes);
         println!("DET:{name}:{}", encode_hex(&norm));
     }
@@ -256,7 +265,10 @@ fn opt_machine_code_identical_across_ten_processes() {
             PROGRAMS.len()
         );
         for (name, hex) in &entries {
-            assert!(!hex.is_empty(), "worker run {run} emitted empty hex for `{name}`");
+            assert!(
+                !hex.is_empty(),
+                "worker run {run} emitted empty hex for `{name}`"
+            );
         }
 
         match &baseline {
