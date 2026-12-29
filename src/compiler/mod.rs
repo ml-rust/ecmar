@@ -6,3 +6,4 @@ mod scope;
 mod stmt;
 
 pub use scope::Compiler;
+pub(crate) use scope::EvalCaller;

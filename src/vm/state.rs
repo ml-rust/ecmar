@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::validity::ValidityCell;
 use super::{ScriptCache, ScriptCacheKind, ScriptDeclMeta};
 use crate::bytecode::{Constant, FunctionProto, OpCode};
-use crate::compiler::Compiler;
+use crate::compiler::{Compiler, EvalCaller};
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
 use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::heap::{CellRef, DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject};
@@ -4256,7 +4256,8 @@ impl Vm {
             program.body.push(crate::ast::Stmt::Block(block_body));
         }
         let (mut new_protos, entry_id) =
-            Compiler::compile_direct_eval(&program, None).map_err(|e| (EvalPhase::Parse, e))?;
+            Compiler::compile_direct_eval(&program, EvalCaller::default())
+                .map_err(|e| (EvalPhase::Parse, e))?;
         let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
         let count = new_protos.len();
@@ -4340,7 +4341,12 @@ impl Vm {
             program.body.push(crate::ast::Stmt::Block(block_body));
         }
         let env = direct.as_ref().and_then(|c| c.env.as_deref());
-        let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, env)?;
+        let caller = EvalCaller {
+            env,
+            allow_new_target: direct.as_ref().is_some_and(|c| c.allow_new_target),
+            in_class_field_init: direct.as_ref().is_some_and(|c| c.in_class_field_init),
+        };
+        let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, caller)?;
         let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
         let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
