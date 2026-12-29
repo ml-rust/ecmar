@@ -1471,6 +1471,8 @@ fn op_dst_reg(op: &OpCode) -> Option<u16> {
         | OpCode::GetArgCount { dst }
         | OpCode::GetArgIndex { dst, .. }
         | OpCode::CallApplyArgs { dst, .. }
+        | OpCode::CallSpreadArgs { dst, .. }
+        | OpCode::SliceArgs { dst, .. }
         | OpCode::ArraySlice { dst, .. }
         | OpCode::ObjectRest { dst, .. }
         | OpCode::NewRegExp { dst, .. }

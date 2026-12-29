@@ -44,6 +44,8 @@ fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
         | OpCode::GetArgCount { dst }
         | OpCode::GetArgIndex { dst, .. }
         | OpCode::CallApplyArgs { dst, .. }
+        | OpCode::CallSpreadArgs { dst, .. }
+        | OpCode::SliceArgs { dst, .. }
         | OpCode::ArraySlice { dst, .. }
         | OpCode::ObjectRest { dst, .. }
         | OpCode::NewRegExp { dst, .. }
@@ -975,6 +977,176 @@ impl Vm {
         let root_mark = self.save_roots();
         self.push_root(args_obj);
         let res = self.call_value(apply_val, callee_val, &[this_val, args_obj]);
+        self.restore_roots(root_mark);
+        res
+    }
+    /// Executes `callee(...r)` using the caller frame's unescaped argument slice in
+    /// `reg_stack[args_base..args_base + argc]`.
+    ///
+    /// Falls back to allocating an array and iterating it via `Symbol.iterator` when
+    /// `Array.prototype[Symbol.iterator]` has been modified.
+    pub(crate) fn call_spread_args_value(
+        &mut self,
+        callee_val: JsValue,
+        this_val: JsValue,
+        args_base: usize,
+        argc: usize,
+        _proto_id: u32,
+        _call_ic_idx: u16,
+    ) -> EcmaResult<JsValue> {
+        let mut stack_buf = [JsValue::undefined(); INLINE_ARGS_CAP];
+        let heap_buf;
+        let args: &[JsValue] = if argc <= INLINE_ARGS_CAP {
+            for (i, slot) in stack_buf[..argc].iter_mut().enumerate() {
+                *slot = self
+                    .reg_stack
+                    .get(args_base + i)
+                    .copied()
+                    .unwrap_or_else(JsValue::undefined);
+            }
+            &stack_buf[..argc]
+        } else {
+            let end = args_base.saturating_add(argc).min(self.reg_stack.len());
+            heap_buf = self
+                .reg_stack
+                .get(args_base..end)
+                .map_or_else(Vec::new, |s| s.to_vec());
+            &heap_buf
+        };
+        if (self.cur_realm.iteration_intact & Self::ITER_INTACT_ARRAY) != 0 {
+            return self.call_value(callee_val, this_val, args);
+        }
+        let arr = self
+            .heap
+            .alloc_array(args.to_vec())
+            .map(JsValue::from_handle)?;
+        let root_mark = self.save_roots();
+        self.push_root(arr);
+        let spread_res = crate::builtins::collect_iterable(self, arr);
+        self.restore_roots(root_mark);
+        let spread_args = spread_res?;
+        let root_mark = self.save_roots();
+        for &v in &spread_args {
+            self.push_root(v);
+        }
+        let res = self.call_value(callee_val, this_val, &spread_args);
+        self.restore_roots(root_mark);
+        res
+    }
+
+    /// Executes `[].slice.call(arguments[, start[, end]])` using the caller frame's
+    /// unescaped argument slice in `reg_stack[args_base..args_base + argc]`.
+    ///
+    /// When `Function.prototype.call` or `Array.prototype.slice` has been modified,
+    /// materializes a real `arguments` object and runs the full `[].slice.call(...)` path.
+    pub(crate) fn slice_args_value(
+        &mut self,
+        args_base: usize,
+        argc: usize,
+        slice_argc: u8,
+        start_val: JsValue,
+        end_val: JsValue,
+        sync_bits: bool,
+    ) -> EcmaResult<JsValue> {
+        #[cfg(feature = "jit")]
+        if sync_bits {
+            self.sync_fn_call_apply_bits();
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = sync_bits;
+        if self.is_array_slice_call_intact() {
+            let resolve = |vm: &mut Self, v: JsValue, default: usize| -> EcmaResult<usize> {
+                if v.is_undefined() {
+                    return Ok(default);
+                }
+                if let Some(i) = v.as_int() {
+                    return Ok(if i < 0 {
+                        (argc as isize + i as isize).max(0) as usize
+                    } else {
+                        (i as usize).min(argc)
+                    });
+                }
+                let n = vm.to_number_checked(v)?;
+                let t = n.trunc();
+                if t.is_nan() || t == 0.0 {
+                    Ok(0)
+                } else if t < 0.0 {
+                    Ok((argc as f64 + t).max(0.0) as usize)
+                } else {
+                    Ok(t.min(argc as f64) as usize)
+                }
+            };
+            let from = if slice_argc >= 1 {
+                resolve(self, start_val, 0)?
+            } else {
+                0
+            };
+            let to = if slice_argc >= 2 {
+                resolve(self, end_val, argc)?
+            } else {
+                argc
+            };
+            let count = to.saturating_sub(from);
+            if count <= crate::heap::INLINE_ARRAY_CAP {
+                let mut bits = [JsValue::undefined().to_bits(); crate::heap::INLINE_ARRAY_CAP];
+                if count > 0 {
+                    let s = args_base.saturating_add(from);
+                    let e = args_base.saturating_add(to).min(self.reg_stack.len());
+                    if let Some(src) = self.reg_stack.get(s..e) {
+                        for (dst_b, &v) in bits.iter_mut().zip(src.iter()) {
+                            *dst_b = v.to_bits();
+                        }
+                    }
+                }
+                return self
+                    .heap
+                    .alloc_inline_array_bits(&bits[..count])
+                    .map(JsValue::from_handle);
+            }
+            let mut elems = Vec::with_capacity(count);
+            let s = args_base.saturating_add(from);
+            let e = args_base.saturating_add(to).min(self.reg_stack.len());
+            if let Some(src) = self.reg_stack.get(s..e) {
+                elems.extend_from_slice(src);
+            }
+            while elems.len() < count {
+                elems.push(JsValue::undefined());
+            }
+            return self.heap.alloc_array(elems).map(JsValue::from_handle);
+        }
+        let end = args_base.saturating_add(argc).min(self.reg_stack.len());
+        let args = self
+            .reg_stack
+            .get(args_base..end)
+            .map_or_else(Vec::new, |s| s.to_vec());
+        let caller_handle = self.frames.last().and_then(|f| f.callee.as_handle());
+        let is_strict = self
+            .frames
+            .last()
+            .and_then(|f| self.protos.get(f.proto_id as usize))
+            .is_some_and(|p| p.is_strict);
+        let args_obj = if let Some(h) = caller_handle {
+            self.build_arguments_object(h, &args, is_strict)?
+        } else {
+            self.heap.alloc_array(args).map(JsValue::from_handle)?
+        };
+        let root_mark = self.save_roots();
+        self.push_root(args_obj);
+        let res = (|| -> EcmaResult<JsValue> {
+            let empty_arr = self
+                .heap
+                .alloc_array(Vec::new())
+                .map(JsValue::from_handle)?;
+            self.push_root(empty_arr);
+            let slice_val = self.get_property(empty_arr, "slice")?;
+            self.push_root(slice_val);
+            let call_val = self.get_property(slice_val, "call")?;
+            match slice_argc {
+                0 => self.call_value(call_val, slice_val, &[args_obj]),
+                1 => self.call_value(call_val, slice_val, &[args_obj, start_val]),
+                _ => self.call_value(call_val, slice_val, &[args_obj, start_val, end_val]),
+            }
+        })();
         self.restore_roots(root_mark);
         res
     }
@@ -4982,6 +5154,52 @@ impl Vm {
                     proto_id,
                     call_ic_idx,
                 )?;
+                self.write_reg(frame_idx, dst, val);
+            }
+            OpCode::CallSpreadArgs {
+                dst,
+                callee,
+                this_arg,
+                call_ic_idx,
+            } => {
+                let callee_val = self.read_reg(frame_idx, callee);
+                let this_val = self.read_reg(frame_idx, this_arg);
+                let (args_base, argc) = self
+                    .frames
+                    .get(frame_idx)
+                    .map_or((0, 0), |f| (f.reg_base + f.reg_count, usize::from(f.argc)));
+                let val = self.call_spread_args_value(
+                    callee_val,
+                    this_val,
+                    args_base,
+                    argc,
+                    proto_id,
+                    call_ic_idx,
+                )?;
+                self.write_reg(frame_idx, dst, val);
+            }
+            OpCode::SliceArgs {
+                dst,
+                start,
+                end,
+                argc: slice_argc,
+            } => {
+                let start_val = if slice_argc >= 1 {
+                    self.read_reg(frame_idx, start)
+                } else {
+                    JsValue::undefined()
+                };
+                let end_val = if slice_argc >= 2 {
+                    self.read_reg(frame_idx, end)
+                } else {
+                    JsValue::undefined()
+                };
+                let (args_base, argc) = self
+                    .frames
+                    .get(frame_idx)
+                    .map_or((0, 0), |f| (f.reg_base + f.reg_count, usize::from(f.argc)));
+                let val =
+                    self.slice_args_value(args_base, argc, slice_argc, start_val, end_val, true)?;
                 self.write_reg(frame_idx, dst, val);
             }
             OpCode::ArrayPush { arr, val } => {

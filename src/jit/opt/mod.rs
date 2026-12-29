@@ -3085,6 +3085,8 @@ fn general_form_name(op: &Op, code: &[crate::bytecode::OpCode]) -> &'static str 
             Some(OpCode::DirectCall { .. }) => "DirectCall",
             Some(OpCode::DirectCallSpread { .. }) => "DirectCallSpread",
             Some(OpCode::CallApplyArgs { .. }) => "CallApplyArgs",
+            Some(OpCode::CallSpreadArgs { .. }) => "CallSpreadArgs",
+            Some(OpCode::SliceArgs { .. }) => "SliceArgs",
             Some(OpCode::SuperCall { .. }) => "SuperCall",
             Some(OpCode::SuperCallSpread { .. }) => "SuperCallSpread",
             Some(OpCode::GetSuperBase { .. }) => "GetSuperBase",

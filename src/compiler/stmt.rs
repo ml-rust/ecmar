@@ -2487,6 +2487,22 @@ impl Compiler {
             state.object_scopes.clone_from(&outer_scopes);
             state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
             state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
+            if state.has_rest && !func.is_generator && !func.is_async {
+                let param_shadows_arguments = func
+                    .params
+                    .iter()
+                    .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+                let has_eval = !func.is_arrow
+                    && !param_shadows_arguments
+                    && func.body.iter().any(stmt_has_direct_eval);
+                if let Some(rest_name) =
+                    super::scope::rest_forward_name(&func.params, &func.body, has_eval)
+                {
+                    state.has_rest = false;
+                    state.unescaped_arguments = true;
+                    state.rest_forward_param = Some(rest_name.to_string());
+                }
+            }
             state.capture_plan = plan;
             state.open_root_context();
             self.funcs.push(state);
@@ -2671,21 +2687,23 @@ impl Compiler {
         type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         let mut has_param_inits = false;
-        for (i, param) in func.params.iter().enumerate() {
-            let (reg, destruct, inferred_name) = match &param.pattern {
-                Pattern::Ident(name) => {
-                    (self.declare_local(name, false)?, None, Some(name.as_str()))
+        if self.cur()?.rest_forward_param.is_none() {
+            for (i, param) in func.params.iter().enumerate() {
+                let (reg, destruct, inferred_name) = match &param.pattern {
+                    Pattern::Ident(name) => {
+                        (self.declare_local(name, false)?, None, Some(name.as_str()))
+                    }
+                    pat => {
+                        let r = self.declare_local(&format!("__param_{i}"), false)?;
+                        (r, Some(pat), None)
+                    }
+                };
+                self.emit_sync_local(reg)?;
+                if param.default.is_some() || destruct.is_some() {
+                    has_param_inits = true;
                 }
-                pat => {
-                    let r = self.declare_local(&format!("__param_{i}"), false)?;
-                    (r, Some(pat), None)
-                }
-            };
-            self.emit_sync_local(reg)?;
-            if param.default.is_some() || destruct.is_some() {
-                has_param_inits = true;
+                param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
             }
-            param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
         }
 
         if is_derived_ctor_return {
@@ -3207,6 +3225,22 @@ impl Compiler {
             );
             state.param_count = lazy.params.iter().filter(|p| !p.is_rest).count() as u16;
             state.has_rest = lazy.params.last().is_some_and(|p| p.is_rest);
+            if state.has_rest {
+                let param_shadows_arguments = lazy
+                    .params
+                    .iter()
+                    .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+                let has_eval = !lazy.is_arrow
+                    && !param_shadows_arguments
+                    && lazy.body.iter().any(stmt_has_direct_eval);
+                if let Some(rest_name) =
+                    super::scope::rest_forward_name(&lazy.params, &lazy.body, has_eval)
+                {
+                    state.has_rest = false;
+                    state.unescaped_arguments = true;
+                    state.rest_forward_param = Some(rest_name.to_string());
+                }
+            }
             state.prebound = lazy.captures.clone();
             state.capture_plan = plan;
             state.open_root_context();
@@ -3232,21 +3266,23 @@ impl Compiler {
         type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         let mut has_param_inits = false;
-        for (i, param) in lazy.params.iter().enumerate() {
-            let (reg, destruct, inferred_name) = match &param.pattern {
-                Pattern::Ident(name) => {
-                    (self.declare_local(name, false)?, None, Some(name.as_str()))
+        if self.cur()?.rest_forward_param.is_none() {
+            for (i, param) in lazy.params.iter().enumerate() {
+                let (reg, destruct, inferred_name) = match &param.pattern {
+                    Pattern::Ident(name) => {
+                        (self.declare_local(name, false)?, None, Some(name.as_str()))
+                    }
+                    pat => {
+                        let r = self.declare_local(&format!("__param_{i}"), false)?;
+                        (r, Some(pat), None)
+                    }
+                };
+                self.emit_sync_local(reg)?;
+                if param.default.is_some() || destruct.is_some() {
+                    has_param_inits = true;
                 }
-                pat => {
-                    let r = self.declare_local(&format!("__param_{i}"), false)?;
-                    (r, Some(pat), None)
-                }
-            };
-            self.emit_sync_local(reg)?;
-            if param.default.is_some() || destruct.is_some() {
-                has_param_inits = true;
+                param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
             }
-            param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
         }
         let param_shadows_arguments = lazy
             .params

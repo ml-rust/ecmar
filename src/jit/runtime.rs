@@ -616,6 +616,10 @@ pub struct JitHelpers {
     pub alloc_rest_array: extern "C" fn(*mut JitContext, *const u64, u32) -> u64,
     /// Executes `callee.apply(this_arg, arguments)` using `ctx.cur_args_base..+ctx.cur_argc`.
     pub call_apply_args: extern "C" fn(*mut JitContext, u64, u64, u32) -> u64,
+    /// Executes `callee(...r)` using `ctx.cur_args_base..+ctx.cur_argc`.
+    pub call_spread_args: extern "C" fn(*mut JitContext, u64, u64, u32) -> u64,
+    /// Executes `[].slice.call(arguments[, start[, end]])` using `ctx.cur_args_base..+ctx.cur_argc`.
+    pub slice_args: extern "C" fn(*mut JitContext, u32, u64, u64) -> u64,
     /// Allocates a fresh instance for a non-derived constructor `callee`; returns `TAG_EMPTY` to fall back.
     pub alloc_ctor_instance: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Materializes a real `JsIterator` at `(kind, source_bits, index)`.
@@ -780,6 +784,8 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     call_spread: jit_call_spread,
     alloc_rest_array: jit_alloc_rest_array,
     call_apply_args: jit_call_apply_args,
+    call_spread_args: jit_call_spread_args,
+    slice_args: jit_slice_args,
     alloc_ctor_instance: jit_alloc_ctor_instance,
     materialize_iter: jit_materialize_iter,
     collection_iter_next: jit_collection_iter_next,
@@ -1309,6 +1315,78 @@ pub extern "C" fn jit_call_apply_args(
                     call_ic_idx as u16,
                 )
                 .map(JsValue::to_bits)
+            })
+        },
+    )
+}
+
+/// Runtime fallback for `OpCode::CallSpreadArgs` when `Array.prototype[Symbol.iterator]`
+/// was modified or when the callee is not a direct JIT target.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_call_spread_args(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    this_bits: u64,
+    call_ic_idx: u32,
+) -> u64 {
+    let Some(c) = (unsafe { ctx.as_mut() }) else {
+        return JsValue::undefined().to_bits();
+    };
+    let Some(vm) = (unsafe { c.vm.as_mut() }) else {
+        return JsValue::undefined().to_bits();
+    };
+    vm.record_jit_runtime_call("jit_call_spread_args");
+    let args_base = c.cur_args_base;
+    let argc = c.cur_argc as usize;
+    let callee_val = JsValue::from_bits(callee_bits);
+    let this_val = JsValue::from_bits(this_bits);
+    let _ = vm;
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::empty().to_bits(),
+        |vm, _frame_idx, proto_id| {
+            vm.with_temp_roots(&[callee_val, this_val], |vm| {
+                vm.call_spread_args_value(
+                    callee_val,
+                    this_val,
+                    args_base,
+                    argc,
+                    proto_id,
+                    call_ic_idx as u16,
+                )
+                .map(JsValue::to_bits)
+            })
+        },
+    )
+}
+
+/// Runtime helper for `OpCode::SliceArgs` (`[].slice.call(arguments[, start[, end]])`).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_slice_args(
+    ctx: *mut JitContext,
+    argc_mode: u32,
+    start_bits: u64,
+    end_bits: u64,
+) -> u64 {
+    let Some(c) = (unsafe { ctx.as_mut() }) else {
+        return JsValue::undefined().to_bits();
+    };
+    let args_base = c.cur_args_base;
+    let argc = c.cur_argc as usize;
+    let start_val = JsValue::from_bits(start_bits);
+    let end_val = JsValue::from_bits(end_bits);
+    let Some(vm) = (unsafe { c.vm.as_mut() }) else {
+        return JsValue::undefined().to_bits();
+    };
+    vm.record_jit_runtime_call("jit_slice_args");
+    let _ = vm;
+    with_ctx_vm_rooted(
+        ctx,
+        JsValue::empty().to_bits(),
+        |vm, _frame_idx, _proto_id| {
+            vm.with_temp_roots(&[start_val, end_val], |vm| {
+                vm.slice_args_value(args_base, argc, argc_mode as u8, start_val, end_val, false)
+                    .map(JsValue::to_bits)
             })
         },
     )
@@ -6196,7 +6274,9 @@ fn classify_no_direct_target(vm: &Vm, pid: u32, callee: JsValue, argc: usize) ->
         if proto.code.len() > 512 || proto.reg_count > 64 {
             return "too_large";
         }
-        if argc != usize::from(proto.param_count) {
+        if argc != usize::from(proto.param_count)
+            && (proto.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) == 0
+        {
             return "arg_count";
         }
         if proto.is_async || proto.is_generator || proto.is_strict {

@@ -295,6 +295,31 @@ pub enum OpCode {
         /// Call-site inline cache index.
         call_ic_idx: u16,
     },
+    /// Calls `callee` with `this_arg` and the current frame's unescaped argument slice
+    /// (`callee(...r)` where `r` is an unescaped forwarding rest parameter), guarding
+    /// against patched `Array.prototype[Symbol.iterator]`.
+    CallSpreadArgs {
+        /// Destination register receiving the call result.
+        dst: u16,
+        /// Callee function register.
+        callee: u16,
+        /// Receiver (`this`) argument register.
+        this_arg: u16,
+        /// Call-site inline cache index.
+        call_ic_idx: u16,
+    },
+    /// Slices the current frame's unescaped argument slice (`[].slice.call(arguments[, start[, end]])`)
+    /// into a new dense array without materializing an `arguments` object or temporary `[]`.
+    SliceArgs {
+        /// Destination register receiving the new array.
+        dst: u16,
+        /// Register holding `start` when `argc >= 1`.
+        start: u16,
+        /// Register holding `end` when `argc == 2`.
+        end: u16,
+        /// Number of slice arguments after `arguments` (`0`, `1`, or `2`).
+        argc: u8,
+    },
     /// Pushes `val` onto array `arr`.
     ArrayPush {
         /// Array register.

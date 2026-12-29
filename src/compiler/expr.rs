@@ -3124,6 +3124,86 @@ impl Compiler {
             return Ok(());
         }
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        if self.cur()?.unescaped_arguments
+            && let Some(extra) = super::scope::match_slice_call_arguments(callee, args, optional)
+        {
+            let saved_regs = self.cur()?.next_reg;
+            let start_reg = if let Some(CallArg::Value(s)) = extra.first() {
+                let r = self.alloc_temp()?;
+                self.compile_expr(s, r)?;
+                r
+            } else {
+                0
+            };
+            let end_reg = if let Some(CallArg::Value(e)) = extra.get(1) {
+                let r = self.alloc_temp()?;
+                self.compile_expr(e, r)?;
+                r
+            } else {
+                0
+            };
+            self.cur_mut()?.emit(OpCode::SliceArgs {
+                dst,
+                start: start_reg,
+                end: end_reg,
+                argc: extra.len() as u8,
+            });
+            self.cur_mut()?.restore_regs(saved_regs);
+            return Ok(());
+        }
+        if !optional
+            && args.len() == 1
+            && let CallArg::Spread(Expr::Ident(r)) = &args[0]
+            && self.cur()?.rest_forward_param.as_deref() == Some(r.as_str())
+        {
+            let saved_regs = self.cur()?.next_reg;
+            let callee_reg = self.alloc_temp()?;
+            let this_reg = self.alloc_temp()?;
+            match callee {
+                Expr::Member {
+                    object,
+                    property,
+                    optional: false,
+                } => {
+                    self.compile_expr(object, this_reg)?;
+                    let name_idx = self.cur_mut()?.add_string_const(property)?;
+                    let ic_idx = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.emit(OpCode::GetPropIc {
+                        dst: callee_reg,
+                        obj: this_reg,
+                        name_idx,
+                        ic_idx,
+                    });
+                }
+                Expr::Index {
+                    object,
+                    index,
+                    optional: false,
+                } => {
+                    self.compile_expr(object, this_reg)?;
+                    let key_reg = self.alloc_temp()?;
+                    self.compile_expr(index, key_reg)?;
+                    self.cur_mut()?.emit(OpCode::GetIndex {
+                        dst: callee_reg,
+                        obj: this_reg,
+                        key: key_reg,
+                    });
+                }
+                _ => {
+                    self.compile_expr(callee, callee_reg)?;
+                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
+                }
+            }
+            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+            self.cur_mut()?.emit(OpCode::CallSpreadArgs {
+                dst,
+                callee: callee_reg,
+                this_arg: this_reg,
+                call_ic_idx,
+            });
+            self.cur_mut()?.restore_regs(saved_regs);
+            return Ok(());
+        }
         match callee {
             Expr::Ident(name)
                 if name != "undefined"

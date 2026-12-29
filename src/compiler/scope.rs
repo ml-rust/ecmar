@@ -242,6 +242,7 @@ pub(super) struct FuncState {
     pub(super) is_strict: bool,
     pub(super) arguments_reg: Option<u16>,
     pub(super) unescaped_arguments: bool,
+    pub(super) rest_forward_param: Option<String>,
     pub(super) code: Vec<OpCode>,
     pub(super) constants: Vec<Constant>,
     const_map: FxHashMap<ConstKey, u16>,
@@ -351,6 +352,7 @@ impl FuncState {
             is_strict,
             arguments_reg: None,
             unescaped_arguments: false,
+            rest_forward_param: None,
             code: Vec::new(),
             constants: Vec::new(),
             const_map: FxHashMap::default(),
@@ -3315,6 +3317,269 @@ fn is_arguments_ident(expr: &Expr) -> bool {
     matches!(expr, Expr::Ident(n) if n == "arguments")
 }
 
+/// Matches `[].slice.call(arguments[, start[, end]])` (non-optional, `<= 2` extra value args).
+///
+/// Returns the extra slice argument slice (`0..=2` items) when matched.
+pub(super) fn match_slice_call_arguments<'a>(
+    callee: &Expr,
+    args: &'a [crate::ast::CallArg],
+    optional: bool,
+) -> Option<&'a [crate::ast::CallArg]> {
+    if optional || args.is_empty() || args.len() > 3 {
+        return None;
+    }
+    let Expr::Member {
+        object: slice_expr,
+        property: call_prop,
+        optional: false,
+    } = callee
+    else {
+        return None;
+    };
+    if call_prop != "call" {
+        return None;
+    }
+    let Expr::Member {
+        object: arr_expr,
+        property: slice_prop,
+        optional: false,
+    } = slice_expr.as_ref()
+    else {
+        return None;
+    };
+    if slice_prop != "slice" {
+        return None;
+    }
+    if !matches!(arr_expr.as_ref(), Expr::Array(elems) if elems.is_empty()) {
+        return None;
+    }
+    if !matches!(&args[0], crate::ast::CallArg::Value(arg0) if is_arguments_ident(arg0)) {
+        return None;
+    }
+    if !args[1..]
+        .iter()
+        .all(|a| matches!(a, crate::ast::CallArg::Value(_)))
+    {
+        return None;
+    }
+    Some(&args[1..])
+}
+
+/// Returns the rest parameter name when a function only forwards `...r` as the sole spread
+/// argument in non-optional `callee(...r)` calls, with no fixed params, defaults, `eval`,
+/// `with`, or `arguments` references.
+pub(super) fn rest_forward_name<'a>(
+    params: &'a [crate::ast::Param],
+    body: &[Stmt],
+    has_eval: bool,
+) -> Option<&'a str> {
+    if has_eval || params.len() != 1 {
+        return None;
+    }
+    let p = &params[0];
+    if !p.is_rest || p.default.is_some() {
+        return None;
+    }
+    let Pattern::Ident(name) = &p.pattern else {
+        return None;
+    };
+    if name == "arguments" {
+        return None;
+    }
+    if stmts_mention_ident(body, "arguments") {
+        return None;
+    }
+    if stmts_bind_name(body, name) {
+        return None;
+    }
+    let mut names = HashSet::new();
+    names.insert(name.as_str());
+    if stmts_mutate_any(body, &names) {
+        return None;
+    }
+    if stmts_have_with(body) || stmts_escape_rest_forward(body, name) {
+        return None;
+    }
+    Some(name.as_str())
+}
+
+fn stmts_have_with(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_has_with)
+}
+
+fn stmt_has_with(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::With { .. } => true,
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_have_with(ss),
+        Stmt::Labeled { body, .. } | Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+            stmt_has_with(body)
+        }
+        Stmt::For(f) => stmt_has_with(&f.body),
+        Stmt::ForOf(fo) => stmt_has_with(&fo.body),
+        Stmt::ForIn(fi) => stmt_has_with(&fi.body),
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => stmt_has_with(then_branch) || else_branch.as_deref().is_some_and(stmt_has_with),
+        Stmt::Switch(sw) => sw.cases.iter().any(|c| stmts_have_with(&c.body)),
+        Stmt::Try(t) => {
+            stmts_have_with(&t.block)
+                || t.catch_body.as_deref().is_some_and(stmts_have_with)
+                || t.finally_body.as_deref().is_some_and(stmts_have_with)
+        }
+        Stmt::Export(ex) => match ex.as_ref() {
+            crate::ast::ExportDecl::Decl(s) => stmt_has_with(s),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn stmts_escape_rest_forward(stmts: &[Stmt], name: &str) -> bool {
+    stmts.iter().any(|s| stmt_escapes_rest_forward(s, name))
+}
+
+fn stmt_escapes_rest_forward(stmt: &Stmt, name: &str) -> bool {
+    match stmt {
+        Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
+        Stmt::Function(f) => {
+            f.params.iter().any(|p| {
+                p.default
+                    .as_ref()
+                    .is_some_and(|e| expr_mentions_ident(e, name))
+            }) || stmts_mention_ident(&f.body, name)
+        }
+        Stmt::Class(c) => {
+            c.super_class
+                .as_deref()
+                .is_some_and(|e| expr_mentions_ident(e, name))
+                || c.methods.iter().any(|m| {
+                    m.computed_key
+                        .as_ref()
+                        .is_some_and(|e| expr_mentions_ident(e, name))
+                        || m.func.params.iter().any(|p| {
+                            p.default
+                                .as_ref()
+                                .is_some_and(|e| expr_mentions_ident(e, name))
+                        })
+                        || stmts_mention_ident(&m.func.body, name)
+                })
+                || c.fields.iter().any(|f| {
+                    f.computed_key
+                        .as_ref()
+                        .is_some_and(|e| expr_mentions_ident(e, name))
+                        || f.init
+                            .as_ref()
+                            .is_some_and(|e| expr_mentions_ident(e, name))
+                })
+                || c.static_blocks.iter().any(|b| stmts_mention_ident(b, name))
+        }
+        Stmt::With { object, body } => {
+            expr_mentions_ident(object, name) || stmt_mentions_ident(body, name)
+        }
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_escapes_rest_forward(e, name),
+        Stmt::Return(opt) => opt
+            .as_ref()
+            .is_some_and(|e| expr_escapes_rest_forward(e, name)),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_escape_rest_forward(ss, name),
+        Stmt::VarDecl { init, .. } => init
+            .as_deref()
+            .is_some_and(|e| expr_escapes_rest_forward(e, name)),
+        Stmt::Labeled { body, .. } => stmt_escapes_rest_forward(body, name),
+        Stmt::Switch(sw) => {
+            expr_escapes_rest_forward(&sw.discr, name)
+                || sw.cases.iter().any(|c| {
+                    c.test
+                        .as_ref()
+                        .is_some_and(|e| expr_escapes_rest_forward(e, name))
+                        || stmts_escape_rest_forward(&c.body, name)
+                })
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_escapes_rest_forward(cond, name)
+                || stmt_escapes_rest_forward(then_branch, name)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|s| stmt_escapes_rest_forward(s, name))
+        }
+        Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
+            expr_escapes_rest_forward(cond, name) || stmt_escapes_rest_forward(body, name)
+        }
+        Stmt::For(f) => {
+            let init_esc = match &f.init {
+                Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(_, e)| {
+                    e.as_ref()
+                        .is_some_and(|x| expr_escapes_rest_forward(x, name))
+                }),
+                Some(crate::ast::ForInit::Expr(e)) => expr_escapes_rest_forward(e, name),
+                None => false,
+            };
+            init_esc
+                || f.cond
+                    .as_ref()
+                    .is_some_and(|e| expr_escapes_rest_forward(e, name))
+                || f.update
+                    .as_ref()
+                    .is_some_and(|e| expr_escapes_rest_forward(e, name))
+                || stmt_escapes_rest_forward(&f.body, name)
+        }
+        Stmt::ForOf(fo) => {
+            expr_escapes_rest_forward(&fo.iterable, name)
+                || stmt_escapes_rest_forward(&fo.body, name)
+        }
+        Stmt::ForIn(fi) => {
+            expr_escapes_rest_forward(&fi.object, name) || stmt_escapes_rest_forward(&fi.body, name)
+        }
+        Stmt::Try(t) => {
+            stmts_escape_rest_forward(&t.block, name)
+                || t.catch_body
+                    .as_deref()
+                    .is_some_and(|ss| stmts_escape_rest_forward(ss, name))
+                || t.finally_body
+                    .as_deref()
+                    .is_some_and(|ss| stmts_escape_rest_forward(ss, name))
+        }
+        Stmt::Export(ex) => match ex.as_ref() {
+            crate::ast::ExportDecl::Default(e) => expr_escapes_rest_forward(e, name),
+            crate::ast::ExportDecl::Decl(s) => stmt_escapes_rest_forward(s, name),
+            _ => false,
+        },
+    }
+}
+
+fn expr_escapes_rest_forward(expr: &Expr, name: &str) -> bool {
+    match expr {
+        Expr::Call {
+            callee,
+            args,
+            optional: false,
+        } if args.len() == 1
+            && matches!(&args[0], crate::ast::CallArg::Spread(Expr::Ident(r)) if r == name)
+            && !matches!(callee.as_ref(), Expr::Super)
+            && !matches!(
+                callee.as_ref(),
+                Expr::Member {
+                    property,
+                    ..
+                } if property.starts_with('#')
+            )
+            && !matches!(
+                callee.as_ref(),
+                Expr::Member { object, .. } | Expr::Index { object, .. }
+                    if matches!(object.as_ref(), Expr::Super)
+            ) =>
+        {
+            expr_mentions_ident(callee, name)
+        }
+        _ => expr_mentions_ident(expr, name),
+    }
+}
+
 fn expr_escapes_arguments(expr: &Expr) -> bool {
     match expr {
         // Any bare `arguments` reference escapes.
@@ -3360,6 +3625,13 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
                 && is_arguments_ident(second_arg)
             {
                 return expr_escapes_arguments(object) || expr_escapes_arguments(this_arg);
+            }
+            if let Some(extra) = match_slice_call_arguments(callee, args, *optional) {
+                return extra.iter().any(|a| match a {
+                    crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
+                        expr_escapes_arguments(x)
+                    }
+                });
             }
             expr_escapes_arguments(callee)
                 || args.iter().any(|a| match a {

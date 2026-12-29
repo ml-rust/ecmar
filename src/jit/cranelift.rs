@@ -1270,6 +1270,8 @@ fn is_single_op_fallback(op: OpCode) -> bool {
             | OpCode::GetTemplateObject { .. }
             | OpCode::GetArgIndex { .. }
             | OpCode::CallApplyArgs { .. }
+            | OpCode::CallSpreadArgs { .. }
+            | OpCode::SliceArgs { .. }
             | OpCode::AttachMethod { .. }
             | OpCode::AttachMethodKey { .. }
             | OpCode::AttachAccessor { .. }
@@ -1481,6 +1483,23 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
             this_arg,
             ..
         } => valid_reg(dst) && valid_reg(callee) && valid_reg(this_arg),
+        OpCode::CallSpreadArgs {
+            dst,
+            callee,
+            this_arg,
+            ..
+        } => valid_reg(dst) && valid_reg(callee) && valid_reg(this_arg),
+        OpCode::SliceArgs {
+            dst,
+            start,
+            end,
+            argc,
+        } => {
+            valid_reg(dst)
+                && argc <= 2
+                && (argc < 1 || valid_reg(start))
+                && (argc < 2 || valid_reg(end))
+        }
         OpCode::PushContext { .. } | OpCode::PopContext | OpCode::CopyContext => true,
         OpCode::ThrowTypeError { .. } => true,
         OpCode::PrepareIndexKey { obj, key } => valid_reg(obj) && valid_reg(key),
@@ -1658,6 +1677,8 @@ struct HelperSigs {
     alloc_rest_array: SigRef,
     call_apply_args: SigRef,
     alloc_ctor_instance: SigRef,
+    call_spread_args: SigRef,
+    slice_args: SigRef,
     materialize_iter: SigRef,
     collection_iter_next: SigRef,
     concat_n: SigRef,
@@ -1933,6 +1954,14 @@ impl HelperSigs {
                 types::I64,
             )),
             alloc_ctor_instance: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
+            call_spread_args: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I64, types::I32],
+                types::I64,
+            )),
+            slice_args: builder.import_signature(mk(
+                &[ptr_ty, types::I32, types::I64, types::I64],
+                types::I64,
+            )),
             materialize_iter: builder.import_signature(mk(
                 &[ptr_ty, types::I32, types::I64, types::I32],
                 types::I64,
@@ -3878,6 +3907,30 @@ fn op_use_def(op: OpCode, all_mask: &RegSet, uses: &mut RegSet, defs: &mut RegSe
         } => {
             uses.insert(callee as usize);
             uses.insert(this_arg as usize);
+            defs.insert(dst as usize);
+        }
+        OpCode::CallSpreadArgs {
+            dst,
+            callee,
+            this_arg,
+            ..
+        } => {
+            uses.insert(callee as usize);
+            uses.insert(this_arg as usize);
+            defs.insert(dst as usize);
+        }
+        OpCode::SliceArgs {
+            dst,
+            start,
+            end,
+            argc,
+        } => {
+            if argc >= 1 {
+                uses.insert(start as usize);
+            }
+            if argc >= 2 {
+                uses.insert(end as usize);
+            }
             defs.insert(dst as usize);
         }
 
@@ -6194,6 +6247,126 @@ fn emit_op(
 
             builder.switch_to_block(done_blk);
             let res_v = builder.use_var(state.tmp_i64);
+            state.write_reg(builder, dst, res_v, pc + 1)?;
+            Some(false)
+        }
+        OpCode::CallSpreadArgs {
+            dst,
+            callee,
+            this_arg,
+            call_ic_idx,
+        } => {
+            let callee_v = state.read_reg(builder, callee, pc)?;
+            let this_v = state.read_reg(builder, this_arg, pc)?;
+            let slow_blk = builder.create_block();
+            builder.set_cold_block(slow_blk);
+            let done_blk = builder.create_block();
+
+            // Guard Array.prototype[Symbol.iterator] is intact.
+            let intact_ptr = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, iteration_intact_ptr) as i32,
+            );
+            let intact = builder
+                .ins()
+                .load(types::I8, MemFlagsData::trusted(), intact_ptr, 0);
+            let arr_bit = builder
+                .ins()
+                .band_imm_s(intact, i64::from(crate::vm::Vm::ITER_INTACT_ARRAY));
+            let arr_intact = builder.ins().icmp_imm_s(IntCC::NotEqual, arr_bit, 0);
+            let fast_blk = builder.create_block();
+            builder.ins().brif(arr_intact, fast_blk, &[], slow_blk, &[]);
+
+            builder.switch_to_block(fast_blk);
+            let rs_base = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, reg_stack_base_ptr) as i32,
+            );
+            let args_base = builder.ins().load(
+                state.ptr_ty,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, cur_args_base) as i32,
+            );
+            let cur_argc = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                state.ctx_ptr,
+                offset_of!(JitContext, cur_argc) as i32,
+            );
+            let args_off = builder.ins().ishl_imm_s(args_base, 3);
+            let src_args_ptr = builder.ins().iadd(rs_base, args_off);
+            emit_direct_call_sequence_ext(
+                builder,
+                state,
+                pc,
+                callee_v,
+                this_v,
+                &[],
+                Some((src_args_ptr, cur_argc)),
+                None,
+                false,
+                false,
+                false,
+                slow_blk,
+                done_blk,
+            )?;
+
+            builder.switch_to_block(slow_blk);
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            let helper_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call_spread_args));
+            let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.call_spread_args,
+                helper_fn,
+                &[state.ctx_ptr, callee_v, this_v, ic_v],
+            );
+            let slow_res = *builder.inst_results(call_inst).first()?;
+            state.reload_fast_meta(builder);
+            state.check_helper_error(builder, pc);
+            builder.def_var(state.tmp_i64, slow_res);
+            builder.ins().jump(done_blk, &[]);
+
+            builder.switch_to_block(done_blk);
+            let res_v = builder.use_var(state.tmp_i64);
+            state.write_reg(builder, dst, res_v, pc + 1)?;
+            Some(false)
+        }
+        OpCode::SliceArgs {
+            dst,
+            start,
+            end,
+            argc: slice_argc,
+        } => {
+            let start_v = if slice_argc >= 1 {
+                state.read_reg(builder, start, pc)?
+            } else {
+                builder
+                    .ins()
+                    .iconst(types::I64, JsValue::undefined().to_bits() as i64)
+            };
+            let end_v = if slice_argc >= 2 {
+                state.read_reg(builder, end, pc)?
+            } else {
+                builder
+                    .ins()
+                    .iconst(types::I64, JsValue::undefined().to_bits() as i64)
+            };
+            state.emit_flush_regs(builder, state.live_mask(pc));
+            let helper_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, slice_args));
+            let mode_v = builder.ins().iconst(types::I32, i64::from(slice_argc));
+            let call_inst = builder.ins().call_indirect(
+                state.sigs.slice_args,
+                helper_fn,
+                &[state.ctx_ptr, mode_v, start_v, end_v],
+            );
+            let res_v = *builder.inst_results(call_inst).first()?;
+            state.reload_fast_meta(builder);
+            state.check_helper_error_flushed(builder, pc + 1);
             state.write_reg(builder, dst, res_v, pc + 1)?;
             Some(false)
         }
@@ -12669,8 +12842,14 @@ fn emit_direct_call_sequence_ext(
     let ok2 = if static_argc_fits {
         fits_stack
     } else if let (Some(af), Some(flags)) = (argc_fits, target_has_rest_flags) {
-        let no_rest_or_args = builder.ins().icmp_imm_s(IntCC::Equal, flags, 0);
-        let argc_ok = builder.ins().bor(af, no_rest_or_args);
+        let rest_or_baseline = builder.ins().band_imm_s(
+            flags,
+            i64::from(
+                crate::jit::runtime::DT_FLAG_HAS_REST | crate::jit::runtime::DT_FLAG_IS_BASELINE,
+            ),
+        );
+        let no_rest_or_baseline = builder.ins().icmp_imm_s(IntCC::Equal, rest_or_baseline, 0);
+        let argc_ok = builder.ins().bor(af, no_rest_or_baseline);
         builder.ins().band(fits_stack, argc_ok)
     } else {
         fits_stack

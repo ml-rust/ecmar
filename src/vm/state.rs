@@ -5985,6 +5985,46 @@ impl Vm {
         self.sync_obj_has_own_prop_bits();
     }
 
+    /// Returns `true` when `Function.prototype.call` and `Array.prototype.slice` are
+    /// both untouched builtins so `[].slice.call(arguments[, start[, end]])` can allocate
+    /// a dense array directly from the caller's unescaped argument slice.
+    pub(crate) fn is_array_slice_call_intact(&self) -> bool {
+        if self.cur_realm.fn_call_bits == 0 {
+            return false;
+        }
+        let Some(ap) = self.cur_realm.array_proto else {
+            return false;
+        };
+        let key = self.shapes.atoms.lookup_key("slice");
+        let slice_val = match self.own_property_of_handle(ap, "slice", key) {
+            super::ops::OwnPropLookup::Data { value, .. } => value,
+            _ => return false,
+        };
+        let Some(h) = slice_val.as_handle() else {
+            return false;
+        };
+        let Some(id) = self.heap.native_fn(h) else {
+            return false;
+        };
+        if !self.native_protos.is_empty() && self.native_protos.contains_key(&id.0) {
+            return false;
+        }
+        if let Some(&bag) = self.native_props.get(&id.0)
+            && let Some(call_key) = self.shapes.atoms.lookup_key("call")
+            && !matches!(
+                self.own_property_of_handle(bag, "call", Some(call_key)),
+                super::ops::OwnPropLookup::Absent
+            )
+        {
+            return false;
+        }
+        matches!(
+            self.natives.get(id.0 as usize),
+            Some(NativeCallable::Builtin(f, _))
+                if std::ptr::fn_addr_eq(*f, crate::builtins::arr_slice as BuiltinFn)
+        )
+    }
+
     /// Computes and syncs `JitContext::obj_has_own_prop_bits` and `object_proto_clean`.
     #[cfg(feature = "jit")]
     pub(crate) fn sync_obj_has_own_prop_bits(&mut self) {
