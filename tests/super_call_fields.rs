@@ -178,3 +178,156 @@ fn hot_constructors() {
         "9000",
     )]);
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Interpreter,
+    #[cfg(feature = "jit")]
+    DefaultJit,
+    #[cfg(feature = "jit")]
+    SyncBaseline,
+    #[cfg(feature = "jit")]
+    SyncTier2,
+    #[cfg(feature = "jit")]
+    NoBaselineTier2,
+}
+
+impl Mode {
+    #[cfg(feature = "jit")]
+    const ALL: [Self; 5] = [
+        Self::Interpreter,
+        Self::DefaultJit,
+        Self::SyncBaseline,
+        Self::SyncTier2,
+        Self::NoBaselineTier2,
+    ];
+
+    #[cfg(not(feature = "jit"))]
+    const ALL: [Self; 1] = [Self::Interpreter];
+}
+
+fn run_and_capture(mode: Mode, source: &str) -> String {
+    let config = match mode {
+        Mode::Interpreter => VmConfig::default(),
+        #[cfg(feature = "jit")]
+        Mode::DefaultJit => VmConfig {
+            baseline_threshold: 8,
+            hot_threshold: 50,
+            sync_jit: false,
+            ..VmConfig::default()
+        },
+        #[cfg(feature = "jit")]
+        Mode::SyncBaseline => VmConfig {
+            baseline_threshold: 8,
+            hot_threshold: u32::MAX,
+            sync_jit: true,
+            ..VmConfig::default()
+        },
+        #[cfg(feature = "jit")]
+        Mode::SyncTier2 => VmConfig {
+            baseline_threshold: 8,
+            hot_threshold: 8,
+            sync_jit: true,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            ..VmConfig::default()
+        },
+        #[cfg(feature = "jit")]
+        Mode::NoBaselineTier2 => VmConfig {
+            baseline_threshold: u32::MAX,
+            hot_threshold: 8,
+            sync_jit: true,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            ..VmConfig::default()
+        },
+    };
+    let mut realm = Realm::with_config(config).unwrap();
+    if matches!(mode, Mode::Interpreter) {
+        realm.set_jit_enabled(false);
+    }
+    realm.eval(source).unwrap();
+    realm
+        .console_output()
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const SUP_JS: &str = r#"var log=(typeof print==='function')?print:console.log;
+function T(n,f){var a;try{for(var i=0;i<120;i++)a=f(i);a=JSON.stringify(a)}catch(e){a=e.name}log(n+' '+a)}
+class B{constructor(...a){this.n=a.length;this.nt=new.target.name}hi(){return 'hi'+this.n}}
+T('arrow',()=>{class C extends B{x=1;y=this.x+this.hi();constructor(){(()=>super(1))()}}return new C});
+T('eval',()=>{class C extends B{x=1;#p=5;constructor(){eval('super(1,2)')}g(){return this.#p}}var c=new C;return [c,c.g()]});
+T('eval2',()=>{class C extends B{x=1;constructor(){eval('var z=()=>super(1);z();z=0')}}return new C});
+T('evalthis',()=>{class C extends B{x=1;constructor(){try{eval('this')}catch(e){var n=e.name}super();this.q=n}}return new C});
+T('evalarrthis',()=>{class C extends B{x=1;constructor(){var f=eval('()=>this');super();this.q=f()===this}}return new C});
+T('nosuper',()=>{class C extends B{x=1;constructor(){(()=>{})()}}return new C});
+T('retobj',()=>{class C extends B{x=1;constructor(){(()=>{})();return {r:1}}}return new C});
+T('retprim',()=>{class C extends B{x=1;constructor(){super();return 1}}return new C});
+T('retundefarrow',()=>{class C extends B{constructor(){var a=(()=>undefined)();super();this.a=typeof a}}return new C});
+T('innerfn',()=>{class C extends B{x=1;constructor(){function k(){}k();(function(){return})();super()}}return new C});
+T('deep',()=>{class C extends B{x=1;constructor(){(()=>{(()=>{(()=>super(1,2,3))()})()})()}}class D extends C{x=this.x+1;z=3;constructor(){(()=>super())()}}class E extends D{w=this.z}return new E});
+T('nested',()=>{class C extends B{x=1;constructor(){class I extends B{y=2;constructor(){(()=>super(9,9))()}}var i=new I;(()=>super())();this.i=i}}return new C});
+T('fieldarrow',()=>{class C extends B{f=()=>this.n;constructor(){(()=>super(1,2))()}}return new C().f()});
+T('fieldsuper',()=>{class C extends B{h=super.hi();constructor(){(()=>super(1,2))()}}return new C().h});
+T('fieldnt',()=>{class C extends B{h=typeof new.target;constructor(){(()=>super())()}}return new C().h});
+T('fieldevl',()=>{class C extends B{h=eval('this.n+1');constructor(){(()=>super(1))()}}return new C().h});
+T('fieldargs',()=>{try{return eval('class C extends B{h=arguments}')}catch(e){return e.name}});
+T('names',()=>{class C extends B{f=function(){};g=()=>1;['h'+1]=function(){};#m(){}n2(){return this.#m.name}constructor(){(()=>super())()}}var c=new C;return [c.f.name,c.g.name,c.h1.name,c.n2()]});
+T('throwfield',()=>{class C extends B{x=(()=>{throw new RangeError('f')})();constructor(){try{(()=>super())()}catch(e){this.e=e.name}}}return new C});
+T('accpriv',()=>{class C extends B{get #a(){return 4}set #a(v){this.v=v}static has(o){return #a in o}constructor(){(()=>super())();this.#a=3;this.z=this.#a}}var c=new C;return [c,C.has(c),C.has({})]});
+T('dbl',()=>{class C extends B{x=1;constructor(){var f=()=>super();f();try{f()}catch(e){this.e=e.name}}}return new C});
+T('param',()=>{class C extends B{x=1;constructor(a=super(),b=this.x){this.b=b}}return new C});
+T('async',()=>{class C extends B{x=1;constructor(){(async()=>{super()})()}}return new C});
+T('gen',()=>{class C extends B{x=1;constructor(){for(var a of [1])(()=>super(a))()}}return new C});
+T('null',()=>{class C extends null{x=1;constructor(){(()=>super())()}}return new C});
+T('nat',()=>{class C extends Array{x=1;constructor(){(()=>super(3))()}}var c=new C;return [c.length,c.x]});
+T('fnexpr',()=>{var C=class extends B{x=C?1:0;constructor(){(()=>super())()}};return new C});
+T('selfname',()=>{class C extends B{x=C.q;static q=8;constructor(){(()=>super())()}}return new C});
+T('closure',()=>{var r=[];for(let i=0;i<3;i++){class C extends B{x=i;constructor(){(()=>super())()}}r.push(C)}return r.map(c=>new c().x)});
+T('refl',()=>{class C extends B{x=1;constructor(){(()=>super())()}}class Z{}return Reflect.construct(C,[],Z)});
+T('stack',()=>{class C extends B{x=new Error('q').message;constructor(){(()=>super())()}}return new C});
+T('stat',()=>{class C extends B{static #c=0;id=++C.#c;constructor(){(()=>super())()}}return [new C,new C]});
+T('objm',()=>{class C extends B{x=1;constructor(){var o={f:()=>super()};o.f()}}return new C});"#;
+
+const SUP_EXPECTED: &str = r##"arrow {"n":1,"nt":"C","x":1,"y":"1hi1"}
+eval [{"n":2,"nt":"C","x":1},5]
+eval2 {"n":1,"nt":"C","x":1}
+evalthis {"n":0,"nt":"C","x":1,"q":"ReferenceError"}
+evalarrthis {"n":0,"nt":"C","x":1,"q":true}
+nosuper ReferenceError
+retobj {"r":1}
+retprim TypeError
+retundefarrow {"n":0,"nt":"C","a":"undefined"}
+innerfn {"n":0,"nt":"C","x":1}
+deep {"n":3,"nt":"E","x":2,"z":3,"w":3}
+nested {"n":0,"nt":"C","x":1,"i":{"n":2,"nt":"I","y":2}}
+fieldarrow 2
+fieldsuper "hi2"
+fieldnt "undefined"
+fieldevl 2
+fieldargs "SyntaxError"
+names ["f","g","h1","#m"]
+throwfield {"n":0,"nt":"C","e":"RangeError"}
+accpriv [{"n":0,"nt":"C","v":3,"z":4},true,false]
+dbl {"n":0,"nt":"C","x":1,"e":"ReferenceError"}
+param {"n":0,"nt":"C","x":1,"b":1}
+async {"n":0,"nt":"C","x":1}
+gen {"n":1,"nt":"C","x":1}
+null TypeError
+nat [3,1]
+fnexpr {"n":0,"nt":"C","x":1}
+selfname {"n":0,"nt":"C","x":8}
+closure [0,1,2]
+refl {"n":0,"nt":"Z","x":1}
+stack {"n":0,"nt":"C","x":"q"}
+stat [{"n":0,"nt":"C","id":1},{"n":0,"nt":"C","id":2}]
+objm {"n":0,"nt":"C","x":1}"##;
+
+#[test]
+fn sup_repro_matches_node() {
+    for mode in Mode::ALL {
+        let actual = run_and_capture(mode, SUP_JS);
+        assert_eq!(actual, SUP_EXPECTED, "mode {mode:?}");
+    }
+}
