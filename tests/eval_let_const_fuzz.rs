@@ -449,4 +449,23 @@ fn nested_with_respects_intermediate_lexical_binding() {
         "#,
         "4",
     );
+
+    assert_matches_all_modes(
+        r#"
+        try {
+            with ({ a: 7 }) {
+                {
+                    with ({ b: 2 }) {
+                        eval('eval("a")');
+                    }
+                    const a = 0;
+                }
+            }
+            "no error";
+        } catch (e) {
+            e.name;
+        }
+        "#,
+        "ReferenceError",
+    );
 }

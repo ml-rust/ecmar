@@ -1192,8 +1192,10 @@ pub struct EvalEnv {
     pub derived_this: Option<[(u16, u16); 2]>,
     /// Whether the call is inside a `with` statement.
     pub in_with: bool,
-    /// Names in `captures` declared inside that statement, which its object does not hide.
-    pub inside_with: Vec<String>,
+    /// Per-name `with` search limits (`0` = check no enclosing `with`s; `k > 0` = check
+    /// at most `k` innermost enclosing `with`s) for bindings in `captures` declared
+    /// inside at least one enclosing `with`.
+    pub with_limits: Vec<(String, u16)>,
 }
 
 /// `FunctionProto::call_flags`: function is declared `async`.

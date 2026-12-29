@@ -271,9 +271,9 @@ pub(super) struct FuncState {
     /// Entry frame of sloppy direct `eval`: captured names that `var` and `function`
     /// declarations refer to.
     pub(super) eval_var_names: HashSet<String>,
-    /// Entry frame of direct `eval`: captured names declared inside the caller's `with`
-    /// statement, so its object does not hide them.
-    eval_inside_with: HashSet<String>,
+    /// Entry frame of direct `eval`: per-name `with` search limits (`0` = check no
+    /// enclosing `with`s; `k > 0` = check at most `k` innermost enclosing `with`s).
+    eval_with_limits: HashMap<String, u16>,
     /// Pending instance field and private method initializers for derived constructors,
     /// emitted immediately after `super(...)` returns.
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
@@ -358,7 +358,7 @@ impl FuncState {
             eval_envs: Vec::new(),
             eval_env_key: None,
             eval_var_names: HashSet::new(),
-            eval_inside_with: HashSet::new(),
+            eval_with_limits: HashMap::new(),
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
             script_tdz_flags: HashMap::new(),
@@ -1084,16 +1084,13 @@ impl Compiler {
             }
             withs_seen = withs_seen.saturating_add(func.with_scope_depths.len() as u16);
         }
-        if self
+        if let Some(&limit) = self
             .funcs
             .first()
-            .is_some_and(|root| root.eval_inside_with.contains(name))
+            .and_then(|root| root.eval_with_limits.get(name))
         {
-            return if withs_seen == 0 {
-                None
-            } else {
-                Some(withs_seen)
-            };
+            let total = withs_seen.saturating_add(limit);
+            return if total == 0 { None } else { Some(total) };
         }
         Some(0)
     }
@@ -1458,7 +1455,7 @@ impl Compiler {
             // The caller's `with` objects are outside every binding of the evaluated code.
             state.with_depth = 1;
             state.outer_with_depth = 1;
-            state.eval_inside_with = env.inside_with.iter().cloned().collect();
+            state.eval_with_limits = env.with_limits.iter().cloned().collect();
         }
         if !env.private_names.is_empty() {
             let names = env
@@ -1534,11 +1531,14 @@ impl Compiler {
                 captures.push(b.into_capture(name));
             }
         }
-        let inside_with = if in_with {
+        let with_limits = if in_with {
             captures
                 .iter()
-                .filter(|c| !self.should_check_with(&c.name))
-                .map(|c| c.name.clone())
+                .filter_map(|c| match self.with_check_depth(&c.name) {
+                    None => Some((c.name.clone(), 0)),
+                    Some(0) => None,
+                    Some(k) => Some((c.name.clone(), k)),
+                })
                 .collect()
         } else {
             Vec::new()
@@ -1566,7 +1566,7 @@ impl Compiler {
             var_names,
             derived_this,
             in_with,
-            inside_with,
+            with_limits,
         });
         let state = self.cur_mut()?;
         state.eval_envs.push((pc, env));
