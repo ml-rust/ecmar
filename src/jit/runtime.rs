@@ -493,6 +493,9 @@ pub struct JitHelpers {
     pub define_own_prop: extern "C" fn(*mut JitContext, u64, u32, u64, u32) -> i32,
     /// Reads a computed property via `Vm::get_index`.
     pub get_index: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Non-GC, non-flushing leaf lookup for own data properties on dict-mode `Object`s with `String` keys.
+    /// Returns `TAG_EMPTY` on any miss so the caller falls back to `get_index`.
+    pub get_index_dict_leaf: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Writes a computed property via `Vm::set_index`.
     pub set_index: extern "C" fn(*mut JitContext, u64, u64, u64) -> i32,
     /// Defines an own writable/enumerable/configurable data property via `Vm::define_own_index`.
@@ -726,6 +729,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     set_prop: jit_set_prop,
     define_own_prop: jit_define_own_prop,
     get_index: jit_get_index,
+    get_index_dict_leaf: jit_get_index_dict_leaf,
     set_index: jit_set_index,
     define_own_index: jit_define_own_index,
     call: jit_call,
@@ -2985,6 +2989,73 @@ fn record_str_index_fb(vm: &mut Vm, proto_id: u32, pc: usize) {
     if added > 0 {
         vm.add_proto_external_bytes(proto_id as usize, added);
     }
+}
+
+/// Non-GC, non-flushing leaf lookup for own data properties on a dictionary-mode `Object`
+/// with a `String` key. Returns `JsValue::empty().to_bits()` (`TAG_EMPTY`) on any miss.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_get_index_dict_leaf(
+    ctx: *mut JitContext,
+    obj_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    let empty = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty;
+    }
+    let Some(h) = JsValue::from_bits(obj_bits).as_handle() else {
+        return empty;
+    };
+    let Some(kh) = JsValue::from_bits(key_bits).as_handle() else {
+        return empty;
+    };
+    if h.kind() != HeapKind::Object || kh.kind() != HeapKind::String {
+        return empty;
+    }
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty;
+    }
+    let vm = unsafe { &mut *vm_ptr };
+    if vm.jit_stats_enabled
+        || obj_bits == vm.cur_realm.global_this.to_bits()
+        || (vm.realms.len() > 1 && vm.realm_of_global_this(h).is_some())
+        || vm.heap.is_host_collection(h)
+    {
+        return empty;
+    }
+    let atom = vm.heap.string_cached_atom(kh).or_else(|| {
+        let s = vm.heap.string_as_flat_str(kh)?;
+        if crate::atom::parse_array_index(s).is_some() {
+            return None;
+        }
+        let a = vm.shapes.atoms.lookup(s)?;
+        vm.heap.set_string_cached_atom(kh, a);
+        Some(a)
+    });
+    let Some(atom) = atom else {
+        return empty;
+    };
+    if atom.0 == u32::MAX {
+        return empty;
+    }
+    let Some(o) = vm.heap.obj(h) else {
+        return empty;
+    };
+    if o.has_host_data() {
+        return empty;
+    }
+    let Some(dict) = o.dict() else {
+        return empty;
+    };
+    let prop_key = crate::atom::PropertyKey::String(atom);
+    if let Some((val, desc)) = dict.get(prop_key)
+        && desc.is_none_or(|d| matches!(d.kind, crate::property::PropertyKind::Data))
+    {
+        return val.to_bits();
+    }
+    empty
 }
 
 /// Reads a computed property (`obj[key]`) including arrays and TypedArrays.

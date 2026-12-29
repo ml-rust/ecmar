@@ -8808,17 +8808,50 @@ impl<'a> LowerState<'a> {
 
                 builder.switch_to_block(hdr_blk);
                 let obj_hdr = self.emit_arena_hdr(builder, obj_cell);
-                let forbidden =
-                    CellFlags::DICT_MODE.bits() | OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits();
                 let flags = builder
                     .ins()
                     .load(types::I8, MemFlagsData::trusted(), obj_hdr, 7);
-                let bad_flags = builder.ins().band_imm_s(flags, i64::from(forbidden));
-                let flags_ok = builder.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
+                let host_bit = builder
+                    .ins()
+                    .band_imm_s(flags, i64::from(OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits()));
+                let not_host = builder.ins().icmp_imm_s(IntCC::Equal, host_bit, 0);
+                let check_dict_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(not_host, check_dict_blk, &[], miss_blk, &[]);
+
+                builder.switch_to_block(check_dict_blk);
+                let dict_bit = builder
+                    .ins()
+                    .band_imm_s(flags, i64::from(CellFlags::DICT_MODE.bits()));
+                let is_dict = builder.ins().icmp_imm_s(IntCC::NotEqual, dict_bit, 0);
+                let dict_blk = builder.create_block();
                 let probe_pre_blk = builder.create_block();
                 builder
                     .ins()
-                    .brif(flags_ok, probe_pre_blk, &[], miss_blk, &[]);
+                    .brif(is_dict, dict_blk, &[], probe_pre_blk, &[]);
+
+                builder.switch_to_block(dict_blk);
+                let leaf_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, get_index_dict_leaf) as i32,
+                );
+                let leaf_call = builder.ins().call_indirect(
+                    self.array_push_one_sig,
+                    leaf_ptr,
+                    &[self.ctx_ptr, ob, kb],
+                );
+                let leaf_res = builder.inst_results(leaf_call)[0];
+                let leaf_miss = builder.ins().icmp_imm_s(IntCC::Equal, leaf_res, TAG_EMPTY);
+                builder.ins().brif(
+                    leaf_miss,
+                    miss_blk,
+                    &[],
+                    done_blk,
+                    &[BlockArg::Value(leaf_res)],
+                );
 
                 builder.switch_to_block(probe_pre_blk);
                 let obj_shape = builder

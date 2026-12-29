@@ -12675,6 +12675,177 @@ fn emit_direct_call_sequence_ext(
             .jump(state.error_block, &[BlockArg::Value(pc_v)]);
 
         builder.switch_to_block(normal_direct_blk);
+    } else if !is_construct
+        && !state.has_fuel_limit
+        && let Some((src_args_ptr, _)) = dyn_args
+    {
+        let fast_fn_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, fast_fn_ptr) as i32,
+        );
+        let fast_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, fast_fn_ptr, 0);
+        let not_bound_bit = builder
+            .ins()
+            .band_imm_s(fn_state, i64::from(FN_STATE_BOUND_THIS));
+        let not_bound = builder.ins().icmp_imm_s(IntCC::Equal, not_bound_bit, 0);
+        let argc_le4 = builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, argc_v32, 4);
+        let fc_ok0 = builder.ins().band(is_direct, not_bound);
+        let fc_ok1 = builder.ins().band(fast_nz, argc_le4);
+        let fc_ok = builder.ins().band(fc_ok0, fc_ok1);
+        let fast_call_blk = builder.create_block();
+        let normal_direct_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(fc_ok, fast_call_blk, &[], normal_direct_blk, &[]);
+
+        builder.switch_to_block(fast_call_blk);
+        if count_ic_hit {
+            state.bump_ic_hit(builder);
+        }
+        let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+        let fc_call_blk = builder.create_block();
+        let a0_p = builder.append_block_param(fc_call_blk, types::I64);
+        let a1_p = builder.append_block_param(fc_call_blk, types::I64);
+        let a2_p = builder.append_block_param(fc_call_blk, types::I64);
+        let a3_p = builder.append_block_param(fc_call_blk, types::I64);
+
+        let load_a0_blk = builder.create_block();
+        let load_a1_blk = builder.create_block();
+        let load_a2_blk = builder.create_block();
+        let load_a3_blk = builder.create_block();
+
+        let has_0 = builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, argc_v32, 0);
+        builder.ins().brif(
+            has_0,
+            load_a0_blk,
+            &[],
+            fc_call_blk,
+            &[
+                BlockArg::Value(undef),
+                BlockArg::Value(undef),
+                BlockArg::Value(undef),
+                BlockArg::Value(undef),
+            ],
+        );
+
+        builder.switch_to_block(load_a0_blk);
+        let a0 = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), src_args_ptr, 0);
+        let has_1 = builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, argc_v32, 1);
+        builder.ins().brif(
+            has_1,
+            load_a1_blk,
+            &[],
+            fc_call_blk,
+            &[
+                BlockArg::Value(a0),
+                BlockArg::Value(undef),
+                BlockArg::Value(undef),
+                BlockArg::Value(undef),
+            ],
+        );
+
+        builder.switch_to_block(load_a1_blk);
+        let a1 = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), src_args_ptr, 8);
+        let has_2 = builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, argc_v32, 2);
+        builder.ins().brif(
+            has_2,
+            load_a2_blk,
+            &[],
+            fc_call_blk,
+            &[
+                BlockArg::Value(a0),
+                BlockArg::Value(a1),
+                BlockArg::Value(undef),
+                BlockArg::Value(undef),
+            ],
+        );
+
+        builder.switch_to_block(load_a2_blk);
+        let a2 = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), src_args_ptr, 16);
+        let has_3 = builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, argc_v32, 3);
+        builder.ins().brif(
+            has_3,
+            load_a3_blk,
+            &[],
+            fc_call_blk,
+            &[
+                BlockArg::Value(a0),
+                BlockArg::Value(a1),
+                BlockArg::Value(a2),
+                BlockArg::Value(undef),
+            ],
+        );
+
+        builder.switch_to_block(load_a3_blk);
+        let a3 = builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), src_args_ptr, 24);
+        builder.ins().jump(
+            fc_call_blk,
+            &[
+                BlockArg::Value(a0),
+                BlockArg::Value(a1),
+                BlockArg::Value(a2),
+                BlockArg::Value(a3),
+            ],
+        );
+
+        builder.switch_to_block(fc_call_blk);
+        let fc_inst = builder.ins().call_indirect(
+            state.sigs.fast_call,
+            fast_fn_ptr,
+            &[state.ctx_ptr, this_v, a0_p, a1_p, a2_p, a3_p],
+        );
+        let fc_ret = builder.inst_results(fc_inst)[0];
+        let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, fc_ret, TAG_EMPTY);
+        let fc_empty_blk = builder.create_block();
+        builder.set_cold_block(fc_empty_blk);
+        let fc_ok_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(is_empty, fc_empty_blk, &[], fc_ok_blk, &[]);
+        builder.switch_to_block(fc_ok_blk);
+        builder.def_var(state.tmp_i64, fc_ret);
+        builder.ins().jump(done_blk, &[]);
+
+        builder.switch_to_block(fc_empty_blk);
+        let has_err = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            state.ctx_ptr,
+            offset_of!(JitContext, has_error) as i32,
+        );
+        let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
+        let fc_err_blk = builder.create_block();
+        builder.set_cold_block(fc_err_blk);
+        builder.ins().brif(is_err, fc_err_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(fc_err_blk);
+        state.emit_flush_regs(builder, state.live_mask(pc));
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+        builder
+            .ins()
+            .jump(state.error_block, &[BlockArg::Value(pc_v)]);
+
+        builder.switch_to_block(normal_direct_blk);
     }
     let target_fn_ptr_off = if is_construct {
         offset_of!(DirectCallTarget, construct_fn_ptr)

@@ -1,0 +1,659 @@
+//! Negative/guard regression tests for Plan 39 fast paths across interpreter
+//! and JIT tiers:
+//! 1. `fn.apply(this, arguments)` (`CallApplyArgs`)
+//! 2. `sp(...r)` (`CallSpreadArgs`)
+//! 3. Dictionary-mode `Object` `GetIndex` with string key (`cache[id]`)
+
+#![cfg(feature = "jit")]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use ecmar::{Realm, VmConfig};
+
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Interpreter,
+    DefaultJit,
+    SyncBaseline,
+    SyncTier2,
+    NoBaselineTier2,
+}
+
+impl Mode {
+    const ALL: [Self; 5] = [
+        Self::Interpreter,
+        Self::DefaultJit,
+        Self::SyncBaseline,
+        Self::SyncTier2,
+        Self::NoBaselineTier2,
+    ];
+}
+
+fn run_and_capture(mode: Mode, source: &str) -> String {
+    let config = match mode {
+        Mode::Interpreter => VmConfig::default(),
+        Mode::DefaultJit => VmConfig {
+            baseline_threshold: 8,
+            hot_threshold: 50,
+            sync_jit: false,
+            ..VmConfig::default()
+        },
+        Mode::SyncBaseline => VmConfig {
+            baseline_threshold: 8,
+            hot_threshold: u32::MAX,
+            sync_jit: true,
+            ..VmConfig::default()
+        },
+        Mode::SyncTier2 => VmConfig {
+            baseline_threshold: 8,
+            hot_threshold: 8,
+            sync_jit: true,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            ..VmConfig::default()
+        },
+        Mode::NoBaselineTier2 => VmConfig {
+            baseline_threshold: u32::MAX,
+            hot_threshold: 8,
+            sync_jit: true,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            ..VmConfig::default()
+        },
+    };
+    let mut realm = Realm::with_config(config).expect("failed to create realm");
+    if matches!(mode, Mode::Interpreter) {
+        realm.set_jit_enabled(false);
+    }
+    realm.eval(source).expect("eval failed");
+    realm
+        .console_output()
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_matches_expected(mode: Mode, name: &str, actual: &str, expected: &str) {
+    if actual != expected {
+        let a_lines: Vec<&str> = actual.lines().collect();
+        let e_lines: Vec<&str> = expected.lines().collect();
+        let mut diff = String::new();
+        for i in 0..a_lines.len().max(e_lines.len()) {
+            let a = a_lines.get(i).copied().unwrap_or("<missing>");
+            let e = e_lines.get(i).copied().unwrap_or("<missing>");
+            if a != e {
+                diff.push_str(&format!("  line {}: expected {e:?}, got {a:?}\n", i + 1));
+            }
+        }
+        assert_eq!(actual, expected, "[{mode:?}] {name} mismatch:\n{diff}");
+    }
+}
+
+fn assert_all_modes(name: &str, source: &str, expected: &str) {
+    let interp = run_and_capture(Mode::Interpreter, source);
+    assert_matches_expected(Mode::Interpreter, name, &interp, expected);
+    for mode in Mode::ALL.into_iter().skip(1) {
+        let actual = run_and_capture(mode, source);
+        assert_matches_expected(mode, name, &actual, expected);
+    }
+}
+
+const CALL_APPLY_ARGS_JS: &str = r#"var log = (typeof print === 'function') ? print : console.log;
+function check(name, fn) {
+    var out;
+    try {
+        out = fn();
+        if (typeof out === 'object' && out !== null) {
+            out = JSON.stringify(out);
+        } else {
+            out = String(out);
+        }
+    } catch (e) {
+        out = 'ERR:' + e.name + ':' + e.message;
+    }
+    log(name + ' ' + out);
+}
+
+// 1. Patching Function.prototype.apply after warmup, then restoring
+check('patch_proto_apply', function() {
+    function add(f, a, b) { return a + b; }
+    function ap(fn) { return fn.apply(this, arguments); }
+    for (var i = 0; i < 200; i++) ap(add, 2, 3);
+    var before = ap(add, 10, 20);
+    var orig = Function.prototype.apply;
+    Function.prototype.apply = function(thisArg, args) {
+        return 'patched:' + args.length + ':' + args[1] + ':' + args[2];
+    };
+    var patched = ap(add, 10, 20);
+    Function.prototype.apply = orig;
+    var after = ap(add, 10, 20);
+    return [before, patched, after];
+});
+
+// 2. Defining own .apply on target function after warmup, then deleting
+check('own_apply', function() {
+    function ad(f, a, b) { return a + b; }
+    function ap(fn) { return fn.apply(this, arguments); }
+    for (var i = 0; i < 200; i++) ap(ad, 1, 2);
+    var before = ap(ad, 4, 5);
+    ad.apply = function(thisArg, args) {
+        return 'own:' + args.length + ':' + args[1] + ':' + args[2];
+    };
+    var withOwn = ap(ad, 4, 5);
+    delete ad.apply;
+    var after = ap(ad, 4, 5);
+    return [before, withOwn, after];
+});
+
+// 3. Changing target function's prototype after warmup, then restoring
+check('set_proto_apply', function() {
+    function ad(f, a, b) { return a * b; }
+    function ap(fn) { return fn.apply(this, arguments); }
+    for (var i = 0; i < 200; i++) ap(ad, 3, 4);
+    var before = ap(ad, 3, 4);
+    Object.setPrototypeOf(ad, {
+        apply: function(thisArg, args) {
+            return 'proto:' + args.length + ':' + args[1] + ':' + args[2];
+        }
+    });
+    var withProto = ap(ad, 3, 4);
+    Object.setPrototypeOf(ad, Function.prototype);
+    var after = ap(ad, 3, 4);
+    return [before, withProto, after];
+});
+
+// 4. Polymorphic callee: JS, native Math.max / Array.of, bound, Proxy, non-callable
+check('poly_callee', function() {
+    function ap(fn) { return fn.apply(this, arguments); }
+    function jsFn(f, a, b) { return 'js:' + arguments.length + ':' + (typeof a === 'function' ? 'fn' : a) + ':' + b; }
+    for (var i = 0; i < 200; i++) ap(jsFn, 1, 2);
+    var rJs = ap(jsFn, 10, 20);
+    var rMax = String(ap(Math.max, 3, 7));
+    var rArrOf = ap(Array.of, 3, 7);
+    var rArrOfSummary = rArrOf.length + ':' + (rArrOf[0] === Array.of) + ':' + rArrOf[1] + ':' + rArrOf[2];
+    var bound = jsFn.bind(null, 'b0');
+    var rBound = ap(bound, 10, 20);
+    var proxy = new Proxy(jsFn, {
+        apply: function(target, thisArg, argArray) {
+            return 'proxy:' + argArray.length + ':' + argArray[1] + ':' + argArray[2];
+        }
+    });
+    var rProxy = ap(proxy, 10, 20);
+    var errNum;
+    try { ap(42, 1, 2); errNum = 'noerr'; } catch (e) { errNum = e.name; }
+    var errObj;
+    try { ap({}, 1, 2); errObj = 'noerr'; } catch (e) { errObj = e.name; }
+    var rJsAfter = ap(jsFn, 5, 6);
+    return [rJs, rMax, rArrOfSummary, rBound, rProxy, errNum, errObj, rJsAfter];
+});
+
+// 5. Fewer params than passed args (locals not clobbered, arguments preserved)
+check('fewer_params', function() {
+    function callee(f, a) {
+        var l1 = 100;
+        var l2 = 200;
+        var l3 = 300;
+        return [a, arguments.length, arguments[2], arguments[3], arguments[4], l1, l2, l3];
+    }
+    function ap(fn) { return fn.apply(this, arguments); }
+    for (var i = 0; i < 200; i++) ap(callee, 10, 20, 30, 40);
+    return ap(callee, 11, 22, 33, 44);
+});
+
+// 6. More params than passed args (missing params are undefined)
+check('more_params', function() {
+    function callee(f, a, b, c, d) {
+        return [a, b === undefined, c === undefined, d === undefined, arguments.length];
+    }
+    function ap(fn) { return fn.apply(this, arguments); }
+    for (var i = 0; i < 200; i++) ap(callee, 7);
+    return ap(callee, 9);
+});
+
+// 7. Strict vs sloppy mode `this` handling
+check('this_strict_sloppy', function() {
+    function sloppy() {
+        return this === globalThis ? 'global' : (typeof this === 'object' ? 'boxed:' + this.valueOf() : typeof this);
+    }
+    function strictFn() {
+        'use strict';
+        if (this === undefined) return 'undef';
+        if (this === null) return 'null';
+        return typeof this + ':' + (this && this.tag ? this.tag : String(this));
+    }
+    function apSloppy(fn) { return fn.apply(this, arguments); }
+    function apStrict(fn) { 'use strict'; return fn.apply(this, arguments); }
+    for (var i = 0; i < 200; i++) {
+        apSloppy.call(null, sloppy);
+        apStrict.call(null, strictFn);
+    }
+    var obj = { tag: 'obj' };
+    return [
+        apSloppy.call(null, sloppy),
+        apSloppy.call(undefined, sloppy),
+        apSloppy.call(42, sloppy),
+        apSloppy.call(obj, sloppy),
+        apStrict.call(null, strictFn),
+        apStrict.call(undefined, strictFn),
+        apStrict.call(42, strictFn),
+        apStrict.call(obj, strictFn)
+    ];
+});
+
+// 8. Throwing callee propagates error and hot path stays healthy
+check('throwing_callee', function() {
+    var shouldThrow = false;
+    function callee(f, x) {
+        if (shouldThrow) throw new RangeError('boom');
+        return x * 2;
+    }
+    function ap(fn) { return fn.apply(this, arguments); }
+    for (var i = 0; i < 200; i++) ap(callee, 5);
+    var before = ap(callee, 6);
+    shouldThrow = true;
+    var err;
+    try { ap(callee, 6); err = 'noerr'; } catch (e) { err = e.name + ':' + e.message; }
+    shouldThrow = false;
+    var after = ap(callee, 7);
+    return [before, err, after];
+});
+"#;
+
+const CALL_APPLY_ARGS_EXPECTED: &str = "\
+patch_proto_apply [30,\"patched:3:10:20\",30]
+own_apply [9,\"own:3:4:5\",9]
+set_proto_apply [12,\"proto:3:3:4\",12]
+poly_callee [\"js:3:10:20\",\"NaN\",\"3:true:3:7\",\"js:4:fn:10\",\"proxy:3:10:20\",\"TypeError\",\"TypeError\",\"js:3:5:6\"]
+fewer_params [11,5,22,33,44,100,200,300]
+more_params [9,true,true,true,2]
+this_strict_sloppy [\"global\",\"global\",\"boxed:42\",\"boxed:[object Object]\",\"null\",\"undef\",\"number:42\",\"object:obj\"]
+throwing_callee [12,\"RangeError:boom\",14]";
+
+const CALL_SPREAD_ARGS_JS: &str = r#"var log = (typeof print === 'function') ? print : console.log;
+function check(name, fn) {
+    var out;
+    try {
+        out = fn();
+        if (typeof out === 'object' && out !== null) {
+            out = JSON.stringify(out);
+        } else {
+            out = String(out);
+        }
+    } catch (e) {
+        out = 'ERR:' + e.name + ':' + e.message;
+    }
+    log(name + ' ' + out);
+}
+
+// 1. Patching Array.prototype[Symbol.iterator] after warmup, then restoring
+check('patch_array_iterator', function() {
+    function g(a, b, c) { return [arguments.length, a, b, c]; }
+    function sp(...r) { return g(...r); }
+    for (var i = 0; i < 200; i++) sp(1, 2, 3);
+    var before = sp(1, 2, 3);
+    var orig = Array.prototype[Symbol.iterator];
+    var origCalls = 0;
+    Array.prototype[Symbol.iterator] = function() {
+        origCalls++;
+        var arr = [90, 91];
+        var idx = 0;
+        return {
+            next: function() {
+                if (idx < arr.length) return { value: arr[idx++], done: false };
+                return { value: undefined, done: true };
+            }
+        };
+    };
+    var patched = sp(1, 2, 3);
+    Array.prototype[Symbol.iterator] = orig;
+    var after = sp(4, 5, 6);
+    return [before, origCalls, patched, after];
+});
+
+// 2. Deleting Array.prototype[Symbol.iterator] after warmup -> TypeError, then restore
+check('delete_array_iterator', function() {
+    function g(a, b) { return a + b; }
+    function sp(...r) { return g(...r); }
+    for (var i = 0; i < 200; i++) sp(1, 2);
+    var before = sp(10, 20);
+    var orig = Array.prototype[Symbol.iterator];
+    delete Array.prototype[Symbol.iterator];
+    var err;
+    try {
+        sp(10, 20);
+        err = 'noerr';
+    } catch (e) {
+        err = e.name;
+    }
+    Array.prototype[Symbol.iterator] = orig;
+    var after = sp(30, 40);
+    return [before, err, after];
+});
+
+// 3. Patching %ArrayIteratorPrototype%.next after warmup, then restoring
+check('patch_array_iter_next', function() {
+    function g() { return [].slice.call(arguments); }
+    function sp(...r) { return g(...r); }
+    for (var i = 0; i < 200; i++) sp(1, 2);
+    var before = sp(1, 2);
+    var iterProto = Object.getPrototypeOf([][Symbol.iterator]());
+    var origNext = iterProto.next;
+    var nextCalls = 0;
+    iterProto.next = function() {
+        nextCalls++;
+        var res = origNext.call(this);
+        if (!res.done) return { value: res.value + 100, done: false };
+        return res;
+    };
+    var patched = sp(1, 2);
+    iterProto.next = origNext;
+    var after = sp(1, 2);
+    return [before, nextCalls > 0, patched, after];
+});
+
+// 4. Polymorphic callee: JS, native Math.max, bound, Proxy, non-callable
+check('poly_callee', function() {
+    var target;
+    function sp(...r) { return target(...r); }
+    function jsFn(a, b, c) { return 'js:' + (a + b + c); }
+    target = jsFn;
+    for (var i = 0; i < 200; i++) sp(1, 2, 3);
+    var rJs = sp(1, 2, 3);
+    target = Math.max;
+    var rMax = sp(3, 9, 5);
+    target = jsFn.bind(null, 10);
+    var rBound = sp(2, 3);
+    target = new Proxy(jsFn, {
+        apply: function(t, thisArg, args) {
+            return 'proxy:' + args.join(',');
+        }
+    });
+    var rProxy = sp(4, 5, 6);
+    target = 123;
+    var errNum;
+    try { sp(1, 2); errNum = 'noerr'; } catch (e) { errNum = e.name; }
+    target = null;
+    var errNull;
+    try { sp(1, 2); errNull = 'noerr'; } catch (e) { errNull = e.name; }
+    target = jsFn;
+    var rJsAfter = sp(7, 8, 9);
+    return [rJs, rMax, rBound, rProxy, errNum, errNull, rJsAfter];
+});
+
+// 5. Method receiver preservation, shape/method change, throwing getter
+check('method_receiver', function() {
+    var o = {
+        id: 'o',
+        g: function(...args) { return this.id + ':' + args.join(','); }
+    };
+    function sp(...r) { return o.g(...r); }
+    for (var i = 0; i < 200; i++) sp(1, 2);
+    var before = sp(3, 4);
+    // Shape transition
+    o.extra1 = 1;
+    o.extra2 = 2;
+    o.id = 'o2';
+    var afterShape = sp(5, 6);
+    // Replace method
+    o.g = function(...args) { return 'rep:' + this.id + ':' + args.length; };
+    var afterReplace = sp(7, 8, 9);
+    // Delete method
+    delete o.g;
+    var errDeleted;
+    try { sp(1); errDeleted = 'noerr'; } catch (e) { errDeleted = e.name; }
+    // Throwing getter
+    Object.defineProperty(o, 'g', {
+        get: function() { throw new RangeError('getter_boom'); },
+        configurable: true
+    });
+    var errGetter;
+    try { sp(1); errGetter = 'noerr'; } catch (e) { errGetter = e.name + ':' + e.message; }
+    // Restore method
+    Object.defineProperty(o, 'g', {
+        value: function(...args) { return 'restored:' + this.id + ':' + args.join('-'); },
+        writable: true,
+        configurable: true
+    });
+    var afterRestore = sp(10, 11);
+    return [before, afterShape, afterReplace, errDeleted, errGetter, afterRestore];
+});
+
+// 6. Zero args, more args than param_count, fewer args than param_count, recursion, throwing
+check('arity_recurse_throw', function() {
+    function zeroCallee() { return arguments.length; }
+    function spZero(...r) { return zeroCallee(...r); }
+    for (var i = 0; i < 200; i++) spZero();
+    var rZero = spZero();
+
+    function fewParams(a) {
+        var l1 = 11, l2 = 22;
+        return [a, arguments.length, arguments[1], arguments[2], l1, l2];
+    }
+    function spFew(...r) { return fewParams(...r); }
+    for (var i = 0; i < 200; i++) spFew(1, 2, 3);
+    var rFew = spFew(4, 5, 6);
+
+    function manyParams(a, b, c, d) {
+        return [a, b === undefined, c === undefined, d === undefined, arguments.length];
+    }
+    function spMany(...r) { return manyParams(...r); }
+    for (var i = 0; i < 200; i++) spMany(8);
+    var rMany = spMany(9);
+
+    function spRec(n, acc) {
+        if (n <= 0) return acc;
+        var next = [n - 1, acc + n];
+        return spRec(...next);
+    }
+    for (var i = 0; i < 200; i++) spRec(5, 0);
+    var rRec = spRec(6, 0);
+
+    var shouldThrow = false;
+    function throwCallee(x) {
+        if (shouldThrow) throw new URIError('bad');
+        return x + 1;
+    }
+    function spThrow(...r) { return throwCallee(...r); }
+    for (var i = 0; i < 200; i++) spThrow(10);
+    shouldThrow = true;
+    var err;
+    try { spThrow(10); err = 'noerr'; } catch (e) { err = e.name + ':' + e.message; }
+    shouldThrow = false;
+    var rAfter = spThrow(20);
+
+    return [rZero, rFew, rMany, rRec, err, rAfter];
+});
+"#;
+
+const CALL_SPREAD_ARGS_EXPECTED: &str = "\
+patch_array_iterator [[3,1,2,3],1,[2,90,91,null],[3,4,5,6]]
+delete_array_iterator [30,\"TypeError\",70]
+patch_array_iter_next [[1,2],true,[101,102],[1,2]]
+poly_callee [\"js:6\",9,\"js:15\",\"proxy:4,5,6\",\"TypeError\",\"TypeError\",\"js:24\"]
+method_receiver [\"o:3,4\",\"o2:5,6\",\"rep:o2:3\",\"TypeError\",\"RangeError:getter_boom\",\"restored:o2:10-11\"]
+arity_recurse_throw [0,[4,3,5,6,11,22],[9,true,true,true,1],21,\"URIError:bad\",21]";
+
+const DICT_GET_INDEX_JS: &str = r#"var log = (typeof print === 'function') ? print : console.log;
+function check(name, fn) {
+    var out;
+    try {
+        out = fn();
+        if (typeof out === 'object' && out !== null) {
+            out = JSON.stringify(out);
+        } else {
+            out = String(out);
+        }
+    } catch (e) {
+        out = 'ERR:' + e.name + ':' + e.message;
+    }
+    log(name + ' ' + out);
+}
+
+function makeDict() {
+    var d = {};
+    for (var i = 0; i < 500; i++) {
+        d['id' + i] = 'v' + i;
+    }
+    return d;
+}
+
+// 1. Missing key, undefined value, deleted key (no proto and with proto)
+check('missing_undef_delete', function() {
+    var cache = makeDict();
+    function getKey(obj, k) { return obj[k]; }
+    for (var i = 0; i < 600; i++) getKey(cache, 'id' + (i % 500));
+    var rHit = getKey(cache, 'id42');
+    var rMissing = getKey(cache, 'nope') === undefined;
+    cache.id7 = undefined;
+    var rUndefVal = getKey(cache, 'id7') === undefined;
+    delete cache.id8;
+    var rDeletedNoProto = getKey(cache, 'id8') === undefined;
+    Object.setPrototypeOf(cache, { id8: 'proto_val' });
+    var rDeletedWithProto = getKey(cache, 'id8');
+    Object.setPrototypeOf(cache, Object.prototype);
+    var rDeletedAfterRestore = getKey(cache, 'id8') === undefined;
+    return [rHit, rMissing, rUndefVal, rDeletedNoProto, rDeletedWithProto, rDeletedAfterRestore];
+});
+
+// 2. Own accessor getter, setter-only accessor, inherited property
+check('accessors_and_inherited', function() {
+    var cache = makeDict();
+    function getKey(obj, k) { return obj[k]; }
+    for (var i = 0; i < 600; i++) getKey(cache, 'id' + (i % 500));
+    Object.defineProperty(cache, 'id9', {
+        get: function() { return 'G'; },
+        configurable: true
+    });
+    var rGetter = getKey(cache, 'id9');
+    Object.defineProperty(cache, 'id10', {
+        set: function() {},
+        configurable: true
+    });
+    var rSetterOnly = getKey(cache, 'id10') === undefined;
+    var rInherited = getKey(cache, 'toString') === Object.prototype.toString;
+    return [rGetter, rSetterOnly, rInherited];
+});
+
+// 3. Non-string keys on the same hot site
+check('non_string_keys', function() {
+    var cache = makeDict();
+    function getKey(obj, k) { return obj[k]; }
+    for (var i = 0; i < 600; i++) getKey(cache, 'id' + (i % 500));
+
+    var sym = Symbol('s');
+    var symAbsent = Symbol('absent');
+    cache[sym] = 'sym_val';
+    var rSym = getKey(cache, sym);
+    var rSymAbsent = getKey(cache, symAbsent) === undefined;
+
+    var throwKey = {
+        toString: function() { throw new RangeError('key_boom'); }
+    };
+    var rThrowKey;
+    try { getKey(cache, throwKey); rThrowKey = 'noerr'; } catch (e) { rThrowKey = e.name + ':' + e.message; }
+
+    var sideEffectCount = 0;
+    var seKey = {
+        toString: function() { sideEffectCount++; return 'id15'; }
+    };
+    var rSeVal = getKey(cache, seKey);
+
+    var rIntAbsent = getKey(cache, 0) === undefined;
+    cache[0] = 'zero';
+    var rIntPresent = getKey(cache, 0);
+
+    var rNullAbsent = getKey(cache, null) === undefined;
+    cache['null'] = 'N';
+    var rNullPresent = getKey(cache, null);
+
+    var rUndefAbsent = getKey(cache, undefined) === undefined;
+    cache['undefined'] = 'U';
+    var rUndefPresent = getKey(cache, undefined);
+
+    return [
+        rSym, rSymAbsent, rThrowKey,
+        rSeVal, sideEffectCount,
+        rIntAbsent, rIntPresent,
+        rNullAbsent, rNullPresent,
+        rUndefAbsent, rUndefPresent
+    ];
+});
+
+// 4. Non-dict objects on the same hot site
+check('non_dict_objects', function() {
+    var cache = makeDict();
+    function getKey(obj, k) { return obj[k]; }
+    for (var i = 0; i < 600; i++) getKey(cache, 'id' + (i % 500));
+
+    var rDict = getKey(cache, 'id1');
+    var shapeObj = { id1: 'shape_v1' };
+    var rShape = getKey(shapeObj, 'id1');
+    var arr = ['a0', 'a1'];
+    var rArr = [getKey(arr, '0'), getKey(arr, '1'), getKey(arr, 'length')];
+    var proxy = new Proxy({ id1: 'real' }, {
+        get: function(target, prop) { return 'proxy:' + String(prop); }
+    });
+    var rProxy = getKey(proxy, 'id1');
+    var gKey = '__plan39_global_probe__';
+    globalThis[gKey] = 'glob_val';
+    var rGlobal = getKey(globalThis, gKey);
+    delete globalThis[gKey];
+    var rStr = [getKey('abc', '0'), getKey('abc', 'length')];
+    var errNull;
+    try { getKey(null, 'id1'); errNull = 'noerr'; } catch (e) { errNull = e.name; }
+    var errUndef;
+    try { getKey(undefined, 'id1'); errUndef = 'noerr'; } catch (e) { errUndef = e.name; }
+    var rDictAfter = getKey(cache, 'id2');
+    return [rDict, rShape, rArr, rProxy, rGlobal, rStr, errNull, errUndef, rDictAfter];
+});
+
+// 5. Dynamic / non-interned / rope / slice string keys
+check('dynamic_rope_slice_keys', function() {
+    var cache = makeDict();
+    function getKey(obj, k) { return obj[k]; }
+    for (var i = 0; i < 600; i++) getKey(cache, 'id' + (i % 500));
+
+    var n = 12;
+    var rConcat = getKey(cache, 'id' + n);
+    var rConcatExpr = getKey(cache, 'id' + (50 + 6));
+    var rSlice1 = getKey(cache, 'xid5'.slice(1));
+    var rSlice2 = getKey(cache, 'zzzid499yyy'.slice(3, 8));
+    var parts = ['i', 'd', '3', '2', '1'];
+    var rope = '';
+    for (var j = 0; j < parts.length; j++) rope = rope + parts[j];
+    var rRope = getKey(cache, rope);
+    return [rConcat, rConcatExpr, rSlice1, rSlice2, rRope];
+});
+"#;
+
+const DICT_GET_INDEX_EXPECTED: &str = "\
+missing_undef_delete [\"v42\",true,true,true,\"proto_val\",true]
+accessors_and_inherited [\"G\",true,true]
+non_string_keys [\"sym_val\",true,\"RangeError:key_boom\",\"v15\",1,true,\"zero\",true,\"N\",true,\"U\"]
+non_dict_objects [\"v1\",\"shape_v1\",[\"a0\",\"a1\",2],\"proxy:id1\",\"glob_val\",[\"a\",3],\"TypeError\",\"TypeError\",\"v2\"]
+dynamic_rope_slice_keys [\"v12\",\"v56\",\"v5\",\"v499\",\"v321\"]";
+
+#[test]
+fn plan39_call_apply_args_guards() {
+    assert_all_modes(
+        "call_apply_args_guards",
+        CALL_APPLY_ARGS_JS,
+        CALL_APPLY_ARGS_EXPECTED,
+    );
+}
+
+#[test]
+fn plan39_call_spread_args_guards() {
+    assert_all_modes(
+        "call_spread_args_guards",
+        CALL_SPREAD_ARGS_JS,
+        CALL_SPREAD_ARGS_EXPECTED,
+    );
+}
+
+#[test]
+fn plan39_dict_get_index_guards() {
+    assert_all_modes(
+        "dict_get_index_guards",
+        DICT_GET_INDEX_JS,
+        DICT_GET_INDEX_EXPECTED,
+    );
+}
