@@ -3398,8 +3398,8 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
             Some((shape, len))
         })
     {
-        let (start, end) = if args.is_empty() {
-            (0, len)
+        let (start, end, same_shape) = if args.is_empty() {
+            (0, len, true)
         } else {
             let s = match args.first() {
                 Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
@@ -3409,13 +3409,13 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
                 Some(v) if !v.is_undefined() => resolve_idx(to_integer_or_infinity(vm, *v)?, len),
                 _ => len,
             };
-            (s, e)
+            let ok = vm
+                .heap
+                .obj(h)
+                .is_some_and(|o| !o.is_dict() && o.shape() == shape);
+            (s, e, ok)
         };
-        if vm
-            .heap
-            .obj(h)
-            .is_some_and(|o| !o.is_dict() && o.shape() == shape)
-        {
+        if same_shape {
             let count = end.saturating_sub(start);
             if count == 0 {
                 return vm
@@ -3426,7 +3426,7 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
             let keys = vm.shapes.keys(shape);
             let mut all_dense = end <= keys.len();
             if all_dense {
-                for (i, &k) in keys.iter().enumerate().take(end).skip(start) {
+                for (i, &k) in keys[..end].iter().enumerate().skip(start) {
                     if k != crate::atom::PropertyKey::Index(i as u32)
                         || vm.shapes.slot_attrs(shape, i as u32).is_accessor()
                     {

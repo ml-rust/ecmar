@@ -8051,6 +8051,12 @@ impl Vm {
             return;
         };
         if op_count == usize::MAX {
+            let idx = proto_id as usize;
+            if self.jit_table.len() <= idx {
+                self.jit_table.resize_with(idx + 1, || None);
+            }
+            let entry = self.jit_table[idx].get_or_insert_with(JitTableEntry::default);
+            entry.baseline_unsupported = true;
             return;
         }
         let estimate = self.estimate_baseline_code_bytes(op_count);

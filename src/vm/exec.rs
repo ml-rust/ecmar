@@ -985,6 +985,86 @@ impl Vm {
         args: &[JsValue],
         is_strict: bool,
     ) -> EcmaResult<JsValue> {
+        let iter_lookup = if let Some(arr_proto) = self.cur_realm.array_proto
+            && let Some(sym_iter) = self.wk.symbol_iterator
+        {
+            Some((
+                sym_iter,
+                self.heap
+                    .get_own_property_key(arr_proto, sym_iter, &self.shapes),
+            ))
+        } else {
+            None
+        };
+        let needs_iter_fallback = matches!(iter_lookup, Some((_, None)));
+        if !needs_iter_fallback && args.len() <= 16 {
+            let non_enum_wc = crate::shape::SlotAttrs(
+                crate::shape::SlotAttrs::WRITABLE | crate::shape::SlotAttrs::CONFIGURABLE,
+            );
+            let mut shape = crate::shape::ShapeId::ROOT;
+            let mut slots = [JsValue::undefined(); 19];
+            let mut n = 0usize;
+            for (i, &arg) in args.iter().enumerate() {
+                let (next, _, _) = self.shapes.try_transition_key(
+                    shape,
+                    crate::atom::PropertyKey::Index(i as u32),
+                    crate::shape::SlotAttrs::DEFAULT,
+                )?;
+                shape = next;
+                slots[n] = arg;
+                n += 1;
+            }
+            let len_key = self.shapes.atoms.key("length");
+            let (next, _, _) = self
+                .shapes
+                .try_transition_key(shape, len_key, non_enum_wc)?;
+            shape = next;
+            slots[n] = JsValue::from_f64(args.len() as f64);
+            n += 1;
+            if let Some((sym_iter, Some(arr_iter))) = iter_lookup {
+                let (next, _, _) = self
+                    .shapes
+                    .try_transition_key(shape, sym_iter, non_enum_wc)?;
+                shape = next;
+                slots[n] = arr_iter;
+                n += 1;
+            }
+            if !is_strict {
+                let callee_key = self.shapes.atoms.key("callee");
+                let (next, _, _) =
+                    self.shapes
+                        .try_transition_key(shape, callee_key, non_enum_wc)?;
+                shape = next;
+                slots[n] = JsValue::from_handle(handle);
+                n += 1;
+            }
+            let root_mark = self.save_roots();
+            for &v in &slots[..n] {
+                if v.as_handle().is_some() {
+                    self.push_root(v);
+                }
+            }
+            let ah =
+                self.heap
+                    .alloc_object_with_slots(self.cur_realm.object_proto, shape, &slots[..n]);
+            self.restore_roots(root_mark);
+            let ah = ah?;
+            self.push_root(JsValue::from_handle(ah));
+            self.heap
+                .set_host_data(ah, Box::new(crate::builtins::ArgumentsData::new()))?;
+            if is_strict {
+                let throw_fn = self.get_or_alloc_strict_args_callee_throw()?;
+                self.define_accessor(
+                    ah,
+                    "callee",
+                    Some(throw_fn),
+                    Some(throw_fn),
+                    crate::property::PropertyAttributes::new(false, false, false),
+                )?;
+            }
+            return Ok(JsValue::from_handle(ah));
+        }
+
         let ah = self.heap.alloc_object(self.cur_realm.object_proto)?;
         self.push_root(JsValue::from_handle(ah));
         self.heap
@@ -1021,12 +1101,9 @@ impl Vm {
             &mut self.shapes,
         )?;
         if let Some(arr_proto) = self.cur_realm.array_proto
-            && let Some(sym_iter) = self.wk.symbol_iterator
+            && let Some((sym_iter, arr_iter_opt)) = iter_lookup
         {
-            if let Some(arr_iter) =
-                self.heap
-                    .get_own_property_key(arr_proto, sym_iter, &self.shapes)
-            {
+            if let Some(arr_iter) = arr_iter_opt {
                 let _ = self.heap.define_property_key(
                     ah,
                     sym_iter,
@@ -1055,23 +1132,7 @@ impl Vm {
             }
         }
         if is_strict {
-            let throw_fn = match self.cur_realm.throw_type_error {
-                Some(h) => JsValue::from_handle(h),
-                None => {
-                    fn strict_args_callee_throw(
-                        _vm: &mut Vm,
-                        _this: JsValue,
-                        _args: &[JsValue],
-                    ) -> EcmaResult<JsValue> {
-                        Err(EcmaError::TypeError(
-                            "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them".into(),
-                        ))
-                    }
-                    let h = self.alloc_builtin(strict_args_callee_throw)?;
-                    self.cur_realm.throw_type_error = h.as_handle();
-                    h
-                }
-            };
+            let throw_fn = self.get_or_alloc_strict_args_callee_throw()?;
             self.define_accessor(
                 ah,
                 "callee",
@@ -1089,6 +1150,26 @@ impl Vm {
             )?;
         }
         Ok(JsValue::from_handle(ah))
+    }
+
+    fn get_or_alloc_strict_args_callee_throw(&mut self) -> EcmaResult<JsValue> {
+        match self.cur_realm.throw_type_error {
+            Some(h) => Ok(JsValue::from_handle(h)),
+            None => {
+                fn strict_args_callee_throw(
+                    _vm: &mut Vm,
+                    _this: JsValue,
+                    _args: &[JsValue],
+                ) -> EcmaResult<JsValue> {
+                    Err(EcmaError::TypeError(
+                        "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them".into(),
+                    ))
+                }
+                let h = self.alloc_builtin(strict_args_callee_throw)?;
+                self.cur_realm.throw_type_error = h.as_handle();
+                Ok(h)
+            }
+        }
     }
 
     /// Pushes the callee frame for `handle` and fills its parameter registers.

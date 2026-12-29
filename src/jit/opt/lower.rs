@@ -3414,16 +3414,19 @@ impl<'a> LowerState<'a> {
             target_ptr,
             offset_of!(DirectCallTarget, has_rest) as i32,
         );
-        let bad_flags = builder.ins().band_imm_s(
-            has_rest_flags,
-            i64::from(DT_FLAG_HAS_REST | DT_FLAG_IS_BASELINE),
-        );
-        let no_rest_or_uargs = builder.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
+        let bad_flags = builder
+            .ins()
+            .band_imm_s(has_rest_flags, i64::from(DT_FLAG_IS_BASELINE));
+        let not_baseline = builder.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
+        let rest_bit = builder
+            .ins()
+            .band_imm_s(has_rest_flags, i64::from(DT_FLAG_HAS_REST));
+        let is_has_rest = builder.ins().icmp_imm_s(IntCC::NotEqual, rest_bit, 0);
         let uargs_bit = builder
             .ins()
             .band_imm_s(has_rest_flags, i64::from(DT_FLAG_UNESCAPED_ARGS));
         let is_unescaped_args = builder.ins().icmp_imm_s(IntCC::NotEqual, uargs_bit, 0);
-        let g3_ok = builder.ins().band(fn_ptr_nz, no_rest_or_uargs);
+        let g3_ok = builder.ins().band(fn_ptr_nz, not_baseline);
         self.branch_if_false(builder, g3_ok, slow_blk);
 
         // 4. Guard frame depth, native stack limit, reg_stack_cap, argc <= reg_count,
@@ -3545,11 +3548,13 @@ impl<'a> LowerState<'a> {
             let eq = builder.ins().icmp_imm_s(IntCC::Equal, this_prefix, p);
             this_ok = builder.ins().bor(this_ok, eq);
         }
+        let argc_fits_both = builder.ins().band(argc_fits_regs, argc_fits_params);
+        let is_varargs = builder.ins().bor(is_unescaped_args, is_has_rest);
+        let argc_ok = builder.ins().bor(argc_fits_both, is_varargs);
         let g4_ok = builder.ins().band(depth_ok_len, stack_ok);
         let g4_ok = builder.ins().band(g4_ok, no_wrap);
         let g4_ok = builder.ins().band(g4_ok, fits_stack);
-        let g4_ok = builder.ins().band(g4_ok, argc_fits_regs);
-        let g4_ok = builder.ins().band(g4_ok, argc_fits_params);
+        let g4_ok = builder.ins().band(g4_ok, argc_ok);
         let g4_ok = builder.ins().band(g4_ok, this_ok);
         let g4_ok = if self.has_fuel_limit {
             let fuel = builder.use_var(self.fuel_var);
@@ -3605,10 +3610,46 @@ impl<'a> LowerState<'a> {
         let eight = builder.ins().iconst(self.ptr_ty, 8);
         let caller_top_bytes = builder.ins().imul(caller_top, eight);
         let callee_regs_ptr = builder.ins().iadd(rs_base, caller_top_bytes);
-        for (i, &av) in arg_vals.iter().enumerate() {
+        if !arg_vals.is_empty() {
+            let copy_all_blk = builder.create_block();
+            let copy_clamped_blk = builder.create_block();
+            builder.set_cold_block(copy_clamped_blk);
+            let copy_done_blk = builder.create_block();
             builder
                 .ins()
-                .store(MemFlagsData::trusted(), av, callee_regs_ptr, (i * 8) as i32);
+                .brif(argc_fits_params, copy_all_blk, &[], copy_clamped_blk, &[]);
+
+            builder.switch_to_block(copy_all_blk);
+            builder.seal_block(copy_all_blk);
+            for (i, &av) in arg_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), av, callee_regs_ptr, (i * 8) as i32);
+            }
+            builder.ins().jump(copy_done_blk, &[]);
+
+            builder.switch_to_block(copy_clamped_blk);
+            builder.seal_block(copy_clamped_blk);
+            for (i, &av) in arg_vals.iter().enumerate() {
+                let store_blk = builder.create_block();
+                let in_params = builder.ins().icmp_imm_s(
+                    IntCC::UnsignedGreaterThan,
+                    target_param_count_32,
+                    i as i64,
+                );
+                builder
+                    .ins()
+                    .brif(in_params, store_blk, &[], copy_done_blk, &[]);
+                builder.switch_to_block(store_blk);
+                builder.seal_block(store_blk);
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), av, callee_regs_ptr, (i * 8) as i32);
+            }
+            builder.ins().jump(copy_done_blk, &[]);
+
+            builder.switch_to_block(copy_done_blk);
+            builder.seal_block(copy_done_blk);
         }
         let argc_ptr = builder.ins().iconst(self.ptr_ty, arg_vals.len() as i64);
         let one = builder.ins().iconst(self.ptr_ty, 1);
@@ -3621,18 +3662,21 @@ impl<'a> LowerState<'a> {
         } else {
             builder.ins().uextend(self.ptr_ty, target_param_count_32)
         };
+        let fill_start = builder
+            .ins()
+            .select(argc_fits_params, argc_ptr, target_param_count);
         let fill_limit =
             builder
                 .ins()
                 .select(skip_local_init, target_param_count, target_reg_count);
         let need_fill = builder
             .ins()
-            .icmp(IntCC::UnsignedLessThan, argc_ptr, fill_limit);
+            .icmp(IntCC::UnsignedLessThan, fill_start, fill_limit);
         let fill_body = builder.create_block();
         builder.set_cold_block(fill_body);
         let fill_done = builder.create_block();
         let fill_idx_var = builder.declare_var(self.ptr_ty);
-        builder.def_var(fill_idx_var, argc_ptr);
+        builder.def_var(fill_idx_var, fill_start);
         builder
             .ins()
             .brif(need_fill, fill_body, &[], fill_done, &[]);
@@ -3763,6 +3807,101 @@ impl<'a> LowerState<'a> {
         builder
             .ins()
             .store(MemFlagsData::trusted(), new_top, reg_top_ptr, 0);
+
+        // Build rest-parameter array when `DT_FLAG_HAS_REST` is set. At this point
+        // the callee frame is live on the VM stack.
+        let callee_regs_ptr_var = builder.declare_var(self.ptr_ty);
+        builder.def_var(callee_regs_ptr_var, callee_regs_ptr);
+        let rest_blk = builder.create_block();
+        builder.set_cold_block(rest_blk);
+        let after_rest_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(is_has_rest, rest_blk, &[], after_rest_blk, &[]);
+        builder.switch_to_block(rest_blk);
+        builder.seal_block(rest_blk);
+        let has_trailing =
+            builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, argc_v32, target_param_count_32);
+        let diff_rest = builder.ins().isub(argc_v32, target_param_count_32);
+        let zero_rest = builder.ins().iconst(types::I32, 0);
+        let rest_count_32 = builder.ins().select(has_trailing, diff_rest, zero_rest);
+        let param_off_bytes = builder.ins().imul(target_param_count, eight);
+        let rest_src_ptr = if !arg_vals.is_empty() {
+            let rest_slot =
+                builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                    (arg_vals.len() * 8) as u32,
+                    3,
+                ));
+            let rest_slot_ptr = builder.ins().stack_addr(self.ptr_ty, rest_slot, 0);
+            for (i, &av) in arg_vals.iter().enumerate() {
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), av, rest_slot_ptr, (i * 8) as i32);
+            }
+            builder.ins().iadd(rest_slot_ptr, param_off_bytes)
+        } else {
+            builder.ins().iconst(self.ptr_ty, 0)
+        };
+        let rest_fn = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, alloc_rest_array) as i32,
+        );
+        let rest_inst = builder.ins().call_indirect(
+            self.new_array_sig,
+            rest_fn,
+            &[self.ctx_ptr, rest_src_ptr, rest_count_32],
+        );
+        let rest_arr_val = builder.inst_results(rest_inst)[0];
+        let post_rest_rs_base = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, reg_stack_base_ptr) as i32,
+        );
+        let post_rest_callee_regs = builder.ins().iadd(post_rest_rs_base, caller_top_bytes);
+        builder.def_var(callee_regs_ptr_var, post_rest_callee_regs);
+        let rest_failed = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, rest_arr_val, TAG_EMPTY);
+        let rest_err_blk = builder.create_block();
+        builder.set_cold_block(rest_err_blk);
+        let rest_ok_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(rest_failed, rest_err_blk, &[], rest_ok_blk, &[]);
+        builder.switch_to_block(rest_err_blk);
+        builder.seal_block(rest_err_blk);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), old_jf_len, jf_len_ptr, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), caller_top, reg_top_ptr, 0);
+        let rest_has_err = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, has_error) as i32,
+        );
+        let rest_is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, rest_has_err, 0);
+        builder
+            .ins()
+            .brif(rest_is_err, shared_call_err_blk, &[], slow_blk, &[]);
+        builder.switch_to_block(rest_ok_blk);
+        builder.seal_block(rest_ok_blk);
+        let rest_dst_addr = builder.ins().iadd(post_rest_callee_regs, param_off_bytes);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), rest_arr_val, rest_dst_addr, 0);
+        builder.ins().jump(after_rest_blk, &[]);
+        builder.switch_to_block(after_rest_blk);
+        builder.seal_block(after_rest_blk);
+        let final_callee_regs_ptr = builder.use_var(callee_regs_ptr_var);
 
         // Save caller dynamic fields before swapping JitContext.
         // `proto_id` and `reg_count` are compile-time constants except standalone unit-test
@@ -3906,7 +4045,7 @@ impl<'a> LowerState<'a> {
         );
         builder.ins().store(
             MemFlagsData::trusted(),
-            callee_regs_ptr,
+            final_callee_regs_ptr,
             self.ctx_ptr,
             offset_of!(JitContext, regs_ptr) as i32,
         );
