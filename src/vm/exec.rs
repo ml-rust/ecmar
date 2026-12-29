@@ -1642,7 +1642,7 @@ impl Vm {
         let saved = self.pop_frame_saved();
         let gen_obj = match res? {
             FrameExit::SuspendedYield { dst, .. } => {
-                let (ip, try_stack, pending_throws, saved_context) = match saved {
+                let (ip, try_stack, with_stack, pending_throws, saved_context) = match saved {
                     Some(f) => {
                         let extras = f.extras.unwrap_or_default();
                         (
@@ -1650,13 +1650,14 @@ impl Vm {
                             extras
                                 .try_stack
                                 .into_iter()
-                                .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context))
+                                .map(TryHandler::into_saved)
                                 .collect(),
+                            extras.with_stack,
                             extras.pending_throws,
                             f.frame.context(),
                         )
                     }
-                    None => (0, Vec::new(), Vec::new(), None),
+                    None => (0, Vec::new(), Vec::new(), Vec::new(), None),
                 };
                 crate::heap::JsGenerator {
                     proto_id,
@@ -1666,6 +1667,7 @@ impl Vm {
                     callee: JsValue::from_handle(handle),
                     this_val: effective_this,
                     try_stack,
+                    with_stack,
                     pending_throws,
                     yield_dst: dst,
                     state: crate::heap::GeneratorState::SuspendedStart,
@@ -1683,6 +1685,7 @@ impl Vm {
                 callee: JsValue::undefined(),
                 this_val: effective_this,
                 try_stack: Vec::new(),
+                with_stack: Vec::new(),
                 pending_throws: Vec::new(),
                 yield_dst: 0,
                 state: crate::heap::GeneratorState::Completed,
@@ -3812,7 +3815,7 @@ impl Vm {
                         return Err(EcmaError::TypeError("Generator is already running".into()));
                     }
                     GeneratorState::SuspendedYield
-                        if g.try_stack.iter().any(|&(_, _, ft, _)| ft != u32::MAX) =>
+                        if g.try_stack.iter().any(|&(_, _, ft, _, _)| ft != u32::MAX) =>
                     {
                         g.state = GeneratorState::Executing;
                         g.clone()
@@ -3824,6 +3827,7 @@ impl Vm {
                         g.regs.clear();
                         g.context = None;
                         g.try_stack.clear();
+                        g.with_stack.clear();
                         g.pending_throws.clear();
                         self.heap.account_generator_regs_delta(old_regs, 0);
                         let res = crate::builtins::make_iter_result(self, return_val, true)?;
@@ -3858,16 +3862,9 @@ impl Vm {
                 try_stack: snapshot
                     .try_stack
                     .into_iter()
-                    .map(
-                        |(catch_target, catch_reg, finally_target, context)| TryHandler {
-                            catch_target,
-                            catch_reg,
-                            finally_target,
-                            with_depth: 0,
-                            context,
-                        },
-                    )
+                    .map(TryHandler::from_saved)
                     .collect(),
+                with_stack: snapshot.with_stack,
                 pending_throws: snapshot.pending_throws,
                 async_promise,
                 generator: Some(gen_h),
@@ -3901,6 +3898,7 @@ impl Vm {
                     g.regs.clear();
                     g.context = None;
                     g.try_stack.clear();
+                    g.with_stack.clear();
                     g.pending_throws.clear();
                 });
                 let step = crate::builtins::make_iter_result(self, val, true)?;
@@ -3932,6 +3930,7 @@ impl Vm {
                         g.regs.clear();
                         g.context = None;
                         g.try_stack.clear();
+                        g.with_stack.clear();
                         g.pending_throws.clear();
                     });
                     let step = crate::builtins::make_iter_result(self, val, true)?;
@@ -3954,6 +3953,7 @@ impl Vm {
                         g.regs.clear();
                         g.context = None;
                         g.try_stack.clear();
+                        g.with_stack.clear();
                         g.pending_throws.clear();
                     });
                     if matches!(&err, EcmaError::Thrown(s) if s == Self::GEN_RETURN_SENTINEL) {

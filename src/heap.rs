@@ -1046,8 +1046,11 @@ pub struct JsGenerator {
     pub callee: JsValue,
     /// Bound `this` value.
     pub this_val: JsValue,
-    /// Saved exception handler stack: `(catch_target, catch_reg, finally_target, context)`.
-    pub try_stack: Vec<(u32, u16, u32, Option<Handle>)>,
+    /// Saved exception handler stack:
+    /// `(catch_target, catch_reg, finally_target, context, with_depth)`.
+    pub try_stack: Vec<(u32, u16, u32, Option<Handle>, usize)>,
+    /// Saved `with` scope stack, outermost object first.
+    pub with_stack: Vec<JsValue>,
     /// Saved pending `finally` rethrows across `yield`: `(finally_target, err, pending_exception)`.
     pub pending_throws: Vec<(u32, EcmaError, Option<JsValue>)>,
     /// Destination register that receives the argument passed to `.next(val)`.
