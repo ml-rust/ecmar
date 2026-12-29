@@ -9758,7 +9758,13 @@ impl Vm {
             }
         }
         if (call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0 && !args.is_empty() {
-            let argc = args.len().min(u16::MAX as usize);
+            if args.len() > u16::MAX as usize {
+                let _ = self.pop_frame();
+                return Err(EcmaError::RangeError(
+                    "Maximum call stack size exceeded".to_owned(),
+                ));
+            }
+            let argc = args.len();
             let args_base = self.reg_top;
             let Some(new_top) = args_base.checked_add(argc) else {
                 let _ = self.pop_frame();

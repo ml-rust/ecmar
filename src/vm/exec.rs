@@ -1396,7 +1396,13 @@ impl Vm {
             *slot = av;
         }
         if layout.has_unescaped_args && !args.is_empty() {
-            let argc = args.len().min(u16::MAX as usize);
+            if args.len() > u16::MAX as usize {
+                let _ = self.pop_frame();
+                return Err(EcmaError::RangeError(
+                    "Maximum call stack size exceeded".to_owned(),
+                ));
+            }
+            let argc = args.len();
             let args_base = self.reg_top;
             let Some(new_top) = args_base.checked_add(argc) else {
                 let _ = self.pop_frame();
@@ -1773,8 +1779,16 @@ impl Vm {
             (None, None)
         };
         let base = self.reg_top;
+        if layout.has_unescaped_args && args.len() > u16::MAX as usize {
+            if let Some(prev) = prev_realm {
+                self.switch_realm(prev);
+            }
+            return Err(EcmaError::RangeError(
+                "Maximum call stack size exceeded".to_owned(),
+            ));
+        }
         let extra_uargs = if layout.has_unescaped_args {
-            args.len().min(u16::MAX as usize)
+            args.len()
         } else {
             0
         };
@@ -3776,7 +3790,7 @@ impl Vm {
                             .get(src as usize)
                             .copied()
                             .unwrap_or_else(JsValue::undefined);
-                        if val.is_undefined() {
+                        if val.is_undefined() && self.frames[frame_idx].is_derived_ctor() {
                             if self.frames[frame_idx].this_val.is_empty() {
                                 let err = EcmaError::ReferenceError(
                                     "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),

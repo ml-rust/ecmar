@@ -683,7 +683,10 @@ impl FuncState {
             |child_id| {
                 finished.get(child_id as usize).is_some_and(|child| {
                     child.is_arrow
-                        && (child.call_flags & crate::bytecode::CALL_FLAG_USES_NEW_TARGET) != 0
+                        && (child.call_flags
+                            & (crate::bytecode::CALL_FLAG_USES_NEW_TARGET
+                                | crate::bytecode::CALL_FLAG_USES_SUPER_CALL))
+                            != 0
                 })
             },
         );
