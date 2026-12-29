@@ -1646,6 +1646,7 @@ struct HelperSigs {
     array_push_one: SigRef,
     array_pop: SigRef,
     object_assign_one: SigRef,
+    object_assign_two: SigRef,
     string_char_at: SigRef,
     string_char_code_at: SigRef,
     string_slice: SigRef,
@@ -1821,6 +1822,10 @@ impl HelperSigs {
             array_pop: builder.import_signature(mk(&[ptr_ty, types::I64], types::I64)),
             object_assign_one: builder
                 .import_signature(mk(&[ptr_ty, types::I64, types::I64], types::I64)),
+            object_assign_two: builder.import_signature(mk(
+                &[ptr_ty, types::I64, types::I64, types::I64],
+                types::I64,
+            )),
             string_char_at: builder
                 .import_signature(mk(&[ptr_ty, types::I64, types::I32], types::I64)),
             string_char_code_at: builder
@@ -21239,7 +21244,7 @@ fn emit_call(
                     let fn_ptr =
                         state.load_helper_fn(builder, offset_of!(JitHelpers, object_assign_two));
                     let call_inst = builder.ins().call_indirect(
-                        state.sigs.set_index,
+                        state.sigs.object_assign_two,
                         fn_ptr,
                         &[state.ctx_ptr, target_v, src1_v, src2_v],
                     );
