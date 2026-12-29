@@ -4247,13 +4247,17 @@ mod x86_64_impl {
             }
             self.a.mov_rm(Reg::Rsi, REGS, reg_off(callee));
             if argc > 0 {
-                self.a.lea_rm(Reg::Rdx, Reg::Rsp, 0);
+                self.a.mov_rr(Reg::Rdx, Reg::Rsp);
             } else {
                 self.a.xor_rr32(Reg::Rdx, Reg::Rdx);
             }
-            self.a.mov_ri32(Reg::Rcx, u32::from(argc));
-            self.a.mov_ri32(Reg::R8, pc);
+            if argc == 0 {
+                self.a.xor_rr32(Reg::Rcx, Reg::Rcx);
+            } else {
+                self.a.mov_ri32(Reg::Rcx, u32::from(argc));
+            }
             self.a.mov_ri32(Reg::Rbp, pc);
+            self.a.mov_rr(Reg::R8, Reg::Rbp);
             let call_off = self.a.call_rel32();
             self.construct_patches.push(call_off);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
@@ -4970,24 +4974,19 @@ mod x86_64_impl {
                     e.a.xor_rr32(Reg::Rdx, Reg::Rdx);
                     e.a.mov_rm(Reg::Rcx, REGS, reg_off(dst));
                     e.a.mov_rm(Reg::R8, REGS, reg_off(src));
-                    e.a.mov_ri32(Reg::R9, pc);
+                    e.a.mov_rr(Reg::R9, Reg::Rbp);
                     let call_off = e.a.call_rel32();
                     e.runtime_op_patches.push(call_off);
                 }
                 OpCode::ObjectKeys { dst, obj, snap } => {
                     e.a.mov_ri32(Reg::Rbp, pc);
                     e.a.mov_ri32(Reg::Rsi, RuntimeOp::ObjectKeys as u32);
-                    e.a.xor_rr32(Reg::Rdx, Reg::Rdx);
+                    e.a.mov_ri32(Reg::Rdx, u32::from(snap));
                     e.a.mov_rm(Reg::Rcx, REGS, reg_off(obj));
-                    e.a.mov_ri64(Reg::R8, TAG_UNDEFINED);
-                    e.a.mov_ri32(Reg::R9, pc);
+                    e.a.xor_rr32(Reg::R8, Reg::R8);
+                    e.a.mov_rr(Reg::R9, Reg::Rbp);
                     let call_off = e.a.call_rel32();
                     e.runtime_op_patches.push(call_off);
-                    if snap != u16::MAX {
-                        e.a.mov_ri64(Reg::Rcx, TAG_UNDEFINED);
-                        e.a.mov_mr(REGS, reg_off(snap), Reg::Rcx);
-                        e.a.mov_mr(REGS, reg_off(snap.saturating_add(1)), Reg::Rcx);
-                    }
                     e.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
                 }
                 OpCode::Typeof { dst, src } => e.emit_typeof(pc, dst, src),

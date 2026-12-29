@@ -5988,6 +5988,7 @@ impl Vm {
     /// Returns `true` when `Function.prototype.call` and `Array.prototype.slice` are
     /// both untouched builtins so `[].slice.call(arguments[, start[, end]])` can allocate
     /// a dense array directly from the caller's unescaped argument slice.
+    #[cfg(feature = "jit")]
     pub(crate) fn is_array_slice_call_intact(&self) -> bool {
         if self.cur_realm.fn_call_bits == 0 {
             return false;
@@ -6023,6 +6024,11 @@ impl Vm {
             Some(NativeCallable::Builtin(f, _))
                 if std::ptr::fn_addr_eq(*f, crate::builtins::arr_slice as BuiltinFn)
         )
+    }
+
+    #[cfg(not(feature = "jit"))]
+    pub(crate) fn is_array_slice_call_intact(&self) -> bool {
+        false
     }
 
     /// Computes and syncs `JitContext::obj_has_own_prop_bits` and `object_proto_clean`.

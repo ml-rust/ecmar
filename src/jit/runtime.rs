@@ -1784,6 +1784,7 @@ pub extern "C" fn jit_instanceof(
 }
 
 /// Runs the `RuntimeOp` with discriminant `op` on operands `a` and `b`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn jit_runtime_op(
     ctx: *mut JitContext,
     op: u32,
@@ -1818,6 +1819,21 @@ pub extern "C" fn jit_runtime_op(
                 .ok_or_else(|| EcmaError::TypeError(format!("invalid runtime op {op}")))?;
             if op == RuntimeOp::GetIterator {
                 vm.stats.jit_slow_iter_step += 1;
+            }
+            if op == RuntimeOp::ObjectKeys
+                && imm != 0
+                && imm != u32::from(u16::MAX)
+                && !ctx.is_null()
+            {
+                // SAFETY: `ctx` is valid during this synchronous helper call.
+                let reg_base = unsafe { (*ctx).reg_base };
+                let s0 = reg_base.saturating_add(imm as usize);
+                if let Some(slot) = vm.reg_stack.get_mut(s0) {
+                    *slot = JsValue::undefined();
+                }
+                if let Some(slot) = vm.reg_stack.get_mut(s0.saturating_add(1)) {
+                    *slot = JsValue::undefined();
+                }
             }
             Ok(vm.runtime_op(proto_id, op, imm, a, b)?.to_bits())
         },

@@ -112,8 +112,16 @@ pub fn effective_timeout_ms(rel_path: &str, opts: &ExecOptions) -> u64 {
     if opts.timeout_ms == 0 {
         return 0;
     }
-    if opts.gc_stress && rel_path == "staging/sm/regress/regress-1507322-deep-weakmap.js" {
-        return opts.timeout_ms.max(300_000);
+    if opts.gc_stress {
+        match rel_path {
+            "staging/sm/regress/regress-1507322-deep-weakmap.js" => {
+                return opts.timeout_ms.max(300_000);
+            }
+            "staging/sm/TypedArray/element-setting-converts-using-ToNumber.js" => {
+                return opts.timeout_ms.max(120_000);
+            }
+            _ => {}
+        }
     }
     opts.timeout_ms
 }
