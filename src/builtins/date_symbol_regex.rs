@@ -7789,18 +7789,6 @@ fn get_or_compile_tail_regex(pattern: &str, replace_ml_caret: bool) -> Option<Ar
     compiled
 }
 
-pub(super) fn utf16_offset_to_byte_floor(s: &str, target_u16: usize) -> usize {
-    let mut u16_pos = 0_usize;
-    for (byte_idx, ch) in s.char_indices() {
-        let width = ch.len_utf16();
-        if u16_pos + width > target_u16 {
-            return byte_idx;
-        }
-        u16_pos += width;
-    }
-    s.len()
-}
-
 pub(crate) fn ceil_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i < s.len() && !s.is_char_boundary(i) {
@@ -8038,23 +8026,15 @@ fn exec_to_array(
     h: Handle,
     s_val: JsValue,
 ) -> EcmaResult<(JsValue, bool)> {
-    let (unicode, encoded) = match vm.heap.regexp(h) {
-        Some(re) => {
-            let unicode = re.flags.contains('u') || re.flags.contains('v');
-            let encoded = crate::builtins::regexp_fast::encode_subject_if_needed(
-                vm, s_val, unicode, &re.source,
-            );
-            (unicode, encoded)
-        }
-        None => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
-    };
+    let (unicode, subject_cache) =
+        crate::builtins::regexp_fast::cached_subject_for_regexp(vm, h, s_val)?;
     let mut spans = vm.cur_realm.regexp_fast.take_spans();
     if !crate::builtins::regexp_fast::builtin_exec_encoded(
         vm,
         this,
         h,
         s_val,
-        encoded.as_deref(),
+        &subject_cache,
         &mut spans,
         true,
     )? {
@@ -8067,62 +8047,91 @@ fn exec_to_array(
     };
     let (start, end) = spans.first().copied().flatten().unwrap_or_default();
     let mut items = vm.heap.take_reusable_array_vec(spans.len());
-    for span in &spans {
-        items.push(match *span {
-            Some((a, b)) => match encoded.as_deref() {
-                Some(enc) => crate::builtins::regexp_fast::alloc_encoded_substring(
-                    vm, s_val, enc, unicode, a, b,
-                )?,
-                None => crate::builtins::string::alloc_substring(vm, s_val, a, b)?,
-            },
-            None => JsValue::undefined(),
-        });
-    }
-    let (index, offsets) = if let Some(enc) = encoded.as_deref() {
-        let index = crate::builtins::regexp_fast::pua_byte_to_utf16(enc, start, unicode);
-        let offsets = if has_indices {
-            spans
-                .iter()
-                .map(|span| {
-                    span.map(|(a, b)| {
-                        (
-                            crate::builtins::regexp_fast::pua_byte_to_utf16(enc, a, unicode),
-                            crate::builtins::regexp_fast::pua_byte_to_utf16(enc, b, unicode),
-                        )
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        (index, offsets)
-    } else {
-        let sh = s_val
-            .as_handle()
-            .filter(|h| h.kind() == crate::value::HeapKind::String)
-            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-        let ascii = vm.heap.string_is_ascii(sh);
-        let subject = vm
-            .heap
-            .get_string_lossy(sh)
-            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-        let index = crate::builtins::string::byte_to_utf16_offset(&subject, ascii, start);
-        let offsets: Vec<Option<(usize, usize)>> = if has_indices {
-            spans
-                .iter()
-                .map(|span| {
-                    span.map(|(a, b)| {
-                        (
-                            crate::builtins::string::byte_to_utf16_offset(&subject, ascii, a),
-                            crate::builtins::string::byte_to_utf16_offset(&subject, ascii, b),
-                        )
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        (index, offsets)
+    let (index, offsets) = match &subject_cache {
+        crate::builtins::regexp_fast::CachedSubject::Ascii => {
+            for span in &spans {
+                items.push(match *span {
+                    Some((a, b)) => crate::builtins::string::alloc_substring(vm, s_val, a, b)?,
+                    None => JsValue::undefined(),
+                });
+            }
+            let offsets = if has_indices {
+                spans.clone()
+            } else {
+                Vec::new()
+            };
+            (start, offsets)
+        }
+        crate::builtins::regexp_fast::CachedSubject::NonAscii {
+            text,
+            encoded,
+            is_utf16_storage,
+        } => {
+            let sh = s_val
+                .as_handle()
+                .filter(|h| h.kind() == crate::value::HeapKind::String)
+                .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+            let use_utf16_slice = *encoded || *is_utf16_storage;
+            let total_u16 = if use_utf16_slice {
+                vm.heap.string_utf16_len(sh).unwrap_or(0)
+            } else {
+                0
+            };
+            let mut offsets = if has_indices {
+                Vec::with_capacity(spans.len())
+            } else {
+                Vec::new()
+            };
+            let mut index = 0usize;
+            for (i, span) in spans.iter().enumerate() {
+                match *span {
+                    Some((a, b)) => {
+                        let gc_runs = vm.heap.gc_runs();
+                        if use_utf16_slice || has_indices || i == 0 {
+                            let u_start = vm
+                                .cur_realm
+                                .regexp_fast
+                                .byte_to_utf16_cached(sh, gc_runs, text, a, unicode, *encoded);
+                            let u_end = vm
+                                .cur_realm
+                                .regexp_fast
+                                .byte_to_utf16_cached(sh, gc_runs, text, b, unicode, *encoded);
+                            if i == 0 {
+                                index = u_start;
+                            }
+                            if has_indices {
+                                offsets.push(Some((u_start, u_end)));
+                            }
+                            let val = if a >= b {
+                                vm.heap.alloc_str("").map(JsValue::from_handle)?
+                            } else if use_utf16_slice {
+                                let clamped_end = u_end.min(total_u16);
+                                let clamped_start = u_start.min(clamped_end);
+                                if clamped_start == 0 && clamped_end == total_u16 {
+                                    s_val
+                                } else {
+                                    vm.heap
+                                        .alloc_sliced_utf16_string(sh, clamped_start, clamped_end)
+                                        .map(JsValue::from_handle)?
+                                }
+                            } else {
+                                crate::builtins::string::alloc_substring(vm, s_val, a, b)?
+                            };
+                            items.push(val);
+                        } else {
+                            items.push(crate::builtins::string::alloc_substring(vm, s_val, a, b)?);
+                        }
+                    }
+                    None => {
+                        if has_indices {
+                            offsets.push(None);
+                        }
+                        items.push(JsValue::undefined());
+                    }
+                }
+            }
+            (index, offsets)
+        }
     };
     vm.cur_realm.regexp_fast.put_spans(spans);
     let groups = match &info.groups {

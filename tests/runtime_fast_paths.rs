@@ -611,3 +611,55 @@ fn has_own_apply_rest_slow_cases() -> EcmaResult<()> {
     "#;
     assert_all_modes(src, "patched-call|patched-apply|true|true|70|1|2,4,6")
 }
+
+#[test]
+fn sticky_and_global_regexp_on_large_non_ascii_is_linear() -> EcmaResult<()> {
+    let src = r#"
+        const doc = "function foo(x) { return x + 1; } // café — naïve\n".repeat(200);
+        function run(flags) {
+            const re = new RegExp("[a-zA-Z0-9_]+|\\s+|.", flags);
+            let count = 0;
+            let cafe = 0;
+            let dash = 0;
+            let naive = 0;
+            let badIndex = false;
+            let m;
+            while ((m = re.exec(doc)) !== null) {
+                count++;
+                if (flags.includes('d')) {
+                    const pair = m.indices[0];
+                    if (pair[0] !== m.index || pair[1] !== m.index + m[0].length) {
+                        badIndex = true;
+                    }
+                }
+                if (m[0] === "caf") {
+                    const next = re.exec(doc);
+                    count++;
+                    if (next && next[0] === "é") {
+                        cafe++;
+                    }
+                    if (flags.includes('d') && next) {
+                        const pair = next.indices[0];
+                        if (pair[0] !== next.index || pair[1] !== next.index + next[0].length) {
+                            badIndex = true;
+                        }
+                    }
+                } else if (m[0] === "—") {
+                    dash++;
+                } else if (m[0] === "na") {
+                    const next = re.exec(doc);
+                    count++;
+                    if (next && next[0] === "ï") {
+                        naive++;
+                    }
+                }
+            }
+            return [count, cafe, dash, naive, badIndex].join(',');
+        }
+        [run("gy"), run("gyu"), run("gyd"), run("gyud")].join('|');
+    "#;
+    assert_all_modes(
+        src,
+        "6400,200,200,200,false|6400,200,200,200,false|6400,200,200,200,false|6400,200,200,200,false",
+    )
+}

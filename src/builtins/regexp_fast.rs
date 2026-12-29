@@ -11,7 +11,7 @@ use crate::builtins::ceil_char_boundary;
 use crate::builtins::date_symbol_regex::{
     MAX_INPUT_BYTES, captures_from_offset, encode_str_to_pua_if_astral, find_from_offset,
     get_regexp_last_index, set_regexp_last_index, set_regexp_last_index_strict, sticky_anchored,
-    utf16_offset_to_byte_floor, utf16_unit_to_pua_char,
+    utf16_unit_to_pua_char,
 };
 use crate::builtins::string::{alloc_substring, byte_to_utf16_offset, utf16_offset_to_byte_ceil};
 use crate::error::{EcmaError, EcmaResult};
@@ -1032,6 +1032,88 @@ impl FastMatcher {
     }
 }
 
+#[derive(Debug)]
+struct Utf8SubjectCache {
+    handle: Handle,
+    gc_runs: u64,
+    unicode: bool,
+    encoded: bool,
+    /// When `encoded && unicode`, only cached if `!has_lone` (marker is fixed `'\u{FDD0}'`,
+    /// independent of `pattern_source`).
+    text: Arc<str>,
+    cursor_u16: usize,
+    cursor_byte: usize,
+}
+
+/// Subject string representation for a single `exec` call, avoiding repeated UTF-16 -> UTF-8
+/// conversions and enabling O(1)-amortized incremental cursor conversion on non-ASCII subjects.
+pub(crate) enum CachedSubject {
+    /// Subject is flat ASCII (byte offset == UTF-16 offset, O(1) borrowed from heap).
+    Ascii,
+    /// Subject is non-ASCII (either plain UTF-8 or Plane-16/UTF-8 encoded) stored in `Arc<str>`.
+    /// When `encoded` is `true`, byte offsets are indexed via `pua_char_utf16_len(ch, unicode)`.
+    /// When `encoded` is `false`, byte offsets are standard UTF-8.
+    NonAscii {
+        text: Arc<str>,
+        encoded: bool,
+        is_utf16_storage: bool,
+    },
+}
+
+#[inline]
+fn step_u16_to_byte(
+    text: &str,
+    mut u16_pos: usize,
+    byte_pos: usize,
+    target_u16: usize,
+    unicode: bool,
+    encoded: bool,
+    floor: bool,
+) -> (usize, usize) {
+    let tail = text.get(byte_pos..).unwrap_or("");
+    for (rel_byte, ch) in tail.char_indices() {
+        let w = if encoded {
+            pua_char_utf16_len(ch, unicode)
+        } else {
+            ch.len_utf16()
+        };
+        if floor || encoded {
+            if u16_pos + w > target_u16 {
+                return (u16_pos, byte_pos + rel_byte);
+            }
+        } else if u16_pos >= target_u16 {
+            return (u16_pos, byte_pos + rel_byte);
+        }
+        u16_pos += w;
+    }
+    (u16_pos, text.len())
+}
+
+#[inline]
+fn step_byte_to_u16(
+    text: &str,
+    mut u16_pos: usize,
+    mut byte_pos: usize,
+    target_byte: usize,
+    unicode: bool,
+    encoded: bool,
+) -> (usize, usize) {
+    let clamped = target_byte.min(text.len());
+    if clamped <= byte_pos {
+        return (u16_pos, byte_pos);
+    }
+    let slice = text.get(byte_pos..clamped).unwrap_or("");
+    for ch in slice.chars() {
+        u16_pos += if encoded {
+            pua_char_utf16_len(ch, unicode)
+        } else {
+            ch.len_utf16()
+        };
+    }
+    byte_pos = clamped;
+    (u16_pos, byte_pos)
+}
+
 /// Per-realm state of the `RegExp` fast paths.
 #[derive(Debug, Default)]
 pub(crate) struct RegExpFast {
@@ -1045,6 +1127,10 @@ pub(crate) struct RegExpFast {
     checked: Option<(u32, bool)>,
     /// Reusable capture span buffer.
     spans: Vec<Span>,
+    /// Cached UTF-8 / encoded representation and incremental cursor for the last non-ASCII subject.
+    /// NOT a GC root; validated against `(handle, gc_runs, unicode)` so a collected/reused handle
+    /// never aliases.
+    utf8_subject: Option<Utf8SubjectCache>,
 }
 
 impl RegExpFast {
@@ -1058,6 +1144,91 @@ impl RegExpFast {
     /// Returns the span buffer for reuse.
     pub(crate) fn put_spans(&mut self, spans: Vec<Span>) {
         self.spans = spans;
+    }
+
+    /// Converts a UTF-16 code-unit offset to a byte offset in `text`, reusing the incremental
+    /// cursor when `utf8_subject` matches `(handle, gc_runs, unicode, encoded)` and
+    /// `target_u16 >= cursor_u16`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn utf16_to_byte_cached(
+        &mut self,
+        handle: Handle,
+        gc_runs: u64,
+        text: &str,
+        target_u16: usize,
+        unicode: bool,
+        encoded: bool,
+        floor: bool,
+    ) -> usize {
+        if target_u16 == 0 {
+            return 0;
+        }
+        let (start_u16, start_byte) = match self.utf8_subject.as_ref().filter(|c| {
+            c.handle == handle
+                && c.gc_runs == gc_runs
+                && c.unicode == unicode
+                && c.encoded == encoded
+        }) {
+            Some(c) if target_u16 >= c.cursor_u16 && c.cursor_byte <= text.len() => {
+                (c.cursor_u16, c.cursor_byte)
+            }
+            _ => (0, 0),
+        };
+        let (new_u16, new_byte) = step_u16_to_byte(
+            text, start_u16, start_byte, target_u16, unicode, encoded, floor,
+        );
+        if let Some(c) = self.utf8_subject.as_mut().filter(|c| {
+            c.handle == handle
+                && c.gc_runs == gc_runs
+                && c.unicode == unicode
+                && c.encoded == encoded
+        }) {
+            c.cursor_u16 = new_u16;
+            c.cursor_byte = new_byte;
+        }
+        new_byte
+    }
+
+    /// Converts a byte offset in `text` to a UTF-16 code-unit offset, reusing the incremental
+    /// cursor when `utf8_subject` matches `(handle, gc_runs, unicode, encoded)` and
+    /// `target_byte >= cursor_byte`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn byte_to_utf16_cached(
+        &mut self,
+        handle: Handle,
+        gc_runs: u64,
+        text: &str,
+        target_byte: usize,
+        unicode: bool,
+        encoded: bool,
+    ) -> usize {
+        if target_byte == 0 {
+            return 0;
+        }
+        let clamped = target_byte.min(text.len());
+        let (start_u16, start_byte) = match self.utf8_subject.as_ref().filter(|c| {
+            c.handle == handle
+                && c.gc_runs == gc_runs
+                && c.unicode == unicode
+                && c.encoded == encoded
+        }) {
+            Some(c) if clamped >= c.cursor_byte && c.cursor_byte <= text.len() => {
+                (c.cursor_u16, c.cursor_byte)
+            }
+            _ => (0, 0),
+        };
+        let (new_u16, new_byte) =
+            step_byte_to_u16(text, start_u16, start_byte, clamped, unicode, encoded);
+        if let Some(c) = self.utf8_subject.as_mut().filter(|c| {
+            c.handle == handle
+                && c.gc_runs == gc_runs
+                && c.unicode == unicode
+                && c.encoded == encoded
+        }) {
+            c.cursor_u16 = new_u16;
+            c.cursor_byte = new_byte;
+        }
+        new_u16
     }
 
     /// Values that must stay alive so that a freed cell is never mistaken for an original.
@@ -1239,7 +1410,8 @@ fn record_statics_encoded(
         return;
     };
     let full_u16_len = vm.heap.str_utf16_len(h);
-    let to_u16 = |b: usize| {
+    let gc_runs = vm.heap.gc_runs();
+    let to_u16 = |vm: &mut Vm, b: usize| {
         if b == 0 {
             0
         } else if b >= encoded.len()
@@ -1247,20 +1419,24 @@ fn record_statics_encoded(
         {
             len
         } else {
-            pua_byte_to_utf16(encoded, b, unicode)
+            vm.cur_realm
+                .regexp_fast
+                .byte_to_utf16_cached(h, gc_runs, encoded, b, unicode, true)
         }
     };
+    let start_u16 = to_u16(vm, raw_start);
+    let end_u16 = to_u16(vm, raw_end);
     let mut groups = [None; 10];
     for (slot, span) in groups.iter_mut().zip(caps.iter().skip(1)) {
-        *slot = span.map(|(a, b)| (to_u16(a), to_u16(b)));
+        *slot = span.map(|(a, b)| (to_u16(vm, a), to_u16(vm, b)));
     }
     let last_paren = caps
         .get(1..)
         .and_then(|c| c.last())
         .copied()
         .flatten()
-        .map(|(a, b)| (to_u16(a), to_u16(b)));
-    vm.record_regexp_match_utf16(h, to_u16(raw_start), to_u16(raw_end), groups, last_paren);
+        .map(|(a, b)| (to_u16(vm, a), to_u16(vm, b)));
+    vm.record_regexp_match_utf16(h, start_u16, end_u16, groups, last_paren);
 }
 
 struct Pattern {
@@ -1412,12 +1588,12 @@ fn pick_surrogate_marker(units: &[u16], pattern_source: &str) -> char {
     }
 }
 
-pub(crate) fn encode_subject_if_needed(
+fn encode_subject_inner(
     vm: &Vm,
     s_val: JsValue,
     unicode: bool,
     pattern_source: &str,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let sh = s_val.as_handle()?;
     if sh.kind() != HeapKind::String || vm.heap.string_is_ascii(sh) {
         return None;
@@ -1470,10 +1646,10 @@ pub(crate) fn encode_subject_if_needed(
             }
             i += 1;
         }
-        return Some(out);
+        return Some((out, !has_lone));
     }
     if let Some(s) = vm.heap.string_as_flat_str(sh) {
-        return encode_str_to_pua_if_astral(s);
+        return encode_str_to_pua_if_astral(s).map(|out| (out, true));
     }
     if let Some(units) = vm.heap.flat_utf16_units(sh) {
         if !units.iter().any(|&u| (0xD800..=0xDFFF).contains(&u)) {
@@ -1483,7 +1659,7 @@ pub(crate) fn encode_subject_if_needed(
         for &u in units {
             out.push(utf16_unit_to_pua_char(u));
         }
-        return Some(out);
+        return Some((out, true));
     }
     let units = vm.heap.collect_utf16_units(sh);
     if !units.iter().any(|&u| (0xD800..=0xDFFF).contains(&u)) {
@@ -1493,7 +1669,91 @@ pub(crate) fn encode_subject_if_needed(
     for &u in &units {
         out.push(utf16_unit_to_pua_char(u));
     }
-    Some(out)
+    Some((out, true))
+}
+
+pub(crate) fn encode_subject_if_needed(
+    vm: &Vm,
+    s_val: JsValue,
+    unicode: bool,
+    pattern_source: &str,
+) -> Option<String> {
+    encode_subject_inner(vm, s_val, unicode, pattern_source).map(|(s, _)| s)
+}
+
+/// Returns `(unicode, CachedSubject)` for `rx` and `s_val`, reusing the per-realm
+/// [`Utf8SubjectCache`] on non-ASCII / UTF-16 subjects.
+pub(crate) fn cached_subject_for_regexp(
+    vm: &mut Vm,
+    rx: Handle,
+    s_val: JsValue,
+) -> EcmaResult<(bool, CachedSubject)> {
+    let unicode = vm
+        .heap
+        .regexp(rx)
+        .ok_or_else(|| EcmaError::TypeError("Expected RegExp receiver".into()))
+        .map(|re| re.flags.contains('u') || re.flags.contains('v'))?;
+    let sh = s_val
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+        .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+    if vm.heap.string_is_ascii(sh) {
+        return Ok((unicode, CachedSubject::Ascii));
+    }
+    let gc_runs = vm.heap.gc_runs();
+    let is_utf16_storage =
+        vm.heap.string_has_lone_surrogate(sh) || vm.heap.flat_utf16_units(sh).is_some();
+    if let Some(cache) = vm.cur_realm.regexp_fast.utf8_subject.as_ref()
+        && cache.handle == sh
+        && cache.gc_runs == gc_runs
+        && cache.unicode == unicode
+    {
+        return Ok((
+            unicode,
+            CachedSubject::NonAscii {
+                text: Arc::clone(&cache.text),
+                encoded: cache.encoded,
+                is_utf16_storage,
+            },
+        ));
+    }
+    let source = if unicode && vm.heap.string_is_utf16(sh) {
+        vm.heap
+            .regexp(rx)
+            .map(|re| re.source.clone())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let (text, encoded, cacheable) = match encode_subject_inner(vm, s_val, unicode, &source) {
+        Some((s, cacheable)) => (Arc::<str>::from(s), true, cacheable),
+        None => {
+            let s = vm
+                .heap
+                .get_string_lossy(sh)
+                .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+            (Arc::<str>::from(s.into_owned()), false, true)
+        }
+    };
+    if cacheable {
+        vm.cur_realm.regexp_fast.utf8_subject = Some(Utf8SubjectCache {
+            handle: sh,
+            gc_runs,
+            unicode,
+            encoded,
+            text: Arc::clone(&text),
+            cursor_u16: 0,
+            cursor_byte: 0,
+        });
+    }
+    Ok((
+        unicode,
+        CachedSubject::NonAscii {
+            text,
+            encoded,
+            is_utf16_storage,
+        },
+    ))
 }
 
 #[inline]
@@ -2063,20 +2323,18 @@ pub(crate) fn builtin_exec(
         }
         return Ok(matched);
     }
-    let encoded = vm.heap.regexp(rx).and_then(|re| {
-        let unicode = re.flags.contains('u') || re.flags.contains('v');
-        encode_subject_if_needed(vm, s_val, unicode, &re.source)
-    });
-    builtin_exec_encoded(vm, this, rx, s_val, encoded.as_deref(), spans, captures)
+    let (_, subject_cache) = cached_subject_for_regexp(vm, rx, s_val)?;
+    builtin_exec_encoded(vm, this, rx, s_val, &subject_cache, spans, captures)
 }
 
-/// Like [`builtin_exec`], using a precomputed Plane-16 UTF-16 encoding when provided.
+/// Like [`builtin_exec`], using a precomputed [`CachedSubject`] to avoid repeated UTF-16
+/// conversions and O(N) offset scans.
 pub(crate) fn builtin_exec_encoded(
     vm: &mut Vm,
     this: JsValue,
     rx: Handle,
     s_val: JsValue,
-    encoded: Option<&str>,
+    subject_cache: &CachedSubject,
     spans: &mut Vec<Span>,
     captures: bool,
 ) -> EcmaResult<bool> {
@@ -2092,11 +2350,10 @@ pub(crate) fn builtin_exec_encoded(
         .as_handle()
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
     let units = vm.heap.str_utf16_len(subject).unwrap_or(0);
-    let (len, ascii) = if let Some(enc) = encoded {
-        (enc.len(), false)
-    } else {
-        let (s, ascii) = text_and_ascii(vm, s_val)?;
-        (s.len(), ascii)
+    let gc_runs = vm.heap.gc_runs();
+    let (len, encoded) = match subject_cache {
+        CachedSubject::Ascii => (units, false),
+        CachedSubject::NonAscii { text, encoded, .. } => (text.len(), *encoded),
     };
     if len > MAX_INPUT_BYTES {
         return Err(EcmaError::RangeError(
@@ -2109,16 +2366,23 @@ pub(crate) fn builtin_exec_encoded(
     } else if last_index > units {
         set_regexp_last_index_strict(vm, rx, 0)?;
         return Ok(false);
-    } else if let Some(enc) = encoded {
-        pua_utf16_to_byte(enc, last_index, pat.unicode)
-    } else if ascii {
-        last_index
-    } else if pat.unicode {
-        utf16_offset_to_byte_floor(&text(vm, s_val)?, last_index)
     } else {
-        utf16_offset_to_byte_ceil(&text(vm, s_val)?, last_index)
+        match subject_cache {
+            CachedSubject::Ascii => last_index,
+            CachedSubject::NonAscii { text, encoded, .. } => {
+                vm.cur_realm.regexp_fast.utf16_to_byte_cached(
+                    subject,
+                    gc_runs,
+                    text,
+                    last_index,
+                    pat.unicode,
+                    *encoded,
+                    pat.unicode,
+                )
+            }
+        }
     };
-    let cached = if stateful || encoded.is_some() {
+    let cached = if stateful || encoded {
         None
     } else if let Some(Ok(regex)) = pat.shared.compiled.get() {
         cached_match(vm, regex, subject, captures, spans)
@@ -2129,38 +2393,59 @@ pub(crate) fn builtin_exec_encoded(
         Some(matched) => matched,
         None => {
             let anchored = pat.anchored()?;
-            let found = if let Some(enc) = encoded {
-                if let Some(FastMatcher::AnchoredCodepointClassPlus { ranges, negated }) =
-                    pat.shared.fast.as_ref()
-                    && let Some(matched) = match_utf16_fast_anchored_class_plus(
-                        vm, subject, enc, start, ranges, *negated, spans,
-                    )
-                {
-                    Ok(matched)
-                } else {
+            let found = match subject_cache {
+                CachedSubject::Ascii => {
+                    let s = text(vm, s_val)?;
                     match_into(
                         &pat.shared,
                         anchored.as_deref(),
-                        enc,
+                        &s,
                         start,
                         pat.sticky,
                         captures,
-                        true,
+                        false,
                         spans,
                     )
                 }
-            } else {
-                let s = text(vm, s_val)?;
-                match_into(
+                CachedSubject::NonAscii {
+                    text,
+                    encoded: true,
+                    ..
+                } => {
+                    if let Some(FastMatcher::AnchoredCodepointClassPlus { ranges, negated }) =
+                        pat.shared.fast.as_ref()
+                        && let Some(matched) = match_utf16_fast_anchored_class_plus(
+                            vm, subject, text, start, ranges, *negated, spans,
+                        )
+                    {
+                        Ok(matched)
+                    } else {
+                        match_into(
+                            &pat.shared,
+                            anchored.as_deref(),
+                            text,
+                            start,
+                            pat.sticky,
+                            captures,
+                            true,
+                            spans,
+                        )
+                    }
+                }
+                CachedSubject::NonAscii {
+                    text,
+                    encoded: false,
+                    ..
+                } => match_into(
                     &pat.shared,
                     anchored.as_deref(),
-                    &s,
+                    text,
                     start,
                     pat.sticky,
                     captures,
                     false,
                     spans,
-                )
+                ),
             };
             let matched = match found {
                 Ok(matched) => matched,
@@ -2172,7 +2457,7 @@ pub(crate) fn builtin_exec_encoded(
                 }
             };
             if !stateful
-                && encoded.is_none()
+                && !encoded
                 && let Some(Ok(regex)) = pat.shared.compiled.get()
             {
                 let kept = (captures || !matched).then_some(spans.as_slice());
@@ -2184,23 +2469,32 @@ pub(crate) fn builtin_exec_encoded(
     };
     if stateful {
         let next = match spans.first() {
-            Some(&Some((_, end))) if matched => match encoded {
-                Some(enc) => pua_byte_to_utf16(enc, end, pat.unicode),
-                None => byte_to_utf16_offset(&text(vm, s_val)?, ascii, end),
+            Some(&Some((_, end))) if matched => match subject_cache {
+                CachedSubject::Ascii => end,
+                CachedSubject::NonAscii { text, encoded, .. } => vm
+                    .cur_realm
+                    .regexp_fast
+                    .byte_to_utf16_cached(subject, gc_runs, text, end, pat.unicode, *encoded),
             },
             _ => 0,
         };
         set_regexp_last_index_strict(vm, rx, next)?;
     }
     if matched {
-        if let Some(enc) = encoded {
-            record_statics_encoded(vm, s_val, enc, pat.unicode, spans);
-        } else if captures {
-            record_statics(vm, s_val, spans);
-        } else if let Some(Ok(regex)) = pat.shared.compiled.get() {
-            vm.record_regexp_match_lazy(subject, Arc::clone(regex), start);
-        } else {
-            record_statics(vm, s_val, spans);
+        match subject_cache {
+            CachedSubject::NonAscii {
+                text,
+                encoded: true,
+                ..
+            } => record_statics_encoded(vm, s_val, text, pat.unicode, spans),
+            _ if captures => record_statics(vm, s_val, spans),
+            _ => {
+                if let Some(Ok(regex)) = pat.shared.compiled.get() {
+                    vm.record_regexp_match_lazy(subject, Arc::clone(regex), start);
+                } else {
+                    record_statics(vm, s_val, spans);
+                }
+            }
         }
     }
     Ok(matched)
