@@ -170,10 +170,9 @@ fn jit_configs() -> [(&'static str, VmConfig); 4] {
     ]
 }
 
-#[test]
-fn generated_programs_match_the_interpreter() {
+fn check_generated_program_range(range: std::ops::Range<u64>) {
     let mut mismatches = Vec::new();
-    for seed in 0..PROGRAMS {
+    for seed in range {
         let source = program(seed);
         let want = outcome(&source, interpreter());
         for (name, config) in jit_configs() {
@@ -192,6 +191,46 @@ fn generated_programs_match_the_interpreter() {
         mismatches.len(),
         mismatches.join("\n")
     );
+}
+
+#[test]
+fn generated_programs_match_the_interpreter_00_07() {
+    check_generated_program_range(0..8);
+}
+
+#[test]
+fn generated_programs_match_the_interpreter_08_15() {
+    check_generated_program_range(8..16);
+}
+
+#[test]
+fn generated_programs_match_the_interpreter_16_23() {
+    check_generated_program_range(16..24);
+}
+
+#[test]
+fn generated_programs_match_the_interpreter_24_31() {
+    check_generated_program_range(24..32);
+}
+
+#[test]
+fn generated_programs_match_the_interpreter_32_39() {
+    check_generated_program_range(32..40);
+}
+
+#[test]
+fn generated_programs_match_the_interpreter_40_47() {
+    check_generated_program_range(40..48);
+}
+
+#[test]
+fn generated_programs_match_the_interpreter_48_55() {
+    check_generated_program_range(48..56);
+}
+
+#[test]
+fn generated_programs_match_the_interpreter_56_63() {
+    check_generated_program_range(56..PROGRAMS);
 }
 
 #[test]
