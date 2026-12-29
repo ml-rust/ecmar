@@ -741,10 +741,6 @@ staging/sm/RegExp/unicode-braced.js	sloppy	FAIL
 staging/sm/RegExp/unicode-braced.js	strict	FAIL
 staging/sm/RegExp/unicode-class-braced.js	sloppy	FAIL
 staging/sm/RegExp/unicode-class-braced.js	strict	FAIL
-staging/sm/RegExp/unicode-class-lead-trail.js	sloppy	FAIL
-staging/sm/RegExp/unicode-class-lead-trail.js	strict	FAIL
-staging/sm/RegExp/unicode-class-negated.js	sloppy	FAIL
-staging/sm/RegExp/unicode-class-negated.js	strict	FAIL
 staging/sm/RegExp/unicode-class-raw.js	sloppy	FAIL
 staging/sm/RegExp/unicode-class-raw.js	strict	FAIL
 staging/sm/RegExp/unicode-ignoreCase-escape.js	sloppy	FAIL
