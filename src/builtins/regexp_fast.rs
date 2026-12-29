@@ -10,8 +10,8 @@ use std::sync::Arc;
 use crate::builtins::ceil_char_boundary;
 use crate::builtins::date_symbol_regex::{
     MAX_INPUT_BYTES, captures_from_offset, encode_str_to_pua_if_astral, find_from_offset,
-    get_regexp_last_index, set_regexp_last_index, set_regexp_last_index_strict, sticky_anchored,
-    utf16_unit_to_pua_char,
+    get_regexp_last_index, pattern_has_surrogate_escape, set_regexp_last_index,
+    set_regexp_last_index_strict, sticky_anchored, utf16_unit_to_pua_char,
 };
 use crate::builtins::string::{alloc_substring, byte_to_utf16_offset, utf16_offset_to_byte_ceil};
 use crate::error::{EcmaError, EcmaResult};
@@ -1617,7 +1617,8 @@ fn encode_subject_inner(
                 false
             }
         });
-        let marker = if has_lone {
+        let use_pua = has_lone && pattern_has_surrogate_escape(pattern_source);
+        let marker = if has_lone && !use_pua {
             pick_surrogate_marker(&units, pattern_source)
         } else {
             '\u{FDD0}'
@@ -1633,6 +1634,8 @@ fn encode_subject_inner(
                 let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
                 if let Some(ch) = char::from_u32(cp) {
                     out.push(ch);
+                } else if use_pua {
+                    out.push(utf16_unit_to_pua_char(u));
                 } else {
                     out.push(marker);
                 }
@@ -1641,6 +1644,8 @@ fn encode_subject_inner(
             }
             if let Some(ch) = char::from_u32(u as u32) {
                 out.push(ch);
+            } else if use_pua {
+                out.push(utf16_unit_to_pua_char(u));
             } else {
                 out.push(marker);
             }
@@ -1758,7 +1763,16 @@ pub(crate) fn cached_subject_for_regexp(
 
 #[inline]
 fn pua_char_utf16_len(ch: char, unicode: bool) -> usize {
-    if unicode { ch.len_utf16() } else { 1 }
+    if unicode {
+        let cp = ch as u32;
+        if (0x10_0000..=0x10_07FF).contains(&cp) {
+            1
+        } else {
+            ch.len_utf16()
+        }
+    } else {
+        1
+    }
 }
 
 pub(crate) fn pua_utf16_to_byte(enc: &str, target_u16: usize, unicode: bool) -> usize {

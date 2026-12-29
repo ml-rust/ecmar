@@ -684,20 +684,6 @@ fn lookup_from_async_iterator(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<(J
     Ok(None)
 }
 
-fn schedule_from_async_step(vm: &mut Vm, ctx: FromAsyncCtx, next_index: usize) -> EcmaResult<()> {
-    let tick = vm.heap.alloc_promise()?;
-    vm.fulfill_promise(tick, JsValue::undefined());
-    let on_ful = vm.alloc_host_method_rooted(
-        Box::new(move |vm, _this, _args| {
-            from_async_step(vm, ctx, next_index)?;
-            Ok(JsValue::undefined())
-        }),
-        &ctx.roots(),
-    )?;
-    let _ = vm.promise_then(tick, Some(on_ful), None)?;
-    Ok(())
-}
-
 fn coerce_thenable_to_promise(vm: &mut Vm, val: JsValue) -> EcmaResult<Option<Handle>> {
     let Some(h) = val.as_handle() else {
         return Ok(None);
@@ -1055,6 +1041,7 @@ fn from_async_step(vm: &mut Vm, ctx: FromAsyncCtx, mut index: usize) -> EcmaResu
             }
             let step_result = if let Some(ih) = ctx.iter_val.as_handle()
                 && ih.kind() == HeapKind::Iterator
+                && crate::builtins::async_from_sync_parts(vm, ih).is_none()
             {
                 next_iterator_value(vm, ih)
             } else {
@@ -1120,10 +1107,6 @@ fn from_async_step(vm: &mut Vm, ctx: FromAsyncCtx, mut index: usize) -> EcmaResu
             let cont = from_async_process_value(vm, ctx, index, next_val)?;
             vm.restore_roots(inner_mark);
             if !cont {
-                return Ok(());
-            }
-            if !ctx.is_async_iter {
-                schedule_from_async_step(vm, ctx, index + 1)?;
                 return Ok(());
             }
             index += 1;
@@ -1437,6 +1420,19 @@ fn array_from_async(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
                 JsValue::from_handle(vm.heap.alloc_array(Vec::new())?)
             };
             vm.push_root(out);
+            let (iv, is_async_iter) = if is_async_iter {
+                (iv, true)
+            } else {
+                match vm.make_async_from_sync(iv) {
+                    Ok(wrapped) => (wrapped, true),
+                    Err(err) => {
+                        let reason = take_error_value(vm, &err);
+                        vm.reject_promise(promise, reason);
+                        return Ok(JsValue::from_handle(promise));
+                    }
+                }
+            };
+            vm.push_root(iv);
             let ctx = FromAsyncCtx {
                 promise,
                 out,
@@ -3277,7 +3273,7 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
             && vm.instance_protos.contains_key(&h))
             || (p != 0 && Some(p) != vm.array_proto().map(Handle::index));
         if species.is_none() && count <= crate::heap::INLINE_ARRAY_CAP {
-            let mut buf = [0u64; crate::heap::INLINE_ARRAY_CAP];
+            let mut buf = [JsValue::empty().to_bits(); crate::heap::INLINE_ARRAY_CAP];
             let mut has_hole = false;
             if start < end
                 && let Some(elems) = vm.heap.array(h)
@@ -3285,6 +3281,7 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
                 for (i, &v) in elems[start..end].iter().enumerate() {
                     if v.is_empty() {
                         has_hole = true;
+                        break;
                     }
                     buf[i] = v.to_bits();
                 }
@@ -3292,34 +3289,69 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
             if has_hole && (has_custom_proto || array_proto_has_index_in_range(vm, start, end)) {
                 let mark = vm.save_roots();
                 vm.push_root(this);
-                for &bits in &buf[..count] {
-                    let v = JsValue::from_bits(bits);
-                    if !v.is_empty() {
-                        vm.push_root(v);
-                    }
-                }
                 let res = (|| -> EcmaResult<JsValue> {
-                    for (offset, slot) in buf[..count].iter_mut().enumerate() {
-                        if JsValue::from_bits(*slot).is_empty()
-                            && let Some(v) = read_array_hole(vm, this, start + offset)?
-                        {
+                    let mut live = [JsValue::empty().to_bits(); crate::heap::INLINE_ARRAY_CAP];
+                    for (offset, slot) in live[..count].iter_mut().enumerate() {
+                        if let Some(v) = read_array_hole(vm, this, start + offset)? {
                             vm.push_root(v);
                             *slot = v.to_bits();
                         }
                     }
                     vm.heap
-                        .alloc_inline_array_bits(&buf[..count])
+                        .alloc_inline_array_bits(&live[..count])
                         .map(JsValue::from_handle)
                 })();
                 vm.restore_roots(mark);
                 return res;
+            }
+            if has_hole
+                && start < end
+                && let Some(elems) = vm.heap.array(h)
+            {
+                for (i, &v) in elems[start..end].iter().enumerate() {
+                    buf[i] = v.to_bits();
+                }
             }
             return vm
                 .heap
                 .alloc_inline_array_bits(&buf[..count])
                 .map(JsValue::from_handle);
         }
-        let mut sliced = if start < end {
+        let has_hole = start < end
+            && vm
+                .heap
+                .array(h)
+                .is_some_and(|elems| elems[start..end].iter().any(|v| v.is_empty()));
+        if has_hole && (has_custom_proto || array_proto_has_index_in_range(vm, start, end)) {
+            let mark = vm.save_roots();
+            vm.push_root(this);
+            if let Some(target) = species {
+                vm.push_root(target);
+            }
+            let res = (|| -> EcmaResult<JsValue> {
+                let mut live = Vec::with_capacity(count.min(1024));
+                for offset in 0..count {
+                    if offset & 0x3FF == 0 {
+                        vm.consume_fuel()?;
+                        vm.check_stop_signal()?;
+                    }
+                    if let Some(v) = read_array_hole(vm, this, start + offset)? {
+                        vm.push_root(v);
+                        live.push(v);
+                    } else {
+                        live.push(JsValue::empty());
+                    }
+                }
+                if let Some(target) = species {
+                    return finish_species_array(vm, target, live, true);
+                }
+                let out = vm.heap.alloc_array(live)?;
+                Ok(JsValue::from_handle(out))
+            })();
+            vm.restore_roots(mark);
+            return res;
+        }
+        let sliced = if start < end {
             match vm.heap.array(h) {
                 Some(elems) => elems[start..end].to_vec(),
                 _ => Vec::new(),
@@ -3327,37 +3359,6 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         } else {
             Vec::new()
         };
-        if sliced.iter().any(|v| v.is_empty())
-            && (has_custom_proto || array_proto_has_index_in_range(vm, start, end))
-        {
-            let mark = vm.save_roots();
-            vm.push_root(this);
-            if let Some(target) = species {
-                vm.push_root(target);
-            }
-            for &v in &sliced {
-                if !v.is_empty() {
-                    vm.push_root(v);
-                }
-            }
-            let res = (|| -> EcmaResult<JsValue> {
-                for (offset, slot) in sliced.iter_mut().enumerate() {
-                    if slot.is_empty()
-                        && let Some(v) = read_array_hole(vm, this, start + offset)?
-                    {
-                        vm.push_root(v);
-                        *slot = v;
-                    }
-                }
-                if let Some(target) = species {
-                    return finish_species_array(vm, target, sliced, true);
-                }
-                let out = vm.heap.alloc_array(sliced)?;
-                Ok(JsValue::from_handle(out))
-            })();
-            vm.restore_roots(mark);
-            return res;
-        }
         if let Some(target) = species {
             return finish_species_array(vm, target, sliced, true);
         }

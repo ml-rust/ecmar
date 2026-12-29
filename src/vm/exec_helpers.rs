@@ -3759,7 +3759,7 @@ impl Vm {
 
     /// `CreateAsyncFromSyncIterator`: captures `sync.next` unless the engine steps `sync`
     /// itself.
-    fn make_async_from_sync(&mut self, sync: JsValue) -> EcmaResult<JsValue> {
+    pub(crate) fn make_async_from_sync(&mut self, sync: JsValue) -> EcmaResult<JsValue> {
         let Some(h) = sync.as_handle().filter(|_| Self::is_js_object(sync)) else {
             return Err(EcmaError::TypeError("Iterator is not an object".into()));
         };

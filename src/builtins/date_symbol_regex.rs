@@ -2428,7 +2428,7 @@ fn try_normalize_braced_u_escape(chars: &[char], i: usize) -> Option<(String, us
         first_nz += 1;
     }
     let trimmed_len = j - first_nz;
-    if first_nz == start || trimmed_len > 6 {
+    if trimmed_len > 6 {
         return None;
     }
     let mut val = 0_u32;
@@ -2437,6 +2437,13 @@ fn try_normalize_braced_u_escape(chars: &[char], i: usize) -> Option<(String, us
         val = (val << 4) | digit;
     }
     if val > 0x10_FFFF {
+        return None;
+    }
+    if (0xD800..=0xDFFF).contains(&val) {
+        let mapped = utf16_unit_to_pua_char(val as u16);
+        return Some((format!("\\u{{{:X}}}", mapped as u32), j + 1 - i));
+    }
+    if first_nz == start {
         return None;
     }
     let mut rep = String::with_capacity(trimmed_len + 4);
@@ -2460,6 +2467,50 @@ fn try_surrogate_u_escape(chars: &[char], i: usize) -> bool {
         val = (val << 4) | d;
     }
     (0xD800..=0xDFFF).contains(&val)
+}
+
+/// Returns `true` if `source` contains a lone surrogate escape (`\uD800`..`\uDFFF`
+/// not forming a surrogate pair, or `\u{D800}`..`\u{DFFF}`).
+pub(super) fn pattern_has_surrogate_escape(source: &str) -> bool {
+    if !source.contains("\\u") {
+        return false;
+    }
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            if try_surrogate_pair_u_escape(&chars, i).is_some() {
+                i += 12;
+                continue;
+            }
+            if try_surrogate_u_escape(&chars, i) {
+                return true;
+            }
+            if chars.get(i + 1) == Some(&'u') && chars.get(i + 2) == Some(&'{') {
+                let start = i + 3;
+                let mut j = start;
+                let mut val = 0u32;
+                let mut ok = false;
+                while j < chars.len() && chars[j] != '}' {
+                    if let Some(d) = chars[j].to_digit(16) {
+                        val = val.saturating_mul(16).saturating_add(d);
+                        ok = true;
+                        j += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && j < chars.len() && (0xD800..=0xDFFF).contains(&val) {
+                    return true;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn try_octal_class_escape(chars: &[char], i: usize) -> Option<(u8, usize)> {
@@ -2729,6 +2780,86 @@ fn push_non_u_folded_char(out: &mut String, ch: char, in_class: bool) {
     }
 }
 
+/// Sorted `(code_point, partner)` pairs for Unicode simple case folding (ECMAScript `/iu` and `/iv`).
+static U_CASE_FOLD_PAIRS: LazyLock<Box<[(u32, u32)]>> = LazyLock::new(|| {
+    let mut groups: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    for cp in 0x0000u32..=0x10_FFFFu32 {
+        let Some(ch) = char::from_u32(cp) else {
+            continue;
+        };
+        let folded = v_simple_case_fold_char(ch) as u32;
+        groups.entry(folded).or_default().push(cp);
+    }
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for (_, group) in groups {
+        if group.len() > 1 {
+            for &a in &group {
+                for &b in &group {
+                    if a != b {
+                        pairs.push((a, b));
+                    }
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs.into_boxed_slice()
+});
+
+fn emit_sorted_char_extras(out: &mut String, mut extras: Vec<char>) {
+    if extras.is_empty() {
+        return;
+    }
+    extras.sort_unstable();
+    extras.dedup();
+    let mut idx = 0;
+    while idx < extras.len() {
+        let start = extras[idx];
+        let mut end = start;
+        while idx + 1 < extras.len() && (extras[idx + 1] as u32) == (end as u32) + 1 {
+            idx += 1;
+            end = extras[idx];
+        }
+        if start == end {
+            push_escaped_class_char(out, start);
+        } else if (end as u32) == (start as u32) + 1 {
+            push_escaped_class_char(out, start);
+            push_escaped_class_char(out, end);
+        } else {
+            push_escaped_class_char(out, start);
+            out.push('-');
+            push_escaped_class_char(out, end);
+        }
+        idx += 1;
+    }
+}
+
+/// Appends Unicode simple case-fold partners of characters in `lo..=hi` that lie outside
+/// `lo..=hi` when the range span is `>= 0x1000` (ranges `< 0x1000` are already folded by `regexr`).
+fn push_u_folded_range_extras(out: &mut String, lo: char, hi: char) {
+    if lo > hi {
+        return;
+    }
+    let lo_cp = lo as u32;
+    let hi_cp = hi as u32;
+    if hi_cp.saturating_sub(lo_cp) < 0x1000 {
+        return;
+    }
+    let pairs = &*U_CASE_FOLD_PAIRS;
+    let start = pairs.partition_point(|&(cp, _)| cp < lo_cp);
+    let end = pairs.partition_point(|&(cp, _)| cp <= hi_cp);
+    let mut extras: Vec<char> = Vec::new();
+    for &(_, partner_cp) in &pairs[start..end] {
+        if (partner_cp < lo_cp || partner_cp > hi_cp)
+            && let Some(partner) = char::from_u32(partner_cp)
+        {
+            extras.push(partner);
+        }
+    }
+    emit_sorted_char_extras(out, extras);
+}
+
 /// Appends the non-`u` case-folded partners of characters in `lo..=hi` that lie outside `lo..=hi`.
 fn push_non_u_folded_range_extras(out: &mut String, lo: char, hi: char) {
     if lo > hi {
@@ -2877,12 +3008,13 @@ fn translate_js_pattern(
                     i += 12;
                 }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
-                    if has_u_or_v {
-                        out.push_str("\\u{FFFD}");
-                    } else if let Some((unit, _)) = try_parse_u16_hex_escape(&chars, i) {
+                    if let Some((unit, _)) = try_parse_u16_hex_escape(&chars, i) {
                         let mapped = utf16_unit_to_pua_char(unit);
                         let _ = write!(out, "\\u{{{:X}}}", mapped as u32);
-                        if expecting_range_end && let Some(lo) = range_start_char.take() {
+                        if !has_u_or_v
+                            && expecting_range_end
+                            && let Some(lo) = range_start_char.take()
+                        {
                             pending_range_extras = Some((lo, mapped));
                         }
                         last_class_char = (!expecting_range_end).then_some(mapped);
@@ -3104,7 +3236,11 @@ fn translate_js_pattern(
                 }
                 ']' => {
                     if let Some((lo, hi)) = pending_range_extras.take() {
-                        push_non_u_folded_range_extras(&mut out, lo, hi);
+                        if has_u_or_v {
+                            push_u_folded_range_extras(&mut out, lo, hi);
+                        } else {
+                            push_non_u_folded_range_extras(&mut out, lo, hi);
+                        }
                     }
                     in_class = false;
                     at_class_start = false;
@@ -3119,7 +3255,11 @@ fn translate_js_pattern(
                 }
                 _ => {
                     if let Some((lo, hi)) = pending_range_extras.take() {
-                        push_non_u_folded_range_extras(&mut out, lo, hi);
+                        if has_u_or_v {
+                            push_u_folded_range_extras(&mut out, lo, hi);
+                        } else {
+                            push_non_u_folded_range_extras(&mut out, lo, hi);
+                        }
                     }
                     if !has_u_or_v && ignore_case {
                         if expecting_range_end {
@@ -3142,6 +3282,13 @@ fn translate_js_pattern(
                         last_class_char = None;
                     } else {
                         out.push(ch);
+                        if has_u_or_v
+                            && ignore_case
+                            && expecting_range_end
+                            && let Some(lo) = range_start_char.take()
+                        {
+                            pending_range_extras = Some((lo, ch));
+                        }
                         last_class_char = (!expecting_range_end).then_some(ch);
                     }
                     at_class_start = false;
@@ -3175,9 +3322,7 @@ fn translate_js_pattern(
                     can_quantify = true;
                 }
                 '\\' if try_surrogate_u_escape(&chars, i) => {
-                    if has_u_or_v {
-                        out.push_str("\\u{FFFD}");
-                    } else if let Some((unit, _)) = try_parse_u16_hex_escape(&chars, i) {
+                    if let Some((unit, _)) = try_parse_u16_hex_escape(&chars, i) {
                         let mapped = utf16_unit_to_pua_char(unit);
                         let _ = write!(out, "\\u{{{:X}}}", mapped as u32);
                     }
@@ -6705,24 +6850,11 @@ fn v_expand_case_fold_ranges(ranges: &[(u32, u32)]) -> Vec<(u32, u32)> {
         }
         if hi >= 0x0080 {
             let nlo = lo.max(0x0080);
-            if hi.saturating_sub(nlo) <= 4096 {
-                for cp in nlo..=hi {
-                    let Some(ch) = char::from_u32(cp) else {
-                        continue;
-                    };
-                    let mut lc = ch.to_lowercase();
-                    if let (Some(c), None) = (lc.next(), lc.next())
-                        && c != ch
-                    {
-                        out.push((c as u32, c as u32));
-                    }
-                    let mut uc = ch.to_uppercase();
-                    if let (Some(c), None) = (uc.next(), uc.next())
-                        && c != ch
-                    {
-                        out.push((c as u32, c as u32));
-                    }
-                }
+            let pairs = &*U_CASE_FOLD_PAIRS;
+            let start = pairs.partition_point(|&(cp, _)| cp < nlo);
+            let end = pairs.partition_point(|&(cp, _)| cp <= hi);
+            for &(_, partner_cp) in &pairs[start..end] {
+                out.push((partner_cp, partner_cp));
             }
         }
     }
@@ -6812,30 +6944,44 @@ fn v_emit_escaped_string(s: &str, out: &mut String) {
 
 fn v_emit_ranges_body(ranges: &[(u32, u32)], out: &mut String) {
     for &(lo, hi) in ranges {
-        if lo <= 0xD7FF && hi >= 0xE000 {
-            v_emit_ranges_body(&[(lo, 0xD7FF), (0xE000, hi)], out);
-            continue;
-        }
-        let lo = if (0xD800..=0xDFFF).contains(&lo) {
-            0xE000
-        } else {
-            lo
-        };
-        let hi = if (0xD800..=0xDFFF).contains(&hi) {
-            0xD7FF
-        } else {
-            hi
-        };
         if lo > hi {
             continue;
         }
-        let Some(c_lo) = char::from_u32(lo) else {
+        if lo <= 0xD7FF && hi >= 0xD800 {
+            v_emit_ranges_body(&[(lo, 0xD7FF)], out);
+            let sur_hi = hi.min(0xDFFF);
+            let pua_lo = utf16_unit_to_pua_char(0xD800);
+            let pua_hi = utf16_unit_to_pua_char(sur_hi as u16);
+            if pua_lo == pua_hi {
+                v_emit_char_in_class(pua_lo, out);
+            } else {
+                v_emit_char_in_class(pua_lo, out);
+                out.push('-');
+                v_emit_char_in_class(pua_hi, out);
+            }
+            if hi >= 0xE000 {
+                v_emit_ranges_body(&[(0xE000, hi)], out);
+            }
             continue;
+        }
+        let (c_lo, c_hi) = if (0xD800..=0xDFFF).contains(&lo) {
+            let sur_hi = hi.min(0xDFFF);
+            let pua_lo = utf16_unit_to_pua_char(lo as u16);
+            let pua_hi = utf16_unit_to_pua_char(sur_hi as u16);
+            if hi >= 0xE000 {
+                v_emit_ranges_body(&[(0xE000, hi)], out);
+            }
+            (pua_lo, pua_hi)
+        } else {
+            let Some(c_lo) = char::from_u32(lo) else {
+                continue;
+            };
+            let Some(c_hi) = char::from_u32(hi) else {
+                continue;
+            };
+            (c_lo, c_hi)
         };
-        let Some(c_hi) = char::from_u32(hi) else {
-            continue;
-        };
-        if lo == hi {
+        if c_lo == c_hi {
             v_emit_char_in_class(c_lo, out);
         } else {
             v_emit_char_in_class(c_lo, out);
@@ -6995,9 +7141,7 @@ impl VCharSetExpr {
 
     fn emit(&self, out: &mut String) {
         match self {
-            Self::Ranges(r)
-                if r.is_empty() || r.iter().all(|&(lo, hi)| lo >= 0xD800 && hi <= 0xDFFF) =>
-            {
+            Self::Ranges(r) if r.is_empty() => {
                 out.push_str(r"(?:[^\u{0000}-\u{10FFFF}])");
             }
             Self::Ranges(r) => {
@@ -7685,6 +7829,11 @@ type TailRegexCacheMap = FxHashMap<(String, bool), Option<Arc<regexr::Regex>>>;
 static TAIL_REGEX_CACHE: LazyLock<Mutex<TailRegexCacheMap>> =
     LazyLock::new(|| Mutex::new(FxHashMap::default()));
 
+type PrevCharRegexCacheMap = FxHashMap<(String, bool), Option<Arc<regexr::Regex>>>;
+
+static PREV_CHAR_REGEX_CACHE: LazyLock<Mutex<PrevCharRegexCacheMap>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
 const ML_CARET_PATTERN: &str = r"(?:\A|(?<=[\r\n\u{2028}\u{2029}]))";
 const ML_CARET_TAIL: &str = r"(?<=[\r\n\u{2028}\u{2029}])";
 
@@ -7725,7 +7874,7 @@ fn analyze_left_context(pattern: &str) -> (bool, bool, bool) {
         match b {
             b'[' if !in_class => in_class = true,
             b']' if in_class => in_class = false,
-            b'^' if !in_class => has_ml_caret = true,
+            b'^' if !in_class => has_abs_start = true,
             _ => {}
         }
         let ch = pattern[i..].chars().next().unwrap_or(b as char);
@@ -7739,7 +7888,7 @@ fn analyze_left_context(pattern: &str) -> (bool, bool, bool) {
 /// multiline `^` (`ML_CARET_PATTERN` or raw `^`) with `(?<=[\r\n\u{2028}\u{2029}])`.
 /// Preserves capture group numbering. Returns `None` if nothing was replaced.
 fn replace_start_anchors_for_tail(pattern: &str, replace_ml_caret: bool) -> Option<String> {
-    if !pattern.contains(r"\A") && !(replace_ml_caret && pattern.contains('^')) {
+    if !pattern.contains(r"\A") && !pattern.contains('^') {
         return None;
     }
     let bytes = pattern.as_bytes();
@@ -7771,7 +7920,7 @@ fn replace_start_anchors_for_tail(pattern: &str, replace_ml_caret: bool) -> Opti
         if b == b'\\' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
             if !in_class && next == b'A' && lb_depth == 0 {
-                out.push_str(r"[^\u{0000}-\u{10FFFF}]");
+                out.push_str(r"(?!)");
                 replaced = true;
                 i += 2;
                 continue;
@@ -7782,8 +7931,8 @@ fn replace_start_anchors_for_tail(pattern: &str, replace_ml_caret: bool) -> Opti
             i += 1 + ch.len_utf8();
             continue;
         }
-        if !in_class && replace_ml_caret && lb_depth == 0 && b == b'^' {
-            out.push_str(ML_CARET_TAIL);
+        if !in_class && lb_depth == 0 && b == b'^' {
+            out.push_str(r"(?!)");
             replaced = true;
             i += 1;
             continue;
@@ -7807,7 +7956,7 @@ fn replace_start_anchors_for_tail(pattern: &str, replace_ml_caret: bool) -> Opti
 }
 
 fn get_or_compile_tail_regex(pattern: &str, replace_ml_caret: bool) -> Option<Arc<regexr::Regex>> {
-    if !pattern.contains(r"\A") && !(replace_ml_caret && pattern.contains('^')) {
+    if !pattern.contains(r"\A") && !pattern.contains('^') {
         return None;
     }
     let key = (pattern.to_owned(), replace_ml_caret);
@@ -7823,6 +7972,32 @@ fn get_or_compile_tail_regex(pattern: &str, replace_ml_caret: bool) -> Option<Ar
         .and_then(|tail_pat| compile_regex_with_limits(&tail_pat).ok())
         .map(Arc::new);
     let mut map = TAIL_REGEX_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= TAIL_REGEX_CACHE_LIMIT {
+        map.clear();
+    }
+    map.insert(key, compiled.clone());
+    compiled
+}
+
+fn get_or_compile_prev_char_regex(pattern: &str, sticky: bool) -> Option<Arc<regexr::Regex>> {
+    let key = (pattern.to_owned(), sticky);
+    {
+        let map = PREV_CHAR_REGEX_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = map.get(&key) {
+            return cached.clone();
+        }
+    }
+    let wrapped = if sticky {
+        format!(r"(?<=\A(?s:.))(?:{pattern})")
+    } else {
+        format!(r"(?<=(?s:.))(?:{pattern})")
+    };
+    let compiled = compile_regex_with_limits(&wrapped).ok().map(Arc::new);
+    let mut map = PREV_CHAR_REGEX_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if map.len() >= TAIL_REGEX_CACHE_LIMIT {
@@ -7855,9 +8030,22 @@ pub(super) enum LeftContextKind {
 }
 
 pub(super) fn left_context_kind(pattern: &str) -> LeftContextKind {
-    if pattern.contains("(?<=") || pattern.contains("(?<!") {
+    let mut has_ui_wb = false;
+    let check_str: std::borrow::Cow<'_, str> =
+        if pattern.contains(JS_UI_WORD_BOUNDARY) || pattern.contains(JS_UI_NON_WORD_BOUNDARY) {
+            has_ui_wb = true;
+            std::borrow::Cow::Owned(
+                pattern
+                    .replace(JS_UI_WORD_BOUNDARY, "")
+                    .replace(JS_UI_NON_WORD_BOUNDARY, ""),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(pattern)
+        };
+    if check_str.contains("(?<=") || check_str.contains("(?<!") {
         return LeftContextKind::Full;
     }
+    let pattern = check_str.as_ref();
     let bytes = pattern.as_bytes();
     let mut in_class = false;
     let mut escaped = false;
@@ -7882,7 +8070,11 @@ pub(super) fn left_context_kind(pattern: &str) -> LeftContextKind {
             _ => {}
         }
     }
-    LeftContextKind::None
+    if has_ui_wb {
+        LeftContextKind::PrevChar
+    } else {
+        LeftContextKind::None
+    }
 }
 
 #[inline]
@@ -7939,17 +8131,54 @@ pub(super) fn find_from_offset(
             let base = prev_char_boundary(input, start);
             let rel_start = start - base;
             let slice = &input[base..];
+            if let Some(prev_re) = get_or_compile_prev_char_regex(regex.as_str(), sticky) {
+                return prev_re
+                    .try_find(slice)
+                    .map(|opt| opt.map(|m| (base + m.start(), base + m.end())))
+                    .map_err(|_| ());
+            }
             Ok(regex
                 .find_iter(slice)
                 .take_while(|m| !sticky || m.start() <= rel_start)
                 .find(|m| m.start() >= rel_start)
                 .map(|m| (base + m.start(), base + m.end())))
         }
-        LeftContextKind::Full => Ok(regex
-            .find_iter(input)
-            .take_while(|m| !sticky || m.start() <= start)
-            .find(|m| m.start() >= start)
-            .map(|m| (m.start(), m.end()))),
+        LeftContextKind::Full => {
+            for m in regex.find_iter(input) {
+                if m.start() >= start {
+                    return Ok((!sticky || m.start() == start).then_some((m.start(), m.end())));
+                }
+                if m.end() > start {
+                    let mut pos = start;
+                    let limit = if sticky {
+                        start.saturating_add(1)
+                    } else {
+                        m.end()
+                    };
+                    while pos < limit {
+                        let chars_before = input[..pos].chars().count();
+                        let anchored =
+                            format!(r"(?<=\A(?s:.){{{chars_before}}})(?:{})", regex.as_str());
+                        if let Ok(re) = compile_regex_with_limits(&anchored)
+                            && let Ok(Some(hit)) = re.try_find(input)
+                        {
+                            return Ok(Some((hit.start(), hit.end())));
+                        }
+                        if sticky {
+                            return Ok(None);
+                        }
+                        let Some(ch) = input[pos..].chars().next() else {
+                            break;
+                        };
+                        pos += ch.len_utf8();
+                    }
+                    if sticky {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -8003,17 +8232,55 @@ pub(super) fn captures_from_offset<'t>(
             let base = prev_char_boundary(input, start);
             let rel_start = start - base;
             let slice = &input[base..];
+            if let Some(prev_re) = get_or_compile_prev_char_regex(regex.as_str(), sticky) {
+                let found = prev_re.try_captures(slice).map_err(|_| ())?;
+                return Ok(found.map(|c| (c, base)));
+            }
             Ok(regex
                 .captures_iter(slice)
                 .take_while(|c| !sticky || c.get(0).is_some_and(|m| m.start() <= rel_start))
                 .find(|c| c.get(0).is_some_and(|m| m.start() >= rel_start))
                 .map(|c| (c, base)))
         }
-        LeftContextKind::Full => Ok(regex
-            .captures_iter(input)
-            .take_while(|c| !sticky || c.get(0).is_some_and(|m| m.start() <= start))
-            .find(|c| c.get(0).is_some_and(|m| m.start() >= start))
-            .map(|c| (c, 0))),
+        LeftContextKind::Full => {
+            for c in regex.captures_iter(input) {
+                let Some(m) = c.get(0) else {
+                    continue;
+                };
+                if m.start() >= start {
+                    return Ok((!sticky || m.start() == start).then_some((c, 0)));
+                }
+                if m.end() > start {
+                    let mut pos = start;
+                    let limit = if sticky {
+                        start.saturating_add(1)
+                    } else {
+                        m.end()
+                    };
+                    while pos < limit {
+                        let chars_before = input[..pos].chars().count();
+                        let anchored =
+                            format!(r"(?<=\A(?s:.){{{chars_before}}})(?:{})", regex.as_str());
+                        if let Ok(re) = compile_regex_with_limits(&anchored)
+                            && let Ok(Some(hit)) = re.try_captures(input)
+                        {
+                            return Ok(Some((hit, 0)));
+                        }
+                        if sticky {
+                            return Ok(None);
+                        }
+                        let Some(ch) = input[pos..].chars().next() else {
+                            break;
+                        };
+                        pos += ch.len_utf8();
+                    }
+                    if sticky {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(None)
+        }
     }
 }
 fn capture_groups(caps: &regexr::Captures<'_>, match_offset: usize) -> CaptureGroupsResult {
