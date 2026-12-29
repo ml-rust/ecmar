@@ -762,6 +762,7 @@ fn close_iter_and_reject(vm: &mut Vm, ctx: FromAsyncCtx, reason: JsValue) -> Ecm
         Some(h) if h.kind() == HeapKind::Iterator => match vm.heap.iterator(h) {
             Some(it) => match it.source {
                 IteratorSource::Wrapped(val) | IteratorSource::Record { iter: val, .. } => val,
+                IteratorSource::AsyncFromSync { .. } => ctx.iter_val,
                 _ => {
                     vm.reject_promise(ctx.promise, reason);
                     return Ok(());
