@@ -1731,7 +1731,6 @@ fn write_array_like_slot(vm: &mut Vm, obj: JsValue, idx: usize, val: JsValue) ->
 fn is_default_array_species_fast(vm: &Vm, h: Handle) -> bool {
     if h.kind() != HeapKind::Array
         || vm.array_props.contains_key(&h)
-        || vm.heap.cell_proto_index(h) != 0
         || (!vm.instance_protos.is_empty() && vm.instance_protos.contains_key(&h))
     {
         return false;
@@ -1739,6 +1738,10 @@ fn is_default_array_species_fast(vm: &Vm, h: Handle) -> bool {
     let Some(proto_h) = vm.array_proto() else {
         return false;
     };
+    let proto_idx = vm.heap.cell_proto_index(h);
+    if proto_idx != 0 && proto_idx != proto_h.index() {
+        return false;
+    }
     let Some(default_ctor_h) = vm
         .cur_realm
         .globals
@@ -3133,6 +3136,37 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         };
         let count = end.saturating_sub(start);
         let species = array_species_create(vm, this, count)?;
+        let p = vm.heap.cell_proto_index(h);
+        let has_custom_proto = (!vm.instance_protos.is_empty()
+            && vm.instance_protos.contains_key(&h))
+            || (p != 0 && Some(p) != vm.array_proto().map(Handle::index));
+        if species.is_none() && count <= crate::heap::INLINE_ARRAY_CAP {
+            let mut buf = [0u64; crate::heap::INLINE_ARRAY_CAP];
+            let mut has_hole = false;
+            if start < end
+                && let Some(elems) = vm.heap.array(h)
+            {
+                for (i, &v) in elems[start..end].iter().enumerate() {
+                    if v.is_empty() {
+                        has_hole = true;
+                    }
+                    buf[i] = v.to_bits();
+                }
+            }
+            if has_hole && (has_custom_proto || array_proto_has_index_in_range(vm, start, end)) {
+                for (offset, slot) in buf[..count].iter_mut().enumerate() {
+                    if JsValue::from_bits(*slot).is_empty()
+                        && let Some(v) = read_array_hole(vm, this, start + offset)?
+                    {
+                        *slot = v.to_bits();
+                    }
+                }
+            }
+            return vm
+                .heap
+                .alloc_inline_array_bits(&buf[..count])
+                .map(JsValue::from_handle);
+        }
         let mut sliced = if start < end {
             match vm.heap.array(h) {
                 Some(elems) => elems[start..end].to_vec(),
@@ -3141,9 +3175,6 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         } else {
             Vec::new()
         };
-        let has_custom_proto = (!vm.instance_protos.is_empty()
-            && vm.instance_protos.contains_key(&h))
-            || vm.heap.cell_proto_index(h) != 0;
         if sliced.iter().any(|v| v.is_empty())
             && (has_custom_proto || array_proto_has_index_in_range(vm, start, end))
         {
@@ -3214,7 +3245,10 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         {
             let count = end.saturating_sub(start);
             if count == 0 {
-                return vm.heap.alloc_array(Vec::new()).map(JsValue::from_handle);
+                return vm
+                    .heap
+                    .alloc_inline_array_bits(&[])
+                    .map(JsValue::from_handle);
             }
             let keys = vm.shapes.keys(shape);
             let mut all_dense = end <= keys.len();
@@ -3229,6 +3263,20 @@ pub(crate) fn arr_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
                 }
             }
             if all_dense {
+                if count <= crate::heap::INLINE_ARRAY_CAP {
+                    let mut buf = [0u64; crate::heap::INLINE_ARRAY_CAP];
+                    for (offset, i) in (start..end).enumerate() {
+                        buf[offset] = vm
+                            .heap
+                            .get_object_slot(h, i as u32)
+                            .unwrap_or_else(JsValue::undefined)
+                            .to_bits();
+                    }
+                    return vm
+                        .heap
+                        .alloc_inline_array_bits(&buf[..count])
+                        .map(JsValue::from_handle);
+                }
                 let mut sliced = Vec::with_capacity(count);
                 for i in start..end {
                     let val = vm
@@ -5134,12 +5182,14 @@ fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             all_dense = false;
         }
         if all_dense {
+            let default_proto_idx = vm.array_proto().map(Handle::index);
             for &arg in args {
                 let Some(ah) = dense_array_handle(vm, arg) else {
                     all_dense = false;
                     break;
                 };
-                if vm.heap.cell_proto_index(ah) != 0
+                let p = vm.heap.cell_proto_index(ah);
+                if (p != 0 && Some(p) != default_proto_idx)
                     || (!vm.instance_protos.is_empty() && vm.instance_protos.contains_key(&ah))
                 {
                     all_dense = false;
@@ -5164,6 +5214,30 @@ fn arr_concat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
             }
         }
         if all_dense {
+            if total_len <= crate::heap::INLINE_ARRAY_CAP {
+                let mut buf = [0u64; crate::heap::INLINE_ARRAY_CAP];
+                let mut pos = 0usize;
+                if let Some(view) = vm.heap.array(this_h) {
+                    for &v in view.as_slice() {
+                        buf[pos] = v.to_bits();
+                        pos += 1;
+                    }
+                }
+                for &arg in args {
+                    if let Some(ah) = arg.as_handle()
+                        && let Some(view) = vm.heap.array(ah)
+                    {
+                        for &v in view.as_slice() {
+                            buf[pos] = v.to_bits();
+                            pos += 1;
+                        }
+                    }
+                }
+                return vm
+                    .heap
+                    .alloc_inline_array_bits(&buf[..pos])
+                    .map(JsValue::from_handle);
+            }
             let mut out = Vec::with_capacity(total_len);
             if let Some(view) = vm.heap.array(this_h) {
                 out.extend_from_slice(view.as_slice());

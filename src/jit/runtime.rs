@@ -2936,11 +2936,12 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                 && !vm.needs_gc_safepoint()
                 && !vm.heap.is_host_collection(h)
                 && vm.realm_of_global_this(h).is_none()
-                && let Some(shape) = vm
+                && let Some(obj_info) = vm
                     .heap
                     .obj(h)
-                    .and_then(|o| (!o.is_dict()).then(|| o.shape()))
+                    .map(|o| (o.is_dict(), o.shape(), o.has_host_data()))
             {
+                let (is_dict, shape, has_host_data) = obj_info;
                 let atom = vm.heap.string_cached_atom(kh).or_else(|| {
                     let s = vm.heap.string_as_flat_str(kh)?;
                     if crate::atom::parse_array_index(s).is_some() {
@@ -2953,31 +2954,41 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                 if let Some(atom) = atom
                     && atom.0 != u32::MAX
                 {
-                    let atom_plus_one = atom.0 + 1;
-                    let idx = crate::vm::mega_prop_hash(shape.0, atom_plus_one);
-                    if let Some(entry) = vm.mega_prop_cache.get(idx)
-                        && entry.shape_id == shape.0
-                        && entry.atom_plus_one == atom_plus_one
-                    {
-                        let flags = entry.slot_and_flags >> crate::vm::MegaPropEntry::FLAGS_SHIFT;
-                        if (flags & crate::vm::MegaPropEntry::FLAG_OWN_DATA) != 0 {
-                            let slot_idx =
-                                entry.slot_and_flags & crate::vm::MegaPropEntry::SLOT_MASK;
-                            if let Some(val) = vm.heap.get_object_slot(h, slot_idx) {
-                                return val.to_bits();
+                    let prop_key = crate::atom::PropertyKey::String(atom);
+                    if !is_dict {
+                        let atom_plus_one = atom.0 + 1;
+                        let idx = crate::vm::mega_prop_hash(shape.0, atom_plus_one);
+                        if let Some(entry) = vm.mega_prop_cache.get(idx)
+                            && entry.shape_id == shape.0
+                            && entry.atom_plus_one == atom_plus_one
+                        {
+                            let flags =
+                                entry.slot_and_flags >> crate::vm::MegaPropEntry::FLAGS_SHIFT;
+                            if (flags & crate::vm::MegaPropEntry::FLAG_OWN_DATA) != 0 {
+                                let slot_idx =
+                                    entry.slot_and_flags & crate::vm::MegaPropEntry::SLOT_MASK;
+                                if let Some(val) = vm.heap.get_object_slot(h, slot_idx) {
+                                    return val.to_bits();
+                                }
                             }
                         }
-                    }
-                    let prop_key = crate::atom::PropertyKey::String(atom);
-                    if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key)
-                        && !vm.shapes.slot_attrs(shape, slot_idx).is_accessor()
-                        && let Some(val) = vm.heap.get_object_slot(h, slot_idx)
+                        if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key)
+                            && !vm.shapes.slot_attrs(shape, slot_idx).is_accessor()
+                            && let Some(val) = vm.heap.get_object_slot(h, slot_idx)
+                        {
+                            let allow_writable = vm
+                                .heap
+                                .obj(h)
+                                .is_some_and(|o| !o.frozen() && !o.is_prototype());
+                            vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
+                            return val.to_bits();
+                        }
+                    } else if !has_host_data
+                        && let Some(dict) = vm.heap.obj(h).and_then(|o| o.dict())
+                        && let Some((val, desc)) = dict.get(prop_key)
+                        && desc
+                            .is_none_or(|d| matches!(d.kind, crate::property::PropertyKind::Data))
                     {
-                        let allow_writable = vm
-                            .heap
-                            .obj(h)
-                            .is_some_and(|o| !o.frozen() && !o.is_prototype());
-                        vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
                         return val.to_bits();
                     }
                 }
@@ -8002,7 +8013,10 @@ pub extern "C" fn jit_array_concat_1(
         && (vm.array_props.contains_key(&ah1) || vm.array_props.contains_key(&ah2)))
         || vm.heap.is_maybe_global_this(ah1)
         || vm.heap.is_maybe_global_this(ah2)
-        || vm.heap.cell_proto_index(ah2) != 0
+        || {
+            let p = vm.heap.cell_proto_index(ah2);
+            p != 0 && Some(p) != vm.array_proto().map(Handle::index)
+        }
         || (!vm.instance_protos.is_empty() && vm.instance_protos.contains_key(&ah2))
         || !array_species_ok_inner(vm, recv_bits)
         || !proto_has_no_concat_spreadable_jit(vm)
@@ -8023,10 +8037,23 @@ pub extern "C" fn jit_array_concat_1(
     if total_len > u32::MAX as usize {
         return empty;
     }
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(s1);
-    out.extend_from_slice(s2);
-    let Ok(res) = vm.heap.alloc_array(out) else {
+    let res = if total_len <= crate::heap::INLINE_ARRAY_CAP {
+        let mut buf = [0u64; crate::heap::INLINE_ARRAY_CAP];
+        for (i, &v) in s1.iter().enumerate() {
+            buf[i] = v.to_bits();
+        }
+        let off = s1.len();
+        for (i, &v) in s2.iter().enumerate() {
+            buf[off + i] = v.to_bits();
+        }
+        vm.heap.alloc_inline_array_bits(&buf[..total_len])
+    } else {
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(s1);
+        out.extend_from_slice(s2);
+        vm.heap.alloc_array(out)
+    };
+    let Ok(res) = res else {
         return empty;
     };
     JsValue::from_handle(res).to_bits()
@@ -8301,33 +8328,68 @@ pub(crate) extern "C" fn jit_has_own_prop_call(
         return empty;
     }
     // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
-    let vm = unsafe { &*vm_ptr };
+    let vm = unsafe { &mut *vm_ptr };
     let Some(oh) = JsValue::from_bits(obj_bits)
         .as_handle()
         .filter(|h| h.kind() == HeapKind::Object)
     else {
         return empty;
     };
-    if Some(oh) == vm.cur_realm.global_this.as_handle()
-        || !vm.heap.obj(oh).is_some_and(|o| !o.has_host_data())
-    {
+    if Some(oh) == vm.cur_realm.global_this.as_handle() {
         return empty;
     }
+    let Some(obj_info) = vm
+        .heap
+        .obj(oh)
+        .filter(|o| !o.has_host_data())
+        .map(|o| (o.is_dict(), o.shape(), !o.frozen() && !o.is_prototype()))
+    else {
+        return empty;
+    };
+    let (is_dict, shape, allow_writable) = obj_info;
     let Some(kh) = JsValue::from_bits(key_bits)
         .as_handle()
         .filter(|h| h.kind() == HeapKind::String)
     else {
         return empty;
     };
-    if let Some(atom) = vm.heap.string_cached_atom(kh) {
+    let atom = vm.heap.string_cached_atom(kh);
+    if let Some(atom) = atom {
+        let prop_key = crate::atom::PropertyKey::String(atom);
+        if !is_dict {
+            if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key) {
+                vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
+                return JsValue::from_bool(true).to_bits();
+            }
+            vm.record_mega_prop_absent(shape, atom);
+            return JsValue::from_bool(false).to_bits();
+        }
         let found = !matches!(
-            vm.own_property_of_handle(oh, "", Some(crate::atom::PropertyKey::String(atom))),
+            vm.own_property_of_handle(oh, "", Some(prop_key)),
             crate::vm::OwnPropLookup::Absent
         );
         return JsValue::from_bool(found).to_bits();
     }
+    let Some(pk) = vm
+        .heap
+        .string_as_flat_str(kh)
+        .map(|s| vm.shapes.atoms.lookup_key(s))
+    else {
+        return empty;
+    };
+    if let Some(crate::atom::PropertyKey::String(atom)) = pk {
+        vm.heap.set_string_cached_atom(kh, atom);
+        if !is_dict {
+            let prop_key = crate::atom::PropertyKey::String(atom);
+            if let Some(slot_idx) = vm.shapes.lookup_key(shape, prop_key) {
+                vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
+                return JsValue::from_bool(true).to_bits();
+            }
+            vm.record_mega_prop_absent(shape, atom);
+            return JsValue::from_bool(false).to_bits();
+        }
+    }
     if let Some(s) = vm.heap.string_as_flat_str(kh) {
-        let pk = vm.shapes.atoms.lookup_key(s);
         let found = !matches!(
             vm.own_property_of_handle(oh, s, pk),
             crate::vm::OwnPropLookup::Absent
