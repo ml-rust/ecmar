@@ -126,7 +126,11 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
         }
         | OpCode::DefineOwnPropIc {
             obj: dst, val: src, ..
-        } => has(dst) || has(src),
+        }
+        | OpCode::ObjectSpread { dst, src } => has(dst) || has(src),
+        OpCode::ObjectKeys { dst, obj, snap } => {
+            has(dst) || has(obj) || (snap != u16::MAX && (has(snap) || has(snap.saturating_add(1))))
+        }
         OpCode::Add { dst, a, b }
         | OpCode::AddInt { dst, a, b }
         | OpCode::Sub { dst, a, b }
@@ -185,6 +189,12 @@ pub(super) fn touches_boxed(op: OpCode, boxed: &[u16]) -> bool {
             base,
             argc,
             ..
+        }
+        | OpCode::New {
+            dst,
+            callee,
+            base,
+            argc,
         } => has(dst) || has(callee) || (0..argc).any(|i| has(base.saturating_add(i))),
         OpCode::NewArray { dst, start, count } => {
             has(dst) || (0..count).any(|i| has(start.saturating_add(i)))
@@ -353,6 +363,7 @@ mod x86_64_impl {
     const OFF_CONTEXT_OP: i32 = offset_of!(JitHelpers, context_op) as i32;
     const OFF_MAKE_CLOSURE: i32 = offset_of!(JitHelpers, make_closure) as i32;
     const OFF_RUNTIME_OP: i32 = offset_of!(JitHelpers, runtime_op) as i32;
+    const OFF_CONSTRUCT: i32 = offset_of!(JitHelpers, construct) as i32;
     const OFF_PUSH_TRY: i32 = offset_of!(JitHelpers, push_try) as i32;
     const OFF_POP_TRY: i32 = offset_of!(JitHelpers, pop_try) as i32;
     const OFF_IS_TRUTHY: i32 = offset_of!(JitHelpers, is_truthy) as i32;
@@ -556,6 +567,8 @@ mod x86_64_impl {
         push_context: usize,
         pop_context: usize,
         for_in_has_key: usize,
+        runtime_op: usize,
+        construct: usize,
         push_try: usize,
         pop_try: usize,
         write_barrier: usize,
@@ -591,6 +604,8 @@ mod x86_64_impl {
             let push_context = emit_shared_stub_with_error_check(&mut a, OFF_CONTEXT_OP, true);
             let pop_context = emit_shared_stub_simple(&mut a, OFF_CONTEXT_OP);
             let for_in_has_key = emit_shared_stub_simple(&mut a, OFF_RUNTIME_OP);
+            let runtime_op = emit_shared_stub_with_error_check(&mut a, OFF_RUNTIME_OP, false);
+            let construct = emit_shared_stub_with_error_check(&mut a, OFF_CONSTRUCT, false);
             let push_try = emit_shared_stub_simple(&mut a, OFF_PUSH_TRY);
             let pop_try = emit_shared_stub_simple(&mut a, OFF_POP_TRY);
             let write_barrier = emit_shared_write_barrier(&mut a);
@@ -617,6 +632,8 @@ mod x86_64_impl {
                 push_context: base + push_context,
                 pop_context: base + pop_context,
                 for_in_has_key: base + for_in_has_key,
+                runtime_op: base + runtime_op,
+                construct: base + construct,
                 push_try: base + push_try,
                 pop_try: base + pop_try,
                 write_barrier: base + write_barrier,
@@ -1423,6 +1440,8 @@ mod x86_64_impl {
         push_context_patches: Vec<usize>,
         pop_context_patches: Vec<usize>,
         for_in_has_key_patches: Vec<usize>,
+        runtime_op_patches: Vec<usize>,
+        construct_patches: Vec<usize>,
         push_try_patches: Vec<usize>,
         pop_try_patches: Vec<usize>,
         guard_obj_hdr_patches: Vec<usize>,
@@ -1457,6 +1476,8 @@ mod x86_64_impl {
                 push_context_patches: Vec::new(),
                 pop_context_patches: Vec::new(),
                 for_in_has_key_patches: Vec::new(),
+                runtime_op_patches: Vec::new(),
+                construct_patches: Vec::new(),
                 push_try_patches: Vec::new(),
                 pop_try_patches: Vec::new(),
                 guard_obj_hdr_patches: Vec::new(),
@@ -1544,7 +1565,9 @@ mod x86_64_impl {
                 || !self.new_arr_patches.is_empty()
                 || !self.add_slow_patches.is_empty()
                 || !self.make_closure_patches.is_empty()
-                || !self.push_context_patches.is_empty();
+                || !self.push_context_patches.is_empty()
+                || !self.runtime_op_patches.is_empty()
+                || !self.construct_patches.is_empty();
             let err_unwind_pos = if has_err_tramp {
                 let pos = self.a.pos();
                 self.a.add_ri64(Reg::Rsp, 16);
@@ -1618,6 +1641,10 @@ mod x86_64_impl {
             self.emit_stub_trampoline_simple(p, stubs.pop_context);
             let p = std::mem::take(&mut self.for_in_has_key_patches);
             self.emit_stub_trampoline_simple(p, stubs.for_in_has_key);
+            let p = std::mem::take(&mut self.runtime_op_patches);
+            self.emit_stub_trampoline_err(p, stubs.runtime_op, err_unwind_pos);
+            let p = std::mem::take(&mut self.construct_patches);
+            self.emit_stub_trampoline_err(p, stubs.construct, err_unwind_pos);
             let p = std::mem::take(&mut self.push_try_patches);
             self.emit_stub_trampoline_simple(p, stubs.push_try);
             let p = std::mem::take(&mut self.pop_try_patches);
@@ -4208,6 +4235,30 @@ mod x86_64_impl {
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
         }
 
+        fn emit_new(&mut self, pc: u32, dst: u16, callee: u16, base: u16, argc: u16) {
+            if argc > 8 {
+                self.emit_single_op(pc);
+                return;
+            }
+            for i in 0..argc {
+                self.a
+                    .mov_rm(Reg::Rax, REGS, reg_off(base.saturating_add(i)));
+                self.a.mov_mr(Reg::Rsp, i32::from(i) * 8, Reg::Rax);
+            }
+            self.a.mov_rm(Reg::Rsi, REGS, reg_off(callee));
+            if argc > 0 {
+                self.a.lea_rm(Reg::Rdx, Reg::Rsp, 0);
+            } else {
+                self.a.xor_rr32(Reg::Rdx, Reg::Rdx);
+            }
+            self.a.mov_ri32(Reg::Rcx, u32::from(argc));
+            self.a.mov_ri32(Reg::R8, pc);
+            self.a.mov_ri32(Reg::Rbp, pc);
+            let call_off = self.a.call_rel32();
+            self.construct_patches.push(call_off);
+            self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+        }
+
         fn emit_typeof(&mut self, pc: u32, dst: u16, src: u16) {
             self.a.mov_rm(Reg::Rax, REGS, reg_off(src));
 
@@ -4907,6 +4958,38 @@ mod x86_64_impl {
                 OpCode::Neg { dst, src } => e.emit_neg(pc, dst, src),
                 OpCode::NewObject { dst } => e.emit_new_object(pc, dst),
                 OpCode::NewArray { dst, start, count } => e.emit_new_array(pc, dst, start, count),
+                OpCode::New {
+                    dst,
+                    callee,
+                    base,
+                    argc,
+                } => e.emit_new(pc, dst, callee, base, argc),
+                OpCode::ObjectSpread { dst, src } => {
+                    e.a.mov_ri32(Reg::Rbp, pc);
+                    e.a.mov_ri32(Reg::Rsi, RuntimeOp::ObjectSpread as u32);
+                    e.a.xor_rr32(Reg::Rdx, Reg::Rdx);
+                    e.a.mov_rm(Reg::Rcx, REGS, reg_off(dst));
+                    e.a.mov_rm(Reg::R8, REGS, reg_off(src));
+                    e.a.mov_ri32(Reg::R9, pc);
+                    let call_off = e.a.call_rel32();
+                    e.runtime_op_patches.push(call_off);
+                }
+                OpCode::ObjectKeys { dst, obj, snap } => {
+                    e.a.mov_ri32(Reg::Rbp, pc);
+                    e.a.mov_ri32(Reg::Rsi, RuntimeOp::ObjectKeys as u32);
+                    e.a.xor_rr32(Reg::Rdx, Reg::Rdx);
+                    e.a.mov_rm(Reg::Rcx, REGS, reg_off(obj));
+                    e.a.mov_ri64(Reg::R8, TAG_UNDEFINED);
+                    e.a.mov_ri32(Reg::R9, pc);
+                    let call_off = e.a.call_rel32();
+                    e.runtime_op_patches.push(call_off);
+                    if snap != u16::MAX {
+                        e.a.mov_ri64(Reg::Rcx, TAG_UNDEFINED);
+                        e.a.mov_mr(REGS, reg_off(snap), Reg::Rcx);
+                        e.a.mov_mr(REGS, reg_off(snap.saturating_add(1)), Reg::Rcx);
+                    }
+                    e.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                }
                 OpCode::Typeof { dst, src } => e.emit_typeof(pc, dst, src),
                 OpCode::MakeClosure { dst, proto_id } => {
                     e.a.mov_ri32(Reg::Rbp, pc);
