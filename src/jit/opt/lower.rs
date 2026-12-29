@@ -7826,7 +7826,11 @@ impl<'a> LowerState<'a> {
             }
 
             // --- Globals & closure context ---
-            Op::GetGlobal { name_idx, frame } => {
+            Op::GetGlobal {
+                name_idx,
+                allow_missing_for_typeof,
+                frame,
+            } => {
                 let deopt_blk = builder.create_block();
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
@@ -8022,11 +8026,44 @@ impl<'a> LowerState<'a> {
                 let dict_ib = builder
                     .ins()
                     .icmp(IntCC::UnsignedLessThan, var_dict_idx, dict_len);
-                let dict_ok = builder.ins().band(dict_idx_ok, dict_ptr_ok);
-                let dict_ok = builder.ins().band(dict_ok, dict_ib);
-                builder
-                    .ins()
-                    .brif(dict_ok, var_dict_addr_blk, &[], check_epoch_blk, &[]);
+                if *allow_missing_for_typeof {
+                    let missing_check_blk = builder.create_block();
+                    let missing_hit_blk = builder.create_block();
+                    let dict_check_blk = builder.create_block();
+                    builder
+                        .ins()
+                        .brif(dict_idx_ok, dict_check_blk, &[], missing_check_blk, &[]);
+
+                    builder.switch_to_block(missing_check_blk);
+                    let mt = builder.ins().load(
+                        types::I8,
+                        MemFlagsData::trusted(),
+                        slot_ptr,
+                        offset_of!(GlobalIcSlot, missing_typeof) as i32,
+                    );
+                    let is_mt = builder.ins().icmp_imm_s(IntCC::NotEqual, mt, 0);
+                    builder
+                        .ins()
+                        .brif(is_mt, missing_hit_blk, &[], check_epoch_blk, &[]);
+
+                    builder.switch_to_block(missing_hit_blk);
+                    let undef_v = builder
+                        .ins()
+                        .iconst(types::I64, JsValue::undefined().to_bits() as i64);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(undef_v)]);
+
+                    builder.switch_to_block(dict_check_blk);
+                    let dict_ok = builder.ins().band(dict_ptr_ok, dict_ib);
+                    builder
+                        .ins()
+                        .brif(dict_ok, var_dict_addr_blk, &[], check_epoch_blk, &[]);
+                } else {
+                    let dict_ok = builder.ins().band(dict_idx_ok, dict_ptr_ok);
+                    let dict_ok = builder.ins().band(dict_ok, dict_ib);
+                    builder
+                        .ins()
+                        .brif(dict_ok, var_dict_addr_blk, &[], check_epoch_blk, &[]);
+                }
 
                 builder.switch_to_block(var_dict_addr_blk);
                 let dict_idx_ext = self.idx_to_ptr(builder, var_dict_idx);
@@ -8136,7 +8173,9 @@ impl<'a> LowerState<'a> {
                     offset_of!(JitHelpers, get_global) as i32,
                 );
                 let ni_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
-                let allow_v = builder.ins().iconst(types::I32, 0);
+                let allow_v = builder
+                    .ins()
+                    .iconst(types::I32, i64::from(*allow_missing_for_typeof));
                 let old_pid = self.emit_fast_call_save_proto_id(builder);
                 let gg_call = builder.ins().call_indirect(
                     self.get_global_3_sig,
@@ -8427,19 +8466,6 @@ impl<'a> LowerState<'a> {
                 builder
                     .ins()
                     .store(MemFlagsData::trusted(), val_bits, var_ptr_param, 0);
-                let ge_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, global_epoch_ptr) as i32,
-                );
-                let cur_ge = builder
-                    .ins()
-                    .load(types::I64, MemFlagsData::trusted(), ge_ptr, 0);
-                let next_ge = builder.ins().iadd_imm_s(cur_ge, 1);
-                builder
-                    .ins()
-                    .store(MemFlagsData::trusted(), next_ge, ge_ptr, 0);
                 builder.ins().jump(done_blk, &[]);
 
                 builder.set_cold_block(slow_blk);

@@ -7487,11 +7487,49 @@ fn emit_get_global(
     let dict_in_bounds = builder
         .ins()
         .icmp(IntCC::UnsignedLessThan, var_dict_idx, dict_len);
-    let dict_ok = builder.ins().band(dict_idx_ok, dict_ptr_ok);
-    let dict_ok = builder.ins().band(dict_ok, dict_in_bounds);
-    builder
-        .ins()
-        .brif(dict_ok, var_dict_addr_block, &[], check_epoch_block, &[]);
+    let allow_missing_for_typeof = matches!(
+        state.proto.code.get((pc + 1) as usize),
+        Some(OpCode::Typeof { src, .. }) if *src == dst
+    );
+    if allow_missing_for_typeof {
+        let missing_check_block = builder.create_block();
+        let missing_hit_block = builder.create_block();
+        let dict_check_block = builder.create_block();
+        builder
+            .ins()
+            .brif(dict_idx_ok, dict_check_block, &[], missing_check_block, &[]);
+
+        builder.switch_to_block(missing_check_block);
+        let mt = builder.ins().load(
+            types::I8,
+            MemFlagsData::trusted(),
+            slot_ptr,
+            offset_of!(GlobalIcSlot, missing_typeof) as i32,
+        );
+        let is_mt = builder.ins().icmp_imm_s(IntCC::NotEqual, mt, 0);
+        builder
+            .ins()
+            .brif(is_mt, missing_hit_block, &[], check_epoch_block, &[]);
+
+        builder.switch_to_block(missing_hit_block);
+        let undef_val = builder
+            .ins()
+            .iconst(types::I64, JsValue::undefined().to_bits() as i64);
+        builder.def_var(state.tmp_i64, undef_val);
+        builder.ins().jump(done_block, &[]);
+
+        builder.switch_to_block(dict_check_block);
+        let dict_ok = builder.ins().band(dict_ptr_ok, dict_in_bounds);
+        builder
+            .ins()
+            .brif(dict_ok, var_dict_addr_block, &[], check_epoch_block, &[]);
+    } else {
+        let dict_ok = builder.ins().band(dict_idx_ok, dict_ptr_ok);
+        let dict_ok = builder.ins().band(dict_ok, dict_in_bounds);
+        builder
+            .ins()
+            .brif(dict_ok, var_dict_addr_block, &[], check_epoch_block, &[]);
+    }
 
     builder.switch_to_block(var_dict_addr_block);
     let dict_idx_ext = if state.ptr_ty == types::I32 {
@@ -7585,10 +7623,6 @@ fn emit_get_global(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
-    let allow_missing_for_typeof = matches!(
-        state.proto.code.get((pc + 1) as usize),
-        Some(OpCode::Typeof { src, .. }) if *src == dst
-    );
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_global));
     let idx_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let allow_v = builder
@@ -7860,19 +7894,6 @@ fn emit_set_global(
     builder
         .ins()
         .store(MemFlagsData::trusted(), val, resolved_var_ptr, 0);
-    let ge_ptr = builder.ins().load(
-        state.ptr_ty,
-        MemFlagsData::trusted(),
-        state.ctx_ptr,
-        offset_of!(JitContext, global_epoch_ptr) as i32,
-    );
-    let cur_ge = builder
-        .ins()
-        .load(types::I64, MemFlagsData::trusted(), ge_ptr, 0);
-    let next_ge = builder.ins().iadd_imm_s(cur_ge, 1);
-    builder
-        .ins()
-        .store(MemFlagsData::trusted(), next_ge, ge_ptr, 0);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);

@@ -409,6 +409,7 @@ mod x86_64_impl {
     const SIZE_GLOBAL_IC: usize = std::mem::size_of::<GlobalIcSlot>();
     const OFF_GIC_LEX_SLOT: i32 = offset_of!(GlobalIcSlot, lex_slot) as i32;
     const OFF_GIC_VAR_WRITABLE: i32 = offset_of!(GlobalIcSlot, var_writable) as i32;
+    const OFF_GIC_MISSING_TYPEOF: i32 = offset_of!(GlobalIcSlot, missing_typeof) as i32;
     const OFF_GIC_VAR_CELL_PTR: i32 = offset_of!(GlobalIcSlot, var_cell_ptr) as i32;
     const OFF_GIC_VAR_STRUCT_EPOCH: i32 = offset_of!(GlobalIcSlot, var_struct_epoch) as i32;
     const OFF_GIC_VAR_DICT_IDX: i32 = offset_of!(GlobalIcSlot, var_dict_idx) as i32;
@@ -2067,10 +2068,18 @@ mod x86_64_impl {
                 .mov_rm(Reg::Rcx, Reg::Rax, byte_off + OFF_GIC_VAR_CELL_PTR);
             self.a.test_rr(Reg::Rcx, Reg::Rcx);
             let j_var_arena_hit = self.a.jcc_rel32(Cond::Ne);
+            let allow_missing_for_typeof = matches!(
+                proto.code.get((pc + 1) as usize),
+                Some(OpCode::Typeof { src, .. }) if *src == dst
+            );
             self.a
                 .mov_rm32(Reg::R8, Reg::Rax, byte_off + OFF_GIC_VAR_DICT_IDX);
             self.a.cmp_ri32(Reg::R8, -1i32);
-            let j_var_miss_dict_idx = self.a.jcc_rel32(Cond::E);
+            let (j_var_miss_dict_idx, j_missing_check) = if allow_missing_for_typeof {
+                (None, Some(self.a.jcc_rel32(Cond::E)))
+            } else {
+                (Some(self.a.jcc_rel32(Cond::E)), None)
+            };
             self.a.mov_rm(Reg::Rcx, CTX, OFF_GLOBAL_DICT_ENTRIES_PTR);
             self.a.test_rr(Reg::Rcx, Reg::Rcx);
             let j_var_miss_dict_ptr = self.a.jcc_rel32(Cond::E);
@@ -2091,11 +2100,30 @@ mod x86_64_impl {
             self.emit_ic_check_global_hit(name_idx);
             let j_done_var = self.a.jmp_rel32();
 
+            let (j_missing_not_set, j_done_missing) = if let Some(j_mc) = j_missing_check {
+                let missing_pos = self.a.pos();
+                self.a.patch_rel32(j_mc, missing_pos);
+                self.a
+                    .movzx_rm8(Reg::R9, Reg::Rax, byte_off + OFF_GIC_MISSING_TYPEOF);
+                self.a.test_rr32(Reg::R9, Reg::R9);
+                let j_not_set = self.a.jcc_rel32(Cond::E);
+                self.a.mov_ri64(Reg::Rax, TAG_UNDEFINED);
+                self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                (Some(j_not_set), Some(self.a.jmp_rel32()))
+            } else {
+                (None, None)
+            };
+
             let check_epoch_pos = self.a.pos();
             self.a.patch_rel32(j_var_miss_realm, check_epoch_pos);
             self.a.patch_rel32(j_var_miss_zero, check_epoch_pos);
             self.a.patch_rel32(j_var_miss_epoch, check_epoch_pos);
-            self.a.patch_rel32(j_var_miss_dict_idx, check_epoch_pos);
+            if let Some(j) = j_var_miss_dict_idx {
+                self.a.patch_rel32(j, check_epoch_pos);
+            }
+            if let Some(j) = j_missing_not_set {
+                self.a.patch_rel32(j, check_epoch_pos);
+            }
             self.a.patch_rel32(j_var_miss_dict_ptr, check_epoch_pos);
             self.a.patch_rel32(j_var_miss_dict_oob, check_epoch_pos);
             self.a.mov_rm(Reg::Rdx, CTX, OFF_GLOBAL_EPOCH_PTR);
@@ -2137,10 +2165,6 @@ mod x86_64_impl {
             self.a.patch_rel32(s_lex_tdz, slow_pos);
             self.a.patch_rel32(s2, slow_pos);
             self.a.patch_rel32(s3, slow_pos);
-            let allow_missing_for_typeof = matches!(
-                proto.code.get((pc + 1) as usize),
-                Some(OpCode::Typeof { src, .. }) if *src == dst
-            );
             self.a.mov_mr(CTX, OFF_FUEL, FUEL);
             self.a.mov_rr(Reg::Rdi, CTX);
             self.a.mov_ri32(Reg::Rsi, u32::from(name_idx));
@@ -2158,6 +2182,9 @@ mod x86_64_impl {
             self.a.patch_rel32(j_done1, done_pos);
             self.a.patch_rel32(j_done_lex, done_pos);
             self.a.patch_rel32(j_done_var, done_pos);
+            if let Some(j) = j_done_missing {
+                self.a.patch_rel32(j, done_pos);
+            }
         }
 
         fn emit_set_global(&mut self, pc: u32, name_idx: u16, src: u16) {
@@ -2236,10 +2263,6 @@ mod x86_64_impl {
             #[cfg(feature = "ic-check")]
             self.emit_ic_check_global_var_ptr(name_idx, 1);
             self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
-            self.a.mov_mr(Reg::Rcx, 0, Reg::Rdx);
-            self.a.mov_rm(Reg::Rcx, CTX, OFF_GLOBAL_EPOCH_PTR);
-            self.a.mov_rm(Reg::Rdx, Reg::Rcx, 0);
-            self.a.add_ri64(Reg::Rdx, 1);
             self.a.mov_mr(Reg::Rcx, 0, Reg::Rdx);
             let j_done = self.a.jmp_rel32();
 

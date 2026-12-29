@@ -2432,14 +2432,10 @@ pub fn build_graph_with_lookup<'a>(
                         code.get(pc as usize + 1),
                         Some(OpCode::Typeof { src, .. }) if *src == dst
                     );
-                    let op = if is_typeof_target {
-                        Op::BytecodeOp {
-                            pc,
-                            dst: Some(dst),
-                            frame,
-                        }
-                    } else {
-                        Op::GetGlobal { name_idx, frame }
+                    let op = Op::GetGlobal {
+                        name_idx,
+                        allow_missing_for_typeof: is_typeof_target,
+                        frame,
                     };
                     let id = emit_inst(&mut graph, bb, pc, op, Repr::Boxed, Facts::unknown());
                     set_reg(&mut cur_regs, dst, id);
@@ -4357,11 +4353,19 @@ fn inline_straight_line_callee<'a>(
             }
             OpCode::GetGlobal { dst, name_idx } => {
                 let frame = make_frame(graph, pc, &regs);
+                let is_typeof_target = matches!(
+                    callee.code.get(pc as usize + 1),
+                    Some(OpCode::Typeof { src, .. }) if *src == dst
+                );
                 let id = emit_inst(
                     graph,
                     bb,
                     caller_pc,
-                    Op::GetGlobal { name_idx, frame },
+                    Op::GetGlobal {
+                        name_idx,
+                        allow_missing_for_typeof: is_typeof_target,
+                        frame,
+                    },
                     Repr::Boxed,
                     Facts::unknown(),
                 );
@@ -5743,11 +5747,19 @@ fn emit_inline_callee_nonbranch_op<'a>(
         }
         OpCode::GetGlobal { dst, name_idx } => {
             let frame = make_frame(graph, pc, regs);
+            let is_typeof_target = matches!(
+                callee.code.get(pc as usize + 1),
+                Some(OpCode::Typeof { src, .. }) if *src == dst
+            );
             let id = emit_inst(
                 graph,
                 cur_bb,
                 caller_pc,
-                Op::GetGlobal { name_idx, frame },
+                Op::GetGlobal {
+                    name_idx,
+                    allow_missing_for_typeof: is_typeof_target,
+                    frame,
+                },
                 Repr::Boxed,
                 Facts::unknown(),
             );
@@ -7124,11 +7136,19 @@ fn build_simple_for_of_graph<'a>(
             }
             OpCode::GetGlobal { dst, name_idx } => {
                 let frame = push_frame(&mut graph, pc, &cur_regs);
+                let is_typeof_target = matches!(
+                    proto.code.get(pc as usize + 1),
+                    Some(OpCode::Typeof { src, .. }) if *src == dst
+                );
                 let id = emit_inst(
                     &mut graph,
                     entry_bb,
                     pc,
-                    Op::GetGlobal { name_idx, frame },
+                    Op::GetGlobal {
+                        name_idx,
+                        allow_missing_for_typeof: is_typeof_target,
+                        frame,
+                    },
                     Repr::Boxed,
                     Facts::unknown(),
                 );

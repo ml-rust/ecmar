@@ -6632,7 +6632,7 @@ impl Vm {
     ///
     /// A proxy keeps its properties behind traps, so own-property lookup on it finds nothing.
     #[inline]
-    fn proxy_global_this(&self) -> Option<Handle> {
+    pub(crate) fn proxy_global_this(&self) -> Option<Handle> {
         self.cur_realm
             .global_this
             .as_handle()
@@ -7831,6 +7831,7 @@ impl Vm {
             table.slots.insert(name.to_owned(), slot);
             slot
         };
+        self.bump_global_struct_epoch();
         #[cfg(feature = "jit")]
         self.sync_jit_ctx_global_lex();
         slot

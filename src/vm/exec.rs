@@ -2597,7 +2597,7 @@ impl Vm {
         let name_str = name_small.as_str();
         let val = self.get_global_value(name_str, allow_missing_for_typeof)?;
         #[cfg(feature = "jit")]
-        let var_cell = if self.jit_compiler.is_some() && self.current_realm.index() == 0 {
+        let var_cell = if self.current_realm.index() == 0 {
             self.global_var_cell_info(name_str)
         } else {
             None
@@ -2605,8 +2605,14 @@ impl Vm {
         #[cfg(not(feature = "jit"))]
         let var_cell: Option<()> = None;
         let is_plain = self.is_cacheable_plain_global(name_str);
-        if var_cell.is_some() || is_plain {
-            #[cfg(feature = "jit")]
+        let cache_missing_typeof = allow_missing_for_typeof
+            && self.current_realm.index() == 0
+            && var_cell.is_none()
+            && !is_plain
+            && self.proxy_global_this().is_none()
+            && !self.cur_realm.globals.contains_key(name_str)
+            && !self.has_property_str(self.cur_realm.global_this, name_str);
+        if var_cell.is_some() || is_plain || cache_missing_typeof {
             let struct_epoch = self.heap.global_struct_epoch;
             if self.proto_global_ic.len() <= p_idx {
                 self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
@@ -2621,6 +2627,7 @@ impl Vm {
             if let Some(info) = var_cell {
                 slot.lex_slot = u32::MAX;
                 slot.lex_is_const = 0;
+                slot.missing_typeof = 0;
                 match info {
                     crate::vm::state::GlobalVarSlot::ArenaPtr(ptr, writable) => {
                         slot.var_cell_ptr = ptr;
@@ -2639,6 +2646,7 @@ impl Vm {
                 return Ok(val);
             }
             if is_plain {
+                slot.missing_typeof = 0;
                 if slot.e0.epoch == epoch {
                     slot.e0.value = val;
                 } else if slot.e1.epoch == epoch {
@@ -2647,6 +2655,16 @@ impl Vm {
                     slot.e1 = slot.e0;
                     slot.e0 = crate::vm::GlobalIcEntry { epoch, value: val };
                 }
+            } else if cache_missing_typeof {
+                slot.lex_slot = u32::MAX;
+                slot.lex_is_const = 0;
+                slot.var_cell_ptr = std::ptr::null_mut();
+                slot.var_dict_idx = u32::MAX;
+                slot.var_writable = 0;
+                slot.missing_typeof = 1;
+                slot.var_struct_epoch = struct_epoch;
+                slot.e0.epoch = 0;
+                slot.e1.epoch = 0;
             }
         }
         Ok(val)
@@ -2897,13 +2915,26 @@ impl Vm {
                     OpCode::GetGlobal { dst, name_idx } => {
                         let p_idx = proto_id as usize;
                         let n_idx = name_idx as usize;
+                        let allow_missing_for_typeof = matches!(
+                            code.get(ip),
+                            Some(OpCode::Typeof { src, .. }) if *src == dst
+                        );
                         let epoch = self.heap.global_value_epoch;
+                        let struct_epoch = self.heap.global_struct_epoch;
+                        let realm_idx = self.current_realm.index();
                         let cached = self
                             .proto_global_ic
                             .get(p_idx)
                             .and_then(|row| row.get(n_idx))
                             .and_then(|s| {
-                                if s.e0.epoch == epoch {
+                                if allow_missing_for_typeof
+                                    && realm_idx == 0
+                                    && struct_epoch != 0
+                                    && s.var_struct_epoch == struct_epoch
+                                    && s.missing_typeof != 0
+                                {
+                                    Some(JsValue::undefined())
+                                } else if s.e0.epoch == epoch {
                                     Some(s.e0.value)
                                 } else if s.e1.epoch == epoch {
                                     Some(s.e1.value)
@@ -2922,10 +2953,6 @@ impl Vm {
                             );
                             v
                         } else {
-                            let allow_missing_for_typeof = matches!(
-                                code.get(ip),
-                                Some(OpCode::Typeof { src, .. }) if *src == dst
-                            );
                             self.frames[frame_idx].ip = ip;
                             match self.exec_get_global_miss(
                                 proto_id,

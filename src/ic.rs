@@ -1534,8 +1534,10 @@ pub struct GlobalIcSlot {
     pub lex_is_const: u8,
     /// `1` if `var_cell_ptr` points to a writable own data property, `0` if read-only.
     pub var_writable: u8,
+    /// `1` if `var_struct_epoch` caches a known-missing global for `typeof` (`undefined`), `0` otherwise.
+    pub missing_typeof: u8,
     /// Padding for 8-byte alignment before `var_cell_ptr`.
-    pub _pad: [u8; 2],
+    pub _pad: [u8; 1],
     /// Direct pointer to the `u64` value slot on `globalThis` (`null` if none or dict-mode).
     pub var_cell_ptr: *mut u64,
     /// `Vm::global_struct_epoch` under which `var_cell_ptr` / `var_dict_idx` is valid (`0` = invalid).
@@ -1561,7 +1563,8 @@ impl GlobalIcSlot {
         lex_slot: u32::MAX,
         lex_is_const: 0,
         var_writable: 0,
-        _pad: [0; 2],
+        missing_typeof: 0,
+        _pad: [0; 1],
         var_cell_ptr: std::ptr::null_mut(),
         var_struct_epoch: 0,
         var_dict_idx: u32::MAX,

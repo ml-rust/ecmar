@@ -37,7 +37,7 @@ enum ExprKey {
     LoadSeqLen(ValId),
     LoadSeqDataPtr(ValId),
     LoadSeqTag(ValId),
-    GetGlobal(u16),
+    GetGlobal(u16, bool),
     LoadCtx(u16, u16, bool),
     LoadFnCtx(ValId),
     LoadCtxFrom(ValId, u16, u16, bool),
@@ -101,7 +101,11 @@ impl ExprKey {
             Op::LoadSeqLen { obj, .. } => Some((Self::LoadSeqLen(obj), false)),
             Op::LoadSeqDataPtr { obj, .. } => Some((Self::LoadSeqDataPtr(obj), false)),
             Op::LoadSeqTag { obj } => Some((Self::LoadSeqTag(obj), false)),
-            Op::GetGlobal { name_idx, .. } => Some((Self::GetGlobal(name_idx), false)),
+            Op::GetGlobal {
+                name_idx,
+                allow_missing_for_typeof,
+                ..
+            } => Some((Self::GetGlobal(name_idx, allow_missing_for_typeof), false)),
             Op::LoadCtx {
                 depth,
                 slot,

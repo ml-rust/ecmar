@@ -2448,6 +2448,7 @@ pub extern "C" fn jit_get_global(
                             slot.var_dict_idx = u32::MAX;
                             slot.var_struct_epoch = 0;
                             slot.var_writable = 0;
+                            slot.missing_typeof = 0;
                         }
                     }
                 }
@@ -2458,7 +2459,14 @@ pub extern "C" fn jit_get_global(
                     None
                 };
                 let is_plain = vm.is_cacheable_plain_global(name);
-                if var_cell.is_some() || is_plain {
+                let cache_missing_typeof = allow_missing_for_typeof != 0
+                    && vm.current_realm.index() == 0
+                    && var_cell.is_none()
+                    && !is_plain
+                    && vm.proxy_global_this().is_none()
+                    && !vm.cur_realm.globals.contains_key(name)
+                    && !vm.has_property_str(vm.cur_realm.global_this, name);
+                if var_cell.is_some() || is_plain || cache_missing_typeof {
                     let struct_epoch = vm.heap.global_struct_epoch;
                     if vm.proto_global_ic.len() <= p_idx {
                         vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
@@ -2487,26 +2495,34 @@ pub extern "C" fn jit_get_global(
                                         slot.var_writable = writable;
                                     }
                                 }
+                                slot.missing_typeof = 0;
                                 slot.var_struct_epoch = struct_epoch;
                                 slot.e0.epoch = 0;
                                 slot.e1.epoch = 0;
-                            } else {
+                            } else if is_plain {
                                 if vm.current_realm.index() == 0 {
                                     slot.var_cell_ptr = std::ptr::null_mut();
                                     slot.var_dict_idx = u32::MAX;
                                     slot.var_struct_epoch = 0;
                                     slot.var_writable = 0;
+                                    slot.missing_typeof = 0;
                                 }
-                                if is_plain {
-                                    if slot.e0.epoch == epoch {
-                                        slot.e0.value = val;
-                                    } else if slot.e1.epoch == epoch {
-                                        slot.e1.value = val;
-                                    } else {
-                                        slot.e1 = slot.e0;
-                                        slot.e0 = GlobalIcEntry { epoch, value: val };
-                                    }
+                                if slot.e0.epoch == epoch {
+                                    slot.e0.value = val;
+                                } else if slot.e1.epoch == epoch {
+                                    slot.e1.value = val;
+                                } else {
+                                    slot.e1 = slot.e0;
+                                    slot.e0 = GlobalIcEntry { epoch, value: val };
                                 }
+                            } else if cache_missing_typeof {
+                                slot.var_cell_ptr = std::ptr::null_mut();
+                                slot.var_dict_idx = u32::MAX;
+                                slot.var_writable = 0;
+                                slot.missing_typeof = 1;
+                                slot.var_struct_epoch = struct_epoch;
+                                slot.e0.epoch = 0;
+                                slot.e1.epoch = 0;
                             }
                         }
                     }
@@ -2520,6 +2536,7 @@ pub extern "C" fn jit_get_global(
                     slot.var_dict_idx = u32::MAX;
                     slot.var_struct_epoch = 0;
                     slot.var_writable = 0;
+                    slot.missing_typeof = 0;
                 }
             }
             Ok(val.to_bits())
@@ -2561,6 +2578,7 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                         slot.var_dict_idx = u32::MAX;
                         slot.var_struct_epoch = 0;
                         slot.var_writable = 0;
+                        slot.missing_typeof = 0;
                     }
                 }
             } else if let Some(info) = vm.global_var_cell_info(name) {
@@ -2579,6 +2597,7 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                     if let Some(slot) = row.get_mut(n_idx) {
                         slot.lex_slot = u32::MAX;
                         slot.lex_is_const = 0;
+                        slot.missing_typeof = 0;
                         match info {
                             crate::vm::GlobalVarSlot::ArenaPtr(ptr, writable) => {
                                 slot.var_cell_ptr = ptr;
@@ -2592,6 +2611,8 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                             }
                         }
                         slot.var_struct_epoch = struct_epoch;
+                        slot.e0.epoch = 0;
+                        slot.e1.epoch = 0;
                     }
                 }
             } else if let Some(slot) = vm
@@ -2603,6 +2624,7 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                 slot.var_dict_idx = u32::MAX;
                 slot.var_struct_epoch = 0;
                 slot.var_writable = 0;
+                slot.missing_typeof = 0;
             }
         }
         Ok(0)

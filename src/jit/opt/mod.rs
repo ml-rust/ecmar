@@ -986,6 +986,8 @@ pub enum Op {
     GetGlobal {
         /// Name constant index in `FunctionProto::constants`.
         name_idx: u16,
+        /// True when the result feeds `OpCode::Typeof` directly and may return `undefined` if missing.
+        allow_missing_for_typeof: bool,
         /// Deopt frame state index.
         frame: u32,
     },

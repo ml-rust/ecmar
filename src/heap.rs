@@ -2674,7 +2674,9 @@ impl Heap {
     /// Bumps `global_struct_epoch` (and `global_value_epoch`) if `cell` is a global object.
     #[inline]
     pub(crate) fn note_global_struct_change(&mut self, cell: u32) {
-        if self.is_global_cell(cell) {
+        if self.is_global_cell(cell)
+            || (self.gc.is_allocated(cell) && self.gc.flags(cell).contains(CellFlags::IS_PROTOTYPE))
+        {
             self.bump_global_struct_epoch();
         }
     }
