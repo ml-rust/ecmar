@@ -343,18 +343,66 @@ fn node_has_super(expr: &Expr) -> bool {
     }
 }
 
-fn func_has_direct_eval(func: &FuncDecl) -> bool {
-    func.params.iter().any(|p| {
-        pattern_has_direct_eval(&p.pattern) || p.default.as_ref().is_some_and(expr_has_direct_eval)
-    }) || func.body.iter().any(stmt_has_direct_eval)
+fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
+    stmt_has_direct_eval_mode(stmt, false)
 }
 
-fn pattern_has_direct_eval(pat: &Pattern) -> bool {
+fn expr_has_direct_eval(expr: &Expr) -> bool {
+    expr_has_direct_eval_mode(expr, false)
+}
+
+fn stmts_have_any_direct_eval(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| stmt_has_direct_eval_mode(s, true))
+}
+
+fn func_has_direct_eval_mode(func: &FuncDecl, include_non_arrow: bool) -> bool {
+    func.params.iter().any(|p| {
+        pattern_has_direct_eval_mode(&p.pattern, include_non_arrow)
+            || p.default
+                .as_ref()
+                .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow))
+    }) || func
+        .body
+        .iter()
+        .any(|s| stmt_has_direct_eval_mode(s, include_non_arrow))
+}
+
+fn class_has_direct_eval_mode(c: &crate::ast::ClassDecl, include_non_arrow: bool) -> bool {
+    c.super_class
+        .as_deref()
+        .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow))
+        || c.methods.iter().any(|m| {
+            m.computed_key
+                .as_ref()
+                .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow))
+                || (include_non_arrow && func_has_direct_eval_mode(&m.func, include_non_arrow))
+        })
+        || c.fields.iter().any(|f| {
+            f.computed_key
+                .as_ref()
+                .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow))
+                || (include_non_arrow
+                    && f.init
+                        .as_ref()
+                        .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow)))
+        })
+        || (include_non_arrow
+            && c.static_blocks.iter().any(|b| {
+                b.iter()
+                    .any(|s| stmt_has_direct_eval_mode(s, include_non_arrow))
+            }))
+}
+
+fn pattern_has_direct_eval_mode(pat: &Pattern, include_non_arrow: bool) -> bool {
     match pat {
         Pattern::Ident(_) => false,
         Pattern::Array(elems) => elems.iter().any(|e| {
-            e.pattern.as_ref().is_some_and(pattern_has_direct_eval)
-                || e.default.as_ref().is_some_and(expr_has_direct_eval)
+            e.pattern
+                .as_ref()
+                .is_some_and(|p| pattern_has_direct_eval_mode(p, include_non_arrow))
+                || e.default
+                    .as_ref()
+                    .is_some_and(|x| expr_has_direct_eval_mode(x, include_non_arrow))
         }),
         Pattern::Object(props) => props.iter().any(|p| match p {
             crate::ast::ObjectPatProp::Key {
@@ -363,31 +411,45 @@ fn pattern_has_direct_eval(pat: &Pattern) -> bool {
                 pattern,
                 default,
             } => {
-                (*computed && expr_has_direct_eval(key))
-                    || pattern_has_direct_eval(pattern)
-                    || default.as_ref().is_some_and(expr_has_direct_eval)
+                (*computed && expr_has_direct_eval_mode(key, include_non_arrow))
+                    || pattern_has_direct_eval_mode(pattern, include_non_arrow)
+                    || default
+                        .as_ref()
+                        .is_some_and(|x| expr_has_direct_eval_mode(x, include_non_arrow))
             }
             crate::ast::ObjectPatProp::Rest(_) => false,
         }),
     }
 }
 
-fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
+fn stmt_has_direct_eval_mode(stmt: &Stmt, include_non_arrow: bool) -> bool {
     match stmt {
-        Stmt::Function(_) | Stmt::Class(_) => false,
+        Stmt::Function(f) => include_non_arrow && func_has_direct_eval_mode(f, include_non_arrow),
+        Stmt::Class(c) => class_has_direct_eval_mode(c, include_non_arrow),
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_direct_eval(e),
-        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_direct_eval),
-        Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_direct_eval),
+        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_direct_eval_mode(e, include_non_arrow),
+        Stmt::Return(opt) => opt
+            .as_ref()
+            .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow)),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss
+            .iter()
+            .any(|s| stmt_has_direct_eval_mode(s, include_non_arrow)),
         Stmt::VarDecl { pattern, init, .. } => {
-            pattern_has_direct_eval(pattern) || init.as_deref().is_some_and(expr_has_direct_eval)
+            pattern_has_direct_eval_mode(pattern, include_non_arrow)
+                || init
+                    .as_deref()
+                    .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow))
         }
-        Stmt::Labeled { body, .. } => stmt_has_direct_eval(body),
+        Stmt::Labeled { body, .. } => stmt_has_direct_eval_mode(body, include_non_arrow),
         Stmt::Switch(sw) => {
-            expr_has_direct_eval(&sw.discr)
+            expr_has_direct_eval_mode(&sw.discr, include_non_arrow)
                 || sw.cases.iter().any(|c| {
-                    c.test.as_ref().is_some_and(expr_has_direct_eval)
-                        || c.body.iter().any(stmt_has_direct_eval)
+                    c.test
+                        .as_ref()
+                        .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow))
+                        || c.body
+                            .iter()
+                            .any(|s| stmt_has_direct_eval_mode(s, include_non_arrow))
                 })
         }
         Stmt::If {
@@ -395,56 +457,79 @@ fn stmt_has_direct_eval(stmt: &Stmt) -> bool {
             then_branch,
             else_branch,
         } => {
-            expr_has_direct_eval(cond)
-                || stmt_has_direct_eval(then_branch)
-                || else_branch.as_deref().is_some_and(stmt_has_direct_eval)
+            expr_has_direct_eval_mode(cond, include_non_arrow)
+                || stmt_has_direct_eval_mode(then_branch, include_non_arrow)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|s| stmt_has_direct_eval_mode(s, include_non_arrow))
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-            expr_has_direct_eval(cond) || stmt_has_direct_eval(body)
+            expr_has_direct_eval_mode(cond, include_non_arrow)
+                || stmt_has_direct_eval_mode(body, include_non_arrow)
         }
         Stmt::For(f) => {
             let init_has = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(p, init)| {
-                    pattern_has_direct_eval(p) || init.as_ref().is_some_and(expr_has_direct_eval)
+                    pattern_has_direct_eval_mode(p, include_non_arrow)
+                        || init
+                            .as_ref()
+                            .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow))
                 }),
-                Some(crate::ast::ForInit::Expr(e)) => expr_has_direct_eval(e),
+                Some(crate::ast::ForInit::Expr(e)) => {
+                    expr_has_direct_eval_mode(e, include_non_arrow)
+                }
                 None => false,
             };
             init_has
-                || f.cond.as_ref().is_some_and(expr_has_direct_eval)
-                || f.update.as_ref().is_some_and(expr_has_direct_eval)
-                || stmt_has_direct_eval(&f.body)
+                || f.cond
+                    .as_ref()
+                    .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow))
+                || f.update
+                    .as_ref()
+                    .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow))
+                || stmt_has_direct_eval_mode(&f.body, include_non_arrow)
         }
         Stmt::ForIn(fi) => {
-            pattern_has_direct_eval(&fi.pattern)
-                || expr_has_direct_eval(&fi.object)
-                || stmt_has_direct_eval(&fi.body)
+            pattern_has_direct_eval_mode(&fi.pattern, include_non_arrow)
+                || expr_has_direct_eval_mode(&fi.object, include_non_arrow)
+                || stmt_has_direct_eval_mode(&fi.body, include_non_arrow)
         }
         Stmt::ForOf(fo) => {
-            pattern_has_direct_eval(&fo.pattern)
-                || expr_has_direct_eval(&fo.iterable)
-                || stmt_has_direct_eval(&fo.body)
+            pattern_has_direct_eval_mode(&fo.pattern, include_non_arrow)
+                || expr_has_direct_eval_mode(&fo.iterable, include_non_arrow)
+                || stmt_has_direct_eval_mode(&fo.body, include_non_arrow)
         }
         Stmt::Try(t) => {
-            t.block.iter().any(stmt_has_direct_eval)
-                || t.catch_body
-                    .as_ref()
-                    .is_some_and(|b| b.iter().any(stmt_has_direct_eval))
-                || t.finally_body
-                    .as_ref()
-                    .is_some_and(|b| b.iter().any(stmt_has_direct_eval))
+            t.block
+                .iter()
+                .any(|s| stmt_has_direct_eval_mode(s, include_non_arrow))
+                || t.catch_body.as_ref().is_some_and(|b| {
+                    b.iter()
+                        .any(|s| stmt_has_direct_eval_mode(s, include_non_arrow))
+                })
+                || t.finally_body.as_ref().is_some_and(|b| {
+                    b.iter()
+                        .any(|s| stmt_has_direct_eval_mode(s, include_non_arrow))
+                })
         }
-        Stmt::With { object, body } => expr_has_direct_eval(object) || stmt_has_direct_eval(body),
-        Stmt::Export(_) => false,
+        Stmt::With { object, body } => {
+            expr_has_direct_eval_mode(object, include_non_arrow)
+                || stmt_has_direct_eval_mode(body, include_non_arrow)
+        }
+        Stmt::Export(ex) => match ex.as_ref() {
+            crate::ast::ExportDecl::Default(e) => expr_has_direct_eval_mode(e, include_non_arrow),
+            crate::ast::ExportDecl::Decl(s) => stmt_has_direct_eval_mode(s, include_non_arrow),
+            crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
+        },
     }
 }
 
-fn expr_has_direct_eval(expr: &Expr) -> bool {
-    expr.any_along_spine(node_has_direct_eval)
+fn expr_has_direct_eval_mode(expr: &Expr, include_non_arrow: bool) -> bool {
+    expr.any_along_spine(|node| node_has_direct_eval_mode(node, include_non_arrow))
 }
 
 /// Checks one node of a chain, without its chain child.
-fn node_has_direct_eval(expr: &Expr) -> bool {
+fn node_has_direct_eval_mode(expr: &Expr, include_non_arrow: bool) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -453,14 +538,20 @@ fn node_has_direct_eval(expr: &Expr) -> bool {
         } => {
             (!optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval"))
                 || args.iter().any(|a| match a {
-                    CallArg::Value(x) | CallArg::Spread(x) => expr_has_direct_eval(x),
+                    CallArg::Value(x) | CallArg::Spread(x) => {
+                        expr_has_direct_eval_mode(x, include_non_arrow)
+                    }
                 })
         }
         Expr::New { args, .. } => args.iter().any(|a| match a {
-            CallArg::Value(x) | CallArg::Spread(x) => expr_has_direct_eval(x),
+            CallArg::Value(x) | CallArg::Spread(x) => {
+                expr_has_direct_eval_mode(x, include_non_arrow)
+            }
         }),
-        Expr::Function(f) => f.is_arrow && func_has_direct_eval(f),
-        Expr::Class(_) => false,
+        Expr::Function(f) => {
+            (f.is_arrow || include_non_arrow) && func_has_direct_eval_mode(f, include_non_arrow)
+        }
+        Expr::Class(c) => class_has_direct_eval_mode(c, include_non_arrow),
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
@@ -475,7 +566,7 @@ fn node_has_direct_eval(expr: &Expr) -> bool {
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
-                expr_has_direct_eval(x)
+                expr_has_direct_eval_mode(x, include_non_arrow)
             }
             crate::ast::ArrayElem::Hole => false,
         }),
@@ -485,34 +576,57 @@ fn node_has_direct_eval(expr: &Expr) -> bool {
                 computed,
                 value,
                 ..
-            } => (*computed && expr_has_direct_eval(key)) || expr_has_direct_eval(value),
-            crate::ast::ObjectProp::Accessor { key, computed, .. } => {
-                *computed && expr_has_direct_eval(key)
+            } => {
+                (*computed && expr_has_direct_eval_mode(key, include_non_arrow))
+                    || expr_has_direct_eval_mode(value, include_non_arrow)
             }
-            crate::ast::ObjectProp::Spread(x) => expr_has_direct_eval(x),
+            crate::ast::ObjectProp::Accessor {
+                key,
+                computed,
+                func,
+                ..
+            } => {
+                (*computed && expr_has_direct_eval_mode(key, include_non_arrow))
+                    || (include_non_arrow && func_has_direct_eval_mode(func, include_non_arrow))
+            }
+            crate::ast::ObjectProp::Spread(x) => expr_has_direct_eval_mode(x, include_non_arrow),
         }),
-        Expr::Template(tpl) => tpl.exprs.iter().any(expr_has_direct_eval),
-        Expr::Sequence(exprs) => exprs.iter().any(expr_has_direct_eval),
-        Expr::Unary { arg, .. } => expr_has_direct_eval(arg),
-        Expr::Update { target, .. } => expr_has_direct_eval(target),
-        Expr::Binary { right, .. } => expr_has_direct_eval(right),
-        Expr::HasPrivate { object, .. } => expr_has_direct_eval(object),
+        Expr::Template(tpl) => tpl
+            .exprs
+            .iter()
+            .any(|e| expr_has_direct_eval_mode(e, include_non_arrow)),
+        Expr::Sequence(exprs) => exprs
+            .iter()
+            .any(|e| expr_has_direct_eval_mode(e, include_non_arrow)),
+        Expr::Unary { arg, .. } => expr_has_direct_eval_mode(arg, include_non_arrow),
+        Expr::Update { target, .. } => expr_has_direct_eval_mode(target, include_non_arrow),
+        Expr::Binary { right, .. } => expr_has_direct_eval_mode(right, include_non_arrow),
+        Expr::HasPrivate { object, .. } => expr_has_direct_eval_mode(object, include_non_arrow),
         Expr::Conditional {
             cond,
             then_expr,
             else_expr,
         } => {
-            expr_has_direct_eval(cond)
-                || expr_has_direct_eval(then_expr)
-                || expr_has_direct_eval(else_expr)
+            expr_has_direct_eval_mode(cond, include_non_arrow)
+                || expr_has_direct_eval_mode(then_expr, include_non_arrow)
+                || expr_has_direct_eval_mode(else_expr, include_non_arrow)
         }
         Expr::Assign { target, value, .. } => {
-            expr_has_direct_eval(target) || expr_has_direct_eval(value)
+            expr_has_direct_eval_mode(target, include_non_arrow)
+                || expr_has_direct_eval_mode(value, include_non_arrow)
         }
         Expr::OptionalChain(_) | Expr::Member { .. } => false,
-        Expr::Index { index, .. } => expr_has_direct_eval(index),
-        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_direct_eval),
-        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_direct_eval(e),
+        Expr::Index { index, .. } => expr_has_direct_eval_mode(index, include_non_arrow),
+        Expr::Yield { arg, .. } => arg
+            .as_deref()
+            .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow)),
+        Expr::Await(e) => expr_has_direct_eval_mode(e, include_non_arrow),
+        Expr::DynamicImport { spec, options, .. } => {
+            expr_has_direct_eval_mode(spec, include_non_arrow)
+                || options
+                    .as_deref()
+                    .is_some_and(|o| expr_has_direct_eval_mode(o, include_non_arrow))
+        }
     }
 }
 
@@ -2488,13 +2602,7 @@ impl Compiler {
             state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
             state.has_rest = func.params.last().is_some_and(|p| p.is_rest);
             if state.has_rest && !func.is_generator && !func.is_async {
-                let param_shadows_arguments = func
-                    .params
-                    .iter()
-                    .any(|p| pattern_binds_name(&p.pattern, "arguments"));
-                let has_eval = !func.is_arrow
-                    && !param_shadows_arguments
-                    && func.body.iter().any(stmt_has_direct_eval);
+                let has_eval = stmts_have_any_direct_eval(&func.body);
                 if let Some(rest_name) =
                     super::scope::rest_forward_name(&func.params, &func.body, has_eval)
                 {

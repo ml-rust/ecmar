@@ -3126,6 +3126,16 @@ impl Compiler {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         if self.cur()?.unescaped_arguments
             && let Some(extra) = super::scope::match_slice_call_arguments(callee, args, optional)
+            && extra.iter().all(|a| match a {
+                CallArg::Value(Expr::Number(_) | Expr::String(_) | Expr::Bool(_) | Expr::Null) => {
+                    true
+                }
+                CallArg::Value(Expr::Unary {
+                    op: crate::ast::UnaryOp::Neg | crate::ast::UnaryOp::Pos,
+                    arg,
+                }) => matches!(arg.as_ref(), Expr::Number(_)),
+                _ => false,
+            })
         {
             let saved_regs = self.cur()?.next_reg;
             let start_reg = if let Some(CallArg::Value(s)) = extra.first() {
@@ -3151,59 +3161,13 @@ impl Compiler {
             self.cur_mut()?.restore_regs(saved_regs);
             return Ok(());
         }
-        if !optional
+        let is_rest_forward = !optional
             && args.len() == 1
-            && let CallArg::Spread(Expr::Ident(r)) = &args[0]
-            && self.cur()?.rest_forward_param.as_deref() == Some(r.as_str())
-        {
-            let saved_regs = self.cur()?.next_reg;
-            let callee_reg = self.alloc_temp()?;
-            let this_reg = self.alloc_temp()?;
-            match callee {
-                Expr::Member {
-                    object,
-                    property,
-                    optional: false,
-                } => {
-                    self.compile_expr(object, this_reg)?;
-                    let name_idx = self.cur_mut()?.add_string_const(property)?;
-                    let ic_idx = self.cur_mut()?.add_ic()?;
-                    self.cur_mut()?.emit(OpCode::GetPropIc {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        name_idx,
-                        ic_idx,
-                    });
-                }
-                Expr::Index {
-                    object,
-                    index,
-                    optional: false,
-                } => {
-                    self.compile_expr(object, this_reg)?;
-                    let key_reg = self.alloc_temp()?;
-                    self.compile_expr(index, key_reg)?;
-                    self.cur_mut()?.emit(OpCode::GetIndex {
-                        dst: callee_reg,
-                        obj: this_reg,
-                        key: key_reg,
-                    });
-                }
-                _ => {
-                    self.compile_expr(callee, callee_reg)?;
-                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
-                }
-            }
-            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
-            self.cur_mut()?.emit(OpCode::CallSpreadArgs {
-                dst,
-                callee: callee_reg,
-                this_arg: this_reg,
-                call_ic_idx,
-            });
-            self.cur_mut()?.restore_regs(saved_regs);
-            return Ok(());
-        }
+            && matches!(
+                &args[0],
+                CallArg::Spread(Expr::Ident(r))
+                    if self.cur()?.rest_forward_param.as_deref() == Some(r.as_str())
+            );
         match callee {
             Expr::Ident(name)
                 if name != "undefined"
@@ -3240,7 +3204,16 @@ impl Compiler {
                 };
                 let is_direct_eval = !optional && name == "eval";
                 let base = self.cur()?.next_reg;
-                let (call, eval_call) = if has_spread {
+                let (call, eval_call) = if is_rest_forward && !is_direct_eval {
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+                    let op = OpCode::CallSpreadArgs {
+                        dst,
+                        callee: fn_reg,
+                        this_arg: this_reg,
+                        call_ic_idx,
+                    };
+                    (op, op)
+                } else if has_spread {
                     let args_arr = self.alloc_temp()?;
                     self.compile_call_args_array(args, args_arr)?;
                     (
@@ -3460,7 +3433,15 @@ impl Compiler {
                     obj: base_reg,
                     key: key_reg,
                 });
-                if has_spread {
+                if is_rest_forward {
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+                    self.cur_mut()?.emit(OpCode::CallSpreadArgs {
+                        dst,
+                        callee: fn_reg,
+                        this_arg: this_reg,
+                        call_ic_idx,
+                    });
+                } else if has_spread {
                     let args_arr = self.alloc_temp()?;
                     self.compile_call_args_array(args, args_arr)?;
                     self.cur_mut()?.emit(OpCode::CallMethodSpread {
@@ -3529,7 +3510,15 @@ impl Compiler {
                 } else {
                     None
                 };
-                if has_spread {
+                if is_rest_forward {
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+                    self.cur_mut()?.emit(OpCode::CallSpreadArgs {
+                        dst,
+                        callee: fn_reg,
+                        this_arg: obj_reg,
+                        call_ic_idx,
+                    });
+                } else if has_spread {
                     let args_arr = self.alloc_temp()?;
                     self.compile_call_args_array(args, args_arr)?;
                     self.cur_mut()?.emit(OpCode::CallMethodSpread {
@@ -3646,7 +3635,15 @@ impl Compiler {
                 } else {
                     None
                 };
-                if has_spread {
+                if is_rest_forward {
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+                    self.cur_mut()?.emit(OpCode::CallSpreadArgs {
+                        dst,
+                        callee: fn_reg,
+                        this_arg: this_reg,
+                        call_ic_idx,
+                    });
+                } else if has_spread {
                     let args_arr = self.alloc_temp()?;
                     self.compile_call_args_array(args, args_arr)?;
                     self.cur_mut()?.emit(OpCode::CallMethodSpread {
@@ -3756,7 +3753,17 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: fn_reg });
                 let call_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_call, call_pc);
-                self.emit_call_method_with_args(dst, this_reg, fn_reg, args)?;
+                if is_rest_forward {
+                    let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+                    self.cur_mut()?.emit(OpCode::CallSpreadArgs {
+                        dst,
+                        callee: fn_reg,
+                        this_arg: this_reg,
+                        call_ic_idx,
+                    });
+                } else {
+                    self.emit_call_method_with_args(dst, this_reg, fn_reg, args)?;
+                }
                 Ok(())
             }
             _ => self.compile_call_fallback(callee, args, optional, dst),
@@ -3771,6 +3778,13 @@ impl Compiler {
         dst: u16,
     ) -> EcmaResult<()> {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        let is_rest_forward = !optional
+            && args.len() == 1
+            && matches!(
+                &args[0],
+                CallArg::Spread(Expr::Ident(r))
+                    if self.cur()?.rest_forward_param.as_deref() == Some(r.as_str())
+            );
         let fn_reg = self.alloc_temp()?;
         self.compile_expr(callee, fn_reg)?;
         let j_null = if optional {
@@ -3782,7 +3796,17 @@ impl Compiler {
             None
         };
         let is_direct_eval = !optional && matches!(callee, Expr::Ident(name) if name == "eval");
-        if has_spread {
+        if is_rest_forward && !is_direct_eval {
+            let this_reg = self.alloc_temp()?;
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
+            let call_ic_idx = self.cur_mut()?.alloc_call_ic();
+            self.cur_mut()?.emit(OpCode::CallSpreadArgs {
+                dst,
+                callee: fn_reg,
+                this_arg: this_reg,
+                call_ic_idx,
+            });
+        } else if has_spread {
             let args_arr = self.alloc_temp()?;
             self.compile_call_args_array(args, args_arr)?;
             let op = if is_direct_eval {
