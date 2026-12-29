@@ -783,25 +783,31 @@ pub(super) fn capture_hint_key(func: &crate::ast::FuncDecl) -> (usize, usize, us
     )
 }
 
+/// What code of an `eval` call takes over from the calling function.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EvalCaller<'a> {
+    /// Bindings visible at the call, if there are any besides globals.
+    pub(crate) env: Option<&'a EvalEnv>,
+    /// Whether the evaluated code may use `new.target`.
+    pub(crate) allow_new_target: bool,
+    /// Whether the call is in a class field initializer, where `arguments` is an early error.
+    pub(crate) in_class_field_init: bool,
+}
+
 impl Compiler {
     /// Compiles a [`Program`] into a vector of [`FunctionProto`]s.
     ///
     /// The returned `entry_id` indexes the top-level script prototype.
     pub fn compile(program: &Program) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), None, false)
+        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), None)
     }
 
     /// Compiles JavaScript source and returns the deterministic compiler work-step count.
     #[doc(hidden)]
     pub fn compile_source_step_count_for_test(source: &str) -> EcmaResult<usize> {
         let program = crate::parser::Parser::parse_source(source)?;
-        let (_, _, steps) = Self::compile_with_module_env_counted(
-            &program,
-            HashMap::new(),
-            HashMap::new(),
-            None,
-            false,
-        )?;
+        let (_, _, steps) =
+            Self::compile_with_module_env_counted(&program, HashMap::new(), HashMap::new(), None)?;
         Ok(steps)
     }
 
@@ -810,9 +816,9 @@ impl Compiler {
     /// The entry frame must start in the calling frame's current lexical context.
     pub(crate) fn compile_direct_eval(
         program: &Program,
-        env: Option<&EvalEnv>,
+        caller: EvalCaller<'_>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), env, true)
+        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), Some(caller))
     }
 
     /// Compiles an ES module [`Program`] using URL-free `mod_ctx` slot indices.
@@ -824,7 +830,7 @@ impl Compiler {
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, imported_bindings, exported_bindings, None, false)
+        Self::compile_with_module_env(program, imported_bindings, exported_bindings, None)
     }
 
     /// Returns the context depth from the current instruction's active context
@@ -839,15 +845,13 @@ impl Compiler {
         program: &Program,
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
-        eval_env: Option<&EvalEnv>,
-        is_eval: bool,
+        eval_caller: Option<EvalCaller<'_>>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
         let (protos, entry_id, _) = Self::compile_with_module_env_counted(
             program,
             imported_bindings,
             exported_bindings,
-            eval_env,
-            is_eval,
+            eval_caller,
         )?;
         Ok((protos, entry_id))
     }
@@ -856,8 +860,7 @@ impl Compiler {
         program: &Program,
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
-        eval_env: Option<&EvalEnv>,
-        is_eval: bool,
+        eval_caller: Option<EvalCaller<'_>>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32, usize)> {
         let is_async = program.is_module && has_top_level_await(&program.body);
         let is_strict = program.is_module || has_use_strict_directive(&program.body);
@@ -894,10 +897,16 @@ impl Compiler {
             state.capture_plan = plan;
             state.open_root_context();
             compiler.funcs.push(state);
-            if let Some(env) = eval_env {
-                compiler.enter_eval_env(env)?;
+            if let Some(caller) = eval_caller {
+                let state = compiler.cur_mut()?;
+                state.eval_allow_new_target = caller.allow_new_target;
+                state.eval_in_class_field_init = caller.in_class_field_init;
+                if let Some(env) = caller.env {
+                    compiler.enter_eval_env(env)?;
+                }
             }
-            let entry_state = compiler.compile_program_pass(program, is_strict, is_eval)?;
+            let entry_state =
+                compiler.compile_program_pass(program, is_strict, eval_caller.is_some())?;
             if let Some(next) = entry_state.next_capture_plan() {
                 plan = next;
                 continue;
