@@ -7056,7 +7056,7 @@ impl Vm {
             let cell = gt.index();
             self.heap.write_barrier(cell as usize);
             if self.heap.obj(gt).is_some_and(|o| !o.is_dict()) {
-                let storage = (self.heap.arena().read(cell, 1) & 0xFFFF_FFFF) as u32;
+                let storage = crate::gc::header::word1_storage(self.heap.arena().read(cell, 1));
                 if storage != 0 {
                     self.heap.write_barrier(storage as usize);
                 }
