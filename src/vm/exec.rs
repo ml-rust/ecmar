@@ -5670,9 +5670,11 @@ impl Vm {
                 dst,
                 name_idx,
                 out_obj,
+                min_depth,
                 max_depth,
             } => {
-                self.exec_has_with_prop(frame_idx, proto_id, dst, name_idx, out_obj, max_depth)?;
+                let depths = min_depth..max_depth;
+                self.exec_has_with_prop(frame_idx, proto_id, dst, name_idx, out_obj, depths)?;
             }
             OpCode::EndFinally { finally_target } => {
                 let pending = self.frames.extras_mut(frame_idx).and_then(|f| {

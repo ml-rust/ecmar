@@ -1134,7 +1134,7 @@ impl Vm {
 
     /// Executes `OpCode::HasWithProp`, searching `frame.with_stack` from top to bottom.
     ///
-    /// When `max_depth > 0`, only the innermost `max_depth` entries are searched.
+    /// Only the entries `depths` are searched, counted from the innermost. An end of 0 means all.
     pub(super) fn exec_has_with_prop(
         &mut self,
         frame_idx: usize,
@@ -1142,7 +1142,7 @@ impl Vm {
         dst: u16,
         name_idx: u16,
         out_obj: u16,
-        max_depth: u16,
+        depths: std::ops::Range<u16>,
     ) -> EcmaResult<()> {
         let stack = self
             .frames
@@ -1155,12 +1155,13 @@ impl Vm {
         }
         let name_arc = self.read_const_str_arc(proto_id, name_idx);
         let name = name_arc.as_deref().unwrap_or("");
-        let limit = if max_depth == 0 {
+        let limit = if depths.end == 0 {
             stack.len()
         } else {
-            max_depth as usize
+            usize::from(depths.end)
         };
-        for obj in stack.into_iter().rev().take(limit) {
+        let skip = usize::from(depths.start);
+        for obj in stack.into_iter().rev().take(limit).skip(skip) {
             if self.with_object_has_binding(obj, name)? {
                 self.write_reg(frame_idx, out_obj, obj);
                 self.write_reg(frame_idx, dst, JsValue::from_bool(true));

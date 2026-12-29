@@ -4313,7 +4313,12 @@ impl Vm {
         let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
         if !program.is_module && !is_strict_eval {
             let mut decls = Self::extract_script_decl_meta(&program, false);
-            if let Some(env) = env.filter(|env| !env.var_names.is_empty()) {
+            if env.is_some_and(|env| env.var_scope.is_some()) {
+                // The evaluated code declares them in the calling function itself.
+                decls.fn_names.clear();
+                decls.var_names.clear();
+                decls.annex_b_fn_names.clear();
+            } else if let Some(env) = env.filter(|env| !env.var_names.is_empty()) {
                 // These declarations refer to variables of the calling function.
                 let local: crate::fxhash::FxHashSet<&str> =
                     env.var_names.iter().map(String::as_str).collect();

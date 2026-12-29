@@ -2,7 +2,7 @@
 
 use crate::ast::{ArrayElem, AssignOp, BinOp, CallArg, Expr, ObjectProp, UnaryOp};
 use crate::bytecode::{Constant, OpCode};
-use crate::compiler::scope::Compiler;
+use crate::compiler::scope::{Compiler, ObjectScope};
 use crate::error::{EcmaError, EcmaResult};
 
 /// Chain nodes compiled per recursive segment of a long chain.
@@ -358,12 +358,7 @@ impl Compiler {
             let hit_reg = self.alloc_temp()?;
             let obj_reg = self.alloc_temp()?;
             let name_idx = self.cur_mut()?.add_string_const(name)?;
-            self.cur_mut()?.emit(OpCode::HasWithProp {
-                dst: hit_reg,
-                name_idx,
-                out_obj: obj_reg,
-                max_depth,
-            });
+            self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
             let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                 cond: hit_reg,
                 target: 0,
@@ -533,12 +528,7 @@ impl Compiler {
             let hit_reg = self.alloc_temp()?;
             let obj_reg = self.alloc_temp()?;
             let name_idx = self.cur_mut()?.add_string_const(name)?;
-            self.cur_mut()?.emit(OpCode::HasWithProp {
-                dst: hit_reg,
-                name_idx,
-                out_obj: obj_reg,
-                max_depth,
-            });
+            self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
             let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                 cond: hit_reg,
                 target: 0,
@@ -1123,12 +1113,7 @@ impl Compiler {
                     let hit_reg = self.alloc_temp()?;
                     let obj_reg = self.alloc_temp()?;
                     let name_idx = self.cur_mut()?.add_string_const(name)?;
-                    self.cur_mut()?.emit(OpCode::HasWithProp {
-                        dst: hit_reg,
-                        name_idx,
-                        out_obj: obj_reg,
-                        max_depth,
-                    });
+                    self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
                     let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                         cond: hit_reg,
                         target: 0,
@@ -1372,12 +1357,7 @@ impl Compiler {
                 let hit_reg = self.alloc_temp()?;
                 let obj_reg = self.alloc_temp()?;
                 let name_idx = self.cur_mut()?.add_string_const(name)?;
-                self.cur_mut()?.emit(OpCode::HasWithProp {
-                    dst: hit_reg,
-                    name_idx,
-                    out_obj: obj_reg,
-                    max_depth,
-                });
+                self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
                 let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: hit_reg,
                     target: 0,
@@ -1554,12 +1534,7 @@ impl Compiler {
                     let hit_reg = self.alloc_temp()?;
                     let obj_reg = self.alloc_temp()?;
                     let name_idx = self.cur_mut()?.add_string_const(name)?;
-                    self.cur_mut()?.emit(OpCode::HasWithProp {
-                        dst: hit_reg,
-                        name_idx,
-                        out_obj: obj_reg,
-                        max_depth,
-                    });
+                    self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
                     self.compile_expr_named(value, dst, name)?;
                     let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                         cond: hit_reg,
@@ -2381,12 +2356,7 @@ impl Compiler {
                 let hit_reg = self.alloc_temp()?;
                 let obj_reg = self.alloc_temp()?;
                 let name_idx = self.cur_mut()?.add_string_const(name)?;
-                self.cur_mut()?.emit(OpCode::HasWithProp {
-                    dst: hit_reg,
-                    name_idx,
-                    out_obj: obj_reg,
-                    max_depth,
-                });
+                self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
                 let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: hit_reg,
                     target: 0,
@@ -2659,7 +2629,7 @@ impl Compiler {
 
         // Special-case `x += 1` on local variable to emit peephole-friendly `LoadSmi 1; Add`.
         if op == AssignOp::Add
-            && self.cur()?.with_depth == 0
+            && self.cur()?.with_depth() == 0
             && let (Expr::Ident(name), Expr::Number(n)) = (target, value)
             && *n == 1.0
             && let Some((reg, is_const)) = self.resolve_local_at(self.funcs.len() - 1, name)
@@ -2690,7 +2660,116 @@ impl Compiler {
         self.emit_write_target(target, dst)
     }
 
-    /// Reads `name` from the `with` object `obj_reg` that `HasWithProp` found.
+    /// Searches the `max_depth` innermost object scopes, as [`Self::with_check_depth`] returns
+    /// it, for a name.
+    ///
+    /// Leaves a truthy value in `hit_reg` and the object in `obj_reg` on hit, or `false` in
+    /// `hit_reg` on miss. The truthy value is `true` for the object of a `with` statement.
+    pub(super) fn emit_has_with(
+        &mut self,
+        hit_reg: u16,
+        name_idx: u16,
+        obj_reg: u16,
+        max_depth: u16,
+    ) -> EcmaResult<()> {
+        let scopes = self.cur()?.object_scopes.clone();
+        let base = scopes.len().saturating_sub(usize::from(max_depth));
+        let with_depth = |level: usize| {
+            let n = scopes
+                .iter()
+                .skip(level)
+                .filter(|s| **s == ObjectScope::With)
+                .count();
+            u16::try_from(n).map_err(|_| EcmaError::RangeError("With nesting too deep".into()))
+        };
+        let mut hits = Vec::new();
+        let mut level = scopes.len();
+        if level <= base {
+            self.cur_mut()?.emit(OpCode::LoadBool {
+                dst: hit_reg,
+                val: false,
+            });
+        }
+        while level > base {
+            let top = level;
+            level -= 1;
+            if scopes.get(level) == Some(&ObjectScope::EvalVars) {
+                self.emit_load_eval_scope(level, obj_reg)?;
+                self.cur_mut()?.emit(OpCode::LoadBool {
+                    dst: hit_reg,
+                    val: false,
+                });
+                let j_none = self.cur_mut()?.emit(OpCode::JumpIfNullish {
+                    val: obj_reg,
+                    target: 0,
+                });
+                self.emit_with_prop_exists(hit_reg, obj_reg, name_idx)?;
+                let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
+                    cond: hit_reg,
+                    target: 0,
+                });
+                self.cur_mut()?.emit(OpCode::LoadSmi {
+                    dst: hit_reg,
+                    val: 1,
+                });
+                hits.push(self.cur_mut()?.emit(OpCode::Jump { target: 0 }));
+                let miss_pc = self.cur()?.code.len() as u32;
+                self.cur_mut()?.patch_jump(j_none, miss_pc);
+                self.cur_mut()?.patch_jump(j_miss, miss_pc);
+                continue;
+            }
+            while level > base && scopes.get(level - 1) == Some(&ObjectScope::With) {
+                level -= 1;
+            }
+            self.cur_mut()?.emit(OpCode::HasWithProp {
+                dst: hit_reg,
+                name_idx,
+                out_obj: obj_reg,
+                min_depth: with_depth(top)?,
+                max_depth: with_depth(level)?,
+            });
+            if level > base {
+                hits.push(self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                    cond: hit_reg,
+                    target: 0,
+                }));
+            }
+        }
+        let end_pc = self.cur()?.code.len() as u32;
+        for j in hits {
+            self.cur_mut()?.patch_jump(j, end_pc);
+        }
+        Ok(())
+    }
+
+    /// Turns the object that `emit_has_with` found for a called function into its `this` value.
+    ///
+    /// ECMA-262 §9.1.1.1.10: only the object of a `with` statement is one. A function that
+    /// direct `eval` declared is called with `undefined`.
+    fn emit_with_call_this(&mut self, hit_reg: u16, this_reg: u16) -> EcmaResult<()> {
+        if !self.cur()?.object_scopes.contains(&ObjectScope::EvalVars) {
+            return Ok(());
+        }
+        self.with_saved_regs(|c| {
+            let cond = c.alloc_temp()?;
+            c.cur_mut()?.emit(OpCode::LoadBool {
+                dst: cond,
+                val: true,
+            });
+            c.cur_mut()?.emit(OpCode::StrictEq {
+                dst: cond,
+                a: hit_reg,
+                b: cond,
+            });
+            let j_keep = c.cur_mut()?.emit(OpCode::JumpIfTrue { cond, target: 0 });
+            c.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
+            let end_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_keep, end_pc);
+            Ok(())
+        })
+    }
+
+    /// Reads `name` from the `with` object `obj_reg` that `emit_has_with` found.
     ///
     /// ECMA-262 §9.1.1.2.6 (`GetBindingValue` of Object Environment Records) checks again that
     /// the property exists. A missing property is `undefined`, or a `ReferenceError` in strict
@@ -2731,7 +2810,7 @@ impl Compiler {
         Ok(())
     }
 
-    /// Writes `name` to the `with` object `obj_reg` that `HasWithProp` found.
+    /// Writes `name` to the `with` object `obj_reg` that `emit_has_with` found.
     ///
     /// ECMA-262 §9.1.1.2.5 (`SetMutableBinding` of Object Environment Records) checks again that
     /// the property exists. Strict mode throws a `ReferenceError` when it was deleted, sloppy
@@ -3054,17 +3133,13 @@ impl Compiler {
                 let this_reg = self.alloc_temp()?;
                 let fn_reg = self.alloc_temp()?;
                 let name_idx = self.cur_mut()?.add_string_const(name)?;
-                self.cur_mut()?.emit(OpCode::HasWithProp {
-                    dst: hit_reg,
-                    name_idx,
-                    out_obj: this_reg,
-                    max_depth,
-                });
+                self.emit_has_with(hit_reg, name_idx, this_reg, max_depth)?;
                 let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: hit_reg,
                     target: 0,
                 });
                 self.emit_with_get(fn_reg, this_reg, name_idx, name)?;
+                self.emit_with_call_this(hit_reg, this_reg)?;
                 let j_resolved = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let miss_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_miss, miss_pc);
@@ -4065,17 +4140,13 @@ impl Compiler {
             let this_reg = self.alloc_temp()?;
             let fn_reg = self.alloc_temp()?;
             let name_idx = self.cur_mut()?.add_string_const(name)?;
-            self.cur_mut()?.emit(OpCode::HasWithProp {
-                dst: hit_reg,
-                name_idx,
-                out_obj: this_reg,
-                max_depth,
-            });
+            self.emit_has_with(hit_reg, name_idx, this_reg, max_depth)?;
             let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                 cond: hit_reg,
                 target: 0,
             });
             self.emit_with_get(fn_reg, this_reg, name_idx, name)?;
+            self.emit_with_call_this(hit_reg, this_reg)?;
             let j_resolved = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
             let miss_pc = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_miss, miss_pc);

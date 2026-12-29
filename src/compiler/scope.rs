@@ -14,8 +14,13 @@
 //! keys on them. Plans are cached per function AST node so nested functions converge in one
 //! extra pass.
 //!
-//! Direct `eval` code runs in the global scope in this engine, so it never reads locals and
-//! needs no name map.
+//! # Direct `eval`
+//!
+//! The code of a direct `eval` can use every binding visible at the call, so all of them are
+//! captured and listed in an [`EvalEnv`]. The variables that sloppy evaluated code declares are
+//! not known at compile time. A function with such a call reserves a context slot for an object
+//! that holds them. The object exists once there is such a variable, and names that resolve
+//! outside the function look there first.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -65,8 +70,9 @@ pub(super) fn next_super_name() -> String {
 
 use crate::ast::{ClassField, ClassMethod, Expr, Pattern, Program, Stmt, VarKind};
 use crate::bytecode::{
-    Constant, DERIVED_BRAND_PREFIX, EvalEnv, EvalPrivateName, FunctionProto, LazyCapture, OpCode,
-    PRIVATE_REQUIRE_PREFIX, PRIVATE_SELECT_PREFIX, TemplateSite, wrong_private_receiver,
+    Constant, DERIVED_BRAND_PREFIX, EvalEnv, EvalPrivateName, EvalScope, FunctionProto,
+    LazyCapture, OpCode, PRIVATE_REQUIRE_PREFIX, PRIVATE_SELECT_PREFIX, TemplateSite,
+    wrong_private_receiver,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::ic::IcSlot;
@@ -93,6 +99,8 @@ pub(super) struct Local {
     /// Register holding the runtime TDZ initialization flag (`false` = TDZ, `true` = initialized)
     /// when `runtime_tdz` is set on an uncaptured local.
     pub(super) tdz_flag: Option<u16>,
+    /// `with_depth()` of the function at the declaration.
+    with_level: u32,
     /// Previous local index sharing the same `reg`, or `u32::MAX` if none.
     pub(super) prev_for_reg: u32,
 }
@@ -121,6 +129,24 @@ pub(super) struct CapturePlan {
     pub(super) decls: HashSet<u32>,
     /// Scope ids that own a context.
     pub(super) scopes: HashSet<u32>,
+    /// A sloppy direct `eval` in the parameter list may declare variables.
+    pub(super) eval_params: bool,
+    /// A sloppy direct `eval` in the body may declare variables.
+    pub(super) eval_body: bool,
+}
+
+/// Object whose properties are variables of the code inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObjectScope {
+    /// Object of a `with` statement, on the frame's `with` scope stack.
+    With,
+    /// Variables that direct `eval` declares in a function, in the local [`eval_scope_name`].
+    EvalVars,
+}
+
+/// Returns the hidden local that holds the [`ObjectScope::EvalVars`] with index `level`.
+fn eval_scope_name(level: usize) -> String {
+    format!("__ecmar_eval_vars_{level}")
 }
 
 /// Context location of a binding owned by an enclosing function (or a lazy capture).
@@ -136,10 +162,15 @@ pub(super) struct CtxRef {
     pub(super) tdz: bool,
     /// Assignment throws only in strict mode.
     pub(super) strict_only_const: bool,
+    /// Object scopes outside the binding's scope.
+    with_level: u32,
 }
 
 /// Maximum compile passes per function before capture analysis reports an internal error.
 pub(super) const MAX_CAPTURE_PASSES: u32 = 32;
+
+/// Result of [`Compiler::capture_visible_bindings`].
+type VisibleBindings = (Vec<LazyCapture>, Vec<String>, Vec<String>, bool);
 
 /// Name prefix of the script frame's hidden TDZ flag locals.
 const SCRIPT_TDZ_FLAG_PREFIX: &str = "\0tdz:";
@@ -159,6 +190,7 @@ impl CtxRef {
             is_const: self.is_const,
             tdz: self.tdz,
             strict_only_const: self.strict_only_const,
+            with_level: self.with_level,
         }
     }
 }
@@ -232,12 +264,20 @@ pub(super) struct FuncState {
     pub(super) decl_scopes: Vec<u32>,
     /// Register declarations that inner functions captured during this pass.
     pub(super) discovered_captures: HashSet<u32>,
-    pub(super) with_depth: u32,
-    /// `with_depth` inherited from the enclosing function frame; when
-    /// `with_depth > outer_with_depth`, a `with` block is active inside the current frame.
+    /// Object scopes around the current position, outermost first, including those of the
+    /// enclosing functions.
+    pub(super) object_scopes: Vec<ObjectScope>,
+    /// Number of `object_scopes` around the function's own scope: those of the enclosing
+    /// functions and its own `EvalVars`. When `with_depth() > outer_with_depth`, a `with` block
+    /// is active inside the current frame.
     pub(super) outer_with_depth: u32,
-    /// `scope_depth` at entry to each active `with` statement in this function frame.
-    pub(super) with_scope_depths: Vec<u32>,
+    /// Index in `object_scopes` of the variables that `eval` declares in this function.
+    eval_scope: Option<usize>,
+    /// True while compiling the parameter list.
+    pub(super) in_params: bool,
+    /// Direct `eval` calls found in this pass that need an `EvalVars` the plan lacks.
+    found_eval_params: bool,
+    found_eval_body: bool,
     pub(super) next_reg: u16,
     pub(super) max_reg: u16,
     pub(super) loops: Vec<LoopCtx>,
@@ -271,9 +311,6 @@ pub(super) struct FuncState {
     /// Entry frame of sloppy direct `eval`: captured names that `var` and `function`
     /// declarations refer to.
     pub(super) eval_var_names: HashSet<String>,
-    /// Entry frame of direct `eval`: per-name `with` search limits (`0` = check no
-    /// enclosing `with`s; `k > 0` = check at most `k` innermost enclosing `with`s).
-    eval_with_limits: HashMap<String, u16>,
     /// Pending instance field and private method initializers for derived constructors,
     /// emitted immediately after `super(...)` returns.
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
@@ -337,9 +374,12 @@ impl FuncState {
             capture_plan: CapturePlan::default(),
             decl_scopes: Vec::new(),
             discovered_captures: HashSet::new(),
-            with_depth: 0,
+            object_scopes: Vec::new(),
             outer_with_depth: 0,
-            with_scope_depths: Vec::new(),
+            eval_scope: None,
+            in_params: false,
+            found_eval_params: false,
+            found_eval_body: false,
             next_reg: 0,
             max_reg: 0,
             loops: Vec::new(),
@@ -358,7 +398,6 @@ impl FuncState {
             eval_envs: Vec::new(),
             eval_env_key: None,
             eval_var_names: HashSet::new(),
-            eval_with_limits: HashMap::new(),
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
             script_tdz_flags: HashMap::new(),
@@ -449,16 +488,44 @@ impl FuncState {
             annex_b_hoisted_names,
             eval_var_names,
             script_tdz,
+            eval_scope,
+            is_strict,
             ..
         } = self;
         prebound.retain(|c| {
             if script_tdz.contains(&c.name) {
                 return false;
             }
+            if eval_scope.is_some() && !*is_strict {
+                // The declarations are in an object scope instead.
+                return true;
+            }
             eval_var_names.contains(&c.name)
                 || !(script_non_deletable.contains(&c.name)
                     || annex_b_hoisted_names.contains(&c.name))
         });
+    }
+
+    /// Whether this is the entry frame of evaluated code that declares its variables in the
+    /// calling function.
+    fn declares_in_eval_scope(&self) -> bool {
+        self.is_script && !self.is_strict && self.eval_scope.is_some()
+    }
+
+    /// Returns the number of object scopes around the current position.
+    pub(super) fn with_depth(&self) -> u32 {
+        self.object_scopes.len() as u32
+    }
+
+    /// Returns the number of object scopes outside the scope of `local`.
+    fn local_with_level(&self, local: &Local) -> u32 {
+        // The function's own variables are inside the variables that `eval` declares, even if
+        // their declaration was compiled before those, or inside a `with` statement.
+        if local.depth == 0 {
+            self.outer_with_depth
+        } else {
+            local.with_level
+        }
     }
 
     /// Counts contexts owned by scopes deeper than `depth`.
@@ -494,10 +561,18 @@ impl FuncState {
 
     /// Returns the plan for the next pass when inner functions captured register bindings.
     pub(super) fn next_capture_plan(&self) -> Option<CapturePlan> {
-        if self.discovered_captures.is_empty() {
+        if self.discovered_captures.is_empty() && !self.found_eval_params && !self.found_eval_body {
             return None;
         }
         let mut plan = self.capture_plan.clone();
+        // An added `EvalVars` shifts the declaration ids of the locals after it.
+        if self.found_eval_params || self.found_eval_body {
+            plan.eval_params |= self.found_eval_params;
+            plan.eval_body |= self.found_eval_body;
+            plan.decls.clear();
+            plan.scopes.clear();
+            return Some(plan);
+        }
         plan.decls.extend(self.discovered_captures.iter().copied());
         plan.scopes = plan
             .decls
@@ -885,6 +960,9 @@ impl Compiler {
             }
             if is_eval && let Some(state) = compiler.funcs.last_mut() {
                 state.hide_redeclared_captures();
+                if state.declares_in_eval_scope() {
+                    compiler.emit_create_eval_vars()?;
+                }
             }
         }
 
@@ -909,7 +987,9 @@ impl Compiler {
                 .map(|s| s.annex_b_hoisted_names.clone())
                 .unwrap_or_default();
             for name in annex_b_names {
-                if compiler.cur()?.eval_var_names.contains(&name) {
+                if compiler.cur()?.declares_in_eval_scope()
+                    || compiler.cur()?.eval_var_names.contains(&name)
+                {
                     continue;
                 }
                 compiler.with_saved_regs(|c| {
@@ -1059,46 +1139,38 @@ impl Compiler {
         }
     }
 
-    /// Returns the number of innermost `with` objects to search for `name`:
-    /// - `None` if no `with` object should be checked.
-    /// - `Some(0)` if all active `with` objects should be checked.
-    /// - `Some(k)` (`k >= 1`) if only the `k` innermost `with` objects should be checked.
+    /// Returns how many innermost object scopes to search for `name` before resolving it
+    /// lexically, or `None` if none can hide the binding.
     pub(super) fn with_check_depth(&self, name: &str) -> Option<u16> {
-        let cur = self.funcs.last()?;
-        if cur.with_depth == 0 {
-            return None;
-        }
-        let mut withs_seen: u16 = 0;
-        for f_idx in (0..self.funcs.len()).rev() {
-            let func = &self.funcs[f_idx];
-            if let Some(pos) = self.find_local_pos(f_idx, name)
-                && let Some(local) = func.locals.get(pos)
-            {
-                let inner_withs = func
-                    .with_scope_depths
-                    .iter()
-                    .filter(|&&wd| wd >= local.depth)
-                    .count() as u16;
-                let total = withs_seen.saturating_add(inner_withs);
-                return if total == 0 { None } else { Some(total) };
-            }
-            withs_seen = withs_seen.saturating_add(func.with_scope_depths.len() as u16);
-        }
-        if let Some(&limit) = self
-            .funcs
-            .first()
-            .and_then(|root| root.eval_with_limits.get(name))
-        {
-            let total = withs_seen.saturating_add(limit);
-            return if total == 0 { None } else { Some(total) };
-        }
-        Some(0)
+        let depth = self.funcs.last()?.with_depth();
+        let inside = depth.saturating_sub(self.binding_with_level(name));
+        (inside > 0).then(|| u16::try_from(inside).unwrap_or(u16::MAX))
     }
 
     /// Returns true if an identifier lookup/write in the current function must check
     /// the dynamic `with` object chain before resolving lexically.
     pub(super) fn should_check_with(&self, name: &str) -> bool {
         self.with_check_depth(name).is_some()
+    }
+
+    /// Returns how many object scopes are outside the scope that declares `name`.
+    /// Their objects do not hide the binding.
+    fn binding_with_level(&self, name: &str) -> u32 {
+        for (idx, state) in self.funcs.iter().enumerate().rev() {
+            if state.object_scopes.is_empty() {
+                return 0;
+            }
+            if let Some(local) = self
+                .find_local_pos(idx, name)
+                .and_then(|pos| state.locals.get(pos))
+            {
+                return state.local_with_level(local);
+            }
+        }
+        self.funcs
+            .first()
+            .and_then(|root| root.prebound.iter().find(|c| c.name == name))
+            .map_or(0, |c| c.with_level)
     }
 
     pub(super) fn cur(&self) -> EcmaResult<&FuncState> {
@@ -1177,6 +1249,7 @@ impl Compiler {
         let state = self.cur_mut()?;
         let reg = state.alloc_reg()?;
         let depth = state.scope_depth;
+        let with_level = state.with_depth();
         let decl_id = state.next_decl_id;
         state.next_decl_id += 1;
         let scope_idx = state.scopes.len().saturating_sub(1);
@@ -1215,6 +1288,7 @@ impl Compiler {
             lexical: false,
             runtime_tdz: false,
             tdz_flag: None,
+            with_level,
             prev_for_reg,
         });
         let mut steps = 1usize;
@@ -1421,9 +1495,143 @@ impl Compiler {
         {
             return self.emit_store_ctx_ref(b, src, name);
         }
+        if self.cur()?.declares_in_eval_scope() {
+            return self.emit_assign_ident(name, src);
+        }
         let name_idx = self.cur_mut()?.add_string_const(name)?;
         self.cur_mut()?.emit(OpCode::SetGlobal { name_idx, src });
         Ok(())
+    }
+
+    /// Emits the write of a hoisted function in script code.
+    ///
+    /// Unlike the initializer of a `var`, it always writes to the variable scope.
+    pub(super) fn emit_set_script_func(&mut self, name: &str, src: u16) -> EcmaResult<()> {
+        if !self.cur()?.declares_in_eval_scope() || self.cur()?.eval_var_names.contains(name) {
+            return self.emit_set_script_var(name, src);
+        }
+        self.with_saved_regs(|c| {
+            let obj_reg = c.alloc_temp()?;
+            if let Some(level) = c.cur()?.eval_scope {
+                c.emit_load_eval_scope(level, obj_reg)?;
+            }
+            let name_idx = c.cur_mut()?.add_string_const(name)?;
+            let ic_idx = c.cur_mut()?.add_ic()?;
+            c.cur_mut()?.emit(OpCode::SetPropIc {
+                obj: obj_reg,
+                name_idx,
+                val: src,
+                ic_idx,
+            });
+            Ok(())
+        })
+    }
+
+    /// Loads the object of the `EvalVars` scope with index `level`, or `undefined`.
+    pub(super) fn emit_load_eval_scope(&mut self, level: usize, dst: u16) -> EcmaResult<()> {
+        let name = eval_scope_name(level);
+        let frame_idx = self.funcs.len() - 1;
+        if let Some((reg, _)) = self.resolve_local_at(frame_idx, &name) {
+            if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+                self.cur_mut()?.emit(OpCode::LoadCtx { dst, depth, slot });
+            } else {
+                self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
+            }
+            return Ok(());
+        }
+        let Some(b) = self.resolve_outer_binding(frame_idx, &name) else {
+            return Err(EcmaError::SyntaxError(
+                "Internal compiler error: missing eval variable scope".into(),
+            ));
+        };
+        self.emit_load_ctx_ref(b, dst, &name)
+    }
+
+    /// Opens the scope for variables that direct `eval` declares in this function, which
+    /// lasts for the rest of the function.
+    pub(super) fn emit_push_eval_scope(&mut self) -> EcmaResult<()> {
+        let level = self.cur()?.object_scopes.len();
+        let reg = self.declare_local(&eval_scope_name(level), false)?;
+        self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
+        self.emit_sync_local(reg)?;
+        let state = self.cur_mut()?;
+        state.object_scopes.push(ObjectScope::EvalVars);
+        state.outer_with_depth += 1;
+        state.eval_scope = Some(level);
+        Ok(())
+    }
+
+    /// Creates the variables that evaluated code declares, unless they exist already.
+    ///
+    /// ECMA-262 §19.2.1.3 (`EvalDeclarationInstantiation`), step 17.
+    fn emit_create_eval_vars(&mut self) -> EcmaResult<()> {
+        let state = self.cur()?;
+        let mut names: Vec<String> = state
+            .script_non_deletable
+            .iter()
+            .chain(&state.annex_b_hoisted_names)
+            .filter(|n| !state.eval_var_names.contains(*n))
+            .cloned()
+            .collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let Some(level) = state.eval_scope else {
+            return Ok(());
+        };
+        names.sort_unstable();
+        names.dedup();
+        self.with_saved_regs(|c| {
+            let obj_reg = c.alloc_temp()?;
+            let tmp = c.alloc_temp()?;
+            c.emit_load_eval_scope(level, obj_reg)?;
+            let j_create = c.cur_mut()?.emit(OpCode::JumpIfNullish {
+                val: obj_reg,
+                target: 0,
+            });
+            let j_exists = c.cur_mut()?.emit(OpCode::Jump { target: 0 });
+            let create_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_create, create_pc);
+            c.cur_mut()?.emit(OpCode::NewObject { dst: obj_reg });
+            c.cur_mut()?.emit(OpCode::LoadNull { dst: tmp });
+            c.cur_mut()?.emit(OpCode::DefineObjectProto {
+                obj: obj_reg,
+                proto: tmp,
+            });
+            let scope_name = eval_scope_name(level);
+            if let Some(b) = c.resolve_outer_binding(c.funcs.len() - 1, &scope_name) {
+                c.emit_store_ctx_ref(b, obj_reg, &scope_name)?;
+            }
+            let exists_pc = c.cur()?.code.len() as u32;
+            c.cur_mut()?.patch_jump(j_exists, exists_pc);
+            for name in names {
+                let name_idx = c.cur_mut()?.add_string_const(&name)?;
+                c.cur_mut()?.emit(OpCode::LoadConst {
+                    dst: tmp,
+                    idx: name_idx,
+                });
+                c.cur_mut()?.emit(OpCode::In {
+                    dst: tmp,
+                    a: tmp,
+                    b: obj_reg,
+                });
+                let j_skip = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                    cond: tmp,
+                    target: 0,
+                });
+                c.cur_mut()?.emit(OpCode::LoadUndef { dst: tmp });
+                let ic_idx = c.cur_mut()?.add_ic()?;
+                c.cur_mut()?.emit(OpCode::DefineOwnPropIc {
+                    obj: obj_reg,
+                    name_idx,
+                    val: tmp,
+                    ic_idx,
+                });
+                let after = c.cur()?.code.len() as u32;
+                c.cur_mut()?.patch_jump(j_skip, after);
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn set_local_strict_only_const(&mut self, reg: u16, value: bool) {
@@ -1452,11 +1660,24 @@ impl Compiler {
         if !state.is_strict {
             state.eval_var_names = env.var_names.iter().cloned().collect();
         }
-        if env.in_with {
-            // The caller's `with` objects are outside every binding of the evaluated code.
-            state.with_depth = 1;
-            state.outer_with_depth = 1;
-            state.eval_with_limits = env.with_limits.iter().cloned().collect();
+        // The object scopes of the caller are outside every binding of the evaluated code.
+        state.outer_with_depth = env.scopes.len() as u32;
+        state.eval_scope = env.var_scope.map(|level| level as usize);
+        for (level, scope) in env.scopes.iter().enumerate() {
+            let EvalScope::Vars { depth, slot } = *scope else {
+                state.object_scopes.push(ObjectScope::With);
+                continue;
+            };
+            state.object_scopes.push(ObjectScope::EvalVars);
+            state.prebound.push(LazyCapture {
+                name: eval_scope_name(level),
+                depth,
+                slot,
+                is_const: false,
+                tdz: false,
+                strict_only_const: false,
+                with_level: 0,
+            });
         }
         if !env.private_names.is_empty() {
             let names = env
@@ -1491,7 +1712,7 @@ impl Compiler {
         let key = (
             state.scopes.last().map_or(0, |s| s.id),
             state.locals.len(),
-            state.with_depth,
+            state.with_depth(),
         );
         if state.eval_env_key == Some(key)
             && let Some((_, env)) = state.eval_envs.last()
@@ -1500,8 +1721,18 @@ impl Compiler {
             self.cur_mut()?.eval_envs.push((pc, env));
             return Ok(());
         }
+        if !state.is_script && !state.is_strict && !self.is_module {
+            let state = self.cur_mut()?;
+            if state.in_params {
+                state.found_eval_params |= !state.capture_plan.eval_params;
+            } else {
+                state.found_eval_body |= !state.capture_plan.eval_body;
+            }
+        }
+        let state = self.cur()?;
+        let var_scope = state.eval_scope.filter(|_| !state.is_strict);
+        let object_scopes = state.object_scopes.clone();
         let super_ctx = state.super_ctx.clone();
-        let in_with = state.with_depth > 0;
         let allow_super_call = state.eval_allow_super_call && state.uses_derived_this_box;
         let mut private_names: Vec<EvalPrivateName> = Vec::new();
         let mut seen = HashSet::new();
@@ -1517,7 +1748,7 @@ impl Compiler {
                 }
             }
         }
-        let (mut captures, var_names, complete) = self.capture_visible_bindings()?;
+        let (mut captures, var_names, block_names, complete) = self.capture_visible_bindings()?;
         let frame_idx = self.funcs.len() - 1;
         let internal = super_ctx.iter().map(|(name, _)| name).chain(
             private_names
@@ -1532,18 +1763,25 @@ impl Compiler {
                 captures.push(b.into_capture(name));
             }
         }
-        let with_limits = if in_with {
-            captures
-                .iter()
-                .filter_map(|c| match self.with_check_depth(&c.name) {
-                    None => Some((c.name.clone(), 0)),
-                    Some(0) => None,
-                    Some(k) => Some((c.name.clone(), k)),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let mut scopes = Vec::with_capacity(object_scopes.len());
+        for (level, scope) in object_scopes.into_iter().enumerate() {
+            scopes.push(match scope {
+                ObjectScope::With => EvalScope::With,
+                ObjectScope::EvalVars => {
+                    let b = self
+                        .resolve_closure_capture(frame_idx, &eval_scope_name(level))
+                        .ok_or_else(|| {
+                            EcmaError::SyntaxError(
+                                "Internal compiler error: missing eval variable scope".into(),
+                            )
+                        })?;
+                    EvalScope::Vars {
+                        depth: b.depth,
+                        slot: b.slot,
+                    }
+                }
+            });
+        }
         let derived_this = if allow_super_call {
             let init = self.resolve_closure_capture(frame_idx, "__ecmar_super_init");
             let this = self.resolve_closure_capture(frame_idx, "__ecmar_derived_this");
@@ -1556,7 +1794,8 @@ impl Compiler {
             && private_names.is_empty()
             && captures.is_empty()
             && derived_this.is_none()
-            && !in_with
+            && scopes.is_empty()
+            && block_names.is_empty()
         {
             return Ok(());
         }
@@ -1566,8 +1805,9 @@ impl Compiler {
             captures,
             var_names,
             derived_this,
-            in_with,
-            with_limits,
+            scopes,
+            var_scope: var_scope.map(|level| level as u32),
+            block_names,
         });
         let state = self.cur_mut()?;
         state.eval_envs.push((pc, env));
@@ -1579,9 +1819,11 @@ impl Compiler {
     /// Captures all source-level bindings visible from the current scope.
     ///
     /// Returns them relative to the current context, the names of those that `var`
-    /// declarations of sloppy evaluated code refer to, and whether none was left out.
-    fn capture_visible_bindings(&mut self) -> EcmaResult<(Vec<LazyCapture>, Vec<String>, bool)> {
+    /// declarations of sloppy evaluated code refer to, the names that such declarations must
+    /// not repeat, and whether no binding was left out.
+    fn capture_visible_bindings(&mut self) -> EcmaResult<VisibleBindings> {
         let mut complete = true;
+        let mut block_names: Vec<String> = Vec::new();
         let mut captures: Vec<LazyCapture> = Vec::new();
         let mut var_names: Vec<String> = Vec::new();
         let mut seen: FxHashSet<String> = FxHashSet::default();
@@ -1610,6 +1852,9 @@ impl Compiler {
                         var_names.push(local.name.clone());
                     }
                 }
+                if frame_idx == caller_idx && local.depth > 0 && local.lexical {
+                    block_names.push(local.name.clone());
+                }
                 if local.ctx_slot.is_none() {
                     state.discovered_captures.insert(local.decl_id);
                 }
@@ -1621,6 +1866,7 @@ impl Compiler {
                     is_const: local.is_const,
                     tdz: local.lexical,
                     strict_only_const: local.is_strict_only_const,
+                    with_level: state.local_with_level(local),
                 });
             }
             depth += state.active_ctx_count();
@@ -1641,7 +1887,7 @@ impl Compiler {
             }
         }
         self.bump_steps(steps);
-        Ok((captures, var_names, complete))
+        Ok((captures, var_names, block_names, complete))
     }
 
     pub(super) fn resolve_private_name(&self, name: &str) -> String {
@@ -2069,7 +2315,7 @@ impl Compiler {
     }
 
     pub(super) fn is_enclosing_script_tdz(&self, name: &str) -> bool {
-        if self.funcs.len() <= 1 || self.funcs.iter().any(|s| s.with_depth > 0) {
+        if self.funcs.len() <= 1 {
             return false;
         }
         let Some(root) = self.funcs.first() else {
@@ -2457,6 +2703,7 @@ impl Compiler {
                 let (is_const, tdz, decl_id, local_depth) =
                     (local.is_const, local.lexical, local.decl_id, local.depth);
                 let strict_only_const = local.is_strict_only_const;
+                let with_level = state.local_with_level(local);
                 let Some(slot) = local.ctx_slot else {
                     state.discovered_captures.insert(decl_id);
                     return Some(CtxRef {
@@ -2465,6 +2712,7 @@ impl Compiler {
                         is_const,
                         tdz,
                         strict_only_const,
+                        with_level,
                     });
                 };
                 depth += state.ctx_scopes_above(local_depth);
@@ -2474,6 +2722,7 @@ impl Compiler {
                     is_const,
                     tdz,
                     strict_only_const,
+                    with_level,
                 });
             }
             depth += self.funcs.get(j)?.active_ctx_count();
@@ -2491,6 +2740,7 @@ impl Compiler {
             is_const: cap.is_const,
             tdz: cap.tdz,
             strict_only_const: cap.strict_only_const,
+            with_level: cap.with_level,
         })
     }
 

@@ -228,8 +228,12 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         .map(|(_, env)| std::sync::Arc::clone(env));
     let frame_idx = vm.frames.len() - 1;
     let mut param_names = proto.eval_param_names.clone();
-    if !proto.is_strict && !proto.eval_lex_names.is_empty() && !body_has_use_strict(&source) {
-        param_names.extend(proto.eval_lex_names.iter().cloned());
+    let block_names = env.as_ref().map_or(&[][..], |env| &env.block_names);
+    if !proto.is_strict
+        && !(proto.eval_lex_names.is_empty() && block_names.is_empty())
+        && !body_has_use_strict(&source)
+    {
+        param_names.extend(proto.eval_lex_names.iter().chain(block_names).cloned());
     }
     let ctx = DirectEvalCtx {
         strict: proto.is_strict,
