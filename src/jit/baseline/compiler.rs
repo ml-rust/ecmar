@@ -2593,6 +2593,231 @@ mod x86_64_impl {
             }
         }
 
+        #[cfg(not(feature = "ic-check"))]
+        fn collect_private_entries(proto: &FunctionProto, ic_idx: u16) -> Vec<(u32, u32)> {
+            let Some(slot) = proto.ic_slot(usize::from(ic_idx)) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            match slot {
+                crate::ic::IcSlot::Empty => {}
+                crate::ic::IcSlot::MonoOwn(e) => {
+                    if e.slot != u32::MAX {
+                        out.push((e.shape.0, e.slot));
+                    }
+                }
+                crate::ic::IcSlot::Full(ic) => {
+                    if ic.state() == IcState::Megamorphic
+                        || ic.proto_count() != 0
+                        || ic.setter_count() != 0
+                    {
+                        return Vec::new();
+                    }
+                    for entry in ic.entries() {
+                        if out.len() >= 4 {
+                            break;
+                        }
+                        if entry.slot != u32::MAX {
+                            out.push((entry.shape.0, entry.slot));
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        /// Resolves overflow slot address for object header in `Rdx`.
+        /// On hit, leaves overflow cell handle in `R11`, overflow header pointer in `R9`,
+        /// and returns the byte offset inside the overflow cell (`24 + ov_idx * 8`).
+        #[cfg(not(feature = "ic-check"))]
+        fn emit_private_overflow_addr(&mut self, slot: u32, miss: &mut Vec<usize>) -> Option<i32> {
+            let ov_idx = slot.checked_sub(INLINE_PROP_SLOTS as u32)?;
+            let ov_off = 24i32.checked_add(i32::try_from(ov_idx.checked_mul(8)?).ok()?)?;
+            let ov_idx_i32 = i32::try_from(ov_idx).ok()?;
+
+            self.a.mov_rm32(Reg::R11, Reg::Rdx, ARENA_HDR_STORAGE);
+            self.a.test_rr32(Reg::R11, Reg::R11);
+            miss.push(self.a.jcc_rel32(Cond::E));
+
+            self.a.mov_rm(Reg::R9, CTX, OFF_ARENA_BASE);
+            self.a.mov_rm32(Reg::R10, CTX, OFF_ARENA_MASK);
+            self.a.and_rr32(Reg::R10, Reg::R11);
+            self.a.shl_ri8(Reg::R10, 3);
+            self.a.add_rr(Reg::R9, Reg::R10);
+
+            self.a.mov_rm32(Reg::R10, Reg::R9, 16);
+            self.a.cmp_ri32(Reg::R10, ov_idx_i32);
+            miss.push(self.a.jcc_rel32(Cond::Be));
+            Some(ov_off)
+        }
+
+        fn emit_get_private(
+            &mut self,
+            proto: &FunctionProto,
+            pc: u32,
+            dst: u16,
+            obj: u16,
+            ic_idx: u16,
+        ) {
+            #[cfg(feature = "ic-check")]
+            {
+                let _ = (proto, dst, obj, ic_idx);
+                self.emit_single_op(pc);
+            }
+            #[cfg(not(feature = "ic-check"))]
+            {
+                let entries = Self::collect_private_entries(proto, ic_idx);
+                if entries.is_empty() {
+                    self.emit_single_op(pc);
+                    return;
+                }
+
+                let mut done_jumps = Vec::new();
+                let mut miss = Vec::new();
+
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+                self.emit_guard_handle_prefix(OBJECT_HANDLE_PREFIX, &mut miss);
+                self.emit_arena_hdr(&mut miss);
+
+                self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+                self.a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+                self.a.and_rr32(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
+                let last = entries.len() - 1;
+                for (idx, &(shape, slot)) in entries.iter().enumerate() {
+                    self.a.cmp_ri32(Reg::Rcx, shape as i32);
+                    let next_entry = if idx < last {
+                        Some(self.a.jcc_rel32(Cond::Ne))
+                    } else {
+                        miss.push(self.a.jcc_rel32(Cond::Ne));
+                        None
+                    };
+
+                    self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_OBJ_SLOT_LEN);
+                    self.a.cmp_ri32(Reg::R9, slot as i32);
+                    miss.push(self.a.jcc_rel32(Cond::Be));
+
+                    if (slot as usize) < INLINE_PROP_SLOTS {
+                        let off = ARENA_OBJ_INLINE_SLOTS + (slot as i32) * 8;
+                        self.a.mov_rm(Reg::Rax, Reg::Rdx, off);
+                        self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                        emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
+                        done_jumps.push(self.a.jmp_rel32());
+                    } else if let Some(ov_off) = self.emit_private_overflow_addr(slot, &mut miss) {
+                        self.a.mov_rm(Reg::Rax, Reg::R9, ov_off);
+                        self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+                        emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
+                        done_jumps.push(self.a.jmp_rel32());
+                    } else {
+                        miss.push(self.a.jmp_rel32());
+                    }
+
+                    if let Some(ne) = next_entry {
+                        let next_pos = self.a.pos();
+                        self.a.patch_rel32(ne, next_pos);
+                    }
+                }
+
+                let slow_pos = self.a.pos();
+                for p in miss {
+                    self.a.patch_rel32(p, slow_pos);
+                }
+                self.emit_single_op(pc);
+
+                let done_pos = self.a.pos();
+                for j in done_jumps {
+                    self.a.patch_rel32(j, done_pos);
+                }
+            }
+        }
+
+        fn emit_set_private(
+            &mut self,
+            proto: &FunctionProto,
+            pc: u32,
+            obj: u16,
+            val: u16,
+            ic_idx: u16,
+        ) {
+            #[cfg(feature = "ic-check")]
+            {
+                let _ = (proto, obj, val, ic_idx);
+                self.emit_single_op(pc);
+            }
+            #[cfg(not(feature = "ic-check"))]
+            {
+                let entries = Self::collect_private_entries(proto, ic_idx);
+                if entries.is_empty() {
+                    self.emit_single_op(pc);
+                    return;
+                }
+
+                let mut done_jumps = Vec::new();
+                let mut miss = Vec::new();
+
+                self.a.mov_rm(Reg::Rax, REGS, reg_off(obj));
+                self.emit_guard_handle_prefix(OBJECT_HANDLE_PREFIX, &mut miss);
+                self.emit_arena_hdr(&mut miss);
+
+                self.a.movzx_rm8(Reg::R9, Reg::Rdx, ARENA_HDR_FLAGS);
+                self.a.mov_ri32(Reg::R10, ARENA_FLAG_DICT_MODE);
+                self.a.and_rr32(Reg::R9, Reg::R10);
+                miss.push(self.a.jcc_rel32(Cond::Ne));
+
+                self.a.mov_rr(Reg::R8, Reg::Rcx);
+                self.a.mov_rm32(Reg::Rcx, Reg::Rdx, ARENA_HDR_SHAPE);
+                let last = entries.len() - 1;
+                for (idx, &(shape, slot)) in entries.iter().enumerate() {
+                    self.a.cmp_ri32(Reg::Rcx, shape as i32);
+                    let next_entry = if idx < last {
+                        Some(self.a.jcc_rel32(Cond::Ne))
+                    } else {
+                        miss.push(self.a.jcc_rel32(Cond::Ne));
+                        None
+                    };
+
+                    self.a.mov_rm32(Reg::R9, Reg::Rdx, ARENA_OBJ_SLOT_LEN);
+                    self.a.cmp_ri32(Reg::R9, slot as i32);
+                    miss.push(self.a.jcc_rel32(Cond::Be));
+
+                    if (slot as usize) < INLINE_PROP_SLOTS {
+                        self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
+                        let off = ARENA_OBJ_INLINE_SLOTS + (slot as i32) * 8;
+                        self.a.mov_mr(Reg::Rdx, off, Reg::Rcx);
+                        self.emit_arena_write_barrier(Reg::R8, Reg::Rdx, Reg::Rcx);
+                        emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
+                        done_jumps.push(self.a.jmp_rel32());
+                    } else if let Some(ov_off) = self.emit_private_overflow_addr(slot, &mut miss) {
+                        self.a.mov_rm(Reg::Rcx, REGS, reg_off(val));
+                        self.a.mov_mr(Reg::R9, ov_off, Reg::Rcx);
+                        self.emit_arena_write_barrier(Reg::R11, Reg::R9, Reg::Rcx);
+                        emit_inc_ctx_u64(&mut self.a, OFF_IC_HITS);
+                        done_jumps.push(self.a.jmp_rel32());
+                    } else {
+                        miss.push(self.a.jmp_rel32());
+                    }
+
+                    if let Some(ne) = next_entry {
+                        let next_pos = self.a.pos();
+                        self.a.patch_rel32(ne, next_pos);
+                    }
+                }
+
+                let slow_pos = self.a.pos();
+                for p in miss {
+                    self.a.patch_rel32(p, slow_pos);
+                }
+                self.emit_single_op(pc);
+
+                let done_pos = self.a.pos();
+                for j in done_jumps {
+                    self.a.patch_rel32(j, done_pos);
+                }
+            }
+        }
+
         fn emit_get_index(&mut self, proto: &FunctionProto, pc: u32, dst: u16, obj: u16, key: u16) {
             let fb = proto.index_feedback.get(pc as usize).copied().unwrap_or(0);
             if fb == 0 {
@@ -4519,6 +4744,12 @@ mod x86_64_impl {
                     val,
                     ic_idx,
                 } => e.emit_set_prop_ic(proto, pc, obj, name_idx, val, ic_idx, true),
+                OpCode::GetPrivate {
+                    dst, obj, ic_idx, ..
+                } => e.emit_get_private(proto, pc, dst, obj, ic_idx),
+                OpCode::SetPrivate {
+                    obj, val, ic_idx, ..
+                } => e.emit_set_private(proto, pc, obj, val, ic_idx),
                 OpCode::PrepareIndexKey { obj, key } => e.emit_prepare_index_key(pc, obj, key),
                 OpCode::GetIndex { dst, obj, key } => e.emit_get_index(proto, pc, dst, obj, key),
                 OpCode::SetIndex { obj, key, val } => e.emit_set_index(proto, pc, obj, key, val),
