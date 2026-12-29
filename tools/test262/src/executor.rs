@@ -106,6 +106,18 @@ fn should_skip(fm: &Frontmatter, opts: &ExecOptions) -> Option<String> {
     None
 }
 
+/// Returns the per-case timeout in milliseconds, applying stress-mode overrides
+/// for known deep-chain tests that perform thousands of full GCs under `--gc-stress`.
+pub fn effective_timeout_ms(rel_path: &str, opts: &ExecOptions) -> u64 {
+    if opts.timeout_ms == 0 {
+        return 0;
+    }
+    if opts.gc_stress && rel_path == "staging/sm/regress/regress-1507322-deep-weakmap.js" {
+        return opts.timeout_ms.max(300_000);
+    }
+    opts.timeout_ms
+}
+
 fn execute_in_realm(
     full_path: &Path,
     rel_path: &str,
@@ -147,10 +159,11 @@ fn execute_in_realm(
             }
         }
     }
-    let _stop_guard = if opts.timeout_ms > 0 {
+    let case_timeout_ms = effective_timeout_ms(rel_path, opts);
+    let _stop_guard = if case_timeout_ms > 0 {
         let stop_handle = realm.stop_handle();
         let stop_turn = realm.begin_turn();
-        let timeout = Duration::from_millis(opts.timeout_ms);
+        let timeout = Duration::from_millis(case_timeout_ms);
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let join = std::thread::spawn(move || {
             if matches!(

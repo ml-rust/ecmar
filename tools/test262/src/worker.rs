@@ -276,8 +276,6 @@ pub fn run_pool(
     let worker_count = workers.max(1);
     let exe = std::env::current_exe()
         .map_err(|err| format!("failed to locate current executable: {err}"))?;
-    let hard_timeout = (opts.timeout_ms > 0)
-        .then(|| Duration::from_millis(opts.timeout_ms.saturating_add(HARD_TIMEOUT_GRACE_MS)));
 
     let queue = Arc::new(Mutex::new(VecDeque::from(cases)));
     let results = Arc::new(Mutex::new(Vec::<CaseResult>::new()));
@@ -312,6 +310,11 @@ pub fn run_pool(
                 }
 
                 while let Some(key) = chunk.pop_front() {
+                    let case_timeout_ms =
+                        crate::executor::effective_timeout_ms(&key.path, &opts);
+                    let hard_timeout = (case_timeout_ms > 0).then(|| {
+                        Duration::from_millis(case_timeout_ms.saturating_add(HARD_TIMEOUT_GRACE_MS))
+                    });
                     match proc.execute(&key, hard_timeout) {
                         Ok(res) => local_results.push(res),
                         Err(exec_err) => {

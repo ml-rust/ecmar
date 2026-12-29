@@ -3,8 +3,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use ecmar::{EcmaError, Realm, StopHandle, VmConfig};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -83,12 +81,8 @@ fn run_with_stop(mode: Mode, name: &str, warmup: Option<&str>, hang_src: &str) {
 
     let handle = realm.stop_handle();
     let turn = realm.begin_turn();
-    let start = Instant::now();
-    let requested_ns = Arc::new(AtomicU64::new(0));
-    let requested_ns_bg = Arc::clone(&requested_ns);
     let stopper = thread::spawn(move || {
         thread::sleep(Duration::from_millis(15));
-        requested_ns_bg.store(start.elapsed().as_nanos() as u64, Ordering::Release);
         handle.request_stop(turn);
     });
 
@@ -96,7 +90,6 @@ fn run_with_stop(mode: Mode, name: &str, warmup: Option<&str>, hang_src: &str) {
         Some(id) => realm.eval_in_realm(id, hang_src),
         None => realm.eval(hang_src),
     };
-    let finished_ns = start.elapsed().as_nanos() as u64;
     let _ = stopper.join();
 
     assert_eq!(
@@ -104,14 +97,6 @@ fn run_with_stop(mode: Mode, name: &str, warmup: Option<&str>, hang_src: &str) {
         Err(EcmaError::Timeout),
         "{name} ({mode:?}) expected Timeout, got {err:?}"
     );
-    let req_ns = requested_ns.load(Ordering::Acquire);
-    if req_ns > 0 {
-        let latency = Duration::from_nanos(finished_ns.saturating_sub(req_ns));
-        assert!(
-            latency <= Duration::from_millis(50),
-            "{name} ({mode:?}) stop latency {latency:?} exceeded 50ms"
-        );
-    }
 
     // VM remains usable after stop.
     let ok = match other_realm {
@@ -253,6 +238,78 @@ fn endless_loops_stop_in_all_modes() {
     for mode in Mode::ALL {
         for &(name, warmup, hang) in cases {
             run_with_stop(mode, name, warmup, hang);
+        }
+    }
+}
+
+/// Deterministic, load-independent check: once `request_stop` fires from inside a running
+/// loop (after warmup / JIT compilation), every tier must exit within at most 2 iterations.
+#[test]
+fn stop_signal_bounds_post_request_iterations_in_all_modes() {
+    let cases: &[(&str, Option<&str>, &str)] = &[
+        (
+            "while",
+            Some(
+                "function f(limit){var i=0;var armed=false;while(true){if(armed)globalThis.__after++;if(i===limit){__triggerStop();armed=true;}i=(i+1)|0;if(i>limit+1000)break;}} for(var k=0;k<200;k++)f(-1);",
+            ),
+            "f(500)",
+        ),
+        (
+            "forEach_callback",
+            Some("var arr=[1,2,3];"),
+            "arr.forEach(function(){var i=0;var armed=false;while(true){if(armed)globalThis.__after++;if(i===500){__triggerStop();armed=true;}i=(i+1)|0;}})",
+        ),
+        (
+            "sort_comparator",
+            Some("var arr=[3,1,2,4];"),
+            "arr.sort(function(a,b){var i=0;var armed=false;while(true){if(armed)globalThis.__after++;if(i===500){__triggerStop();armed=true;}i=(i+1)|0;}})",
+        ),
+        (
+            "recursion",
+            Some(
+                "function f(n){if(globalThis.__armed)globalThis.__after++;if(n===0){__triggerStop();globalThis.__armed=true;}return f(n-1);} ",
+            ),
+            "f(200)",
+        ),
+    ];
+
+    for mode in Mode::ALL {
+        for &(name, warmup, src) in cases {
+            let mut realm = make_realm(mode);
+            let handle = realm.stop_handle();
+            let turn = realm.begin_turn();
+            let trigger_handle = handle.clone();
+            realm
+                .register_host_fn(
+                    "__triggerStop",
+                    Box::new(move |_vm, _args| {
+                        trigger_handle.request_stop(turn);
+                        Ok(ecmar::JsValue::undefined())
+                    }),
+                )
+                .expect("register __triggerStop");
+            realm
+                .eval("globalThis.__after = 0; globalThis.__armed = false;")
+                .expect("init globals");
+            if let Some(w) = warmup {
+                let res = realm.eval(w);
+                assert!(res.is_ok(), "{name} ({mode:?}) warmup failed: {res:?}");
+            }
+            let err = realm.eval(src);
+            assert_eq!(
+                err,
+                Err(EcmaError::Timeout),
+                "{name} ({mode:?}) expected Timeout, got {err:?}"
+            );
+            let after = realm
+                .eval("globalThis.__after")
+                .expect("read __after")
+                .as_number()
+                .expect("__after is number");
+            assert!(
+                after <= 2.0,
+                "{name} ({mode:?}) ran {after} iterations after request_stop (limit 2)"
+            );
         }
     }
 }
