@@ -22,6 +22,7 @@
 //! | `LiveProtoIc` base (`iconst`) & `LiveProtoIc::cell_ptr` | `FunctionProto::live_proto_ics` (`Box<[LiveProtoIc]>`) & `Arc<ValidityCell>` | Replacing/dropping `live_proto_ics` while compiled code runs | Fixed-size `Box` updated in place; bg compile checks base stability |
 //! | Baked `ValidityCell::version_ptr()` (`iconst`) | `CompiledNativeFn::validity_cells` (`Box<[Arc<ValidityCell>]>`) | Dropping compiled function | Pinned by `CompiledNativeFn::validity_cells` for code lifetime |
 //! | `DictReadIc::dict_ptr` (`iconst`) | `Box<DictProperties>` in `Heap::side_tables().dict_props` | GC collecting object or leaving dict mode | GC sweep clears `proto.dict_read_ics` and invalidates compiled code |
+//! | `OBJ_INLINE_OFFSET` on `DICT_MODE` `Object` cells | `Box<DictProperties>` in `Heap::side_tables().dict_props` | GC collecting object | Valid while cell is live; `Box<DictProperties>` never moves and is freed only when the cell is swept |
 //! | `DirectCallTarget::fn_ptr` / `construct_fn_ptr` | `ExecMem` in `Vm::jit_table` | Eviction / GC invalidation | Loaded fresh from `direct_targets_ptr` per call; nulled on eviction |
 //! | `SharedBaselineStubs` | Process-wide `LazyLock<Option<SharedBaselineStubs>>` | Never | Immutable `'static` RX mapping |
 

@@ -622,6 +622,96 @@ check('dynamic_rope_slice_keys', function() {
     var rRope = getKey(cache, rope);
     return [rConcat, rConcatExpr, rSlice1, rSlice2, rRope];
 });
+
+// 6. Hot key redefined data -> getter, overwritten in-place, deleted exposing proto
+check('redefine_overwrite_delete_proto', function() {
+    var d = {};
+    for (var i = 0; i < 80; i++) d['k' + i] = i;
+    function getKey(obj, k) { return obj[k]; }
+    for (var i = 0; i < 600; i++) getKey(d, 'k' + (i % 80));
+
+    var rBefore = getKey(d, 'k5');
+    var hits = 0;
+    Object.defineProperty(d, 'k5', {
+        get: function() { return ++hits; },
+        configurable: true
+    });
+    var rGet1 = getKey(d, 'k5');
+    var rGet2 = getKey(d, 'k5');
+    Object.defineProperty(d, 'k5', {
+        value: 'back_to_data',
+        writable: true,
+        enumerable: true,
+        configurable: true
+    });
+    var rBack = getKey(d, 'k5');
+
+    d['k10'] = 'updated10';
+    var rUpdated = getKey(d, 'k10');
+    var rOther = getKey(d, 'k11');
+
+    var proto = { k20: 'from_custom_proto' };
+    Object.setPrototypeOf(d, proto);
+    var rOwnBeforeDel = getKey(d, 'k20');
+    delete d['k20'];
+    var rCustomProto = getKey(d, 'k20');
+
+    Object.prototype.__plan39_dprop__ = 'from_obj_proto';
+    d['__plan39_dprop__'] = 'own_shadow';
+    var rShadow = getKey(d, '__plan39_dprop__');
+    delete d['__plan39_dprop__'];
+    Object.setPrototypeOf(d, Object.prototype);
+    var rObjProto = getKey(d, '__plan39_dprop__');
+    delete Object.prototype.__plan39_dprop__;
+
+    return [rBefore, rGet1, rGet2, hits, rBack, rUpdated, rOther, rOwnBeforeDel, rCustomProto, rShadow, rObjProto];
+});
+
+// 7. globalThis forced into dictionary mode (>70 globals) with getters and delete
+check('global_dict_getter_delete', function() {
+    for (var i = 0; i < 80; i++) {
+        globalThis['__p39g_' + i] = i * 2;
+    }
+    function getKey(obj, k) { return obj[k]; }
+    for (var i = 0; i < 600; i++) getKey(globalThis, '__p39g_' + (i % 80));
+
+    var rBefore = getKey(globalThis, '__p39g_5');
+    var gHits = 0;
+    Object.defineProperty(globalThis, '__p39g_5', {
+        get: function() { return 100 + (++gHits); },
+        configurable: true
+    });
+    var rGet1 = getKey(globalThis, '__p39g_5');
+    var rGet2 = getKey(globalThis, '__p39g_5');
+    globalThis['__p39g_6'] = 'g_updated';
+    var rUpdated = getKey(globalThis, '__p39g_6');
+    delete globalThis['__p39g_7'];
+    var rDeleted = getKey(globalThis, '__p39g_7') === undefined;
+    for (var i = 0; i < 80; i++) delete globalThis['__p39g_' + i];
+    return [rBefore, rGet1, rGet2, gHits, rUpdated, rDeleted];
+});
+
+// 8. Array-index string keys ("0", "12") and >500 keys (multiple resizes + probe chains)
+check('array_index_and_resize', function() {
+    var d = {};
+    for (var i = 0; i < 550; i++) d[String(i)] = 'n' + i;
+    function getKey(obj, k) { return obj[k]; }
+    for (var i = 0; i < 600; i++) getKey(d, String(i % 550));
+
+    var r0 = getKey(d, '0');
+    var r12 = getKey(d, '12');
+    var r549 = getKey(d, '549');
+    d['0'] = 'n0_new';
+    var r0New = getKey(d, '0');
+    delete d['12'];
+    var r12Del = getKey(d, '12') === undefined;
+
+    for (var i = 550; i < 1100; i++) d['k' + i] = 'x' + i;
+    var rOld = getKey(d, '333');
+    var rNew = getKey(d, 'k' + 1099);
+    var rDyn = getKey(d, 'k' + (700 + 77));
+    return [r0, r12, r549, r0New, r12Del, rOld, rNew, rDyn];
+});
 "#;
 
 const DICT_GET_INDEX_EXPECTED: &str = "\
@@ -629,7 +719,10 @@ missing_undef_delete [\"v42\",true,true,true,\"proto_val\",true]
 accessors_and_inherited [\"G\",true,true]
 non_string_keys [\"sym_val\",true,\"RangeError:key_boom\",\"v15\",1,true,\"zero\",true,\"N\",true,\"U\"]
 non_dict_objects [\"v1\",\"shape_v1\",[\"a0\",\"a1\",2],\"proxy:id1\",\"glob_val\",[\"a\",3],\"TypeError\",\"TypeError\",\"v2\"]
-dynamic_rope_slice_keys [\"v12\",\"v56\",\"v5\",\"v499\",\"v321\"]";
+dynamic_rope_slice_keys [\"v12\",\"v56\",\"v5\",\"v499\",\"v321\"]
+redefine_overwrite_delete_proto [5,1,2,2,\"back_to_data\",\"updated10\",11,20,\"from_custom_proto\",\"own_shadow\",\"from_obj_proto\"]
+global_dict_getter_delete [10,101,102,2,\"g_updated\",true]
+array_index_and_resize [\"n0\",\"n12\",\"n549\",\"n0_new\",true,\"n333\",\"x1099\",\"x777\"]";
 
 #[test]
 fn plan39_call_apply_args_guards() {

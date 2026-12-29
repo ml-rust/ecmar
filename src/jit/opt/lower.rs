@@ -18,14 +18,14 @@ use cranelift_frontend::{FunctionBuilder, Variable};
 use crate::gc::header::{CellFlags, CellState, encode_word0};
 use crate::gc::size_class::SizeClass;
 use crate::heap::arena_store::{
-    INLINE_ARRAY_CAP, OBJ_FLAG_HOST_COLLECTION_OVERRIDE, OBJ_SLOT_LEN_OFFSET, TA_FLAG_WRITABLE,
-    inline_array_cell_words,
+    INLINE_ARRAY_CAP, OBJ_FLAG_HOST_COLLECTION_OVERRIDE, OBJ_INLINE_OFFSET, OBJ_SLOT_LEN_OFFSET,
+    TA_FLAG_WRITABLE, inline_array_cell_words,
 };
 use crate::heap::{
-    ARRAY_FLAG_INLINE, FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_TA_F32, FAST_META_TA_F64,
-    FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8, FAST_META_TA_U8C,
-    FAST_META_TA_U16, FAST_META_TA_U32, FN_FLAG_DIRECT, FN_STATE_BOUND_THIS, FN_STATE_OFFSET,
-    FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS, OBJ_CELL_WORDS, STR_FLAG_ASCII,
+    ARRAY_FLAG_INLINE, DictProperties, FAST_META_ARRAY, FAST_META_INLINE_ARRAY, FAST_META_TA_F32,
+    FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8,
+    FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32, FN_FLAG_DIRECT, FN_STATE_BOUND_THIS,
+    FN_STATE_OFFSET, FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS, OBJ_CELL_WORDS, STR_FLAG_ASCII,
     STR_FLAT_DATA_BYTE_OFFSET, STR_HASH_BYTE_OFFSET, STR_KIND_FLAT_ASCII, STR_KIND_LARGE_FLAT,
     STR_KIND_MASK, STR_KIND_PART, STR_KIND_ROPE, STR_UTF16_LEN_BYTE_OFFSET,
 };
@@ -8850,9 +8850,9 @@ impl<'a> LowerState<'a> {
                 let flags = builder
                     .ins()
                     .load(types::I8, MemFlagsData::trusted(), obj_hdr, 7);
-                let host_bit = builder
-                    .ins()
-                    .band_imm_s(flags, i64::from(OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits()));
+                let host_mask =
+                    OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits() | CellFlags::HAS_HOST_DATA.bits();
+                let host_bit = builder.ins().band_imm_s(flags, i64::from(host_mask));
                 let not_host = builder.ins().icmp_imm_s(IntCC::Equal, host_bit, 0);
                 let check_dict_blk = builder.create_block();
                 builder
@@ -8871,6 +8871,138 @@ impl<'a> LowerState<'a> {
                     .brif(is_dict, dict_blk, &[], probe_pre_blk, &[]);
 
                 builder.switch_to_block(dict_blk);
+                let dict_leaf_blk = builder.create_block();
+                builder.set_cold_block(dict_leaf_blk);
+                let dkey_hdr = self.emit_arena_hdr(builder, key_cell);
+                let d_atom_p1 =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), dkey_hdr, 8);
+                let has_atom = builder.ins().icmp_imm_s(IntCC::NotEqual, d_atom_p1, 0);
+                let dict_ptr_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(has_atom, dict_ptr_blk, &[], dict_leaf_blk, &[]);
+
+                builder.switch_to_block(dict_ptr_blk);
+                let dict_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    obj_hdr,
+                    (OBJ_INLINE_OFFSET * 8) as i32,
+                );
+                let has_dict_ptr = builder.ins().icmp_imm_s(IntCC::NotEqual, dict_ptr, 0);
+                let dict_ok_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(has_dict_ptr, dict_ok_blk, &[], dict_leaf_blk, &[]);
+
+                builder.switch_to_block(dict_ok_blk);
+                let fast_ok = builder.ins().load(
+                    types::I8,
+                    MemFlagsData::trusted(),
+                    dict_ptr,
+                    DictProperties::FAST_OK_OFFSET as i32,
+                );
+                let is_fast_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, fast_ok, 0);
+                let dict_fast_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(is_fast_ok, dict_fast_blk, &[], miss_blk, &[]);
+
+                builder.switch_to_block(dict_fast_blk);
+                let fast_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    dict_ptr,
+                    DictProperties::FAST_PTR_OFFSET as i32,
+                );
+                let has_fast_ptr = builder.ins().icmp_imm_s(IntCC::NotEqual, fast_ptr, 0);
+                let dict_probe_pre = builder.create_block();
+                builder
+                    .ins()
+                    .brif(has_fast_ptr, dict_probe_pre, &[], miss_blk, &[]);
+
+                builder.switch_to_block(dict_probe_pre);
+                let fast_mask = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    dict_ptr,
+                    DictProperties::FAST_MASK_OFFSET as i32,
+                );
+                let hash_mul = builder.ins().iconst(types::I32, 0x9E37_79B1_i64);
+                let raw_hash = builder.ins().imul(d_atom_p1, hash_mul);
+                let slot0 = builder.ins().band(raw_hash, fast_mask);
+                let max_probes = builder.ins().iconst(types::I32, 8);
+                let probe_loop = builder.create_block();
+                let slot_param = builder.append_block_param(probe_loop, types::I32);
+                let left_param = builder.append_block_param(probe_loop, types::I32);
+                builder.ins().jump(
+                    probe_loop,
+                    &[BlockArg::Value(slot0), BlockArg::Value(max_probes)],
+                );
+
+                builder.switch_to_block(probe_loop);
+                let slot_idx_ptr = self.idx_to_ptr(builder, slot_param);
+                let slot_byte_off = builder.ins().ishl_imm_s(slot_idx_ptr, 3);
+                let slot_addr = builder.ins().iadd(fast_ptr, slot_byte_off);
+                let slot_word =
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlagsData::trusted(), slot_addr, 0);
+                let cur_atom = builder.ins().ireduce(types::I32, slot_word);
+                let matched = builder.ins().icmp(IntCC::Equal, cur_atom, d_atom_p1);
+                let hit_blk = builder.create_block();
+                let not_hit_blk = builder.create_block();
+                builder.ins().brif(matched, hit_blk, &[], not_hit_blk, &[]);
+
+                builder.switch_to_block(hit_blk);
+                let entry_idx_u64 = builder.ins().ushr_imm_u(slot_word, 32);
+                let entry_idx_ptr = if self.ptr_ty == types::I64 {
+                    entry_idx_u64
+                } else {
+                    builder.ins().ireduce(self.ptr_ty, entry_idx_u64)
+                };
+                let entries_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    dict_ptr,
+                    DictProperties::ENTRIES_PTR_OFFSET as i32,
+                );
+                let entry_stride = builder
+                    .ins()
+                    .iconst(self.ptr_ty, DictProperties::ENTRY_STRIDE as i64);
+                let entry_off = builder.ins().imul(entry_idx_ptr, entry_stride);
+                let entry_addr = builder.ins().iadd(entries_ptr, entry_off);
+                let hit_val = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    entry_addr,
+                    DictProperties::ENTRY_VALUE_OFFSET as i32,
+                );
+                builder.ins().jump(done_blk, &[BlockArg::Value(hit_val)]);
+
+                builder.switch_to_block(not_hit_blk);
+                let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, cur_atom, 0);
+                let step_blk = builder.create_block();
+                builder.ins().brif(is_empty, miss_blk, &[], step_blk, &[]);
+
+                builder.switch_to_block(step_blk);
+                let next_left = builder.ins().iadd_imm_s(left_param, -1);
+                let keep_going = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThan, next_left, 0);
+                let next_slot_raw = builder.ins().iadd_imm_s(slot_param, 1);
+                let next_slot = builder.ins().band(next_slot_raw, fast_mask);
+                builder.ins().brif(
+                    keep_going,
+                    probe_loop,
+                    &[BlockArg::Value(next_slot), BlockArg::Value(next_left)],
+                    dict_leaf_blk,
+                    &[],
+                );
+
+                builder.switch_to_block(dict_leaf_blk);
                 let leaf_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),

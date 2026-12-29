@@ -555,12 +555,30 @@ pub const PROTO_DICT_MODE_THRESHOLD: usize = 128;
 /// Entry stored in [`DictProperties::entries`].
 pub type DictEntry = (PropertyKey, JsValue, Option<PropertyDescriptor>);
 
+/// Open-addressed probe slot for inline JIT dictionary string lookups.
+///
+/// Only own data properties keyed by interned `PropertyKey::String(atom)` with
+/// `atom.0 < u32::MAX` are inserted; accessors, symbols, private names, and
+/// non-ordinary cells (`fast_ok == 0`) are excluded so the inline probe returns
+/// only guaranteed own data values.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DictFastSlot {
+    /// `atom.0 + 1`, or `0` for an empty slot.
+    pub atom_plus1: u32,
+    /// Index into [`DictProperties::entries`].
+    pub entry_idx: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DictFastSlot>() == 8);
+
 /// Insertion-ordered dictionary storage for objects with many or dynamic properties.
 ///
 /// Entries include private names ([`PropertyKey::Private`]). Enumeration must skip them.
 ///
-/// `#[repr(C)]` keeps `version` and `entries_ptr` at fixed offsets for inline dictionary-read
-/// ICs emitted by Cranelift. Always stored behind a `Box<DictProperties>` in `SideTables`.
+/// `#[repr(C)]` keeps `version`, `entries_ptr`, and fast-probe fields at fixed offsets for
+/// inline dictionary-read ICs emitted by Cranelift. Always stored behind a
+/// `Box<DictProperties>` in `SideTables`.
 #[repr(C)]
 #[derive(Debug, Default)]
 pub struct DictProperties {
@@ -569,10 +587,20 @@ pub struct DictProperties {
     pub version: u64,
     /// Cached raw address of `entries.as_ptr()` (`0` when empty or uninitialized).
     pub entries_ptr: usize,
+    /// Cached raw address of `fast_slots.as_ptr()` (`0` when empty or disabled).
+    pub fast_ptr: usize,
+    /// Power-of-two mask (`fast_slots.len() - 1`, or `0` when empty).
+    pub fast_mask: u32,
+    /// `1` for ordinary non-global, non-host dict objects eligible for inline probing.
+    pub fast_ok: u8,
+    /// Explicit padding to keep `#[repr(C)]` layout stable.
+    pub _fast_pad: [u8; 3],
     /// Insertion-ordered `(key, value, optional_descriptor)` entries.
     pub entries: Vec<DictEntry>,
     /// Index into `entries` keyed by property key for O(1) lookup.
     pub index: FxHashMap<PropertyKey, usize>,
+    /// Flat open-addressed string-atom probe table for inline JIT `GetIndex`.
+    pub fast_slots: Vec<DictFastSlot>,
 }
 
 impl DictProperties {
@@ -580,6 +608,14 @@ impl DictProperties {
     pub const VERSION_OFFSET: usize = std::mem::offset_of!(Self, version);
     /// Byte offset of `entries_ptr` from a `*const DictProperties`.
     pub const ENTRIES_PTR_OFFSET: usize = std::mem::offset_of!(Self, entries_ptr);
+    /// Byte offset of `fast_ptr` from a `*const DictProperties`.
+    pub const FAST_PTR_OFFSET: usize = std::mem::offset_of!(Self, fast_ptr);
+    /// Byte offset of `fast_mask` from a `*const DictProperties`.
+    pub const FAST_MASK_OFFSET: usize = std::mem::offset_of!(Self, fast_mask);
+    /// Byte offset of `fast_ok` from a `*const DictProperties`.
+    pub const FAST_OK_OFFSET: usize = std::mem::offset_of!(Self, fast_ok);
+    /// Byte stride of each [`DictFastSlot`].
+    pub const FAST_SLOT_STRIDE: usize = 8;
     /// Byte stride of each entry in `entries`.
     pub const ENTRY_STRIDE: usize = std::mem::size_of::<DictEntry>();
     /// Byte offset of the `JsValue` field inside each [`DictEntry`].
@@ -590,6 +626,65 @@ impl DictProperties {
     pub fn bump_version(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.entries_ptr = self.entries.as_ptr() as usize;
+    }
+
+    /// Rebuilds the flat probe table for own data string properties.
+    pub fn rebuild_fast_slots(&mut self) {
+        if self.entries.is_empty() || self.fast_ok == 0 {
+            self.fast_slots.clear();
+            self.fast_ptr = 0;
+            self.fast_mask = 0;
+            return;
+        }
+        let cap = self
+            .entries
+            .len()
+            .saturating_mul(2)
+            .next_power_of_two()
+            .max(16);
+        let mut table = vec![DictFastSlot::default(); cap];
+        let mask = (cap - 1) as u32;
+        for (idx, (k, _, desc)) in self.entries.iter().enumerate() {
+            if let PropertyKey::String(a) = *k
+                && a.0 < u32::MAX
+                && desc.is_none_or(|d| matches!(d.kind, PropertyKind::Data))
+            {
+                let atom_p1 = a.0 + 1;
+                let mut slot = atom_p1.wrapping_mul(0x9E37_79B1) & mask;
+                while table.get(slot as usize).is_some_and(|s| s.atom_plus1 != 0) {
+                    slot = slot.wrapping_add(1) & mask;
+                }
+                if let Some(cell) = table.get_mut(slot as usize) {
+                    *cell = DictFastSlot {
+                        atom_plus1: atom_p1,
+                        entry_idx: idx as u32,
+                    };
+                }
+            }
+        }
+        self.fast_slots = table;
+        self.fast_ptr = self.fast_slots.as_ptr() as usize;
+        self.fast_mask = mask;
+    }
+
+    /// Inserts a single own data string entry into the existing non-full probe table.
+    #[inline]
+    fn insert_fast_slot(&mut self, atom_p1: u32, entry_idx: u32) {
+        let mask = self.fast_mask;
+        let mut slot = atom_p1.wrapping_mul(0x9E37_79B1) & mask;
+        while self
+            .fast_slots
+            .get(slot as usize)
+            .is_some_and(|s| s.atom_plus1 != 0)
+        {
+            slot = slot.wrapping_add(1) & mask;
+        }
+        if let Some(cell) = self.fast_slots.get_mut(slot as usize) {
+            *cell = DictFastSlot {
+                atom_plus1: atom_p1,
+                entry_idx,
+            };
+        }
     }
 
     /// Returns the entry index for `key`, if present.
@@ -644,6 +739,9 @@ impl DictProperties {
                     desc_changed = true;
                 }
             }
+            if desc_changed {
+                self.rebuild_fast_slots();
+            }
             if desc_changed || self.entries_ptr != self.entries.as_ptr() as usize {
                 self.bump_version();
             }
@@ -653,6 +751,18 @@ impl DictProperties {
         self.index.insert(key, idx);
         self.entries.push((key, value, desc));
         self.bump_version();
+        if self.fast_ok != 0 {
+            if self.fast_slots.is_empty()
+                || self.entries.len().saturating_mul(2) >= self.fast_slots.len()
+            {
+                self.rebuild_fast_slots();
+            } else if let PropertyKey::String(a) = key
+                && a.0 < u32::MAX
+                && desc.is_none_or(|d| matches!(d.kind, PropertyKind::Data))
+            {
+                self.insert_fast_slot(a.0 + 1, idx as u32);
+            }
+        }
         (idx, true)
     }
 
@@ -666,6 +776,7 @@ impl DictProperties {
             }
         }
         self.bump_version();
+        self.rebuild_fast_slots();
         Some((val, desc))
     }
 
@@ -2619,8 +2730,35 @@ impl Heap {
             self.global_cells.push(cell);
         }
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_SPARSE_DATA, true);
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            self.sync_dict_cell_meta(cell);
+        }
         #[cfg(feature = "jit")]
         self.refresh_root_global_dict_cache();
+    }
+
+    /// Synchronizes `DictProperties::fast_ok`/probe table and caches the boxed
+    /// `DictProperties` raw pointer in `OBJ_INLINE_OFFSET` for a `DICT_MODE` cell.
+    #[inline]
+    pub(crate) fn sync_dict_cell_meta(&mut self, cell: u32) {
+        let flags = self.gc.flags(cell);
+        let fast_ok = !self.is_global_cell(cell)
+            && !flags.contains(CellFlags::HAS_HOST_DATA)
+            && !flags.contains(CellFlags::HOST_COLLECTION);
+        let Some(dict) = self.tables.dict_props.get_mut(&cell) else {
+            self.gc.write_raw(cell, arena_store::OBJ_INLINE_OFFSET, 0);
+            return;
+        };
+        dict.fast_ok = u8::from(fast_ok);
+        if fast_ok && dict.fast_ptr == 0 && !dict.entries.is_empty() {
+            dict.rebuild_fast_slots();
+        } else if !fast_ok && dict.fast_ptr != 0 {
+            dict.fast_slots.clear();
+            dict.fast_ptr = 0;
+            dict.fast_mask = 0;
+        }
+        let raw = Box::as_ref(dict) as *const DictProperties as u64;
+        self.gc.write_raw(cell, arena_store::OBJ_INLINE_OFFSET, raw);
     }
 
     /// Fast O(1) cell-flag pre-check for `realm_of_global_this`.
@@ -3881,6 +4019,7 @@ impl Heap {
                 }
                 if let Some(dict) = o.dict {
                     self.tables.dict_props.insert(cell, dict);
+                    self.sync_dict_cell_meta(cell);
                 }
                 if let Some(acc) = o.accessors {
                     self.tables.accessors.insert(cell, acc);
@@ -6331,6 +6470,9 @@ impl Heap {
             self.grow_accounting(VALUE_BYTES)?;
             let dict = self.tables.dict_props.entry(cell).or_default();
             let (idx, _) = dict.insert(key, value, None);
+            if self.gc.read(cell, arena_store::OBJ_INLINE_OFFSET) == 0 {
+                self.sync_dict_cell_meta(cell);
+            }
             self.gc.barrier(cell);
             self.note_global_struct_change(cell);
             return Ok(idx as u32);
@@ -6377,8 +6519,13 @@ impl Heap {
         let mut dict = Box::new(DictProperties {
             version: 1,
             entries_ptr: 0,
+            fast_ptr: 0,
+            fast_mask: 0,
+            fast_ok: 0,
+            _fast_pad: [0; 3],
             entries: Vec::with_capacity(keys.len()),
             index: FxHashMap::with_capacity_and_hasher(keys.len(), Default::default()),
+            fast_slots: Vec::new(),
         });
         dict.bump_version();
         for (i, (&k, &a)) in keys.iter().zip(attrs.iter()).enumerate() {
@@ -6414,6 +6561,7 @@ impl Heap {
         self.gc.set_storage(cell, 0);
         self.gc.write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, 0);
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::DICT_MODE, true);
+        self.sync_dict_cell_meta(cell);
         self.gc.barrier(cell);
         self.note_global_struct_change(cell);
     }
@@ -6434,6 +6582,9 @@ impl Heap {
         self.convert_cell_to_dict(cell, shapes);
         let dict = self.tables.dict_props.entry(cell).or_default();
         let (entry, _) = dict.insert(key, value, desc);
+        if self.gc.read(cell, arena_store::OBJ_INLINE_OFFSET) == 0 {
+            self.sync_dict_cell_meta(cell);
+        }
         self.gc.barrier(cell);
         self.note_global_struct_change(cell);
         entry as u32
@@ -6670,6 +6821,9 @@ impl Heap {
             }
             let dict = self.tables.dict_props.entry(cell).or_default();
             let (idx, _) = dict.insert(key, stored_val, stored_desc);
+            if self.gc.read(cell, arena_store::OBJ_INLINE_OFFSET) == 0 {
+                self.sync_dict_cell_meta(cell);
+            }
             self.gc.barrier(cell);
             self.note_global_struct_change(cell);
             return Ok(idx as u32);
@@ -7138,6 +7292,9 @@ impl Heap {
         }
         self.tables.host_data.insert(cell, data);
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, true);
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            self.sync_dict_cell_meta(cell);
+        }
         self.gc.barrier(cell);
         Ok(())
     }
@@ -7170,6 +7327,9 @@ impl Heap {
             arena_store::OBJ_FLAG_HOST_COLLECTION_OVERRIDE,
             override_builtins,
         );
+        if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+            self.sync_dict_cell_meta(cell);
+        }
         self.gc.barrier(cell);
         Ok(())
     }
@@ -7269,6 +7429,9 @@ impl Heap {
         let removed = self.tables.host_data.remove(&cell);
         if !self.tables.host_collections.contains_key(&cell) {
             arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::HAS_HOST_DATA, false);
+            if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
+                self.sync_dict_cell_meta(cell);
+            }
         }
         removed
     }
@@ -7329,6 +7492,9 @@ impl Heap {
                 .entry(cell)
                 .or_default()
                 .insert(key, stored_val, Some(desc));
+            if self.gc.read(cell, arena_store::OBJ_INLINE_OFFSET) == 0 {
+                self.sync_dict_cell_meta(cell);
+            }
             self.gc.barrier(cell);
             self.note_global_struct_change(cell);
             return Ok(());
