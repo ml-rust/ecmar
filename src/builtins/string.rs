@@ -693,22 +693,22 @@ pub(super) fn alloc_substring(
         return vm.heap.alloc_str("").map(JsValue::from_handle);
     }
     flatten_rope(vm, h);
-    if vm.heap.string_has_lone_surrogate(h) {
+    if vm.heap.string_has_lone_surrogate(h) || vm.heap.flat_utf16_units(h).is_some() {
         let (u_start, u_end) = vm.heap.get_string_lossy(h).map_or((0, 0), |s| {
             (
                 byte_to_utf16_offset(&s, false, start),
                 byte_to_utf16_offset(&s, false, end),
             )
         });
-        let units = vm.heap.collect_utf16_units(h);
-        let u_end = u_end.min(units.len());
+        let total = vm.heap.string_utf16_len(h).unwrap_or(0);
+        let u_end = u_end.min(total);
         let u_start = u_start.min(u_end);
-        if u_start == 0 && u_end == units.len() {
+        if u_start == 0 && u_end == total {
             return Ok(this);
         }
         return vm
             .heap
-            .alloc_utf16_string(&units[u_start..u_end])
+            .alloc_sliced_utf16_string(h, u_start, u_end)
             .map(JsValue::from_handle);
     }
     let (bytes, _) = receiver_bytes(vm, this)?;
