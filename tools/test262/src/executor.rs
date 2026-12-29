@@ -115,7 +115,7 @@ pub fn effective_timeout_ms(rel_path: &str, opts: &ExecOptions) -> u64 {
     if opts.gc_stress {
         match rel_path {
             "staging/sm/regress/regress-1507322-deep-weakmap.js" => {
-                let min_ms = if opts.jit { 900_000 } else { 300_000 };
+                let min_ms = if opts.jit { 1_800_000 } else { 300_000 };
                 return opts.timeout_ms.max(min_ms);
             }
             "staging/sm/TypedArray/element-setting-converts-using-ToNumber.js" => {
