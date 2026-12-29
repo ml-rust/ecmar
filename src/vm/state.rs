@@ -1476,6 +1476,11 @@ pub struct VmConfig {
     pub shadow_realm: bool,
     /// Run a full GC at every collecting allocation (for testing).
     pub gc_stress: bool,
+    /// Number of stress checks between stress GCs when `gc_stress` is `true` (default: `1`).
+    ///
+    /// Values `< 1` are treated as `1`, preserving the default behavior of triggering a stress GC
+    /// on every qualifying check.
+    pub gc_stress_interval: u32,
 }
 
 impl std::fmt::Debug for VmConfig {
@@ -1497,6 +1502,7 @@ impl std::fmt::Debug for VmConfig {
             .field("max_jit_code_bytes", &self.max_jit_code_bytes)
             .field("shadow_realm", &self.shadow_realm)
             .field("gc_stress", &self.gc_stress)
+            .field("gc_stress_interval", &self.gc_stress_interval)
             .finish()
     }
 }
@@ -1524,6 +1530,7 @@ impl Default for VmConfig {
             max_jit_code_bytes: 64 * 1024 * 1024,
             shadow_realm: false,
             gc_stress: false,
+            gc_stress_interval: 1,
         }
     }
 }
@@ -2740,6 +2747,7 @@ impl Vm {
         }
         let mut heap = Heap::new(config.max_heap_bytes);
         heap.set_gc_stress(config.gc_stress);
+        heap.set_gc_stress_interval(config.gc_stress_interval);
         let initial_cell_bytes = crate::vm::VALIDITY_CELL_BYTES;
         heap.add_external_bytes(initial_cell_bytes);
         let mut small_int_strs =

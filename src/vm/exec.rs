@@ -2524,7 +2524,7 @@ impl Vm {
         *safepoint_ticks = ticks;
         if (ticks & 63) == 0 {
             let max = self.heap.max_heap_bytes();
-            if self.heap.gc_stress()
+            if self.heap.should_stress_gc()
                 || (self.heap.should_collect()
                     && ticks.saturating_sub(*last_gc_tick) >= *gc_interval)
             {
@@ -2725,7 +2725,7 @@ impl Vm {
 
     #[inline(never)]
     fn run_frame_loop_inner(&mut self, entry_idx: usize) -> EcmaResult<FrameExit> {
-        if self.heap.gc_stress() {
+        if self.heap.should_stress_gc() {
             self.gc_safepoint()?;
         }
         let mut safepoint_ticks: u64 = 0;

@@ -21,6 +21,11 @@ pub struct GcConfig {
     pub nursery_bytes: u64,
     /// Run a full GC at every collecting allocation.
     pub gc_stress: bool,
+    /// Number of stress checks between stress GCs when `gc_stress` is `true` (default: `1`).
+    ///
+    /// Values `< 1` are treated as `1`, preserving the default behavior of triggering a stress GC
+    /// on every qualifying check.
+    pub gc_stress_interval: u32,
 }
 
 impl GcConfig {
@@ -30,6 +35,7 @@ impl GcConfig {
             max_heap_bytes,
             nursery_bytes: DEFAULT_NURSERY_BYTES,
             gc_stress: false,
+            gc_stress_interval: 1,
         }
     }
 }
@@ -110,6 +116,8 @@ pub struct Gc {
     pub(super) newly_marked: u64,
     pub(super) stats: GcStats,
     pub(super) stress: bool,
+    pub(super) stress_interval: u32,
+    pub(super) stress_counter: std::cell::Cell<u32>,
     #[cfg(any(test, feature = "gc-verify-edges"))]
     pub(super) verify_minor_gc_edges: bool,
 }
@@ -136,6 +144,8 @@ impl Gc {
             newly_marked: 0,
             stats: GcStats::default(),
             stress: config.gc_stress,
+            stress_interval: config.gc_stress_interval.max(1),
+            stress_counter: std::cell::Cell::new(0),
             #[cfg(any(test, feature = "gc-verify-edges"))]
             verify_minor_gc_edges: false,
         })
@@ -259,6 +269,35 @@ impl Gc {
     /// Turns stress mode on or off.
     pub fn set_gc_stress(&mut self, on: bool) {
         self.stress = on;
+    }
+
+    /// Sets the number of stress checks between stress GCs (values `< 1` are clamped to `1`).
+    pub fn set_gc_stress_interval(&mut self, interval: u32) {
+        self.stress_interval = interval.max(1);
+        self.stress_counter.set(0);
+    }
+
+    /// Returns `true` when stress mode is enabled and this stress check should trigger a GC.
+    ///
+    /// Returns `false` when stress mode is disabled or no bytes were allocated since the last GC.
+    /// When `stress_interval <= 1`, every qualifying check returns `true`.
+    #[inline]
+    pub fn should_stress_gc(&self) -> bool {
+        if !self.stress || self.allocated_since_gc == 0 {
+            return false;
+        }
+        let interval = self.stress_interval;
+        if interval <= 1 {
+            return true;
+        }
+        let next = self.stress_counter.get().wrapping_add(1);
+        if next >= interval {
+            self.stress_counter.set(0);
+            true
+        } else {
+            self.stress_counter.set(next);
+            false
+        }
     }
 
     /// Enables or disables post-minor-GC verification of outgoing edges from live `Old` cells.

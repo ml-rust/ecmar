@@ -3312,7 +3312,7 @@ impl Heap {
     /// Returns `true` when the young-generation nursery has reached its budget (or stress mode is on).
     #[inline]
     fn nursery_full(&self) -> bool {
-        (self.gc.gc_stress() && self.gc.allocated_since_gc() > 0)
+        self.gc.should_stress_gc()
             || self.gc.allocated_since_gc() >= self.gc.policy().nursery_budget()
     }
 
@@ -3355,6 +3355,17 @@ impl Heap {
     /// Turns stress mode on or off: every safepoint collects.
     pub(crate) fn set_gc_stress(&mut self, on: bool) {
         self.gc.set_gc_stress(on);
+    }
+
+    /// Sets the number of stress checks between stress GCs (values `< 1` are clamped to `1`).
+    pub(crate) fn set_gc_stress_interval(&mut self, interval: u32) {
+        self.gc.set_gc_stress_interval(interval);
+    }
+
+    /// Returns `true` when GC stress mode should trigger a collection on this check.
+    #[inline]
+    pub(crate) fn should_stress_gc(&self) -> bool {
+        self.gc.should_stress_gc()
     }
 
     /// Enables or disables post-minor-GC verification of outgoing edges from live `Old` cells.

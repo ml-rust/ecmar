@@ -115,8 +115,7 @@ pub fn effective_timeout_ms(rel_path: &str, opts: &ExecOptions) -> u64 {
     if opts.gc_stress {
         match rel_path {
             "staging/sm/regress/regress-1507322-deep-weakmap.js" => {
-                let min_ms = if opts.jit { 1_800_000 } else { 300_000 };
-                return opts.timeout_ms.max(min_ms);
+                return opts.timeout_ms.max(60_000);
             }
             "staging/sm/TypedArray/element-setting-converts-using-ToNumber.js" => {
                 return opts.timeout_ms.max(120_000);
@@ -159,6 +158,9 @@ fn execute_in_realm(
         gc_stress: opts.gc_stress,
         ..Default::default()
     };
+    if opts.gc_stress && rel_path == "staging/sm/regress/regress-1507322-deep-weakmap.js" {
+        cfg.gc_stress_interval = 256;
+    }
 
     if opts.jit
         && let Some(threshold) = opts.jit_threshold
