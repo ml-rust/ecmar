@@ -1312,9 +1312,17 @@ impl Compiler {
         if let Some(r) = result_reg {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: r });
         }
-        self.push_scope()?;
         let discr_reg = self.alloc_temp()?;
         self.compile_expr(discr, discr_reg)?;
+        self.push_scope()?;
+        let local_start = self.cur()?.locals.len();
+        for case in cases {
+            self.predeclare_bindings(&case.body)?;
+        }
+        self.enable_scope_runtime_tdz(local_start)?;
+        for case in cases {
+            self.preinit_block_functions(&case.body)?;
+        }
 
         let mut case_jumps: Vec<(usize, usize)> = Vec::new();
         let mut default_idx: Option<usize> = None;
@@ -4930,6 +4938,7 @@ impl Compiler {
         let loop_depth = self.cur()?.loops.len();
         let state = self.cur_mut()?;
         state.with_depth += 1;
+        state.with_scope_depths.push(state.scope_depth);
         state.try_stack.push(TryCtx {
             finally_body: None,
             iter_close: None,
@@ -4942,6 +4951,7 @@ impl Compiler {
         };
         let state = self.cur_mut()?;
         state.try_stack.pop();
+        state.with_scope_depths.pop();
         state.with_depth = state.with_depth.saturating_sub(1);
         state.emit(OpCode::PopWith);
         res

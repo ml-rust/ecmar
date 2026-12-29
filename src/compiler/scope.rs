@@ -87,6 +87,12 @@ pub(super) struct Local {
     pub(super) ctx_slot: Option<u16>,
     /// The binding started in TDZ (`let`/`const`/`class`), so closure accesses check the hole.
     pub(super) lexical: bool,
+    /// Binding can be skipped at runtime (e.g. declared inside a `switch` case),
+    /// so reads and writes must emit a runtime TDZ check even after declaration order.
+    pub(super) runtime_tdz: bool,
+    /// Register holding the runtime TDZ initialization flag (`false` = TDZ, `true` = initialized)
+    /// when `runtime_tdz` is set on an uncaptured local.
+    pub(super) tdz_flag: Option<u16>,
     /// Previous local index sharing the same `reg`, or `u32::MAX` if none.
     pub(super) prev_for_reg: u32,
 }
@@ -230,6 +236,8 @@ pub(super) struct FuncState {
     /// `with_depth` inherited from the enclosing function frame; when
     /// `with_depth > outer_with_depth`, a `with` block is active inside the current frame.
     pub(super) outer_with_depth: u32,
+    /// `scope_depth` at entry to each active `with` statement in this function frame.
+    pub(super) with_scope_depths: Vec<u32>,
     pub(super) next_reg: u16,
     pub(super) max_reg: u16,
     pub(super) loops: Vec<LoopCtx>,
@@ -331,6 +339,7 @@ impl FuncState {
             discovered_captures: HashSet::new(),
             with_depth: 0,
             outer_with_depth: 0,
+            with_scope_depths: Vec::new(),
             next_reg: 0,
             max_reg: 0,
             loops: Vec::new(),
@@ -1059,10 +1068,17 @@ impl Compiler {
         if cur.with_depth == 0 {
             return false;
         }
+        let frame_idx = self.funcs.len() - 1;
         if cur.with_depth > cur.outer_with_depth {
+            if let Some(&with_scope_depth) = cur.with_scope_depths.last()
+                && let Some(pos) = self.find_local_pos(frame_idx, name)
+                && let Some(local) = cur.locals.get(pos)
+                && local.depth > with_scope_depth
+            {
+                return false;
+            }
             return true;
         }
-        let frame_idx = self.funcs.len() - 1;
         self.resolve_local_at(frame_idx, name).is_none()
             && !self
                 .funcs
@@ -1182,6 +1198,8 @@ impl Compiler {
             decl_id,
             ctx_slot,
             lexical: false,
+            runtime_tdz: false,
+            tdz_flag: None,
             prev_for_reg,
         });
         let mut steps = 1usize;
@@ -1210,14 +1228,96 @@ impl Compiler {
 
     pub(super) fn set_local_tdz(&mut self, reg: u16, is_tdz: bool) {
         self.bump_steps(1);
-        if let Some(state) = self.funcs.last_mut()
-            && let Some(local) = state.local_for_reg_mut(reg)
-        {
-            local.is_tdz = is_tdz;
-            if is_tdz {
-                local.lexical = true;
+        if let Some(state) = self.funcs.last_mut() {
+            let tdz_flag = if let Some(local) = state.local_for_reg_mut(reg) {
+                local.is_tdz = is_tdz;
+                if is_tdz {
+                    local.lexical = true;
+                }
+                if !is_tdz { local.tdz_flag } else { None }
+            } else {
+                None
+            };
+            if let Some(flag_reg) = tdz_flag {
+                state.emit(OpCode::LoadBool {
+                    dst: flag_reg,
+                    val: true,
+                });
             }
         }
+    }
+
+    pub(super) fn enable_scope_runtime_tdz(&mut self, local_start: usize) -> EcmaResult<()> {
+        let len = self.cur()?.locals.len();
+        for i in local_start..len {
+            let (is_tdz, has_ctx) = {
+                let state = self.cur()?;
+                let local = &state.locals[i];
+                (local.is_tdz, local.ctx_slot.is_some())
+            };
+            if !is_tdz {
+                continue;
+            }
+            let flag_reg = if has_ctx {
+                None
+            } else {
+                let r = self.alloc_temp()?;
+                self.cur_mut()?.emit(OpCode::LoadBool { dst: r, val: false });
+                Some(r)
+            };
+            let state = self.cur_mut()?;
+            if let Some(local) = state.locals.get_mut(i) {
+                local.runtime_tdz = true;
+                local.tdz_flag = flag_reg;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_local_runtime_tdz(&self, frame_idx: usize, reg: u16) -> bool {
+        self.bump_steps(1);
+        self.funcs
+            .get(frame_idx)
+            .and_then(|state| state.local_for_reg(reg))
+            .is_some_and(|l| l.runtime_tdz)
+    }
+
+    pub(super) fn local_tdz_flag(&self, frame_idx: usize, reg: u16) -> Option<u16> {
+        self.bump_steps(1);
+        self.funcs
+            .get(frame_idx)
+            .and_then(|state| state.local_for_reg(reg))
+            .and_then(|l| l.tdz_flag)
+    }
+
+    pub(super) fn emit_local_runtime_tdz_check(
+        &mut self,
+        frame_idx: usize,
+        reg: u16,
+        name: &str,
+    ) -> EcmaResult<()> {
+        if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+            self.with_saved_regs(|c| {
+                let tmp = c.alloc_temp()?;
+                let name_idx = c.cur_mut()?.add_string_const(name)?;
+                c.cur_mut()?.emit(OpCode::LoadCtxChecked {
+                    dst: tmp,
+                    depth,
+                    slot,
+                    name_idx,
+                });
+                Ok(())
+            })?;
+        } else if let Some(flag_reg) = self.local_tdz_flag(frame_idx, reg) {
+            let j_ok = self.cur_mut()?.emit(OpCode::JumpIfTrue {
+                cond: flag_reg,
+                target: 0,
+            });
+            self.emit_throw_tdz(name)?;
+            let ok_pc = self.cur()?.code.len() as u32;
+            self.cur_mut()?.patch_jump(j_ok, ok_pc);
+        }
+        Ok(())
     }
 
     /// Returns the `(depth, slot)` context location of the current-frame local in `reg`.

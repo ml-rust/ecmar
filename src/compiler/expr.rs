@@ -385,6 +385,23 @@ impl Compiler {
             if self.is_local_tdz(frame_idx, reg) {
                 return self.emit_throw_tdz(name);
             }
+            if self.is_local_runtime_tdz(frame_idx, reg) {
+                if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+                    let name_idx = self.cur_mut()?.add_string_const(name)?;
+                    self.cur_mut()?.emit(OpCode::LoadCtxChecked {
+                        dst,
+                        depth,
+                        slot,
+                        name_idx,
+                    });
+                    return Ok(());
+                }
+                self.emit_local_runtime_tdz_check(frame_idx, reg, name)?;
+                if reg != dst {
+                    self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
+                }
+                return Ok(());
+            }
             if let Some((depth, slot)) = self.local_ctx_loc(reg) {
                 self.cur_mut()?.emit(OpCode::LoadCtx { dst, depth, slot });
             } else if reg != dst {
@@ -559,9 +576,13 @@ impl Compiler {
             if self.is_local_tdz(frame_idx, reg) {
                 return self.emit_throw_tdz(name);
             }
+            let runtime_tdz = self.is_local_runtime_tdz(frame_idx, reg);
             if is_const {
                 if self.is_local_strict_only_const(frame_idx, reg) && !self.cur()?.is_strict {
                     return Ok(());
+                }
+                if runtime_tdz {
+                    self.emit_local_runtime_tdz_check(frame_idx, reg, name)?;
                 }
                 let msg_idx = self
                     .cur_mut()?
@@ -569,7 +590,22 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
                 return Ok(());
             }
-            if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+            if runtime_tdz {
+                if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+                    let name_idx = self.cur_mut()?.add_string_const(name)?;
+                    self.cur_mut()?.emit(OpCode::StoreCtxChecked {
+                        depth,
+                        slot,
+                        src,
+                        name_idx,
+                    });
+                } else {
+                    self.emit_local_runtime_tdz_check(frame_idx, reg, name)?;
+                    if reg != src {
+                        self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
+                    }
+                }
+            } else if let Some((depth, slot)) = self.local_ctx_loc(reg) {
                 self.cur_mut()?.emit(OpCode::StoreCtx { depth, slot, src });
             } else if reg != src {
                 self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
@@ -609,6 +645,12 @@ impl Compiler {
             if b.is_const {
                 if b.strict_only_const && !self.cur()?.is_strict {
                     return Ok(());
+                }
+                if b.tdz {
+                    self.with_saved_regs(|c| {
+                        let tmp = c.alloc_temp()?;
+                        c.emit_load_ctx_ref(b, tmp, name)
+                    })?;
                 }
                 let msg_idx = self
                     .cur_mut()?
@@ -2617,6 +2659,7 @@ impl Compiler {
             && let Some((reg, is_const)) = self.resolve_local_at(self.funcs.len() - 1, name)
             && !is_const
             && !self.is_local_tdz(self.funcs.len() - 1, reg)
+            && !self.is_local_runtime_tdz(self.funcs.len() - 1, reg)
             && self.local_ctx_loc(reg).is_none()
         {
             let tmp = self.alloc_temp()?;
