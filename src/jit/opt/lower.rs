@@ -5770,6 +5770,46 @@ impl<'a> LowerState<'a> {
                         done_blk,
                         &[BlockArg::Value(other_ret)],
                     );
+                } else if matches!(
+                    (*builtin_id, arg_vals.len()),
+                    (BuiltinId::ObjectAssign, 2 | 3)
+                ) {
+                    let call_ret = if arg_vals.len() == 2 {
+                        let fn_ptr = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted().with_readonly(),
+                            self.helpers_ptr,
+                            offset_of!(JitHelpers, object_assign_one) as i32,
+                        );
+                        let call = builder.ins().call_indirect(
+                            self.array_push_one_sig,
+                            fn_ptr,
+                            &[self.ctx_ptr, arg_vals[0], arg_vals[1]],
+                        );
+                        builder.inst_results(call)[0]
+                    } else {
+                        let fn_ptr = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted().with_readonly(),
+                            self.helpers_ptr,
+                            offset_of!(JitHelpers, object_assign_two) as i32,
+                        );
+                        let call = builder.ins().call_indirect(
+                            self.ctx_val_3_sig,
+                            fn_ptr,
+                            &[self.ctx_ptr, arg_vals[0], arg_vals[1], arg_vals[2]],
+                        );
+                        builder.inst_results(call)[0]
+                    };
+                    let empty_v = builder.ins().iconst(types::I64, TAG_EMPTY);
+                    let is_miss = builder.ins().icmp(IntCC::Equal, call_ret, empty_v);
+                    builder.ins().brif(
+                        is_miss,
+                        slow_blk,
+                        &[],
+                        done_blk,
+                        &[BlockArg::Value(call_ret)],
+                    );
                 } else {
                     if self.has_fuel_limit {
                         self.flush_fuel(builder);
@@ -5889,6 +5929,20 @@ impl<'a> LowerState<'a> {
                                 self.array_push_one_sig,
                                 fn_ptr,
                                 &[self.ctx_ptr, this_v, arg_vals[0]],
+                            );
+                            builder.inst_results(call)[0]
+                        }
+                        (BuiltinId::StringToLowerCase, 0) => {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, string_to_lower_direct) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.typeof_val_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v],
                             );
                             builder.inst_results(call)[0]
                         }
@@ -9637,8 +9691,58 @@ impl<'a> LowerState<'a> {
                 };
                 let poly_miss_blk = mega_blk.unwrap_or(miss_blk);
 
+                let all_own = !entries.is_empty()
+                    && entries
+                        .iter()
+                        .all(|e| matches!(*e, PropGetEntry::Own { .. }));
                 let (cell_off, hdr) = if let Some(&cached) = self.known_obj_hdr.get(obj) {
                     cached
+                } else if all_own {
+                    let arena_ok = builder
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+                    let cell_off_raw = builder.ins().ireduce(types::I32, ob);
+                    let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off_raw, 0);
+                    self.branch_if_false(builder, arena_ok, miss_blk);
+                    self.branch_if_false(builder, cell_ok, miss_blk);
+                    let prefix = builder.ins().ushr_imm_u(ob, 32);
+                    let is_obj =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, OBJECT_HANDLE_PREFIX);
+                    let check_fn_blk = builder.create_block();
+                    let obj_hdr_blk = builder.create_block();
+                    let eff_cell_off = builder.append_block_param(obj_hdr_blk, types::I32);
+                    builder.ins().brif(
+                        is_obj,
+                        obj_hdr_blk,
+                        &[BlockArg::Value(cell_off_raw)],
+                        check_fn_blk,
+                        &[],
+                    );
+
+                    builder.switch_to_block(check_fn_blk);
+                    let is_fn =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, FUNCTION_HANDLE_PREFIX);
+                    self.branch_if_false(builder, is_fn, miss_blk);
+                    let fn_hdr = self.emit_arena_hdr(builder, cell_off_raw);
+                    let props_cell = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        fn_hdr,
+                        crate::heap::FN_PROPS_OFFSET,
+                    );
+                    let props_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, props_cell, 0);
+                    self.branch_if_false(builder, props_ok, miss_blk);
+                    builder
+                        .ins()
+                        .jump(obj_hdr_blk, &[BlockArg::Value(props_cell)]);
+
+                    builder.switch_to_block(obj_hdr_blk);
+                    let hdr = self.emit_arena_hdr(builder, eff_cell_off);
+                    (eff_cell_off, hdr)
                 } else {
                     let arena_ok = builder
                         .ins()

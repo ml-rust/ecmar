@@ -750,3 +750,344 @@ fn plan39_dict_get_index_guards() {
         DICT_GET_INDEX_EXPECTED,
     );
 }
+
+const FN_PROP_AND_PROXY_GET_JS: &str = r#"var log = (typeof print === 'function') ? print : console.log;
+function check(name, fn) {
+    var out;
+    try {
+        out = fn();
+        if (typeof out === 'object' && out !== null) {
+            out = JSON.stringify(out);
+        } else {
+            out = String(out);
+        }
+    } catch (e) {
+        out = 'ERR:' + e.name + ':' + e.message;
+    }
+    log(name + ' ' + out);
+}
+
+check('fn_own_props', function() {
+    function Foo() {}
+    Foo.a = 10;
+    Foo.b = 20;
+    function readAB(f) { return f.a + f.b; }
+    var r1 = 0;
+    for (var i = 0; i < 300; i++) r1 = readAB(Foo);
+    Foo.a = 100;
+    var r2 = readAB(Foo);
+    return [r1, r2];
+});
+
+check('fn_no_own_props', function() {
+    function Bar(x, y) { return x + y; }
+    function readMeta(f) { return [f.name, f.length, typeof f.call]; }
+    var out;
+    for (var i = 0; i < 300; i++) out = readMeta(Bar);
+    return out;
+});
+
+check('fn_getter', function() {
+    function Baz() {}
+    Baz.x = 7;
+    Object.defineProperty(Baz, 'g', {
+        get: function() { return this.x * 2; },
+        configurable: true
+    });
+    function readG(f) { return f.g; }
+    var r1 = 0;
+    for (var i = 0; i < 300; i++) r1 = readG(Baz);
+    Baz.x = 21;
+    var r2 = readG(Baz);
+    return [r1, r2];
+});
+
+check('fn_dict_mode', function() {
+    function Big() {}
+    for (var i = 0; i < 75; i++) Big['p' + i] = i;
+    function readBig(f) { return [f.p0, f.p70, f.p74]; }
+    var out;
+    for (var j = 0; j < 300; j++) out = readBig(Big);
+    return out;
+});
+
+check('fn_null_proto', function() {
+    function Qux() {}
+    Qux.a = 5;
+    Object.setPrototypeOf(Qux, null);
+    function readQ(f) { return [f.a, f.call === undefined]; }
+    var out;
+    for (var i = 0; i < 300; i++) out = readQ(Qux);
+    return out;
+});
+
+check('fn_mixed_obj_and_fn', function() {
+    function Fn() {}
+    Fn.a = 10;
+    Fn.b = 20;
+    var obj = { a: 1, b: 2 };
+    function readAB(x) { return x.a + x.b; }
+    var r1 = 0, r2 = 0;
+    for (var i = 0; i < 300; i++) {
+        r1 = readAB(Fn);
+        r2 = readAB(obj);
+    }
+    return [r1, r2];
+});
+
+check('proxy_get_string_and_symbol', function() {
+    var sym = Symbol('s');
+    var target = { a: 1, b: 2 };
+    target[sym] = 99;
+    var p = new Proxy(target, {
+        get: function(t, q) { return t[q]; }
+    });
+    function readAll(x) { return [x.a, x.b, x[sym]]; }
+    var out;
+    for (var i = 0; i < 300; i++) out = readAll(p);
+    return out;
+});
+
+check('proxy_get_invariant', function() {
+    var target = {};
+    Object.defineProperty(target, 'c', {
+        value: 42,
+        writable: false,
+        configurable: false
+    });
+    var p = new Proxy(target, {
+        get: function() { return 43; }
+    });
+    try {
+        return p.c;
+    } catch (e) {
+        return e.name;
+    }
+});
+
+check('proxy_get_mutate_target', function() {
+    var target = { x: 0 };
+    var p = new Proxy(target, {
+        get: function(t, q) {
+            t[q] = t[q] + 1;
+            return t[q];
+        }
+    });
+    function readX(o) { return o.x; }
+    var r = 0;
+    for (var i = 0; i < 300; i++) r = readX(p);
+    return r;
+});
+"#;
+
+const FN_PROP_AND_PROXY_GET_EXPECTED: &str = "\
+fn_own_props [30,120]
+fn_no_own_props [\"Bar\",2,\"function\"]
+fn_getter [14,42]
+fn_dict_mode [0,70,74]
+fn_null_proto [5,true]
+fn_mixed_obj_and_fn [30,3]
+proxy_get_string_and_symbol [1,2,99]
+proxy_get_invariant TypeError
+proxy_get_mutate_target 300";
+
+const OBJECT_ASSIGN_AND_STRING_BUILTIN_JS: &str = r#"var log = (typeof print === 'function') ? print : console.log;
+function check(name, fn) {
+    var out;
+    try {
+        out = fn();
+        if (typeof out === 'object' && out !== null) {
+            out = JSON.stringify(out);
+        } else {
+            out = String(out);
+        }
+    } catch (e) {
+        out = 'ERR:' + e.name + ':' + e.message;
+    }
+    log(name + ' ' + out);
+}
+
+check('assign_basic_and_overlap', function() {
+    var a = { x: 1, y: 2 };
+    var b = { y: 20, z: 30 };
+    function run(o1, o2) { return Object.assign({}, o1, o2); }
+    var r;
+    for (var i = 0; i < 300; i++) r = run(a, b);
+    return [r.x, r.y, r.z];
+});
+
+check('assign_getter', function() {
+    var a = { get x() { return 7; }, y: 2 };
+    var b = { get z() { return 9; } };
+    function run(o1, o2) { return Object.assign({}, o1, o2); }
+    var r;
+    for (var i = 0; i < 300; i++) r = run(a, b);
+    return [r.x, r.y, r.z];
+});
+
+check('assign_proto_setter', function() {
+    var fired = 0;
+    Object.defineProperty(Object.prototype, '__p39_s', {
+        set: function(v) { fired += v; },
+        configurable: true
+    });
+    try {
+        var r = Object.assign({}, { __p39_s: 5 }, { __p39_s: 10 });
+        return [fired, r.__p39_s === undefined];
+    } finally {
+        delete Object.prototype.__p39_s;
+    }
+});
+
+check('assign_frozen_and_non_ext', function() {
+    var r1, r2;
+    try {
+        Object.assign(Object.freeze({ x: 1 }), { y: 2 });
+    } catch (e) {
+        r1 = e.name;
+    }
+    try {
+        Object.assign(Object.preventExtensions({ x: 1 }), { y: 2 });
+    } catch (e) {
+        r2 = e.name;
+    }
+    return [r1, r2];
+});
+
+check('assign_null_undef_sources', function() {
+    var r1 = Object.assign({}, null, undefined);
+    var r2 = Object.assign({ a: 1 }, null, { b: 2 });
+    return [Object.keys(r1).length, r2.a, r2.b];
+});
+
+check('assign_proxy_source', function() {
+    var src = new Proxy({ p: 11, q: 22 }, {
+        ownKeys: function(t) { return Object.keys(t); },
+        getOwnPropertyDescriptor: function(t, k) {
+            return Object.getOwnPropertyDescriptor(t, k);
+        },
+        get: function(t, k) { return t[k]; }
+    });
+    var r = Object.assign({}, { a: 1 }, src);
+    return [r.a, r.p, r.q];
+});
+
+check('assign_symbol_keys', function() {
+    var s1 = Symbol('s1');
+    var s2 = Symbol('s2');
+    var a = {};
+    a[s1] = 3;
+    var b = {};
+    b[s2] = 4;
+    var r = Object.assign({}, a, b);
+    return [r[s1], r[s2]];
+});
+
+check('assign_overwritten', function() {
+    var orig = Object.assign;
+    function run(a, b) { return Object.assign({}, a, b); }
+    for (var i = 0; i < 300; i++) run({ x: 1 }, { y: 2 });
+    var r1;
+    try {
+        Object.assign = function() { return { custom: 99 }; };
+        r1 = run({ x: 1 }, { y: 2 }).custom;
+    } finally {
+        Object.assign = orig;
+    }
+    var r2 = run({ x: 1 }, { y: 2 }).x;
+    return [r1, r2];
+});
+
+check('str_lower_ascii_and_unicode', function() {
+    function low(s) { return s.toLowerCase(); }
+    var a, b, c, d;
+    for (var i = 0; i < 300; i++) {
+        a = low('DIV');
+        b = low('already');
+        c = low('\u00c9');
+        d = low('\u0130');
+    }
+    return [a, b, c, d];
+});
+
+check('str_lower_lone_surrogate', function() {
+    function low(s) { return s.toLowerCase(); }
+    var r;
+    for (var i = 0; i < 300; i++) r = low('\uD800A');
+    return [r.length, r.charCodeAt(0), r.charCodeAt(1)];
+});
+
+check('str_lower_non_string_recv', function() {
+    return String.prototype.toLowerCase.call(123);
+});
+
+check('str_lower_overwritten', function() {
+    var orig = String.prototype.toLowerCase;
+    function low(s) { return s.toLowerCase(); }
+    for (var i = 0; i < 300; i++) low('XYZ');
+    var r1;
+    try {
+        String.prototype.toLowerCase = function() { return 'PATCHED'; };
+        r1 = low('ABC');
+    } finally {
+        String.prototype.toLowerCase = orig;
+    }
+    var r2 = low('ABC');
+    return [r1, r2];
+});
+
+check('str_index_of_guards', function() {
+    function idx(s, q) { return s.indexOf(q); }
+    var r1, r2, r3, r4, r5;
+    for (var i = 0; i < 300; i++) {
+        r1 = idx(' completed editing ', ' editing ');
+        r2 = idx(' completed editing ', 'missing');
+        r3 = idx('\u00e9abc', 'b');
+        r4 = idx('\uD800A', 'A');
+        r5 = idx('abc', '');
+    }
+    var orig = String.prototype.indexOf;
+    var r6;
+    try {
+        String.prototype.indexOf = function() { return 777; };
+        r6 = idx('abc', 'b');
+    } finally {
+        String.prototype.indexOf = orig;
+    }
+    var r7 = idx('abc', 'b');
+    return [r1, r2, r3, r4, r5, r6, r7];
+});
+"#;
+
+const OBJECT_ASSIGN_AND_STRING_BUILTIN_EXPECTED: &str = "\
+assign_basic_and_overlap [1,20,30]
+assign_getter [7,2,9]
+assign_proto_setter [15,true]
+assign_frozen_and_non_ext [\"TypeError\",\"TypeError\"]
+assign_null_undef_sources [0,1,2]
+assign_proxy_source [1,11,22]
+assign_symbol_keys [3,4]
+assign_overwritten [99,1]
+str_lower_ascii_and_unicode [\"div\",\"already\",\"\u{00e9}\",\"i\u{0307}\"]
+str_lower_lone_surrogate [2,55296,97]
+str_lower_non_string_recv 123
+str_lower_overwritten [\"PATCHED\",\"abc\"]
+str_index_of_guards [10,-1,2,1,0,777,1]";
+
+#[test]
+fn plan39_fn_prop_and_proxy_get_guards() {
+    assert_all_modes(
+        "fn_prop_and_proxy_get_guards",
+        FN_PROP_AND_PROXY_GET_JS,
+        FN_PROP_AND_PROXY_GET_EXPECTED,
+    );
+}
+
+#[test]
+fn plan39_object_assign_and_string_builtin_guards() {
+    assert_all_modes(
+        "object_assign_and_string_builtin_guards",
+        OBJECT_ASSIGN_AND_STRING_BUILTIN_JS,
+        OBJECT_ASSIGN_AND_STRING_BUILTIN_EXPECTED,
+    );
+}

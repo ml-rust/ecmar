@@ -87,6 +87,17 @@ fn collect_poly_get_entries(
                     break;
                 }
                 if let Some(p) = p_slot.as_ref()
+                    && p.receiver_kind == HeapKind::Function
+                    && p.proto_shape.is_none()
+                    && p.holder_handle.kind() == HeapKind::Function
+                    && p.getter.is_none()
+                    && p.is_cell_valid()
+                {
+                    out.push(super::PropGetEntry::Own {
+                        shape: p.receiver_shape.0,
+                        slot: p.holder_slot,
+                    });
+                } else if let Some(p) = p_slot.as_ref()
                     && matches!(
                         p.receiver_kind,
                         HeapKind::Object | HeapKind::Map | HeapKind::Set
@@ -589,8 +600,10 @@ fn is_direct_native_builtin(builtin_id: BuiltinId, argc: u16, is_method: bool) -
                 | (BuiltinId::ArrayJoin, 0 | 1)
                 | (BuiltinId::ArraySlice, 0..=2)
                 | (BuiltinId::StringIndexOf, 1)
+                | (BuiltinId::StringToLowerCase, 0)
                 | (BuiltinId::StringSlice, 1)
                 | (BuiltinId::StringSplit, 1)
+                | (BuiltinId::ObjectAssign, 2 | 3)
                 | (BuiltinId::ObjectHasOwnProperty, 1)
         ))
         || matches!(

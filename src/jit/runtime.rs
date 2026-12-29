@@ -562,6 +562,8 @@ pub struct JitHelpers {
     pub array_pop: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Copies plain inline own properties from `src` into empty ordinary `target`.
     pub object_assign_one: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Copies plain inline own properties from `src1` and `src2` into empty ordinary `target`.
+    pub object_assign_two: extern "C" fn(*mut JitContext, u64, u64, u64) -> u64,
     /// Returns a cached single-ASCII-char string handle for `s.charAt(idx)`.
     pub string_char_at: extern "C" fn(*mut JitContext, u64, i32) -> u64,
     /// Returns the UTF-16 code unit for `s.charCodeAt(idx)` as a Smi or `NaN`.
@@ -663,6 +665,8 @@ pub struct JitHelpers {
     pub string_index_of: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Fast path for 0-arg `String.prototype.toLowerCase()` (returns `TAG_EMPTY` on slow path).
     pub string_to_lower_case: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Direct 0-arg `String.prototype.toLowerCase()` fast path (callee already guarded).
+    pub string_to_lower_direct: extern "C" fn(*mut JitContext, u64) -> u64,
     /// Fast path for 0-arg `String.prototype.trim()` (returns `TAG_EMPTY` on slow path).
     pub string_trim: extern "C" fn(*mut JitContext, u64, u64) -> u64,
     /// Fast path for `Array.prototype.indexOf(x[, from])` (returns `TAG_EMPTY` on slow path).
@@ -760,6 +764,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     array_push_one: jit_array_push_one,
     array_pop: jit_array_pop,
     object_assign_one: jit_object_assign_one,
+    object_assign_two: jit_object_assign_two,
     string_char_at: jit_string_char_at,
     string_char_code_at: jit_string_char_code_at,
     string_slice: jit_string_slice,
@@ -809,6 +814,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     array_slice: jit_array_slice,
     string_index_of: jit_string_index_of,
     string_to_lower_case: jit_string_to_lower_case,
+    string_to_lower_direct: jit_string_to_lower_direct,
     string_trim: jit_string_trim,
     array_index_of: jit_array_index_of,
     array_splice_1: jit_array_splice_1,
@@ -5664,6 +5670,132 @@ pub extern "C" fn jit_object_assign_one(
     target_bits
 }
 
+/// Fast path for 3-argument `Object.assign(target, src1, src2)` when `target` is an empty
+/// ordinary object and both sources have only inline plain data properties whose combined
+/// count fits in inline slots.
+///
+/// Never allocates heap objects, triggers GC, or throws; returns `TAG_EMPTY` on any guard
+/// miss (before mutating `target`) so the caller falls back to `jit_call`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_object_assign_two(
+    ctx: *mut JitContext,
+    target_bits: u64,
+    src1_bits: u64,
+    src2_bits: u64,
+) -> u64 {
+    let fallback = crate::value::JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return fallback;
+    }
+    record_rt_call_ctx(ctx, "jit_object_assign_two");
+    // SAFETY: Caller guarantees `ctx` and `(*ctx).vm` are valid and exclusively accessed.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return fallback;
+    }
+    // SAFETY: `vm_ptr` is uniquely borrowed for the duration of this trampoline call.
+    let vm = unsafe { &mut *vm_ptr };
+    let Some(target_h) = JsValue::from_bits(target_bits).as_handle() else {
+        return fallback;
+    };
+    let Some(src1_h) = JsValue::from_bits(src1_bits).as_handle() else {
+        return fallback;
+    };
+    let Some(src2_h) = JsValue::from_bits(src2_bits).as_handle() else {
+        return fallback;
+    };
+    if target_h == src1_h
+        || target_h == src2_h
+        || src1_h == src2_h
+        || target_h.kind() != HeapKind::Object
+        || src1_h.kind() != HeapKind::Object
+        || src2_h.kind() != HeapKind::Object
+    {
+        return fallback;
+    }
+    let Some(obj_proto) = vm.cur_realm.object_proto else {
+        return fallback;
+    };
+    if !vm.is_virtual_alloc_proto_clean()
+        || !vm.heap.obj(obj_proto).is_some_and(|p| p.proto().is_none())
+    {
+        return fallback;
+    }
+    let target_ok = vm.heap.obj(target_h).is_some_and(|o| {
+        o.shape() == crate::shape::ShapeId::ROOT
+            && o.slot_len() == 0
+            && !o.is_dict()
+            && o.shape().is_plain()
+            && !o.frozen()
+            && o.extensible()
+            && !o.is_prototype()
+            && o.proto() == Some(obj_proto)
+    });
+    if !target_ok {
+        return fallback;
+    }
+    let (src1_shape, src1_len) = match vm.heap.obj(src1_h) {
+        Some(s)
+            if !s.is_dict()
+                && s.shape().is_plain_public()
+                && !s.has_overflow()
+                && s.slot_len() <= crate::heap::INLINE_PROP_SLOTS as u32 =>
+        {
+            (s.shape(), s.slot_len() as usize)
+        }
+        _ => return fallback,
+    };
+    let (src2_shape, src2_len) = match vm.heap.obj(src2_h) {
+        Some(s)
+            if !s.is_dict()
+                && s.shape().is_plain_public()
+                && !s.has_overflow()
+                && s.slot_len() <= crate::heap::INLINE_PROP_SLOTS as u32 =>
+        {
+            (s.shape(), s.slot_len() as usize)
+        }
+        _ => return fallback,
+    };
+    if src1_len + src2_len > crate::heap::INLINE_PROP_SLOTS
+        || vm.shapes.has_proto_key(src1_shape)
+        || vm.shapes.has_proto_key(src2_shape)
+    {
+        return fallback;
+    }
+    let mut src2_keys = [None; crate::heap::INLINE_PROP_SLOTS];
+    {
+        let keys = vm.shapes.keys(src2_shape);
+        if keys.len() < src2_len {
+            return fallback;
+        }
+        for (dst, &k) in src2_keys[..src2_len].iter_mut().zip(&keys[..src2_len]) {
+            *dst = Some(k);
+        }
+    }
+    // Pre-compute shape transitions before mutating `target_h` so any error returns cleanly.
+    let mut cur_shape = src1_shape;
+    for key in src2_keys[..src2_len].iter().flatten().copied() {
+        let Ok((next_shape, _, _)) =
+            vm.shapes
+                .try_transition_key(cur_shape, key, crate::shape::SlotAttrs::DEFAULT)
+        else {
+            return fallback;
+        };
+        if !next_shape.is_plain_public() || vm.shapes.has_proto_key(next_shape) {
+            return fallback;
+        }
+        cur_shape = next_shape;
+    }
+    vm.heap
+        .clone_object_slots_into(src1_h, target_h, src1_shape);
+    for (i, key) in src2_keys[..src2_len].iter().flatten().copied().enumerate() {
+        if let Some(val) = vm.heap.get_object_slot(src2_h, i as u32) {
+            let _ = vm.heap.set_property_key(target_h, key, val, &mut vm.shapes);
+        }
+    }
+    target_bits
+}
+
 /// Fast path for `String.prototype.charAt(idx)` on an ASCII string.
 ///
 /// Returns a cached single-character string handle bits without allocating, or `TAG_EMPTY`
@@ -7626,14 +7758,12 @@ pub(crate) extern "C" fn jit_string_index_of(
                 && let Some(nh) = search_val
                     .as_handle()
                     .filter(|h| h.kind() == HeapKind::String)
+                && vm.heap.string_is_ascii(sh)
+                && vm.heap.string_is_ascii(nh)
                 && let (Some(hay_s), Some(needle_s)) = (
                     vm.heap.string_as_flat_str(sh),
                     vm.heap.string_as_flat_str(nh),
                 )
-                && hay_s.is_ascii()
-                && needle_s.is_ascii()
-                && !vm.heap.string_has_lone_surrogate(sh)
-                && !vm.heap.string_has_lone_surrogate(nh)
             {
                 let hay = hay_s.as_bytes();
                 let needle = needle_s.as_bytes();
@@ -7744,6 +7874,55 @@ pub(crate) extern "C" fn jit_string_to_lower_case(
         Ok(h) => JsValue::from_handle(h).to_bits(),
         Err(_) => empty,
     }
+}
+
+/// Direct 0-arg `String.prototype.toLowerCase()` fast path + full spec fallback.
+/// Used by `DirectNativeCall` where the callee identity is already guarded.
+#[cold]
+#[inline(never)]
+fn jit_string_to_lower_slow(ctx: *mut JitContext, recv_bits: u64) -> u64 {
+    record_rt_call_ctx(ctx, "jit_string_to_lower_direct");
+    let empty = JsValue::empty().to_bits();
+    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
+        let recv_val = JsValue::from_bits(recv_bits);
+        let root_mark = vm.save_roots();
+        let res = crate::builtins::string::str_to_lower(vm, recv_val, &[]);
+        vm.restore_roots(root_mark);
+        Ok(res?.to_bits())
+    })
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_string_to_lower_direct(ctx: *mut JitContext, recv_bits: u64) -> u64 {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+        let vm_ptr = unsafe { (*ctx).vm };
+        if !vm_ptr.is_null() {
+            // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
+            let vm = unsafe { &mut *vm_ptr };
+            if let Some(sh) = JsValue::from_bits(recv_bits)
+                .as_handle()
+                .filter(|h| h.kind() == HeapKind::String)
+                && vm.heap.string_is_ascii(sh)
+                && let Some(s) = vm.heap.string_as_flat_str(sh)
+            {
+                let bytes = s.as_bytes();
+                if !bytes.iter().any(|&b| b.is_ascii_uppercase()) {
+                    return recv_bits;
+                }
+                let len = bytes.len();
+                if len <= 32 && !vm.needs_gc_safepoint() {
+                    let mut buf = [0u8; 32];
+                    buf[..len].copy_from_slice(bytes);
+                    buf[..len].make_ascii_lowercase();
+                    if let Ok(h) = vm.heap.alloc_inline_ascii(&buf[..len]) {
+                        return JsValue::from_handle(h).to_bits();
+                    }
+                }
+            }
+        }
+    }
+    jit_string_to_lower_slow(ctx, recv_bits)
 }
 
 /// Fast path for 0-arg `String.prototype.trim()` bypassing `with_ctx_vm_rooted`.

@@ -1216,6 +1216,8 @@ pub enum BuiltinId {
     ObjectHasOwnProperty,
     /// `String.prototype.indexOf`
     StringIndexOf,
+    /// `String.prototype.toLowerCase`
+    StringToLowerCase,
     /// `String.prototype.split`
     StringSplit,
     /// `String` constructor
@@ -1229,7 +1231,7 @@ pub enum BuiltinId {
 }
 
 /// Number of variants in [`BuiltinId`].
-pub const BUILTIN_ID_COUNT: usize = 42;
+pub const BUILTIN_ID_COUNT: usize = 43;
 
 impl BuiltinId {
     /// Returns the dense table index (`0..BUILTIN_ID_COUNT`) for this intrinsic.

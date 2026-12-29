@@ -21061,7 +21061,8 @@ fn emit_call(
             (builtin_id, argc),
             (crate::ic::BuiltinId::ArrayPush, 1)
                 | (crate::ic::BuiltinId::ArrayPop, 0)
-                | (crate::ic::BuiltinId::ObjectAssign, 2)
+                | (crate::ic::BuiltinId::ObjectAssign, 2 | 3)
+                | (crate::ic::BuiltinId::StringToLowerCase, 0)
                 | (crate::ic::BuiltinId::StringCharAt, 1)
                 | (crate::ic::BuiltinId::StringCharCodeAt, 1)
                 | (crate::ic::BuiltinId::StringSlice, 2)
@@ -21207,6 +21208,51 @@ fn emit_call(
                         state.sigs.object_assign_one,
                         fn_ptr,
                         &[state.ctx_ptr, target_v, src_v],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::ObjectAssign, 3) => {
+                    let target_v = arg_vals[0];
+                    let src1_v = arg_vals[1];
+                    let src2_v = arg_vals[2];
+                    let t_prefix = builder.ins().ushr_imm_u(target_v, 32);
+                    let t_is_obj =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, t_prefix, OBJECT_HANDLE_PREFIX);
+                    let s1_prefix = builder.ins().ushr_imm_u(src1_v, 32);
+                    let s1_is_obj =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, s1_prefix, OBJECT_HANDLE_PREFIX);
+                    let s2_prefix = builder.ins().ushr_imm_u(src2_v, 32);
+                    let s2_is_obj =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, s2_prefix, OBJECT_HANDLE_PREFIX);
+                    let ok = builder.ins().band(t_is_obj, s1_is_obj);
+                    let ok = builder.ins().band(ok, s2_is_obj);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(ok, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
+                    let fn_ptr =
+                        state.load_helper_fn(builder, offset_of!(JitHelpers, object_assign_two));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.set_index,
+                        fn_ptr,
+                        &[state.ctx_ptr, target_v, src1_v, src2_v],
+                    );
+                    let ret = *builder.inst_results(call_inst).first()?;
+                    emit_ret_or_slow(builder, ret);
+                }
+                (crate::ic::BuiltinId::StringToLowerCase, 0) => {
+                    let fn_ptr = state
+                        .load_helper_fn(builder, offset_of!(JitHelpers, string_to_lower_direct));
+                    let call_inst = builder.ins().call_indirect(
+                        state.sigs.typeof_val,
+                        fn_ptr,
+                        &[state.ctx_ptr, this_v],
                     );
                     let ret = *builder.inst_results(call_inst).first()?;
                     emit_ret_or_slow(builder, ret);

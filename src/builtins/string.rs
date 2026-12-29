@@ -79,6 +79,7 @@ pub(crate) fn install(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
             "charCodeAt" => vm.tag_builtin(val, crate::ic::BuiltinId::StringCharCodeAt),
             "replace" => vm.tag_builtin(val, crate::ic::BuiltinId::StringReplace),
             "indexOf" => vm.tag_builtin(val, crate::ic::BuiltinId::StringIndexOf),
+            "toLowerCase" => vm.tag_builtin(val, crate::ic::BuiltinId::StringToLowerCase),
             "split" => vm.tag_builtin(val, crate::ic::BuiltinId::StringSplit),
             _ => {}
         }
