@@ -5463,6 +5463,7 @@ where
     }
     let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
     let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, options], None)?;
+    vm.push_root(dtf);
     if let Some(cal) = calendar {
         check_dtf_calendar(vm, dtf, cal, allow_iso)?;
     }
@@ -5496,6 +5497,7 @@ fn instant_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
         (vm.heap.alloc_object(proto)?, proto.is_some())
     };
     let opts_val = JsValue::from_handle(opts_h);
+    vm.push_root(opts_val);
     let mut need_defaults = true;
     if check_existing {
         for prop in [
@@ -5528,6 +5530,7 @@ fn instant_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
     }
     let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
     let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, opts_val], None)?;
+    vm.push_root(dtf);
     let format_fn = vm.get_property(dtf, "format")?;
     vm.call_value(format_fn, dtf, &[this])
 }
@@ -5542,6 +5545,7 @@ fn duration_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     let options = arg(args, 1);
     let df_ctor = vm.get_property(intl, "DurationFormat")?;
     let df = vm.exec_new_with_target(df_ctor, &[locales, options], None)?;
+    vm.push_root(df);
     let format_fn = vm.get_property(df, "format")?;
     vm.call_value(format_fn, df, &[this])
 }
@@ -5599,6 +5603,7 @@ fn zdt_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
         let h = vm.heap.alloc_object(raw_opts.as_handle())?;
         (h, !has_style && !has_component, !has_style && !has_tz_name)
     };
+    vm.push_root(JsValue::from_handle(opts_h));
 
     if need_defaults {
         for (k, v) in [
@@ -5630,6 +5635,7 @@ fn zdt_to_locale_string(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
 
     let dtf_ctor = vm.get_property(intl, "DateTimeFormat")?;
     let dtf = vm.exec_new_with_target(dtf_ctor, &[locales, JsValue::from_handle(opts_h)], None)?;
+    vm.push_root(dtf);
     check_dtf_calendar(vm, dtf, &z.calendar, true)?;
     let format_fn = vm.get_property(dtf, "format")?;
     let epoch_ms = z.epoch_ns.div_euclid(1_000_000) as f64;

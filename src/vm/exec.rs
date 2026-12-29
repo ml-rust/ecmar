@@ -359,7 +359,9 @@ impl Vm {
             &mut self.active_new_target,
             (!new_target.is_undefined()).then_some(new_target),
         );
+        let root_mark = self.save_roots();
         let r = f(self, this_val, args);
+        self.restore_roots(root_mark);
         self.active_new_target = prev_nt;
         self.direct_eval_call = false;
         if let Some(prev) = prev_realm {
@@ -411,7 +413,10 @@ impl Vm {
                         && new_target.is_undefined()
                         && self.active_new_target.is_none()
                     {
-                        return f(self, this_val, args);
+                        let root_mark = self.save_roots();
+                        let r = f(self, this_val, args);
+                        self.restore_roots(root_mark);
+                        return r;
                     }
                     return self.call_builtin_with_realm(
                         f,
@@ -541,18 +546,17 @@ impl Vm {
             };
             if let Some(host) = host {
                 let prev_realm = self.enter_native_realm(callee_realm);
+                let root_mark = self.save_roots();
                 let res = match host {
                     ReentrantHost::Fn(f) => f(self, args),
                     ReentrantHost::Method(f) => f(self, this_val, args),
                     ReentrantHost::WithData(f) => f(self, callee_handle, this_val, args),
                     ReentrantHost::Ctor { ctor, prototype } => {
-                        let root_mark = self.save_roots();
                         self.push_root(JsValue::from_handle(prototype));
-                        let r = ctor(self, this_val, args);
-                        self.restore_roots(root_mark);
-                        r
+                        ctor(self, this_val, args)
                     }
                 };
+                self.restore_roots(root_mark);
                 if let Some(prev) = prev_realm {
                     if let Err(err) = &res {
                         self.materialize_pending_error_in_current_realm(err);
@@ -584,12 +588,42 @@ impl Vm {
             self.enter_native_realm(callee_realm)
         };
         let res = match &mut callable {
-            NativeCallable::Builtin(f, _) => f(self, this_val, args),
-            NativeCallable::Host(f) => f(self, args),
-            NativeCallable::HostMethod(f) => f(self, this_val, args),
-            NativeCallable::HostWithData(f) => f(self, callee_handle, this_val, args),
-            NativeCallable::HostMethodFast { f, .. } => f(self, this_val, args),
-            NativeCallable::HostGetterFast { f, .. } => f(self, this_val, args),
+            NativeCallable::Builtin(f, _) => {
+                let root_mark = self.save_roots();
+                let r = f(self, this_val, args);
+                self.restore_roots(root_mark);
+                r
+            }
+            NativeCallable::Host(f) => {
+                let root_mark = self.save_roots();
+                let r = f(self, args);
+                self.restore_roots(root_mark);
+                r
+            }
+            NativeCallable::HostMethod(f) => {
+                let root_mark = self.save_roots();
+                let r = f(self, this_val, args);
+                self.restore_roots(root_mark);
+                r
+            }
+            NativeCallable::HostWithData(f) => {
+                let root_mark = self.save_roots();
+                let r = f(self, callee_handle, this_val, args);
+                self.restore_roots(root_mark);
+                r
+            }
+            NativeCallable::HostMethodFast { f, .. } => {
+                let root_mark = self.save_roots();
+                let r = f(self, this_val, args);
+                self.restore_roots(root_mark);
+                r
+            }
+            NativeCallable::HostGetterFast { f, .. } => {
+                let root_mark = self.save_roots();
+                let r = f(self, this_val, args);
+                self.restore_roots(root_mark);
+                r
+            }
             // Wrapped functions are handled above.
             NativeCallable::Wrapped { .. } | NativeCallable::Dead => {
                 Err(EcmaError::TypeError("Unknown native function".into()))
@@ -2210,9 +2244,7 @@ impl Vm {
         gc_interval: &mut u64,
     ) -> EcmaResult<()> {
         self.check_stop_signal()?;
-        if self.heap.gc_stress()
-            || (self.heap.max_heap_bytes() > 0
-                && self.heap.live_bytes() >= self.heap.next_full_trigger())
+        if self.heap.max_heap_bytes() > 0 && self.heap.live_bytes() >= self.heap.next_full_trigger()
         {
             self.gc_safepoint()?;
             *last_gc_tick = *safepoint_ticks;
@@ -2222,7 +2254,10 @@ impl Vm {
         *safepoint_ticks = ticks;
         if (ticks & 63) == 0 {
             let max = self.heap.max_heap_bytes();
-            if self.heap.should_collect() && ticks.saturating_sub(*last_gc_tick) >= *gc_interval {
+            if self.heap.gc_stress()
+                || (self.heap.should_collect()
+                    && ticks.saturating_sub(*last_gc_tick) >= *gc_interval)
+            {
                 let before_live = self.heap.live_bytes();
                 self.gc_safepoint()?;
                 let reclaimed = before_live.saturating_sub(self.heap.live_bytes());

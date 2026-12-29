@@ -1132,16 +1132,13 @@ fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     };
     // ES2024 §22.2.4.1 step 7: RegExpAlloc(newTarget) looks up newTarget.prototype
     // before RegExpInitialize coerces P and F via ToString.
+    vm.push_root(p_val);
+    vm.push_root(f_val);
     if let Some(nt) = vm.active_new_target
         && !nt.is_nullish()
         && Some(nt) != vm.cur_realm.globals.get("RegExp").copied()
     {
-        let root_mark = vm.save_roots();
-        vm.push_root(p_val);
-        vm.push_root(f_val);
-        let proto_res = vm.get_property(nt, "prototype");
-        vm.restore_roots(root_mark);
-        let _ = proto_res?;
+        let _ = vm.get_property(nt, "prototype")?;
     }
     let source = match pre_source {
         Some(s) => s,
@@ -1627,6 +1624,7 @@ pub(super) fn regexp_symbol_match(
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
     let s_val = subject_string(vm, s_raw)?;
+    vm.push_root(s_val);
     if let Some(h) = crate::builtins::regexp_fast::unmodified(vm, this) {
         if !vm.heap.regexp(h).is_some_and(|re| re.global) {
             return regexp_exec(vm, this, &[s_val]);
@@ -1645,22 +1643,23 @@ pub(super) fn regexp_symbol_match(
 
     let full_unicode = flags.contains('u') || flags.contains('v');
     set_last_index_strict(vm, this, JsValue::from_int(0))?;
-    let mut matches = Vec::new();
+    let mut matches = vm.rooted_vec();
     loop {
         vm.consume_fuel()?;
         vm.check_stop_signal()?;
         let result = regexp_exec_abstract(vm, this, s_val)?;
         if result.is_null() {
-            if matches.is_empty() {
+            if matches.is_empty(vm) {
                 return Ok(JsValue::null());
             }
-            let arr = vm.heap.alloc_array(matches)?;
+            let items = matches.take(vm);
+            let arr = vm.heap.alloc_array(items)?;
             return Ok(JsValue::from_handle(arr));
         }
         let match_val = vm.get_property(result, "0")?;
         let match_str = to_string_checked(vm, match_val)?;
         let match_str_val = vm.heap.alloc_string(&match_str)?;
-        matches.push(match_str_val);
+        matches.push(vm, match_str_val);
         if match_str.is_empty() {
             let li_val = get_regexp_last_index_value(vm, this)?;
             let this_index = to_length_checked(vm, li_val)?;
@@ -1682,6 +1681,7 @@ pub(super) fn regexp_symbol_search(
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
     let s_val = subject_string(vm, s_raw)?;
+    vm.push_root(s_val);
     if let Some(h) = crate::builtins::regexp_fast::unmodified(vm, this)
         && let Some(result) = crate::builtins::regexp_fast::search(vm, h, s_val)?
     {
@@ -1689,12 +1689,14 @@ pub(super) fn regexp_symbol_search(
     }
 
     let prev_last_index = get_regexp_last_index_value(vm, this)?;
+    vm.push_root(prev_last_index);
     let zero = JsValue::from_int(0);
     if !same_value_js(vm, prev_last_index, zero) {
         set_last_index_strict(vm, this, zero)?;
     }
 
     let result = regexp_exec_abstract(vm, this, s_val)?;
+    vm.push_root(result);
     let current_last_index = get_regexp_last_index_value(vm, this)?;
     if !same_value_js(vm, current_last_index, prev_last_index) {
         set_last_index_strict(vm, this, prev_last_index)?;
@@ -1828,6 +1830,7 @@ pub(super) fn regexp_symbol_replace(
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
     let s_val = subject_string(vm, s_raw)?;
+    vm.push_root(s_val);
 
     let replace_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let functional_replace = Vm::is_callable_value(replace_arg);
@@ -1836,6 +1839,7 @@ pub(super) fn regexp_symbol_replace(
     } else {
         subject_string(vm, replace_arg)?
     };
+    vm.push_root(template_val);
     // Coercion above can run user code, so the guard comes after it.
     if let Some(h) = crate::builtins::regexp_fast::unmodified(vm, this)
         && let Some(result) =
@@ -1858,7 +1862,7 @@ pub(super) fn regexp_symbol_replace(
         false
     };
 
-    let mut results = Vec::new();
+    let mut results = vm.rooted_vec();
     loop {
         vm.consume_fuel()?;
         vm.check_stop_signal()?;
@@ -1866,7 +1870,7 @@ pub(super) fn regexp_symbol_replace(
         if result.is_null() {
             break;
         }
-        results.push(result);
+        results.push(vm, result);
         if !global {
             break;
         }
@@ -1880,9 +1884,14 @@ pub(super) fn regexp_symbol_replace(
         }
     }
 
+    let results_len = results.len(vm);
     let mut accumulated = String::new();
     let mut next_source_pos = 0_usize;
-    for result in results {
+    for result_idx in 0..results_len {
+        let Some(result) = results.get(vm, result_idx) else {
+            break;
+        };
+        let iter_mark = vm.save_roots();
         let result_len_val = vm.get_property(result, "length")?;
         let result_len = to_length_checked(vm, result_len_val)?;
         let n_captures = result_len.saturating_sub(1);
@@ -1890,6 +1899,7 @@ pub(super) fn regexp_symbol_replace(
         let matched_val = vm.get_property(result, "0")?;
         let matched = to_string_checked(vm, matched_val)?;
         let matched_js = vm.heap.alloc_string(&matched)?;
+        vm.push_root(matched_js);
         let match_u16_len = matched.encode_utf16().count();
 
         let pos_val = vm.get_property(result, "index")?;
@@ -1903,31 +1913,39 @@ pub(super) fn regexp_symbol_replace(
         };
 
         let mut captures = Vec::with_capacity(n_captures);
-        let mut capture_vals = Vec::with_capacity(n_captures);
+        let mut replacer_args = if functional_replace {
+            let mut rv = vm.rooted_vec_with_capacity(n_captures + 4);
+            rv.push(vm, matched_js);
+            Some(rv)
+        } else {
+            None
+        };
         for n in 1..=n_captures {
             let cap_n = vm.get_property(result, &n.to_string())?;
             if cap_n.is_undefined() {
                 captures.push(None);
-                capture_vals.push(JsValue::undefined());
+                if let Some(rv) = replacer_args.as_mut() {
+                    rv.push(vm, JsValue::undefined());
+                }
             } else {
                 let cap_str = to_string_checked(vm, cap_n)?;
-                let cap_js = vm.heap.alloc_string(&cap_str)?;
+                if let Some(rv) = replacer_args.as_mut() {
+                    let cap_js = vm.heap.alloc_string(&cap_str)?;
+                    rv.push(vm, cap_js);
+                }
                 captures.push(Some(cap_str));
-                capture_vals.push(cap_js);
             }
         }
 
         let named_captures = vm.get_property(result, "groups")?;
-        let replacement = if functional_replace {
-            let mut replacer_args = Vec::with_capacity(n_captures + 4);
-            replacer_args.push(matched_js);
-            replacer_args.extend(capture_vals);
-            replacer_args.push(JsValue::from_f64(position as f64));
-            replacer_args.push(s_val);
+        vm.push_root(named_captures);
+        let replacement = if let Some(mut rv) = replacer_args {
+            rv.push(vm, JsValue::from_f64(position as f64));
+            rv.push(vm, s_val);
             if !named_captures.is_undefined() {
-                replacer_args.push(named_captures);
+                rv.push(vm, named_captures);
             }
-            let rep_val = vm.call_value(replace_arg, JsValue::undefined(), &replacer_args)?;
+            let rep_val = vm.call_value_rooted(replace_arg, JsValue::undefined(), rv)?;
             to_string_checked(vm, rep_val)?
         } else {
             if named_captures.is_null() {
@@ -1938,6 +1956,7 @@ pub(super) fn regexp_symbol_replace(
             let tpl = replace_template.as_deref().unwrap_or("");
             get_substitution(vm, &matched, &s, position, &captures, named_captures, tpl)?
         };
+        vm.restore_roots(iter_mark);
 
         if position >= next_source_pos {
             let max_len = vm.heap.max_heap_bytes();
@@ -1998,7 +2017,9 @@ pub(super) fn regexp_string_iterator_next(
     }
 
     let matcher = vm.get_property(this, REGEXP_ITER_MATCHER)?;
+    vm.push_root(matcher);
     let s_val = vm.get_property(this, REGEXP_ITER_STRING)?;
+    vm.push_root(s_val);
     let global = vm
         .get_property(this, REGEXP_ITER_GLOBAL)?
         .as_bool()
@@ -2017,6 +2038,7 @@ pub(super) fn regexp_string_iterator_next(
         }
         None => (regexp_exec_abstract(vm, matcher, s_val)?, false),
     };
+    vm.push_root(match_val);
     if match_val.is_null() {
         vm.set_property(this, REGEXP_ITER_DONE, JsValue::from_bool(true))?;
         return crate::builtins::make_iter_result(vm, JsValue::undefined(), true);
@@ -2057,6 +2079,7 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
     let s_val = subject_string(vm, s_raw)?;
+    vm.push_root(s_val);
 
     let default_ctor = vm
         .cur_realm
@@ -2065,11 +2088,13 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         .copied()
         .unwrap_or_else(JsValue::undefined);
     let ctor = species_constructor(vm, this, default_ctor, "RegExp.prototype[Symbol.matchAll]")?;
+    vm.push_root(ctor);
 
     let flags_val = get_regexp_flags(vm, this)?;
     let flags = to_string_checked(vm, flags_val)?;
     let flags_arg = vm.heap.alloc_string(&flags)?;
     let matcher = vm.exec_new_with_target(ctor, &[this, flags_arg], None)?;
+    vm.push_root(matcher);
 
     let li_val = vm.get_property(this, "lastIndex")?;
     let last_index = to_length_checked(vm, li_val)?;
@@ -2129,6 +2154,7 @@ pub(super) fn regexp_symbol_split(
     }
     let s_raw = args.first().copied().unwrap_or_else(JsValue::undefined);
     let s_val = subject_string(vm, s_raw)?;
+    vm.push_root(s_val);
 
     let default_ctor = vm
         .cur_realm
@@ -2137,6 +2163,7 @@ pub(super) fn regexp_symbol_split(
         .copied()
         .unwrap_or_else(JsValue::undefined);
     let ctor = species_constructor(vm, this, default_ctor, "RegExp.prototype[Symbol.split]")?;
+    vm.push_root(ctor);
     // The intrinsic splitter is unobservable. A `limit` needing coercion can run user code
     // between construction and matching, so it takes the generic path.
     let limit_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
@@ -2165,6 +2192,7 @@ pub(super) fn regexp_symbol_split(
     };
     let new_flags_val = vm.heap.alloc_string(&new_flags)?;
     let splitter = vm.exec_new_with_target(ctor, &[this, new_flags_val], None)?;
+    vm.push_root(splitter);
 
     let limit_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let lim: u32 = if limit_arg.is_undefined() {
@@ -2185,7 +2213,7 @@ pub(super) fn regexp_symbol_split(
         return Ok(JsValue::from_handle(arr));
     }
 
-    let mut out = Vec::new();
+    let mut out = vm.rooted_vec();
     let mut p = 0_usize;
     let mut q = 0_usize;
     while q < size {
@@ -2197,16 +2225,21 @@ pub(super) fn regexp_symbol_split(
             q = advance_string_index(&s, q, unicode_matching);
             continue;
         }
+        let iter_mark = vm.save_roots();
+        vm.push_root(z);
         let e_val = vm.get_property(splitter, "lastIndex")?;
         let e = to_length_checked(vm, e_val)?.min(size);
         if e == p {
+            vm.restore_roots(iter_mark);
             q = advance_string_index(&s, q, unicode_matching);
             continue;
         }
         let part = utf16_slice(&s, p, q);
-        out.push(vm.heap.alloc_string(part)?);
-        if out.len() == lim as usize {
-            let arr = vm.heap.alloc_array(out)?;
+        let part_val = vm.heap.alloc_string(part)?;
+        out.push(vm, part_val);
+        if out.len(vm) == lim as usize {
+            let items = out.take(vm);
+            let arr = vm.heap.alloc_array(items)?;
             return Ok(JsValue::from_handle(arr));
         }
         p = e;
@@ -2215,17 +2248,21 @@ pub(super) fn regexp_symbol_split(
         let number_of_captures = z_len.saturating_sub(1);
         for i in 1..=number_of_captures {
             let next_capture = vm.get_property(z, &i.to_string())?;
-            out.push(next_capture);
-            if out.len() == lim as usize {
-                let arr = vm.heap.alloc_array(out)?;
+            out.push(vm, next_capture);
+            if out.len(vm) == lim as usize {
+                let items = out.take(vm);
+                let arr = vm.heap.alloc_array(items)?;
                 return Ok(JsValue::from_handle(arr));
             }
         }
+        vm.restore_roots(iter_mark);
         q = p;
     }
     let tail = utf16_slice(&s, p, size);
-    out.push(vm.heap.alloc_string(tail)?);
-    let arr = vm.heap.alloc_array(out)?;
+    let tail_val = vm.heap.alloc_string(tail)?;
+    out.push(vm, tail_val);
+    let items = out.take(vm);
+    let arr = vm.heap.alloc_array(items)?;
     Ok(JsValue::from_handle(arr))
 }
 
@@ -8045,15 +8082,17 @@ fn exec_to_array(
         Some(re) => (Arc::clone(&re.info), re.flags.contains('d')),
         None => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
+    vm.push_root(s_val);
     let (start, end) = spans.first().copied().flatten().unwrap_or_default();
-    let mut items = vm.heap.take_reusable_array_vec(spans.len());
+    let mut items = vm.rooted_vec_with_capacity(spans.len());
     let (index, offsets) = match &subject_cache {
         crate::builtins::regexp_fast::CachedSubject::Ascii => {
             for span in &spans {
-                items.push(match *span {
+                let val = match *span {
                     Some((a, b)) => crate::builtins::string::alloc_substring(vm, s_val, a, b)?,
                     None => JsValue::undefined(),
-                });
+                };
+                items.push(vm, val);
             }
             let offsets = if has_indices {
                 spans.clone()
@@ -8117,16 +8156,17 @@ fn exec_to_array(
                             } else {
                                 crate::builtins::string::alloc_substring(vm, s_val, a, b)?
                             };
-                            items.push(val);
+                            items.push(vm, val);
                         } else {
-                            items.push(crate::builtins::string::alloc_substring(vm, s_val, a, b)?);
+                            let val = crate::builtins::string::alloc_substring(vm, s_val, a, b)?;
+                            items.push(vm, val);
                         }
                     }
                     None => {
                         if has_indices {
                             offsets.push(None);
                         }
-                        items.push(JsValue::undefined());
+                        items.push(vm, JsValue::undefined());
                     }
                 }
             }
@@ -8135,11 +8175,17 @@ fn exec_to_array(
     };
     vm.cur_realm.regexp_fast.put_spans(spans);
     let groups = match &info.groups {
-        Some(named) => crate::builtins::regexp_fast::groups_object(vm, named, &items)?,
+        Some(named) => {
+            let items_vec = items.as_slice(vm).to_vec();
+            crate::builtins::regexp_fast::groups_object(vm, named, &items_vec)?
+        }
         None => JsValue::undefined(),
     };
-    let arr = vm.heap.alloc_array(items)?;
+    vm.push_root(groups);
+    let arr_items = items.take(vm);
+    let arr = vm.heap.alloc_array(arr_items)?;
     if has_indices {
+        vm.push_root(JsValue::from_handle(arr));
         define_match_indices(vm, arr, &info, &offsets, index, s_val, groups)?;
     } else {
         vm.set_regexp_match(arr, u32::try_from(index).unwrap_or(u32::MAX), s_val, groups);
@@ -8160,21 +8206,27 @@ fn define_match_indices(
     let data_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, true, true),
     );
-    let mut pairs = Vec::with_capacity(offsets.len());
+    let mut pairs = vm.rooted_vec_with_capacity(offsets.len());
     for offset in offsets {
-        pairs.push(match *offset {
+        let pair_val = match *offset {
             Some((a, b)) => JsValue::from_handle(vm.heap.alloc_array(vec![
                 Vm::number_to_value(a as f64),
                 Vm::number_to_value(b as f64),
             ])?),
             None => JsValue::undefined(),
-        });
+        };
+        pairs.push(vm, pair_val);
     }
     let pair_groups = match &info.groups {
-        Some(named) => crate::builtins::regexp_fast::groups_object(vm, named, &pairs)?,
+        Some(named) => {
+            let pairs_vec = pairs.as_slice(vm).to_vec();
+            crate::builtins::regexp_fast::groups_object(vm, named, &pairs_vec)?
+        }
         None => JsValue::undefined(),
     };
-    let indices = vm.heap.alloc_array(pairs)?;
+    vm.push_root(pair_groups);
+    let pairs_items = pairs.take(vm);
+    let indices = vm.heap.alloc_array(pairs_items)?;
     let indices_bag = vm.resolve_prop_target(indices)?;
     let arr_bag = vm.resolve_prop_target(arr)?;
     let _ = vm.heap.define_property(

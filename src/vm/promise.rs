@@ -46,9 +46,9 @@ impl Vm {
                 self.push_root(JsValue::from_handle(handle));
                 self.push_root(value);
                 let then_res = self.get_property(value, "then");
-                self.restore_roots(root_mark);
                 match then_res {
                     Ok(then_val) if Self::is_callable_value(then_val) => {
+                        self.restore_roots(root_mark);
                         self.microtasks.push_back(Microtask::ResolveThenable {
                             promise: handle,
                             thenable: value,
@@ -56,7 +56,9 @@ impl Vm {
                         });
                         return;
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        self.restore_roots(root_mark);
+                    }
                     Err(err) => {
                         let reason = self
                             .pending_exception
@@ -64,6 +66,7 @@ impl Vm {
                             .or_else(|| self.error_to_js_value(&err).ok())
                             .unwrap_or_else(JsValue::undefined);
                         self.reject_promise(handle, reason);
+                        self.restore_roots(root_mark);
                         return;
                     }
                 }
@@ -205,7 +208,11 @@ impl Vm {
             _ => return,
         };
         if reactions.is_empty() {
+            let root_mark = self.save_roots();
+            self.push_root(JsValue::from_handle(handle));
+            self.push_root(reason);
             let text = self.format_rejection_reason(reason);
+            self.restore_roots(root_mark);
             self.unhandled_rejections.push((handle, text));
             return;
         }
@@ -303,6 +310,8 @@ impl Vm {
         if let Some(h) = reason.as_handle()
             && self.heap.obj(h).is_some()
         {
+            let root_mark = self.save_roots();
+            self.push_root(reason);
             let name = self
                 .get_property(reason, "name")
                 .ok()
@@ -313,6 +322,7 @@ impl Vm {
                 .ok()
                 .filter(|v| !v.is_undefined())
                 .map(|v| self.format_value(v));
+            self.restore_roots(root_mark);
             match (name, msg) {
                 (Some(n), Some(m)) if !m.is_empty() => return format!("{n}: {m}"),
                 (Some(n), _) => return n,
@@ -558,8 +568,12 @@ impl Vm {
             self.promise_react(source, PromiseReaction::Forward { promise });
             return Ok(());
         }
-        let already_resolved = std::rc::Rc::new(std::cell::Cell::new(false));
+        let root_mark = self.save_roots();
         let promise_val = JsValue::from_handle(promise);
+        self.push_root(promise_val);
+        self.push_root(thenable);
+        self.push_root(then_fn);
+        let already_resolved = std::rc::Rc::new(std::cell::Cell::new(false));
         let res_flag = std::rc::Rc::clone(&already_resolved);
         let resolve_fn = self.alloc_host_method_rooted(
             Box::new(move |vm, _this, args| {
@@ -572,6 +586,7 @@ impl Vm {
             }),
             &[promise_val],
         )?;
+        self.push_root(resolve_fn);
         let rej_flag = std::rc::Rc::clone(&already_resolved);
         let reject_fn = self.alloc_host_method_rooted(
             Box::new(move |vm, _this, args| {
@@ -584,11 +599,6 @@ impl Vm {
             }),
             &[promise_val],
         )?;
-        let root_mark = self.save_roots();
-        self.push_root(JsValue::from_handle(promise));
-        self.push_root(thenable);
-        self.push_root(then_fn);
-        self.push_root(resolve_fn);
         self.push_root(reject_fn);
         self.set_resolving_fn_meta(resolve_fn)?;
         self.set_resolving_fn_meta(reject_fn)?;

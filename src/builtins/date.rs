@@ -928,6 +928,7 @@ fn to_date_time_options(vm: &mut Vm, options: JsValue, default_kind: &str) -> Ec
         (vm.heap.alloc_object(proto)?, proto.is_some())
     };
     let opts_val = JsValue::from_handle(opts_handle);
+    vm.push_root(opts_val);
     let (required_date, required_time, default_date, default_time) = match default_kind {
         "date" => (true, false, true, false),
         "time" => (false, true, false, true),

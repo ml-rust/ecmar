@@ -14,7 +14,7 @@ use crate::heap::{CellRef, DICT_MODE_THRESHOLD};
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor};
 use crate::shape::{ShapeId, SlotAttrs};
 use crate::value::{Handle, HeapKind, JsValue};
-use crate::vm::Vm;
+use crate::vm::{RootedVec, Vm};
 
 /// Maximum nesting depth permitted in `JSON.parse` and `JSON.stringify`.
 const MAX_JSON_DEPTH: usize = 10_000;
@@ -94,12 +94,13 @@ fn parse_json_internal(
     src: &str,
     track_source: bool,
 ) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
+    let values = vm.rooted_vec();
     let mut parser = JsonParser {
         src,
         pos: 0,
         depth: 0,
         track_source,
-        values: Vec::new(),
+        values,
         edges: FxHashMap::default(),
     };
     let (val, node) = parser.parse_value(vm)?;
@@ -151,6 +152,7 @@ fn json_raw_json(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
         ));
     }
     let obj = vm.heap.alloc_object(None)?;
+    vm.push_root(JsValue::from_handle(obj));
     vm.heap.set_host_data(obj, Box::new(RawJsonData))?;
     let raw_val = vm.heap.alloc_string(json_string)?;
     let desc = PropertyDescriptor::data(PropertyAttributes::new(true, true, true));
@@ -252,7 +254,10 @@ fn json_parse(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
     };
     let (root_val, source_node) = parse_json_internal(vm, &src, reviver.is_some())?;
     if let Some(reviver) = reviver {
+        vm.push_root(root_val);
+        vm.push_root(reviver);
         let holder = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+        vm.push_root(JsValue::from_handle(holder));
         let _ = vm.heap.set_property(holder, "", root_val, &mut vm.shapes)?;
         return revive_value(
             vm,
@@ -318,35 +323,43 @@ fn create_data_property_reviver(
 ) -> EcmaResult<()> {
     match h.kind() {
         HeapKind::Proxy => {
-            let key_val = vm.heap.alloc_string(key)?;
-            let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
-            let def = PropertyDescriptor::data_default();
-            let _ = vm
-                .heap
-                .define_property(desc_obj, "value", new_elem, def, &mut vm.shapes)?;
-            let _ = vm.heap.define_property(
-                desc_obj,
-                "writable",
-                JsValue::from_bool(true),
-                def,
-                &mut vm.shapes,
-            )?;
-            let _ = vm.heap.define_property(
-                desc_obj,
-                "enumerable",
-                JsValue::from_bool(true),
-                def,
-                &mut vm.shapes,
-            )?;
-            let _ = vm.heap.define_property(
-                desc_obj,
-                "configurable",
-                JsValue::from_bool(true),
-                def,
-                &mut vm.shapes,
-            )?;
-            let _ = proxy_define_property(vm, h, key_val, JsValue::from_handle(desc_obj))?;
-            Ok(())
+            let mark = vm.save_roots();
+            vm.push_root(new_elem);
+            let res = (|| -> EcmaResult<()> {
+                let key_val = vm.heap.alloc_string(key)?;
+                vm.push_root(key_val);
+                let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+                vm.push_root(JsValue::from_handle(desc_obj));
+                let def = PropertyDescriptor::data_default();
+                let _ =
+                    vm.heap
+                        .define_property(desc_obj, "value", new_elem, def, &mut vm.shapes)?;
+                let _ = vm.heap.define_property(
+                    desc_obj,
+                    "writable",
+                    JsValue::from_bool(true),
+                    def,
+                    &mut vm.shapes,
+                )?;
+                let _ = vm.heap.define_property(
+                    desc_obj,
+                    "enumerable",
+                    JsValue::from_bool(true),
+                    def,
+                    &mut vm.shapes,
+                )?;
+                let _ = vm.heap.define_property(
+                    desc_obj,
+                    "configurable",
+                    JsValue::from_bool(true),
+                    def,
+                    &mut vm.shapes,
+                )?;
+                let _ = proxy_define_property(vm, h, key_val, JsValue::from_handle(desc_obj))?;
+                Ok(())
+            })();
+            vm.restore_roots(mark);
+            res
         }
         HeapKind::Array => {
             if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied()
@@ -399,9 +412,15 @@ fn create_data_property_reviver(
 fn delete_property_reviver(vm: &mut Vm, h: Handle, key: &str) -> EcmaResult<()> {
     match h.kind() {
         HeapKind::Proxy => {
-            let key_val = vm.heap.alloc_string(key)?;
-            let _ = proxy_delete_property(vm, h, key_val)?;
-            Ok(())
+            let mark = vm.save_roots();
+            let res = (|| -> EcmaResult<()> {
+                let key_val = vm.heap.alloc_string(key)?;
+                vm.push_root(key_val);
+                let _ = proxy_delete_property(vm, h, key_val)?;
+                Ok(())
+            })();
+            vm.restore_roots(mark);
+            res
         }
         HeapKind::Array => {
             if let Some(crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&h).copied() {
@@ -440,8 +459,25 @@ fn revive_value(
     name: &str,
     node: Option<&ParsedSource>,
 ) -> EcmaResult<JsValue> {
+    let mark = vm.save_roots();
+    vm.push_root(reviver);
+    vm.push_root(holder);
+    let res = revive_value_inner(vm, reviver, holder, name, node);
+    vm.restore_roots(mark);
+    res
+}
+
+fn revive_value_inner(
+    vm: &mut Vm,
+    reviver: JsValue,
+    holder: JsValue,
+    name: &str,
+    node: Option<&ParsedSource>,
+) -> EcmaResult<JsValue> {
     let val = vm.get_prop_ic(holder, name, u32::MAX, 0)?;
+    vm.push_root(val);
     let context = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+    vm.push_root(JsValue::from_handle(context));
     let mut node_matches = false;
     if let Some(n) = node {
         match n {
@@ -469,6 +505,7 @@ fn revive_value(
         if is_array {
             let len = to_json_length(vm, val)?;
             for i in 0..len {
+                let iter_mark = vm.save_roots();
                 let key = i.to_string();
                 let child_node = if node_matches {
                     match node {
@@ -479,24 +516,34 @@ fn revive_value(
                     None
                 };
                 let new_elem = revive_value(vm, reviver, val, &key, child_node)?;
-                if new_elem.is_undefined() {
-                    delete_property_reviver(vm, h, &key)?;
+                vm.push_root(new_elem);
+                let step = if new_elem.is_undefined() {
+                    delete_property_reviver(vm, h, &key)
                 } else {
-                    create_data_property_reviver(vm, h, &key, new_elem)?;
-                }
+                    create_data_property_reviver(vm, h, &key, new_elem)
+                };
+                vm.restore_roots(iter_mark);
+                step?;
             }
         } else {
             let keys = if h.kind() == HeapKind::Proxy {
                 let raw_keys = proxy_own_keys(vm, h)?;
                 let mut enum_keys = Vec::with_capacity(raw_keys.len());
                 for k in raw_keys {
+                    let iter_mark = vm.save_roots();
                     let key_val = vm.heap.alloc_string(k.as_str())?;
+                    vm.push_root(key_val);
                     let desc = proxy_get_own_descriptor(vm, h, key_val)?;
-                    if !desc.is_undefined() {
+                    vm.push_root(desc);
+                    let is_enum = if !desc.is_undefined() {
                         let enumerable = vm.get_property(desc, "enumerable")?;
-                        if vm.is_truthy(enumerable) {
-                            enum_keys.push(k);
-                        }
+                        vm.is_truthy(enumerable)
+                    } else {
+                        false
+                    };
+                    vm.restore_roots(iter_mark);
+                    if is_enum {
+                        enum_keys.push(k);
                     }
                 }
                 enum_keys
@@ -506,6 +553,7 @@ fn revive_value(
                 k
             };
             for key in keys {
+                let iter_mark = vm.save_roots();
                 let child_node = if node_matches {
                     match node {
                         Some(ParsedSource::Object { entries, .. }) => entries
@@ -519,15 +567,19 @@ fn revive_value(
                     None
                 };
                 let new_elem = revive_value(vm, reviver, val, &key, child_node)?;
-                if new_elem.is_undefined() {
-                    delete_property_reviver(vm, h, &key)?;
+                vm.push_root(new_elem);
+                let step = if new_elem.is_undefined() {
+                    delete_property_reviver(vm, h, &key)
                 } else {
-                    create_data_property_reviver(vm, h, &key, new_elem)?;
-                }
+                    create_data_property_reviver(vm, h, &key, new_elem)
+                };
+                vm.restore_roots(iter_mark);
+                step?;
             }
         }
     }
     let key_val = vm.heap.alloc_string(name)?;
+    vm.push_root(key_val);
     vm.call_value(
         reviver,
         holder,
@@ -576,14 +628,21 @@ fn to_json_length(vm: &mut Vm, val: JsValue) -> EcmaResult<usize> {
 
 fn json_stringify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let val = args.first().copied().unwrap_or_else(JsValue::undefined);
+    vm.push_root(val);
     let replacer = match args.get(1).copied() {
-        Some(r) if is_callable(vm, r) => Replacer::Func(r),
+        Some(r) if is_callable(vm, r) => {
+            vm.push_root(r);
+            Replacer::Func(r)
+        }
         Some(r) if unwrap_array_handle(vm, r)?.is_some() => {
+            vm.push_root(r);
             let len = to_json_length(vm, r)?;
             let mut list = Vec::new();
             for i in 0..len {
+                let iter_mark = vm.save_roots();
                 let key = i.to_string();
                 let v = vm.get_property(r, &key)?;
+                vm.push_root(v);
                 let item = if v.is_string() {
                     Some(vm.format_value(v))
                 } else if v.is_number() || has_string_data(vm, v) || has_number_data(vm, v) {
@@ -591,6 +650,7 @@ fn json_stringify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
                 } else {
                     None
                 };
+                vm.restore_roots(iter_mark);
                 if let Some(s) = item
                     && !list.contains(&s)
                 {
@@ -610,12 +670,14 @@ fn json_stringify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     };
     let holder = if matches!(replacer, Replacer::Func(_)) {
         let holder = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+        vm.push_root(JsValue::from_handle(holder));
         let _ = vm.heap.set_property(holder, "", val, &mut vm.shapes)?;
         JsValue::from_handle(holder)
     } else {
         JsValue::undefined()
     };
     let effective = apply_replacer(vm, &replacer, holder, "", val)?;
+    vm.push_root(effective);
     if effective.is_undefined()
         || effective
             .as_handle()
@@ -637,42 +699,55 @@ fn apply_replacer(
     key: &str,
     mut val: JsValue,
 ) -> EcmaResult<JsValue> {
-    if let Some(h) = val.as_handle()
-        && matches!(
-            h.kind(),
-            HeapKind::Object
-                | HeapKind::Array
-                | HeapKind::Proxy
-                | HeapKind::BigInt
-                | HeapKind::TypedArray
-        )
-        && may_have_to_json(vm, h)
-    {
-        let to_json = vm.get_property(val, "toJSON")?;
-        if is_callable(vm, to_json) {
+    let mark = vm.save_roots();
+    vm.push_root(holder);
+    vm.push_root(val);
+    let res = (|| -> EcmaResult<JsValue> {
+        if let Some(h) = val.as_handle()
+            && matches!(
+                h.kind(),
+                HeapKind::Object
+                    | HeapKind::Array
+                    | HeapKind::Proxy
+                    | HeapKind::BigInt
+                    | HeapKind::TypedArray
+            )
+            && may_have_to_json(vm, h)
+        {
+            let to_json = vm.get_property(val, "toJSON")?;
+            vm.push_root(to_json);
+            if is_callable(vm, to_json) {
+                let k = vm.heap.alloc_string(key)?;
+                vm.push_root(k);
+                val = vm.call_value(to_json, val, &[k])?;
+                vm.push_root(val);
+            }
+        }
+        if let Replacer::Func(f) = replacer {
+            vm.push_root(*f);
             let k = vm.heap.alloc_string(key)?;
-            val = vm.call_value(to_json, val, &[k])?;
+            vm.push_root(k);
+            val = vm.call_value(*f, holder, &[k, val])?;
+            vm.push_root(val);
         }
-    }
-    if let Replacer::Func(f) = replacer {
-        let k = vm.heap.alloc_string(key)?;
-        val = vm.call_value(*f, holder, &[k, val])?;
-    }
-    if let Some(h) = val.as_handle()
-        && h.kind() == HeapKind::Object
-        && vm.heap.obj(h).is_some_and(|o| o.has_host_data())
-    {
-        if has_number_data(vm, val) {
-            let n = vm.to_number_checked(val)?;
-            val = JsValue::from_f64(n);
-        } else if has_string_data(vm, val) {
-            let s = vm.to_js_string(val)?;
-            val = vm.heap.alloc_string(s)?;
-        } else if let Some(b) = crate::builtins::object_math::boolean_data(vm, h) {
-            val = JsValue::from_bool(b);
+        if let Some(h) = val.as_handle()
+            && h.kind() == HeapKind::Object
+            && vm.heap.obj(h).is_some_and(|o| o.has_host_data())
+        {
+            if has_number_data(vm, val) {
+                let n = vm.to_number_checked(val)?;
+                val = JsValue::from_f64(n);
+            } else if has_string_data(vm, val) {
+                let s = vm.to_js_string(val)?;
+                val = vm.heap.alloc_string(s)?;
+            } else if let Some(b) = crate::builtins::object_math::boolean_data(vm, h) {
+                val = JsValue::from_bool(b);
+            }
         }
-    }
-    Ok(val)
+        Ok(val)
+    })();
+    vm.restore_roots(mark);
+    res
 }
 
 /// Returns `false` only when `Get(h, "toJSON")` on an object is certain to find nothing
@@ -795,6 +870,22 @@ fn stringify_value(
     indent: &str,
     out: &mut String,
 ) -> EcmaResult<()> {
+    let mark = vm.save_roots();
+    vm.push_root(val);
+    let res = stringify_value_inner(vm, val, depth, visited, replacer, indent, out);
+    vm.restore_roots(mark);
+    res
+}
+
+fn stringify_value_inner(
+    vm: &mut Vm,
+    val: JsValue,
+    depth: usize,
+    visited: &mut Vec<Handle>,
+    replacer: &Replacer,
+    indent: &str,
+    out: &mut String,
+) -> EcmaResult<()> {
     vm.check_stop_signal()?;
     if val.is_null() || val.is_undefined() {
         out.push_str("null");
@@ -906,13 +997,20 @@ fn stringify_value(
                         let raw_keys = proxy_own_keys(vm, h)?;
                         let mut enum_keys = Vec::with_capacity(raw_keys.len());
                         for k in raw_keys {
+                            let iter_mark = vm.save_roots();
                             let key_val = vm.heap.alloc_string(k.as_str())?;
+                            vm.push_root(key_val);
                             let desc = proxy_get_own_descriptor(vm, h, key_val)?;
-                            if !desc.is_undefined() {
+                            vm.push_root(desc);
+                            let is_enum = if !desc.is_undefined() {
                                 let enumerable = vm.get_property(desc, "enumerable")?;
-                                if vm.is_truthy(enumerable) {
-                                    enum_keys.push(k);
-                                }
+                                vm.is_truthy(enumerable)
+                            } else {
+                                false
+                            };
+                            vm.restore_roots(iter_mark);
+                            if is_enum {
+                                enum_keys.push(k);
                             }
                         }
                         enum_keys
@@ -956,12 +1054,16 @@ fn stringify_value(
                     {
                         continue;
                     }
+                    let iter_mark = vm.save_roots();
                     let raw_v = vm.get_property(val, &k)?;
+                    vm.push_root(raw_v);
                     let v = apply_replacer(vm, replacer, val, &k, raw_v)?;
+                    vm.push_root(v);
                     if v.is_undefined()
                         || v.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol)
                         || is_callable(vm, v)
                     {
+                        vm.restore_roots(iter_mark);
                         continue;
                     }
                     if !first {
@@ -977,7 +1079,9 @@ fn stringify_value(
                     if !indent.is_empty() {
                         out.push(' ');
                     }
-                    stringify_value(vm, v, depth + 1, visited, replacer, indent, out)?;
+                    let step = stringify_value(vm, v, depth + 1, visited, replacer, indent, out);
+                    vm.restore_roots(iter_mark);
+                    step?;
                 }
                 if !first && !indent.is_empty() {
                     out.push('\n');
@@ -1033,6 +1137,7 @@ fn stringify_shaped(
         if !attrs.enumerable() {
             continue;
         }
+        let iter_mark = vm.save_roots();
         let direct = if attrs.is_accessor() {
             None
         } else {
@@ -1045,11 +1150,13 @@ fn stringify_shaped(
             Some(v) => v,
             None => {
                 let Some(key) = vm.shapes.atoms.arc_str(atom) else {
+                    vm.restore_roots(iter_mark);
                     continue;
                 };
                 vm.get_property(val, &key)?
             }
         };
+        vm.push_root(v);
         if v.as_handle().is_some_and(|c| {
             matches!(
                 c.kind(),
@@ -1057,14 +1164,17 @@ fn stringify_shaped(
             )
         }) {
             let Some(key) = vm.shapes.atoms.arc_str(atom) else {
+                vm.restore_roots(iter_mark);
                 continue;
             };
             v = apply_replacer(vm, replacer, val, &key, v)?;
+            vm.push_root(v);
         }
         if v.is_undefined()
             || v.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol)
             || is_callable(vm, v)
         {
+            vm.restore_roots(iter_mark);
             continue;
         }
         if !first {
@@ -1080,7 +1190,9 @@ fn stringify_shaped(
         if !indent.is_empty() {
             out.push(' ');
         }
-        stringify_value(vm, v, depth + 1, visited, replacer, indent, out)?;
+        let step = stringify_value(vm, v, depth + 1, visited, replacer, indent, out);
+        vm.restore_roots(iter_mark);
+        step?;
     }
     if !first && !indent.is_empty() {
         out.push('\n');
@@ -1138,10 +1250,12 @@ fn stringify_array(
             } else {
                 None
             };
+            let iter_mark = vm.save_roots();
             let elem = match direct {
                 Some(v) => v,
                 None => vm.get_property(holder, &i.to_string())?,
             };
+            vm.push_root(elem);
             let transforms = matches!(replacer, Replacer::Func(_))
                 || elem.as_handle().is_some_and(|c| {
                     matches!(
@@ -1154,16 +1268,20 @@ fn stringify_array(
             } else {
                 elem
             };
-            if eff.is_undefined()
+            vm.push_root(eff);
+            let step = if eff.is_undefined()
                 || eff
                     .as_handle()
                     .is_some_and(|h| h.kind() == HeapKind::Symbol)
                 || is_callable(vm, eff)
             {
                 out.push_str("null");
+                Ok(())
             } else {
-                stringify_value(vm, eff, depth + 1, visited, replacer, indent, out)?;
-            }
+                stringify_value(vm, eff, depth + 1, visited, replacer, indent, out)
+            };
+            vm.restore_roots(iter_mark);
+            step?;
         }
         if !indent.is_empty() {
             out.push('\n');
@@ -1190,7 +1308,7 @@ struct JsonParser<'a> {
     depth: usize,
     track_source: bool,
     /// Slot values of the objects under construction, innermost last.
-    values: Vec<JsValue>,
+    values: RootedVec,
     /// Last transition taken from each shape, keyed by shape id.
     edges: FxHashMap<u32, Edge<'a>>,
 }
@@ -1465,7 +1583,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_array_inner(&mut self, vm: &mut Vm) -> EcmaResult<(JsValue, Option<ParsedSource>)> {
         self.pos += 1;
-        let mut elems = vm.heap.take_reusable_array_vec(4);
+        let mut elems = vm.rooted_vec_with_capacity(4);
         let mut src_elems = Vec::new();
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -1478,7 +1596,7 @@ impl<'a> JsonParser<'a> {
                 }
                 count += 1;
                 let (elem, elem_node) = self.parse_value(vm)?;
-                elems.push(elem);
+                elems.push(vm, elem);
                 if let Some(n) = elem_node {
                     src_elems.push(n);
                 }
@@ -1490,8 +1608,12 @@ impl<'a> JsonParser<'a> {
                 }
             }
         }
-        let h = vm.heap.alloc_array(elems)?;
+        let raw_elems = elems.take(vm);
+        let h = vm.heap.alloc_array(raw_elems)?;
         let val = JsValue::from_handle(h);
+        if self.track_source {
+            vm.push_root(val);
+        }
         let node = self.track_source.then_some(ParsedSource::Array {
             expected: val,
             elements: src_elems,
@@ -1507,9 +1629,11 @@ impl<'a> JsonParser<'a> {
             ));
         }
         self.depth += 1;
-        let base = self.values.len();
+        let base = self.values.len(vm);
         let res = self.parse_object_inner(vm, base);
-        self.values.truncate(base);
+        while self.values.len(vm) > base {
+            let _ = self.values.pop(vm);
+        }
         self.depth -= 1;
         res
     }
@@ -1566,14 +1690,17 @@ impl<'a> JsonParser<'a> {
                 return Err(EcmaError::SyntaxError("Expected ':' in JSON object".into()));
             }
             let (val, val_node) = self.parse_value(vm)?;
+            if self.track_source && val.as_handle().is_some() {
+                vm.push_root(val);
+            }
             if let Some(edge) = cached
-                && self.values.len() - base < DICT_MODE_THRESHOLD
+                && self.values.len(vm) - base < DICT_MODE_THRESHOLD
             {
-                self.values.push(val);
+                self.values.push(vm, val);
                 shape = edge.next;
             } else {
                 let prop = cached.map_or_else(|| vm.shapes.atoms.key(&key), |e| e.prop);
-                let count = self.values.len() - base;
+                let count = self.values.len(vm) - base;
                 let step = if obj.is_none() && count < DICT_MODE_THRESHOLD {
                     vm.shapes
                         .try_transition_key(shape, prop, SlotAttrs::DEFAULT)
@@ -1583,7 +1710,7 @@ impl<'a> JsonParser<'a> {
                 };
                 match step {
                     Some((next, _, true)) => {
-                        self.values.push(val);
+                        self.values.push(vm, val);
                         if let Cow::Borrowed(text) = key {
                             self.edges.insert(
                                 shape.0,
@@ -1598,14 +1725,16 @@ impl<'a> JsonParser<'a> {
                     }
                     // A duplicate key overwrites its slot.
                     Some((_, slot, false)) => {
-                        if let Some(old) = self.values.get_mut(base + slot as usize) {
-                            *old = val;
-                        }
+                        self.values.set(vm, base + slot as usize, val);
                     }
                     None => {
                         let h = match obj {
                             Some(h) => h,
-                            None => self.finish_object(vm, base, shape)?,
+                            None => {
+                                let h = self.finish_object(vm, base, shape)?;
+                                vm.push_root(JsValue::from_handle(h));
+                                h
+                            }
                         };
                         obj = Some(h);
                         let _ = vm.heap.set_property_key(h, prop, val, &mut vm.shapes)?;
@@ -1627,6 +1756,9 @@ impl<'a> JsonParser<'a> {
             None => self.finish_object(vm, base, shape)?,
         };
         let val = JsValue::from_handle(h);
+        if self.track_source {
+            vm.push_root(val);
+        }
         let node = self.track_source.then_some(ParsedSource::Object {
             expected: val,
             entries: src_entries,
@@ -1635,11 +1767,18 @@ impl<'a> JsonParser<'a> {
     }
 
     fn finish_object(&mut self, vm: &mut Vm, base: usize, shape: ShapeId) -> EcmaResult<Handle> {
-        let slots = self.values.get(base..).unwrap_or_default();
+        let slots = self
+            .values
+            .as_slice(vm)
+            .get(base..)
+            .unwrap_or_default()
+            .to_vec();
         let h = vm
             .heap
-            .alloc_object_with_slots(vm.cur_realm.object_proto, shape, slots)?;
-        self.values.truncate(base);
+            .alloc_object_with_slots(vm.cur_realm.object_proto, shape, &slots)?;
+        while self.values.len(vm) > base {
+            let _ = self.values.pop(vm);
+        }
         Ok(h)
     }
 }

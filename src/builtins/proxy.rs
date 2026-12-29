@@ -164,6 +164,8 @@ fn proxy_revocable(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
         }),
         &[JsValue::from_handle(proxy_h)],
     )?;
+    vm.push_root(revoke_fn);
+    vm.push_root(JsValue::from_handle(proxy_h));
     set_fn_meta(vm, revoke_fn, "", 0)?;
     let out = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
     let _ = vm
@@ -193,9 +195,11 @@ fn with_proxy_guard<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> EcmaResult<T>) ->
             "Maximum call stack size exceeded".into(),
         ));
     }
+    let mark = vm.save_roots();
     vm.proxy_depth += 1;
     let res = f(vm);
     vm.proxy_depth = vm.proxy_depth.saturating_sub(1);
+    vm.restore_roots(mark);
     res
 }
 
@@ -514,10 +518,16 @@ pub(crate) fn proxy_get(
     receiver: JsValue,
 ) -> EcmaResult<JsValue> {
     with_proxy_guard(vm, |vm| {
+        vm.push_root(receiver);
         let key = to_proxy_key(vm, key)?;
+        vm.push_root(key);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
+            vm.push_root(trap);
             let result = vm.call_value(trap, handler, &[target, key, receiver])?;
+            vm.push_root(result);
             if !has_only_configurable_properties(vm, target) {
                 check_get_invariants(vm, target, key, result)?;
             }
@@ -551,9 +561,15 @@ pub(crate) fn proxy_get_with_handle(
         } else {
             to_proxy_key(vm, JsValue::from_handle(key))?
         };
+        vm.push_root(key);
+        vm.push_root(receiver);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
+            vm.push_root(trap);
             let result = vm.call_value(trap, handler, &[target, key, receiver])?;
+            vm.push_root(result);
             if !has_only_configurable_properties(vm, target) {
                 check_get_invariants(vm, target, key, result)?;
             }
@@ -577,9 +593,15 @@ pub(crate) fn proxy_set(
     receiver: JsValue,
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
+        vm.push_root(value);
+        vm.push_root(receiver);
         let key = to_proxy_key(vm, key)?;
+        vm.push_root(key);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
+            vm.push_root(trap);
             let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
             let result = vm.is_truthy(out);
             if result {
@@ -607,9 +629,15 @@ pub(crate) fn proxy_set_with_handle(
     receiver: JsValue,
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
+        vm.push_root(value);
+        vm.push_root(receiver);
         let key = to_proxy_key(vm, JsValue::from_handle(key))?;
+        vm.push_root(key);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
+            vm.push_root(trap);
             let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
             let result = vm.is_truthy(out);
             if result {
@@ -759,8 +787,12 @@ fn is_non_configurable(desc: &Option<crate::property::PropertyDescriptor>) -> bo
 pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
         let key = to_proxy_key(vm, key)?;
+        vm.push_root(key);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "has")? {
+            vm.push_root(trap);
             let out = vm.call_value(trap, handler, &[target, key])?;
             let result = vm.is_truthy(out);
             if !result {
@@ -804,8 +836,12 @@ pub(crate) fn proxy_delete_property(
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
         let key = to_proxy_key(vm, key)?;
+        vm.push_root(key);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "deleteProperty")? {
+            vm.push_root(trap);
             let out = vm.call_value(trap, handler, &[target, key])?;
             let result = vm.is_truthy(out);
             if result {
@@ -842,9 +878,17 @@ pub(crate) fn proxy_apply(
     args: &[JsValue],
 ) -> EcmaResult<JsValue> {
     with_proxy_guard(vm, |vm| {
+        vm.push_root(this_arg);
+        for &a in args {
+            vm.push_root(a);
+        }
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "apply")? {
+            vm.push_root(trap);
             let arr = vm.heap.alloc_array(args.to_vec())?;
+            vm.push_root(JsValue::from_handle(arr));
             return vm.call_value(
                 trap,
                 handler,
@@ -868,9 +912,17 @@ pub(crate) fn proxy_construct(
     new_target: JsValue,
 ) -> EcmaResult<JsValue> {
     with_proxy_guard(vm, |vm| {
+        vm.push_root(new_target);
+        for &a in args {
+            vm.push_root(a);
+        }
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "construct")? {
+            vm.push_root(trap);
             let arr = vm.heap.alloc_array(args.to_vec())?;
+            vm.push_root(JsValue::from_handle(arr));
             let out = vm.call_value(
                 trap,
                 handler,
@@ -1054,6 +1106,8 @@ fn target_all_own_keys_ordinary(vm: &Vm, target: JsValue) -> Vec<String> {
 pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
     with_proxy_guard(vm, |vm| {
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         let Some(trap) = get_proxy_trap(vm, handler, "ownKeys")? else {
             return if let Some(th) = target.as_handle()
                 && th.kind() == HeapKind::Proxy
@@ -1063,7 +1117,9 @@ pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<Str
                 target_all_own_keys(vm, target)
             };
         };
+        vm.push_root(trap);
         let trap_result_array = vm.call_value(trap, handler, &[target])?;
+        vm.push_root(trap_result_array);
         if !is_object_like(trap_result_array) {
             return Err(EcmaError::TypeError(
                 "CreateListFromArrayLike called on non-object".into(),
@@ -1079,19 +1135,23 @@ pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<Str
         let mut trap_result = Vec::with_capacity(len);
         let mut seen = std::collections::HashSet::with_capacity(len);
         for i in 0..len {
+            let iter_mark = vm.save_roots();
             let idx_key = i32::try_from(i)
                 .map(JsValue::from_int)
                 .unwrap_or_else(|_| JsValue::from_f64(i as f64));
             let next = vm.get_index(trap_result_array, idx_key)?;
+            vm.push_root(next);
             let is_str_or_sym = next
                 .as_handle()
                 .is_some_and(|h| matches!(h.kind(), HeapKind::String | HeapKind::Symbol));
             if !is_str_or_sym {
+                vm.restore_roots(iter_mark);
                 return Err(EcmaError::TypeError(
                     "'ownKeys' on proxy: trap result must contain only strings or symbols".into(),
                 ));
             }
             let key = vm.to_property_key(next).into_owned();
+            vm.restore_roots(iter_mark);
             if !seen.insert(key.clone()) {
                 return Err(EcmaError::TypeError(
                     "'ownKeys' on proxy: trap returned duplicate keys".into(),
@@ -1158,6 +1218,16 @@ fn check_non_configurable_desc_compat(
     td: crate::property::PropertyDescriptor,
     complete: bool,
 ) -> EcmaResult<()> {
+    vm.push_root(desc_obj);
+    vm.push_root(target_val);
+    if let PropertyKind::Accessor { getter, setter } = td.kind {
+        if let Some(g) = getter {
+            vm.push_root(g);
+        }
+        if let Some(s) = setter {
+            vm.push_root(s);
+        }
+    }
     let cfg_key = vm.heap.alloc_string("configurable")?;
     if vm.has_property(desc_obj, cfg_key) {
         let cfg_val = vm.get_property(desc_obj, "configurable")?;
@@ -1275,9 +1345,14 @@ pub(crate) fn proxy_get_own_descriptor(
     key: JsValue,
 ) -> EcmaResult<JsValue> {
     with_proxy_guard(vm, |vm| {
+        vm.push_root(key);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "getOwnPropertyDescriptor")? {
+            vm.push_root(trap);
             let out = vm.call_value(trap, handler, &[target, key])?;
+            vm.push_root(out);
             if !out.is_undefined() && !is_object_like(out) {
                 return Err(EcmaError::TypeError(
                     "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined".into(),
@@ -1350,13 +1425,20 @@ pub(crate) fn proxy_enumerable_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaRes
         if Vm::is_symbol_key(&key) {
             continue;
         }
+        let iter_mark = vm.save_roots();
         let key_val = vm.heap.alloc_string(key.clone())?;
+        vm.push_root(key_val);
         let desc = proxy_get_own_descriptor(vm, proxy_h, key_val)?;
-        if is_object_like(desc) {
+        vm.push_root(desc);
+        let is_enum = if is_object_like(desc) {
             let enumerable = vm.get_property(desc, "enumerable")?;
-            if vm.is_truthy(enumerable) {
-                out.push(key);
-            }
+            vm.is_truthy(enumerable)
+        } else {
+            false
+        };
+        vm.restore_roots(iter_mark);
+        if is_enum {
+            out.push(key);
         }
     }
     Ok(out)
@@ -1370,9 +1452,14 @@ pub(crate) fn proxy_define_property(
     desc: JsValue,
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
+        vm.push_root(desc);
         let key = to_proxy_key(vm, key)?;
+        vm.push_root(key);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "defineProperty")? {
+            vm.push_root(trap);
             let out = vm.call_value(trap, handler, &[target, key, desc])?;
             let result = vm.is_truthy(out);
             if result {
@@ -1434,8 +1521,12 @@ fn same_object_or_null(a: JsValue, b: JsValue) -> bool {
 pub(crate) fn proxy_get_prototype_of(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<JsValue> {
     with_proxy_guard(vm, |vm| {
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "getPrototypeOf")? {
+            vm.push_root(trap);
             let handler_proto = vm.call_value(trap, handler, &[target])?;
+            vm.push_root(handler_proto);
             if !handler_proto.is_null() && !is_object_like(handler_proto) {
                 return Err(EcmaError::TypeError(
                     "'getPrototypeOf' on proxy: trap returned neither object nor null".into(),
@@ -1463,8 +1554,12 @@ pub(crate) fn proxy_set_prototype_of(
     proto: JsValue,
 ) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
+        vm.push_root(proto);
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "setPrototypeOf")? {
+            vm.push_root(trap);
             let out = vm.call_value(trap, handler, &[target, proto])?;
             let result = vm.is_truthy(out);
             if !result {
@@ -1490,7 +1585,10 @@ pub(crate) fn proxy_set_prototype_of(
 pub(crate) fn proxy_is_extensible(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "isExtensible")? {
+            vm.push_root(trap);
             let out = vm.call_value(trap, handler, &[target])?;
             let result = vm.is_truthy(out);
             let target_ext = crate::builtins::is_extensible_value(vm, target)?;
@@ -1510,7 +1608,10 @@ pub(crate) fn proxy_is_extensible(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<bo
 pub(crate) fn proxy_prevent_extensions(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<bool> {
     with_proxy_guard(vm, |vm| {
         let (target, handler) = proxy_parts(vm, proxy_h)?;
+        vm.push_root(target);
+        vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "preventExtensions")? {
+            vm.push_root(trap);
             let out = vm.call_value(trap, handler, &[target])?;
             let result = vm.is_truthy(out);
             if result && crate::builtins::is_extensible_value(vm, target)? {
@@ -1599,8 +1700,12 @@ fn set_data_on_receiver(
         return Ok(JsValue::from_bool(false));
     };
     if recv_h.kind() == HeapKind::Proxy {
+        vm.push_root(key);
+        vm.push_root(value);
         let existing = proxy_get_own_descriptor(vm, recv_h, key)?;
+        vm.push_root(existing);
         let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+        vm.push_root(JsValue::from_handle(desc_obj));
         let _ = vm
             .heap
             .set_property(desc_obj, "value", value, &mut vm.shapes)?;
@@ -1927,15 +2032,19 @@ fn reflect_has(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     Ok(JsValue::from_bool(vm.has_property_checked(target, key)?))
 }
 
-fn create_list_from_array_like(vm: &mut Vm, arg_list: JsValue) -> EcmaResult<Vec<JsValue>> {
+fn create_list_from_array_like(vm: &mut Vm, arg_list: JsValue) -> EcmaResult<crate::vm::RootedVec> {
     if !is_object_like(arg_list) {
         return Err(EcmaError::TypeError(
             "CreateListFromArrayLike called on non-object".into(),
         ));
     }
     if let Some(a) = arg_list.as_handle().and_then(|h| vm.heap.array(h)) {
-        return Ok(a.to_vec());
+        let slice = a.to_vec();
+        let mut out = vm.rooted_vec_with_capacity(slice.len());
+        out.extend_from_slice(vm, &slice);
+        return Ok(out);
     }
+    vm.push_root(arg_list);
     let len_val = vm.get_property(arg_list, "length")?;
     let raw_len = vm.to_number(len_val);
     let len = if raw_len.is_finite() && raw_len > 0.0 {
@@ -1943,7 +2052,7 @@ fn create_list_from_array_like(vm: &mut Vm, arg_list: JsValue) -> EcmaResult<Vec
     } else {
         0
     };
-    let mut out = Vec::with_capacity(len);
+    let mut out = vm.rooted_vec_with_capacity(len);
     for i in 0..len {
         if i & 0x3FF == 0 {
             vm.check_stop_signal()?;
@@ -1951,7 +2060,8 @@ fn create_list_from_array_like(vm: &mut Vm, arg_list: JsValue) -> EcmaResult<Vec
         let key = i32::try_from(i)
             .map(JsValue::from_int)
             .unwrap_or_else(|_| JsValue::from_f64(i as f64));
-        out.push(vm.get_index(arg_list, key)?);
+        let v = vm.get_index(arg_list, key)?;
+        out.push(vm, v);
     }
     Ok(out)
 }
@@ -1980,7 +2090,7 @@ fn reflect_apply(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     let this_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let arg_list = args.get(2).copied().unwrap_or_else(JsValue::undefined);
     let call_args = create_list_from_array_like(vm, arg_list)?;
-    vm.call_value(target, this_arg, &call_args)
+    vm.call_value_rooted(target, this_arg, call_args)
 }
 
 fn is_constructor_val(vm: &Vm, val: JsValue) -> bool {
@@ -2028,7 +2138,8 @@ fn reflect_construct(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResul
             "Reflect.construct newTarget is not a constructor".into(),
         ));
     }
-    vm.exec_new_with_target(target, &call_args, new_target)
+    let args_vec = call_args.as_slice(vm).to_vec();
+    vm.exec_new_with_target(target, &args_vec, new_target)
 }
 
 fn reflect_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2045,11 +2156,13 @@ fn reflect_own_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult
     } else {
         target_all_own_keys(vm, target)?
     };
-    let mut vals = Vec::with_capacity(keys.len());
+    let mut vals = vm.rooted_vec_with_capacity(keys.len());
     for k in keys {
-        vals.push(prop_key_to_js_value(vm, &k)?);
+        let v = prop_key_to_js_value(vm, &k)?;
+        vals.push(vm, v);
     }
-    let arr = vm.heap.alloc_array(vals)?;
+    let raw_vals = vals.take(vm);
+    let arr = vm.heap.alloc_array(raw_vals)?;
     Ok(JsValue::from_handle(arr))
 }
 
@@ -2092,8 +2205,12 @@ fn reflect_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
     }
     // ECMA-262 §6.2.5.5 ToPropertyDescriptor: evaluate attributes once and
     // propagate abrupt completions before calling Object.defineProperty.
+    vm.push_root(target);
+    vm.push_root(key);
+    vm.push_root(desc);
     let norm = vm.heap.alloc_object(None)?;
     let norm_val = JsValue::from_handle(norm);
+    vm.push_root(norm_val);
     let mut has_data = false;
     let mut has_accessor = false;
 
@@ -2159,7 +2276,9 @@ fn reflect_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
         .get("Object")
         .copied()
         .unwrap_or_else(JsValue::undefined);
+    vm.push_root(obj);
     let def_fn = vm.get_prop_ic(obj, "defineProperty", u32::MAX, 0)?;
+    vm.push_root(def_fn);
     if is_callable(def_fn) {
         let ok = vm.call_value(def_fn, obj, &[target, key, norm_val]).is_ok();
         return Ok(JsValue::from_bool(ok));

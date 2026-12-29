@@ -22,6 +22,16 @@
 //! Use [`JsValue::as_number`] for calculations and [`Realm::format_value`] for display.
 //! Install a [`ModuleLoader`] when your scripts need to import other files.
 //!
+//! # GC rooting
+//!
+//! [`JsValue`] handles are GC-managed and are **not** automatically rooted when stored in
+//! Rust locals across JS calls or allocations. Embedders must keep live values rooted by:
+//!
+//! - passing temporary locals to [`Vm::with_gc_roots`] across a call or allocation,
+//! - attaching long-lived references via [`Vm::alloc_host_method_rooted`] /
+//!   [`Realm::alloc_host_method_rooted`] or host object properties, or
+//! - storing them in a JS object or array reachable from globals.
+//!
 //! [`VmConfig`] lets you budget work and limit tracked heap allocations. These limits
 //! do not isolate untrusted code. The optional `jit` feature adds Cranelift
 //! native compilation to the bytecode runtime.

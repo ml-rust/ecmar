@@ -211,7 +211,14 @@ fn record_dispose_error(
 }
 
 fn alloc_promise_settled(vm: &mut Vm, state: PromiseState) -> EcmaResult<JsValue> {
-    let ph = vm.heap.alloc_promise()?;
+    let root_mark = vm.save_roots();
+    match &state {
+        PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => vm.push_root(*v),
+        PromiseState::Pending => {}
+    }
+    let ph = vm.heap.alloc_promise();
+    vm.restore_roots(root_mark);
+    let ph = ph?;
     match state {
         PromiseState::Fulfilled(v) => vm.fulfill_promise(ph, v),
         PromiseState::Rejected(r) => vm.reject_promise(ph, r),
@@ -225,7 +232,11 @@ fn alloc_promise_settled_deferred(
     value: JsValue,
     is_fulfill: bool,
 ) -> EcmaResult<JsValue> {
-    let ph = vm.heap.alloc_promise()?;
+    let root_mark = vm.save_roots();
+    vm.push_root(value);
+    let ph = vm.heap.alloc_promise();
+    vm.restore_roots(root_mark);
+    let ph = ph?;
     vm.microtasks.push_back(crate::vm::Microtask::RunReaction {
         result_promise: ph,
         handler: None,
@@ -329,15 +340,23 @@ fn get_dispose_method(vm: &mut Vm, val: JsValue, async_hint: bool) -> EcmaResult
         ));
     }
     if async_hint {
-        let target = vm.alloc_builtin(async_from_sync_dispose)?;
-        let wrapped_id = vm.alloc_native(NativeCallable::Bound {
-            target,
-            this_arg: val,
-            bound_args: vec![method],
-        })?;
-        return Ok(JsValue::from_handle(
-            vm.heap.alloc(HeapObject::NativeFn(wrapped_id))?,
-        ));
+        let root_mark = vm.save_roots();
+        vm.push_root(val);
+        vm.push_root(method);
+        let res = (|| -> EcmaResult<JsValue> {
+            let target = vm.alloc_builtin(async_from_sync_dispose)?;
+            vm.push_root(target);
+            let wrapped_id = vm.alloc_native(NativeCallable::Bound {
+                target,
+                this_arg: val,
+                bound_args: vec![method],
+            })?;
+            Ok(JsValue::from_handle(
+                vm.heap.alloc(HeapObject::NativeFn(wrapped_id))?,
+            ))
+        })();
+        vm.restore_roots(root_mark);
+        return res;
     }
     Ok(method)
 }
@@ -464,15 +483,27 @@ fn async_iterator_async_dispose(
                 alloc_promise_settled(vm, PromiseState::Fulfilled(JsValue::undefined()))
             }
             PromiseState::Pending => {
-                let unwrap_fn = vm.alloc_builtin(async_iterator_async_dispose_unwrap)?;
+                let root_mark = vm.save_roots();
+                vm.push_root(result);
+                let unwrap_fn = match vm.alloc_builtin(async_iterator_async_dispose_unwrap) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        vm.restore_roots(root_mark);
+                        return Err(e);
+                    }
+                };
+                vm.push_root(unwrap_fn);
                 let then_fn = match vm.get_property(result, "then") {
                     Ok(v) => v,
                     Err(e) => {
+                        vm.restore_roots(root_mark);
                         let reason = ecma_error_to_js_value(vm, e)?;
                         return alloc_promise_settled(vm, PromiseState::Rejected(reason));
                     }
                 };
-                match vm.call_value(then_fn, result, &[unwrap_fn]) {
+                let res = vm.call_value(then_fn, result, &[unwrap_fn]);
+                vm.restore_roots(root_mark);
+                match res {
                     Ok(p) => Ok(p),
                     Err(e) => {
                         let reason = ecma_error_to_js_value(vm, e)?;
@@ -645,6 +676,11 @@ fn ds_dispose(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
         },
         _ => return Ok(JsValue::undefined()),
     };
+    let root_mark = vm.save_roots();
+    for &(val, method, _) in &entries {
+        vm.push_root(val);
+        vm.push_root(method);
+    }
     let mut current_error: Option<JsValue> = None;
     for (val, method, is_adopt) in entries.into_iter().rev() {
         let res = if is_adopt {
@@ -653,9 +689,16 @@ fn ds_dispose(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsVal
             vm.call_value(method, val, &[])
         };
         if let Err(err) = res {
-            record_dispose_error(vm, err, &mut current_error)?;
+            if let Err(e) = record_dispose_error(vm, err, &mut current_error) {
+                vm.restore_roots(root_mark);
+                return Err(e);
+            }
+            if let Some(err_val) = current_error {
+                vm.push_root(err_val);
+            }
         }
     }
+    vm.restore_roots(root_mark);
     if let Some(err_val) = current_error {
         vm.pending_exception = Some(err_val);
         let msg = vm.format_value(err_val);
@@ -692,18 +735,27 @@ fn ds_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue>
             ));
         }
     };
+    let root_mark = vm.save_roots();
+    for &(val, method, _) in &entries {
+        vm.push_root(val);
+        vm.push_root(method);
+    }
     let ctor = vm
         .cur_realm
         .globals
         .get("DisposableStack")
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    let proto = vm
-        .get_property(ctor, "prototype")?
-        .as_handle()
-        .unwrap_or_else(|| vm.cur_realm.object_proto.unwrap_or(h));
-    let new_h = alloc_sync_stack(vm, proto, entries)?;
-    Ok(JsValue::from_handle(new_h))
+    let res = (|| -> EcmaResult<JsValue> {
+        let proto = vm
+            .get_property(ctor, "prototype")?
+            .as_handle()
+            .unwrap_or_else(|| vm.cur_realm.object_proto.unwrap_or(h));
+        let new_h = alloc_sync_stack(vm, proto, entries)?;
+        Ok(JsValue::from_handle(new_h))
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -887,30 +939,42 @@ impl HostData for AsyncDisposeState {
 }
 
 fn dispose_async_attach(vm: &mut Vm, promise: Handle, state_h: Handle) -> EcmaResult<()> {
-    let target = vm.alloc_builtin(dispose_async_step)?;
-    let on_fulfilled_id = vm.alloc_native(NativeCallable::Bound {
-        target,
-        this_arg: JsValue::from_handle(state_h),
-        bound_args: vec![JsValue::from_bool(false)],
-    })?;
-    let on_fulfilled = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(on_fulfilled_id))?);
-    let on_rejected_id = vm.alloc_native(NativeCallable::Bound {
-        target,
-        this_arg: JsValue::from_handle(state_h),
-        bound_args: vec![JsValue::from_bool(true)],
-    })?;
-    let on_rejected = JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(on_rejected_id))?);
-    let dummy = vm.heap.alloc_promise()?;
-    vm.promise_react(
-        promise,
-        PromiseReaction::Then {
-            result_promise: dummy,
-            on_fulfilled: Some(on_fulfilled),
-            on_rejected: Some(on_rejected),
-            realm: vm.current_realm,
-        },
-    );
-    Ok(())
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(promise));
+    vm.push_root(JsValue::from_handle(state_h));
+    let res = (|| -> EcmaResult<()> {
+        let target = vm.alloc_builtin(dispose_async_step)?;
+        vm.push_root(target);
+        let on_fulfilled_id = vm.alloc_native(NativeCallable::Bound {
+            target,
+            this_arg: JsValue::from_handle(state_h),
+            bound_args: vec![JsValue::from_bool(false)],
+        })?;
+        let on_fulfilled =
+            JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(on_fulfilled_id))?);
+        vm.push_root(on_fulfilled);
+        let on_rejected_id = vm.alloc_native(NativeCallable::Bound {
+            target,
+            this_arg: JsValue::from_handle(state_h),
+            bound_args: vec![JsValue::from_bool(true)],
+        })?;
+        let on_rejected =
+            JsValue::from_handle(vm.heap.alloc(HeapObject::NativeFn(on_rejected_id))?);
+        vm.push_root(on_rejected);
+        let dummy = vm.heap.alloc_promise()?;
+        vm.promise_react(
+            promise,
+            PromiseReaction::Then {
+                result_promise: dummy,
+                on_fulfilled: Some(on_fulfilled),
+                on_rejected: Some(on_rejected),
+                realm: vm.current_realm,
+            },
+        );
+        Ok(())
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn dispose_async_step(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -936,57 +1000,80 @@ fn dispose_async_step(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         },
         None => return Ok(JsValue::undefined()),
     };
-    if is_reject {
-        current_error = match current_error.take() {
-            None => Some(settled_val),
-            Some(prev) => Some(alloc_suppressed_error(vm, settled_val, prev)?),
-        };
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(state_h));
+    vm.push_root(JsValue::from_handle(result_promise));
+    if let Some(err) = current_error {
+        vm.push_root(err);
     }
-    while let Some((val, method, is_adopt)) = remaining.pop() {
-        let res = if is_adopt {
-            vm.call_value(method, JsValue::undefined(), &[val])
-        } else {
-            vm.call_value(method, val, &[])
-        };
-        match res {
-            Ok(ret) => {
-                if let Some(rh) = ret.as_handle()
-                    && let Some(p) = vm.heap.promise(rh)
-                {
-                    match p.state {
-                        PromiseState::Pending => {
-                            if let Some(mut o) = vm.heap.obj_mut(state_h)
-                                && let Some(state) = o.host_data_mut().and_then(|d| {
-                                    d.as_any_mut().downcast_mut::<AsyncDisposeState>()
-                                })
-                            {
-                                state.current_error = current_error;
-                                state.remaining = remaining;
+    for &(val, method, _) in &remaining {
+        vm.push_root(val);
+        vm.push_root(method);
+    }
+    let res = (|| -> EcmaResult<JsValue> {
+        if is_reject {
+            current_error = match current_error.take() {
+                None => Some(settled_val),
+                Some(prev) => Some(alloc_suppressed_error(vm, settled_val, prev)?),
+            };
+            if let Some(err_val) = current_error {
+                vm.push_root(err_val);
+            }
+        }
+        while let Some((val, method, is_adopt)) = remaining.pop() {
+            let res = if is_adopt {
+                vm.call_value(method, JsValue::undefined(), &[val])
+            } else {
+                vm.call_value(method, val, &[])
+            };
+            match res {
+                Ok(ret) => {
+                    if let Some(rh) = ret.as_handle()
+                        && let Some(p) = vm.heap.promise(rh)
+                    {
+                        match p.state {
+                            PromiseState::Pending => {
+                                if let Some(mut o) = vm.heap.obj_mut(state_h)
+                                    && let Some(state) = o.host_data_mut().and_then(|d| {
+                                        d.as_any_mut().downcast_mut::<AsyncDisposeState>()
+                                    })
+                                {
+                                    state.current_error = current_error;
+                                    state.remaining = remaining;
+                                }
+                                dispose_async_attach(vm, rh, state_h)?;
+                                return Ok(JsValue::undefined());
                             }
-                            dispose_async_attach(vm, rh, state_h)?;
-                            return Ok(JsValue::undefined());
+                            PromiseState::Rejected(reason) => {
+                                current_error = match current_error.take() {
+                                    None => Some(reason),
+                                    Some(prev) => Some(alloc_suppressed_error(vm, reason, prev)?),
+                                };
+                                if let Some(err_val) = current_error {
+                                    vm.push_root(err_val);
+                                }
+                            }
+                            PromiseState::Fulfilled(_) => {}
                         }
-                        PromiseState::Rejected(reason) => {
-                            current_error = match current_error.take() {
-                                None => Some(reason),
-                                Some(prev) => Some(alloc_suppressed_error(vm, reason, prev)?),
-                            };
-                        }
-                        PromiseState::Fulfilled(_) => {}
+                    }
+                }
+                Err(err) => {
+                    record_dispose_error(vm, err, &mut current_error)?;
+                    if let Some(err_val) = current_error {
+                        vm.push_root(err_val);
                     }
                 }
             }
-            Err(err) => {
-                record_dispose_error(vm, err, &mut current_error)?;
-            }
         }
-    }
-    if let Some(err_val) = current_error {
-        vm.reject_promise(result_promise, err_val);
-    } else {
-        vm.fulfill_promise(result_promise, JsValue::undefined());
-    }
-    Ok(JsValue::undefined())
+        if let Some(err_val) = current_error {
+            vm.reject_promise(result_promise, err_val);
+        } else {
+            vm.fulfill_promise(result_promise, JsValue::undefined());
+        }
+        Ok(JsValue::undefined())
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn ads_dispose_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1021,59 +1108,76 @@ fn ads_dispose_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResul
             return alloc_promise_settled(vm, PromiseState::Fulfilled(JsValue::undefined()));
         }
     };
+    let root_mark = vm.save_roots();
+    for &(val, method, _) in &remaining {
+        vm.push_root(val);
+        vm.push_root(method);
+    }
     let mut current_error: Option<JsValue> = None;
     let mut has_awaited = false;
-    while let Some((val, method, is_adopt)) = remaining.pop() {
-        let res = if is_adopt {
-            vm.call_value(method, JsValue::undefined(), &[val])
-        } else {
-            vm.call_value(method, val, &[])
-        };
-        match res {
-            Ok(ret) => {
-                if let Some(rh) = ret.as_handle()
-                    && let Some(p) = vm.heap.promise(rh)
-                {
-                    has_awaited = true;
-                    match p.state {
-                        PromiseState::Pending => {
-                            let result_promise = vm.heap.alloc_promise()?;
-                            let state_h = vm.heap.alloc_object(None)?;
-                            if let Some(mut o) = vm.heap.obj_mut(state_h) {
-                                o.replace_host_data(Some(Box::new(AsyncDisposeState {
-                                    result_promise,
-                                    current_error,
-                                    remaining,
-                                })));
+    let res = (|| -> EcmaResult<JsValue> {
+        while let Some((val, method, is_adopt)) = remaining.pop() {
+            let res = if is_adopt {
+                vm.call_value(method, JsValue::undefined(), &[val])
+            } else {
+                vm.call_value(method, val, &[])
+            };
+            match res {
+                Ok(ret) => {
+                    if let Some(rh) = ret.as_handle()
+                        && let Some(p) = vm.heap.promise(rh)
+                    {
+                        has_awaited = true;
+                        match p.state {
+                            PromiseState::Pending => {
+                                vm.push_root(JsValue::from_handle(rh));
+                                let result_promise = vm.heap.alloc_promise()?;
+                                vm.push_root(JsValue::from_handle(result_promise));
+                                let state_h = vm.heap.alloc_object(None)?;
+                                if let Some(mut o) = vm.heap.obj_mut(state_h) {
+                                    o.replace_host_data(Some(Box::new(AsyncDisposeState {
+                                        result_promise,
+                                        current_error,
+                                        remaining,
+                                    })));
+                                }
+                                dispose_async_attach(vm, rh, state_h)?;
+                                return Ok(JsValue::from_handle(result_promise));
                             }
-                            dispose_async_attach(vm, rh, state_h)?;
-                            return Ok(JsValue::from_handle(result_promise));
+                            PromiseState::Rejected(reason) => {
+                                current_error = match current_error.take() {
+                                    None => Some(reason),
+                                    Some(prev) => Some(alloc_suppressed_error(vm, reason, prev)?),
+                                };
+                                if let Some(err_val) = current_error {
+                                    vm.push_root(err_val);
+                                }
+                            }
+                            PromiseState::Fulfilled(_) => {}
                         }
-                        PromiseState::Rejected(reason) => {
-                            current_error = match current_error.take() {
-                                None => Some(reason),
-                                Some(prev) => Some(alloc_suppressed_error(vm, reason, prev)?),
-                            };
-                        }
-                        PromiseState::Fulfilled(_) => {}
+                    }
+                }
+                Err(err) => {
+                    record_dispose_error(vm, err, &mut current_error)?;
+                    if let Some(err_val) = current_error {
+                        vm.push_root(err_val);
                     }
                 }
             }
-            Err(err) => {
-                record_dispose_error(vm, err, &mut current_error)?;
+        }
+        if needs_await && !has_awaited {
+            match current_error {
+                Some(err_val) => alloc_promise_settled_deferred(vm, err_val, false),
+                None => alloc_promise_settled_deferred(vm, JsValue::undefined(), true),
             }
+        } else if let Some(err_val) = current_error {
+            alloc_promise_settled(vm, PromiseState::Rejected(err_val))
+        } else {
+            alloc_promise_settled(vm, PromiseState::Fulfilled(JsValue::undefined()))
         }
-    }
-    if needs_await && !has_awaited {
-        match current_error {
-            Some(err_val) => alloc_promise_settled_deferred(vm, err_val, false),
-            None => alloc_promise_settled_deferred(vm, JsValue::undefined(), true),
-        }
-    } else if let Some(err_val) = current_error {
-        alloc_promise_settled(vm, PromiseState::Rejected(err_val))
-    } else {
-        alloc_promise_settled(vm, PromiseState::Fulfilled(JsValue::undefined()))
-    }
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn ads_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1105,16 +1209,25 @@ fn ads_move(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue
             ));
         }
     };
+    let root_mark = vm.save_roots();
+    for &(val, method, _) in &entries {
+        vm.push_root(val);
+        vm.push_root(method);
+    }
     let ctor = vm
         .cur_realm
         .globals
         .get("AsyncDisposableStack")
         .copied()
         .unwrap_or_else(JsValue::undefined);
-    let proto = vm
-        .get_property(ctor, "prototype")?
-        .as_handle()
-        .unwrap_or_else(|| vm.cur_realm.object_proto.unwrap_or(h));
-    let new_h = alloc_async_stack(vm, proto, entries, needs_await)?;
-    Ok(JsValue::from_handle(new_h))
+    let res = (|| -> EcmaResult<JsValue> {
+        let proto = vm
+            .get_property(ctor, "prototype")?
+            .as_handle()
+            .unwrap_or_else(|| vm.cur_realm.object_proto.unwrap_or(h));
+        let new_h = alloc_async_stack(vm, proto, entries, needs_await)?;
+        Ok(JsValue::from_handle(new_h))
+    })();
+    vm.restore_roots(root_mark);
+    res
 }

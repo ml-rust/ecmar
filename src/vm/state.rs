@@ -1565,9 +1565,19 @@ impl StopHandle {
 }
 
 /// Host callback signature registered via `Realm::register_host_fn`.
+///
+/// [`JsValue`] handles are GC-managed and not automatically rooted across JS calls or
+/// allocations. Root temporary locals with [`Vm::with_gc_roots`], keep long-lived references
+/// via [`Vm::alloc_host_method_rooted`] or host object properties, or store them in a JS
+/// object/array reachable from globals.
 pub type HostFn = Box<dyn Fn(&mut Vm, &[JsValue]) -> EcmaResult<JsValue>>;
 
 /// Host method or constructor callback receiving `this` explicitly.
+///
+/// [`JsValue`] handles are GC-managed and not automatically rooted across JS calls or
+/// allocations. Root temporary locals with [`Vm::with_gc_roots`], keep long-lived references
+/// via [`Vm::alloc_host_method_rooted`] or host object properties, or store them in a JS
+/// object/array reachable from globals.
 pub type HostMethodFn = Box<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
 
 /// Builds the script object for an [`EcmaError::Host`] from its name and message.
@@ -1576,6 +1586,11 @@ pub type HostErrorFactory = fn(&mut Vm, &str, &str) -> EcmaResult<JsValue>;
 struct HostErrorFactoryState(HostErrorFactory);
 
 /// Re-entrant host function pointer receiving the callee handle, `this`, and arguments.
+///
+/// [`JsValue`] handles are GC-managed and not automatically rooted across JS calls or
+/// allocations. Root temporary locals with [`Vm::with_gc_roots`], keep long-lived references
+/// via [`Vm::alloc_host_method_rooted`] or host object properties, or store them in a JS
+/// object/array reachable from globals.
 pub type HostDataFn = fn(&mut Vm, Handle, JsValue, &[JsValue]) -> EcmaResult<JsValue>;
 
 /// Shared, re-entrant host callback stored inside [`NativeCallable`].
@@ -1584,6 +1599,94 @@ pub(crate) type HostFnRc = std::rc::Rc<dyn Fn(&mut Vm, &[JsValue]) -> EcmaResult
 /// Shared, re-entrant host method callback stored inside [`NativeCallable`].
 pub(crate) type HostMethodFnRc =
     std::rc::Rc<dyn Fn(&mut Vm, JsValue, &[JsValue]) -> EcmaResult<JsValue>>;
+
+/// Saved depth mark for both `Vm::temp_roots` and `Vm::rooted_vecs`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RootMark {
+    temp_len: usize,
+    vecs_len: usize,
+}
+
+/// Handle to a GC-rooted `Vec<JsValue>` stored in `Vm::rooted_vecs`.
+///
+/// The backing slot is traced during GC and automatically truncated when the enclosing
+/// `Vm::restore_roots` runs.
+pub(crate) struct RootedVec {
+    slot: usize,
+}
+
+impl RootedVec {
+    #[inline]
+    pub(crate) fn new(vm: &mut Vm) -> Self {
+        let slot = vm.rooted_vecs.len();
+        vm.rooted_vecs.push(Vec::new());
+        Self { slot }
+    }
+
+    #[inline]
+    pub(crate) fn with_capacity(vm: &mut Vm, cap: usize) -> Self {
+        let slot = vm.rooted_vecs.len();
+        vm.rooted_vecs.push(Vec::with_capacity(cap));
+        Self { slot }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, vm: &mut Vm, val: JsValue) {
+        if let Some(vec) = vm.rooted_vecs.get_mut(self.slot) {
+            vec.push(val);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, vm: &mut Vm, vals: &[JsValue]) {
+        if let Some(vec) = vm.rooted_vecs.get_mut(self.slot) {
+            vec.extend_from_slice(vals);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self, vm: &Vm) -> usize {
+        vm.rooted_vecs.get(self.slot).map_or(0, Vec::len)
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self, vm: &Vm) -> bool {
+        vm.rooted_vecs.get(self.slot).is_none_or(Vec::is_empty)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, vm: &Vm, idx: usize) -> Option<JsValue> {
+        vm.rooted_vecs.get(self.slot)?.get(idx).copied()
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, vm: &mut Vm, idx: usize, val: JsValue) {
+        if let Some(slot) = vm
+            .rooted_vecs
+            .get_mut(self.slot)
+            .and_then(|v| v.get_mut(idx))
+        {
+            *slot = val;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self, vm: &mut Vm) -> Option<JsValue> {
+        vm.rooted_vecs.get_mut(self.slot)?.pop()
+    }
+
+    #[inline]
+    pub(crate) fn as_slice<'a>(&self, vm: &'a Vm) -> &'a [JsValue] {
+        vm.rooted_vecs.get(self.slot).map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub(crate) fn take(self, vm: &mut Vm) -> Vec<JsValue> {
+        vm.rooted_vecs
+            .get_mut(self.slot)
+            .map_or_else(Vec::new, std::mem::take)
+    }
+}
 
 /// V8-style fast-path host method callback bypassing frame push and root-stack overhead.
 ///
@@ -2138,6 +2241,8 @@ pub struct Vm {
     pub(crate) atom_str_cache: Vec<JsValue>,
     /// Temporary GC roots held across Rust-side callbacks into JS.
     pub(crate) temp_roots: Vec<JsValue>,
+    /// Scoped, growable GC-rooted value vectors reclaimed by `save_roots`/`restore_roots`.
+    pub(crate) rooted_vecs: Vec<Vec<JsValue>>,
     /// Type-indexed opaque host state attached to this VM by embedders.
     pub(crate) host_states: HashMap<std::any::TypeId, Box<dyn std::any::Any>>,
     /// Global `Symbol.for(key)` registry.
@@ -2728,6 +2833,7 @@ impl Vm {
             proto_str_cache: Vec::new(),
             atom_str_cache: Vec::new(),
             temp_roots: Vec::new(),
+            rooted_vecs: Vec::new(),
             host_states: HashMap::new(),
             symbol_registry: FxHashMap::default(),
             symbol_reverse_registry: FxHashMap::default(),
@@ -8698,16 +8804,20 @@ impl Vm {
         self.reg_stack.get_mut(base..end).unwrap_or(&mut [])
     }
 
-    /// Saves the current temporary GC root stack depth.
+    /// Saves the current temporary GC root stack and rooted-vec stack depths.
     #[inline]
-    pub(crate) fn save_roots(&self) -> usize {
-        self.temp_roots.len()
+    pub(crate) fn save_roots(&self) -> RootMark {
+        RootMark {
+            temp_len: self.temp_roots.len(),
+            vecs_len: self.rooted_vecs.len(),
+        }
     }
 
-    /// Restores the temporary GC root stack to a previously saved depth.
+    /// Restores both the temporary GC root stack and rooted-vec stack to `mark`.
     #[inline]
-    pub(crate) fn restore_roots(&mut self, mark: usize) {
-        self.temp_roots.truncate(mark);
+    pub(crate) fn restore_roots(&mut self, mark: RootMark) {
+        self.temp_roots.truncate(mark.temp_len);
+        self.rooted_vecs.truncate(mark.vecs_len);
     }
 
     /// Pushes a value onto the temporary GC root stack if it holds a heap handle.
@@ -8730,6 +8840,59 @@ impl Vm {
             self.push_root(val);
         }
         let res = f(self);
+        self.restore_roots(saved);
+        res
+    }
+
+    /// Temporarily roots `roots` on the GC root stack for the duration of `f`, restoring the
+    /// root stack on return.
+    ///
+    /// [`JsValue`] handles are GC-managed and not automatically rooted when stored in Rust
+    /// locals across JS calls or allocations. Use this for temporary locals; for long-lived
+    /// references, use [`Vm::alloc_host_method_rooted`], host object properties, or a JS
+    /// object/array reachable from globals.
+    pub fn with_gc_roots<R>(&mut self, roots: &[JsValue], f: impl FnOnce(&mut Vm) -> R) -> R {
+        self.with_temp_roots(roots, f)
+    }
+
+    /// Allocates an empty GC-rooted vector tied to the current root mark.
+    #[inline]
+    pub(crate) fn rooted_vec(&mut self) -> RootedVec {
+        RootedVec::new(self)
+    }
+
+    /// Allocates a GC-rooted vector with preallocated capacity tied to the current root mark.
+    #[inline]
+    pub(crate) fn rooted_vec_with_capacity(&mut self, cap: usize) -> RootedVec {
+        RootedVec::with_capacity(self, cap)
+    }
+
+    /// Calls `callee` with GC-rooted `args` and `undefined` as `new.target`.
+    #[inline]
+    pub(crate) fn call_value_rooted(
+        &mut self,
+        callee: JsValue,
+        this_val: JsValue,
+        args: RootedVec,
+    ) -> EcmaResult<JsValue> {
+        self.call_value_with_new_target_rooted(callee, this_val, args, JsValue::undefined())
+    }
+
+    /// Calls `callee` with GC-rooted `args` and explicit `new_target`.
+    #[inline]
+    pub(crate) fn call_value_with_new_target_rooted(
+        &mut self,
+        callee: JsValue,
+        this_val: JsValue,
+        args: RootedVec,
+        new_target: JsValue,
+    ) -> EcmaResult<JsValue> {
+        let vals = args.take(self);
+        let saved = self.save_roots();
+        for &v in &vals {
+            self.push_root(v);
+        }
+        let res = self.call_value_with_new_target(callee, this_val, &vals, new_target);
         self.restore_roots(saved);
         res
     }
@@ -8790,6 +8953,11 @@ impl Vm {
         }
         for &v in &self.temp_roots {
             f("temp_roots", v);
+        }
+        for vec in &self.rooted_vecs {
+            for &v in vec {
+                f("rooted_vecs", v);
+            }
         }
         #[cfg(feature = "jit")]
         if include_proto_caches {

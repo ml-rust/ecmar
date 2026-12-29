@@ -6599,36 +6599,65 @@ impl Vm {
         };
         match sh.kind() {
             HeapKind::Proxy => {
-                for k in crate::builtins::proxy_own_keys(self, sh)? {
-                    if excluded.contains(&k) {
-                        continue;
-                    }
-                    let key_val = if Self::is_symbol_key(&k) {
-                        if let Ok(id) = k[SYMBOL_KEY_PREFIX.len()..].parse::<u64>() {
-                            let desc = self.symbol_description(id);
-                            let sym_h = self.symbol_for_id(id, desc)?;
-                            JsValue::from_handle(sym_h)
+                self.with_temp_roots(&[JsValue::from_handle(dst), src], |vm| {
+                    for k in crate::builtins::proxy_own_keys(vm, sh)? {
+                        if excluded.contains(&k) {
+                            continue;
+                        }
+                        let iter_mark = vm.save_roots();
+                        let key_val = if Self::is_symbol_key(&k) {
+                            if let Ok(id) = k[SYMBOL_KEY_PREFIX.len()..].parse::<u64>() {
+                                let desc = vm.symbol_description(id);
+                                let sym_h = vm.symbol_for_id(id, desc)?;
+                                JsValue::from_handle(sym_h)
+                            } else {
+                                vm.heap.alloc_string(k.clone())?
+                            }
                         } else {
-                            self.heap.alloc_string(k.clone())?
+                            vm.heap.alloc_string_from_key(&k)?
+                        };
+                        vm.push_root(key_val);
+                        let desc_res = crate::builtins::proxy_get_own_descriptor(vm, sh, key_val);
+                        let desc = match desc_res {
+                            Ok(d) => d,
+                            Err(e) => {
+                                vm.restore_roots(iter_mark);
+                                return Err(e);
+                            }
+                        };
+                        if !desc.is_undefined() {
+                            vm.push_root(desc);
+                            let en = match vm.get_property(desc, "enumerable") {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    vm.restore_roots(iter_mark);
+                                    return Err(e);
+                                }
+                            };
+                            if vm.is_truthy(en) {
+                                let v = match vm.get_property(src, &k) {
+                                    Ok(v) => v,
+                                    Err(e) => {
+                                        vm.restore_roots(iter_mark);
+                                        return Err(e);
+                                    }
+                                };
+                                let def_res = vm.heap.define_property(
+                                    dst,
+                                    &k,
+                                    v,
+                                    crate::property::PropertyDescriptor::data_default(),
+                                    &mut vm.shapes,
+                                );
+                                vm.restore_roots(iter_mark);
+                                let _ = def_res?;
+                                continue;
+                            }
                         }
-                    } else {
-                        self.heap.alloc_string_from_key(&k)?
-                    };
-                    let desc = crate::builtins::proxy_get_own_descriptor(self, sh, key_val)?;
-                    if !desc.is_undefined() {
-                        let en = self.get_property(desc, "enumerable")?;
-                        if self.is_truthy(en) {
-                            let v = self.get_property(src, &k)?;
-                            let _ = self.heap.define_property(
-                                dst,
-                                &k,
-                                v,
-                                crate::property::PropertyDescriptor::data_default(),
-                                &mut self.shapes,
-                            )?;
-                        }
+                        vm.restore_roots(iter_mark);
                     }
-                }
+                    Ok(())
+                })?;
             }
             HeapKind::String => {
                 let units = self.heap.collect_utf16_units(sh);
@@ -6648,34 +6677,41 @@ impl Vm {
                 }
             }
             HeapKind::Object => {
-                if let Some(keys) = self.host_collection_own_keys_checked(sh)? {
-                    for k in keys {
-                        if excluded.contains(&k) {
-                            continue;
-                        }
-                        if let Some((val, desc)) =
-                            self.host_collection_own_descriptor_checked(sh, &k)?
-                        {
-                            if !desc.attrs.enumerable {
+                if self.heap.is_host_collection(sh) {
+                    return self.with_temp_roots(&[JsValue::from_handle(dst), src], |vm| {
+                        let Some(keys) = vm.host_collection_own_keys_checked(sh)? else {
+                            return Ok(());
+                        };
+                        for k in keys {
+                            if excluded.contains(&k) {
                                 continue;
                             }
-                            let prop_val = match desc.kind {
-                                PropertyKind::Data => val,
-                                PropertyKind::Accessor {
-                                    getter: Some(g), ..
-                                } => self.call_value(g, src, &[])?,
-                                PropertyKind::Accessor { getter: None, .. } => JsValue::undefined(),
-                            };
-                            let _ = self.heap.define_property(
-                                dst,
-                                &k,
-                                prop_val,
-                                crate::property::PropertyDescriptor::data_default(),
-                                &mut self.shapes,
-                            )?;
+                            if let Some((val, desc)) =
+                                vm.host_collection_own_descriptor_checked(sh, &k)?
+                            {
+                                if !desc.attrs.enumerable {
+                                    continue;
+                                }
+                                let prop_val = match desc.kind {
+                                    PropertyKind::Data => val,
+                                    PropertyKind::Accessor {
+                                        getter: Some(g), ..
+                                    } => vm.call_value(g, src, &[])?,
+                                    PropertyKind::Accessor { getter: None, .. } => {
+                                        JsValue::undefined()
+                                    }
+                                };
+                                let _ = vm.heap.define_property(
+                                    dst,
+                                    &k,
+                                    prop_val,
+                                    crate::property::PropertyDescriptor::data_default(),
+                                    &mut vm.shapes,
+                                )?;
+                            }
                         }
-                    }
-                    return Ok(());
+                        Ok(())
+                    });
                 }
                 if excluded.is_empty()
                     && dst.kind() == HeapKind::Object
@@ -6718,6 +6754,30 @@ impl Vm {
                     }
                 }
                 let keys = self.collect_object_own_keys_ordered(sh);
+                let has_getter = keys.iter().any(|k| {
+                    !excluded.contains(k)
+                        && self
+                            .heap
+                            .get_property_descriptor(sh, k, &self.shapes)
+                            .is_some_and(|(_, desc)| {
+                                desc.attrs.enumerable
+                                    && matches!(
+                                        desc.kind,
+                                        PropertyKind::Accessor {
+                                            getter: Some(_),
+                                            ..
+                                        }
+                                    )
+                            })
+                });
+                let root_mark = if has_getter {
+                    let m = self.save_roots();
+                    self.push_root(JsValue::from_handle(dst));
+                    self.push_root(src);
+                    Some(m)
+                } else {
+                    None
+                };
                 for k in keys {
                     if excluded.contains(&k) {
                         continue;
@@ -6733,32 +6793,51 @@ impl Vm {
                         PropertyKind::Data => val,
                         PropertyKind::Accessor {
                             getter: Some(g), ..
-                        } => self.call_value(g, src, &[])?,
+                        } => match self.call_value(g, src, &[]) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                if let Some(m) = root_mark {
+                                    self.restore_roots(m);
+                                }
+                                return Err(e);
+                            }
+                        },
                         PropertyKind::Accessor { getter: None, .. } => JsValue::undefined(),
                     };
-                    let _ = self.heap.define_property(
+                    if let Err(e) = self.heap.define_property(
                         dst,
                         &k,
                         prop_val,
                         crate::property::PropertyDescriptor::data_default(),
                         &mut self.shapes,
-                    )?;
+                    ) {
+                        if let Some(m) = root_mark {
+                            self.restore_roots(m);
+                        }
+                        return Err(e);
+                    }
+                }
+                if let Some(m) = root_mark {
+                    self.restore_roots(m);
                 }
             }
             _ => {
-                for k in self.own_keys(src) {
-                    if excluded.contains(&k) {
-                        continue;
+                self.with_temp_roots(&[JsValue::from_handle(dst), src], |vm| {
+                    for k in vm.own_keys(src) {
+                        if excluded.contains(&k) {
+                            continue;
+                        }
+                        let v = vm.get_property(src, &k)?;
+                        let _ = vm.heap.define_property(
+                            dst,
+                            &k,
+                            v,
+                            crate::property::PropertyDescriptor::data_default(),
+                            &mut vm.shapes,
+                        )?;
                     }
-                    let v = self.get_property(src, &k)?;
-                    let _ = self.heap.define_property(
-                        dst,
-                        &k,
-                        v,
-                        crate::property::PropertyDescriptor::data_default(),
-                        &mut self.shapes,
-                    )?;
-                }
+                    Ok::<(), EcmaError>(())
+                })?;
             }
         }
         Ok(())
@@ -6833,47 +6912,53 @@ impl Vm {
             }
             _ => return Ok(None),
         };
-        let trap = self.get_property(handler, "getPrototypeOf")?;
-        if !trap.is_nullish() {
-            if !Self::is_callable_value(trap) {
-                return Err(EcmaError::TypeError(
-                    "'getPrototypeOf' on proxy: trap is not a function".into(),
-                ));
-            }
-            let handler_proto = self.call_value(trap, handler, &[target])?;
-            let is_obj_or_null = handler_proto.is_null()
-                || handler_proto.as_handle().is_some_and(|h| {
-                    !matches!(
-                        h.kind(),
-                        HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
-                    )
-                });
-            if !is_obj_or_null {
-                return Err(EcmaError::TypeError(
-                    "'getPrototypeOf' on proxy: trap returned neither object nor null".into(),
-                ));
-            }
-            if !crate::builtins::is_extensible_value(self, target)? {
-                let target_proto = match target.as_handle() {
-                    Some(th) if th.kind() == HeapKind::Proxy => {
-                        self.proxy_proto_for_for_in(th, depth + 1)?
-                    }
-                    Some(th) => self.direct_proto_handle(th),
-                    None => None,
-                };
-                if handler_proto.as_handle() != target_proto {
+        self.with_temp_roots(&[target, handler], |vm| {
+            let trap = vm.get_property(handler, "getPrototypeOf")?;
+            if !trap.is_nullish() {
+                if !Self::is_callable_value(trap) {
                     return Err(EcmaError::TypeError(
-                        "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype".into(),
+                        "'getPrototypeOf' on proxy: trap is not a function".into(),
                     ));
                 }
+                vm.push_root(trap);
+                let handler_proto = vm.call_value(trap, handler, &[target])?;
+                let is_obj_or_null = handler_proto.is_null()
+                    || handler_proto.as_handle().is_some_and(|h| {
+                        !matches!(
+                            h.kind(),
+                            HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                        )
+                    });
+                if !is_obj_or_null {
+                    return Err(EcmaError::TypeError(
+                        "'getPrototypeOf' on proxy: trap returned neither object nor null".into(),
+                    ));
+                }
+                vm.push_root(handler_proto);
+                if !crate::builtins::is_extensible_value(vm, target)? {
+                    let target_proto = match target.as_handle() {
+                        Some(th) if th.kind() == HeapKind::Proxy => {
+                            vm.proxy_proto_for_for_in(th, depth + 1)?
+                        }
+                        Some(th) => vm.direct_proto_handle(th),
+                        None => None,
+                    };
+                    if handler_proto.as_handle() != target_proto {
+                        return Err(EcmaError::TypeError(
+                            "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not return its actual prototype".into(),
+                        ));
+                    }
+                }
+                return Ok(handler_proto.as_handle());
             }
-            return Ok(handler_proto.as_handle());
-        }
-        match target.as_handle() {
-            Some(th) if th.kind() == HeapKind::Proxy => self.proxy_proto_for_for_in(th, depth + 1),
-            Some(th) => Ok(self.direct_proto_handle(th)),
-            None => Ok(None),
-        }
+            match target.as_handle() {
+                Some(th) if th.kind() == HeapKind::Proxy => {
+                    vm.proxy_proto_for_for_in(th, depth + 1)
+                }
+                Some(th) => Ok(vm.direct_proto_handle(th)),
+                None => Ok(None),
+            }
+        })
     }
 
     /// ES2024 `EnumerateObjectProperties(O)`: collects enumerable string keys along
@@ -6918,23 +7003,47 @@ impl Vm {
                 break;
             };
             if h.kind() == HeapKind::Proxy {
-                let raw_keys = crate::builtins::proxy_own_keys(self, h)?;
-                for key in raw_keys {
-                    if Self::is_symbol_key(&key) || visited.contains(&key) {
-                        continue;
-                    }
-                    let key_val = self.heap.alloc_string_from_key(&key)?;
-                    let desc = crate::builtins::proxy_get_own_descriptor(self, h, key_val)?;
-                    if !desc.is_undefined() {
-                        let enumerable = self.get_property(desc, "enumerable")?;
-                        let is_enum = self.is_truthy(enumerable);
-                        visited.insert(key.clone());
-                        if is_enum {
-                            out.push(key);
+                cur = self.with_temp_roots(&[JsValue::from_handle(h)], |vm| {
+                    let raw_keys = crate::builtins::proxy_own_keys(vm, h)?;
+                    for key in raw_keys {
+                        if Self::is_symbol_key(&key) || visited.contains(&key) {
+                            continue;
                         }
+                        let iter_mark = vm.save_roots();
+                        let key_val = match vm.heap.alloc_string_from_key(&key) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                vm.restore_roots(iter_mark);
+                                return Err(e);
+                            }
+                        };
+                        vm.push_root(key_val);
+                        let desc = match crate::builtins::proxy_get_own_descriptor(vm, h, key_val) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                vm.restore_roots(iter_mark);
+                                return Err(e);
+                            }
+                        };
+                        if !desc.is_undefined() {
+                            vm.push_root(desc);
+                            let enumerable = match vm.get_property(desc, "enumerable") {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    vm.restore_roots(iter_mark);
+                                    return Err(e);
+                                }
+                            };
+                            let is_enum = vm.is_truthy(enumerable);
+                            visited.insert(key.clone());
+                            if is_enum {
+                                out.push(key);
+                            }
+                        }
+                        vm.restore_roots(iter_mark);
                     }
-                }
-                cur = self.proxy_proto_for_for_in(h, 0)?;
+                    vm.proxy_proto_for_for_in(h, 0)
+                })?;
                 continue;
             }
             let next = self.direct_proto_handle(h);
@@ -7365,7 +7474,9 @@ impl Vm {
         let name = self.copy_primitive_property_key_small(key);
         let name_str = name.as_str();
         if self.heap.is_host_collection(h)
-            && let Some(has) = self.host_collection_has_prop_checked(h, name_str)?
+            && let Some(has) = self.with_temp_roots(&[obj, key], |vm| {
+                vm.host_collection_has_prop_checked(h, name_str)
+            })?
         {
             return Ok(has);
         }

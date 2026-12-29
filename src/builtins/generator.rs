@@ -248,7 +248,11 @@ fn require_not_executing(vm: &Vm, gen_h: Handle) -> EcmaResult<bool> {
 
 fn reject_with_type_error(vm: &mut Vm, msg: &str) -> EcmaResult<JsValue> {
     let err = vm.error_to_js_value(&EcmaError::TypeError(msg.into()))?;
-    let p = vm.heap.alloc_promise()?;
+    let root_mark = vm.save_roots();
+    vm.push_root(err);
+    let p = vm.heap.alloc_promise();
+    vm.restore_roots(root_mark);
+    let p = p?;
     vm.reject_promise(p, err);
     Ok(JsValue::from_handle(p))
 }
@@ -717,7 +721,10 @@ pub(crate) fn run_async_gen_job(
                 return make_iter_result(vm, value, done);
             }
             if !done && close {
+                let root_mark = vm.save_roots();
+                vm.push_root(value);
                 vm.close_sync_iterator(JsValue::from_handle(gen_h));
+                vm.restore_roots(root_mark);
             }
             vm.pending_exception = Some(value);
             Err(EcmaError::Thrown(vm.format_value(value)))
@@ -764,40 +771,47 @@ fn delegate_step(
     awaited: JsValue,
     resume: Option<(u16, u32)>,
 ) -> EcmaResult<JsValue> {
-    if !Vm::is_js_object(awaited) {
-        return throw_into_generator(
-            vm,
-            gen_h,
-            EcmaError::TypeError("Iterator result is not an object".into()),
-        );
-    }
-    let done_val = match vm.get_property(awaited, "done") {
-        Ok(v) => v,
-        Err(e) => return throw_into_generator(vm, gen_h, e),
-    };
-    let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
-    if done && let Some((step_reg, done_pc)) = resume {
-        vm.heap.update_generator(gen_h, |g| {
-            let idx = step_reg as usize;
-            if g.regs.len() <= idx {
-                g.regs.resize(idx + 1, JsValue::undefined());
-            }
-            if let Some(slot) = g.regs.get_mut(idx) {
-                *slot = awaited;
-            }
-            g.ip = done_pc as usize;
-            g.state = GeneratorState::SuspendedYield;
-        });
-        return vm.resume_generator(gen_h, JsValue::undefined(), None);
-    }
-    let value = match vm.get_property(awaited, "value") {
-        Ok(v) => v,
-        Err(e) => return throw_into_generator(vm, gen_h, e),
-    };
-    set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
-    if done {
-        return vm.resume_generator_return(gen_h, value);
-    }
-    // `AsyncGeneratorYield` of a delegated value takes no further `await`.
-    make_iter_result(vm, value, false)
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(gen_h));
+    vm.push_root(awaited);
+    let res = (|| -> EcmaResult<JsValue> {
+        if !Vm::is_js_object(awaited) {
+            return throw_into_generator(
+                vm,
+                gen_h,
+                EcmaError::TypeError("Iterator result is not an object".into()),
+            );
+        }
+        let done_val = match vm.get_property(awaited, "done") {
+            Ok(v) => v,
+            Err(e) => return throw_into_generator(vm, gen_h, e),
+        };
+        let done = vm.is_truthy(done_val) && !vm.is_html_dda_value(done_val);
+        if done && let Some((step_reg, done_pc)) = resume {
+            vm.heap.update_generator(gen_h, |g| {
+                let idx = step_reg as usize;
+                if g.regs.len() <= idx {
+                    g.regs.resize(idx + 1, JsValue::undefined());
+                }
+                if let Some(slot) = g.regs.get_mut(idx) {
+                    *slot = awaited;
+                }
+                g.ip = done_pc as usize;
+                g.state = GeneratorState::SuspendedYield;
+            });
+            return vm.resume_generator(gen_h, JsValue::undefined(), None);
+        }
+        let value = match vm.get_property(awaited, "value") {
+            Ok(v) => v,
+            Err(e) => return throw_into_generator(vm, gen_h, e),
+        };
+        set_gen_state(vm, gen_h, GeneratorState::SuspendedYield);
+        if done {
+            return vm.resume_generator_return(gen_h, value);
+        }
+        // `AsyncGeneratorYield` of a delegated value takes no further `await`.
+        make_iter_result(vm, value, false)
+    })();
+    vm.restore_roots(root_mark);
+    res
 }

@@ -434,6 +434,7 @@ pub(crate) fn create_dynamic_function(
     let source = format!("({prefix}({params}\n) {{\n{body}\n}})");
     let to_string_src = format!("{prefix} anonymous({params}\n) {{\n{body}\n}}");
     let func = vm.eval_source_with_kind(&source, crate::vm::ScriptCacheKind::NewFunction)?;
+    vm.push_root(func);
     if let Some(fh) = func.as_handle() {
         if let Some(pid) = vm.heap.func(fh).map(|f| f.proto_id())
             && let Some(proto) = vm.protos.get_mut(pid as usize)

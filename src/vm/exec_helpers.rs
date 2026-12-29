@@ -2450,7 +2450,17 @@ impl Vm {
                 } else {
                     new_target
                 };
-                return self.exec_new_with_target(target, &combined_args, effective_nt);
+                let root_mark = self.save_roots();
+                self.push_root(target);
+                if let Some(nt) = effective_nt {
+                    self.push_root(nt);
+                }
+                for &v in &combined_args {
+                    self.push_root(v);
+                }
+                let res = self.exec_new_with_target(target, &combined_args, effective_nt);
+                self.restore_roots(root_mark);
+                return res;
             }
             let ctor_proto = match self.heap.native_fn(ch) {
                 Some(id) => match self.natives.get(id.0 as usize) {
@@ -3942,8 +3952,17 @@ impl Vm {
                 }
                 std::sync::Arc::from(self.to_property_key(sym).as_ref())
             };
-            let method = self.get_prop_ic(val, &key, u32::MAX, 0)?;
+            let root_mark = self.save_roots();
+            self.push_root(val);
+            let method = match self.get_prop_ic(val, &key, u32::MAX, 0) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.restore_roots(root_mark);
+                    return Err(e);
+                }
+            };
             if method.is_nullish() {
+                self.restore_roots(root_mark);
                 continue;
             }
             let is_callable = method.as_handle().is_some_and(|h| {
@@ -3953,12 +3972,15 @@ impl Vm {
                 )
             });
             if !is_callable {
+                self.restore_roots(root_mark);
                 return Err(EcmaError::TypeError(format!(
                     "Symbol.{prop} is not a function"
                 )));
             }
-            let iter = self.call_value(method, val, &[])?;
-            return Ok(Some(iter));
+            self.push_root(method);
+            let iter = self.call_value(method, val, &[]);
+            self.restore_roots(root_mark);
+            return Ok(Some(iter?));
         }
         Ok(None)
     }
@@ -3993,7 +4015,9 @@ impl Vm {
         if is_async {
             // `GetIterator(val, async)`: `@@asyncIterator`, else the sync iterator
             // behind `CreateAsyncFromSyncIterator`.
-            if let Some(iter) = self.lookup_symbol_iterator(val, true)? {
+            let iter_opt =
+                self.with_temp_roots(&[val], |vm| vm.lookup_symbol_iterator(val, true))?;
+            if let Some(iter) = iter_opt {
                 return if is_ys {
                     self.wrap_yield_star_iter(iter)
                 } else {
@@ -4070,16 +4094,19 @@ impl Vm {
                     return Err(EcmaError::TypeError("Object is not iterable".into()));
                 };
                 // Walk the array's REAL prototype chain (never hardcoded `self.array_proto`).
-                let method = self.get_prop_ic(val, &key, u32::MAX, 0)?;
-                if method.is_nullish() {
-                    return Err(EcmaError::TypeError("Object is not iterable".into()));
-                }
-                if !Self::is_callable_value(method) {
-                    return Err(EcmaError::TypeError(
-                        "Symbol.iterator is not a function".into(),
-                    ));
-                }
-                let iter = self.call_value(method, val, &[])?;
+                let iter = self.with_temp_roots(&[val], |vm| {
+                    let method = vm.get_prop_ic(val, &key, u32::MAX, 0)?;
+                    if method.is_nullish() {
+                        return Err(EcmaError::TypeError("Object is not iterable".into()));
+                    }
+                    if !Self::is_callable_value(method) {
+                        return Err(EcmaError::TypeError(
+                            "Symbol.iterator is not a function".into(),
+                        ));
+                    }
+                    vm.push_root(method);
+                    vm.call_value(method, val, &[])
+                })?;
                 if is_ys {
                     self.wrap_yield_star_iter(iter)
                 } else {
@@ -4312,17 +4339,31 @@ impl Vm {
             }
             // An async generator goes through its `next` method, which queues requests.
             if !is_sync_intrinsic {
-                let next_fn = self.get_prop_ic(iter_v, "next", u32::MAX, 0)?;
+                let root_mark = self.save_roots();
+                self.push_root(iter_v);
+                if let Some(v) = input {
+                    self.push_root(v);
+                }
+                let next_fn = match self.get_prop_ic(iter_v, "next", u32::MAX, 0) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        self.restore_roots(root_mark);
+                        return Err(e);
+                    }
+                };
                 if !Self::is_callable_value(next_fn) {
+                    self.restore_roots(root_mark);
                     return Err(EcmaError::TypeError(
                         "Iterator next is not a function".into(),
                     ));
                 }
-                return match input {
+                self.push_root(next_fn);
+                let res = match input {
                     Some(v) => self.call_value(next_fn, iter_v, &[v]),
                     None => self.call_value(next_fn, iter_v, &[]),
-                }
-                .map(IterStep::Object);
+                };
+                self.restore_roots(root_mark);
+                return res.map(IterStep::Object);
             }
             return self.resume_generator(ih, send, None).map(IterStep::Object);
         }
@@ -4369,12 +4410,25 @@ impl Vm {
                 return crate::builtins::make_iter_result(self, value, done).map(IterStep::Object);
             }
             let proto = crate::builtins::iterator_instance_proto(self, ih);
-            let next_fn = self.get_proto_property(proto, iter_v, "next")?;
-            return match input {
+            let root_mark = self.save_roots();
+            self.push_root(iter_v);
+            if let Some(v) = input {
+                self.push_root(v);
+            }
+            let next_fn = match self.get_proto_property(proto, iter_v, "next") {
+                Ok(f) => f,
+                Err(e) => {
+                    self.restore_roots(root_mark);
+                    return Err(e);
+                }
+            };
+            self.push_root(next_fn);
+            let res = match input {
                 Some(v) => self.call_value(next_fn, iter_v, &[v]),
                 None => self.call_value(next_fn, iter_v, &[]),
-            }
-            .map(IterStep::Object);
+            };
+            self.restore_roots(root_mark);
+            return res.map(IterStep::Object);
         }
         if let Some(inner) = self
             .heap
@@ -4395,20 +4449,34 @@ impl Vm {
             }
             .map(IterStep::Object);
         }
+        let root_mark = self.save_roots();
+        self.push_root(iter_v);
+        if let Some(v) = input {
+            self.push_root(v);
+        }
         let next_fn = match self.own_data_fast(ih, self.wk.next) {
             Some(f) => f,
-            None => self.get_prop_ic(iter_v, "next", u32::MAX, 0)?,
+            None => match self.get_prop_ic(iter_v, "next", u32::MAX, 0) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.restore_roots(root_mark);
+                    return Err(e);
+                }
+            },
         };
         if next_fn.is_undefined() {
+            self.restore_roots(root_mark);
             return Err(EcmaError::TypeError(
                 "Iterator missing next() method".into(),
             ));
         }
-        match input {
+        self.push_root(next_fn);
+        let res = match input {
             Some(v) => self.call_value(next_fn, iter_v, &[v]),
             None => self.call_value(next_fn, iter_v, &[]),
-        }
-        .map(IterStep::Object)
+        };
+        self.restore_roots(root_mark);
+        res.map(IterStep::Object)
     }
 
     fn finish_iterator_next(

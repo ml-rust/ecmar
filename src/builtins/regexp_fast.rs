@@ -2962,14 +2962,17 @@ fn replace_with_function(
                             &fixed,
                         )?
                     } else {
+                        let iter_mark = vm.save_roots();
                         args.clear();
                         for span in caps {
-                            args.push(match *span {
+                            let v = match *span {
                                 Some((a, b)) => {
                                     alloc_encoded_substring(vm, s_val, enc, unicode, a, b)?
                                 }
                                 None => JsValue::undefined(),
-                            });
+                            };
+                            vm.push_root(v);
+                            args.push(v);
                         }
                         unit += pua_byte_to_utf16(&enc[byte..], start - byte, unicode);
                         byte = start;
@@ -2979,14 +2982,19 @@ fn replace_with_function(
                         };
                         args.push(Vm::number_to_value(unit as f64));
                         args.push(s_val);
-                        args.extend(groups);
-                        call_replace_cb(
+                        if let Some(g) = groups {
+                            vm.push_root(g);
+                            args.push(g);
+                        }
+                        let call_res = call_replace_cb(
                             vm,
                             function,
                             #[cfg(feature = "jit")]
                             &mut fast_cb,
                             &args,
-                        )?
+                        );
+                        vm.restore_roots(iter_mark);
+                        call_res?
                     };
                     let result_val = if result
                         .as_handle()
@@ -3057,12 +3065,15 @@ fn replace_with_function(
                         &fixed,
                     )?
                 } else {
+                    let iter_mark = vm.save_roots();
                     args.clear();
                     for span in caps {
-                        args.push(match *span {
+                        let v = match *span {
                             Some((a, b)) => alloc_substring(vm, s_val, a, b)?,
                             None => JsValue::undefined(),
-                        });
+                        };
+                        vm.push_root(v);
+                        args.push(v);
                     }
                     let s = text(vm, s_val)?;
                     unit += byte_to_utf16_offset(&s[byte..], ascii, start - byte);
@@ -3073,14 +3084,19 @@ fn replace_with_function(
                     };
                     args.push(Vm::number_to_value(unit as f64));
                     args.push(s_val);
-                    args.extend(groups);
-                    call_replace_cb(
+                    if let Some(g) = groups {
+                        vm.push_root(g);
+                        args.push(g);
+                    }
+                    let call_res = call_replace_cb(
                         vm,
                         function,
                         #[cfg(feature = "jit")]
                         &mut fast_cb,
                         &args,
-                    )?
+                    );
+                    vm.restore_roots(iter_mark);
+                    call_res?
                 };
                 let result_val = if result
                     .as_handle()
@@ -3144,15 +3160,17 @@ pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResul
     spans.clear();
     let stride = collect(vm, rx, &pat, s_val, encoded.as_deref(), &mut spans)?;
     let result = if let Some(count) = spans.len().checked_div(stride) {
-        let mut items = vm.heap.take_reusable_array_vec(count);
+        let mut items = vm.rooted_vec_with_capacity(count);
         for caps in spans.chunks_exact(stride) {
             let (a, b) = caps.first().copied().flatten().unwrap_or_default();
-            items.push(match encoded.as_deref() {
+            let part = match encoded.as_deref() {
                 Some(enc) => alloc_encoded_substring(vm, s_val, enc, pat.unicode, a, b)?,
                 None => alloc_substring(vm, s_val, a, b)?,
-            });
+            };
+            items.push(vm, part);
         }
-        JsValue::from_handle(vm.heap.alloc_array(items)?)
+        let arr_items = items.take(vm);
+        JsValue::from_handle(vm.heap.alloc_array(arr_items)?)
     } else {
         JsValue::null()
     };
@@ -3330,19 +3348,21 @@ pub(crate) fn split(
         parts.push(Some((p, size)));
     }
     parts.truncate(limit);
-    let mut items = vm.heap.take_reusable_array_vec(parts.len());
+    let mut items = vm.rooted_vec_with_capacity(parts.len());
     for part in parts {
-        items.push(match part {
+        let val = match part {
             Some((a, b)) => match encoded.as_deref() {
                 Some(enc) => alloc_encoded_substring(vm, s_val, enc, pat.unicode, a, b)?,
                 None => alloc_substring(vm, s_val, a, b)?,
             },
             None => JsValue::undefined(),
-        });
+        };
+        items.push(vm, val);
     }
     vm.cur_realm.regexp_fast.spans = spans;
+    let arr_items = items.take(vm);
     vm.heap
-        .alloc_array(items)
+        .alloc_array(arr_items)
         .map(|h| Some(JsValue::from_handle(h)))
 }
 

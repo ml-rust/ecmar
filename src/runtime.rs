@@ -333,6 +333,10 @@ impl Realm {
     }
 
     /// Allocates a `this`-receiving host method callable with extra GC roots.
+    ///
+    /// [`JsValue`] handles are GC-managed and not automatically rooted in Rust locals across
+    /// JS calls or allocations. Use this for long-lived references captured by host methods,
+    /// or [`Vm::with_gc_roots`] for temporary locals.
     pub fn alloc_host_method_rooted(
         &mut self,
         f: HostMethodFn,

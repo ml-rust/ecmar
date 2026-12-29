@@ -1806,7 +1806,7 @@ pub extern "C" fn jit_window_enter(ctx: *mut JitContext, vals_ptr: *const u64, c
         &[]
     };
     with_ctx_vm(ctx, 0, |vm, _frame_idx, _proto_id| {
-        let mark = vm.save_roots();
+        let mark = vm.temp_roots.len();
         for &bits in raw {
             vm.push_root(JsValue::from_bits(bits));
         }
@@ -1826,7 +1826,7 @@ pub extern "C" fn jit_window_exit(ctx: *mut JitContext, mark: u32) -> i32 {
     }
     record_rt_call_ctx(ctx, "jit_window_exit");
     with_ctx_vm(ctx, (), |vm, _frame_idx, _proto_id| {
-        vm.restore_roots(mark as usize);
+        vm.temp_roots.truncate(mark as usize);
         Ok(())
     });
     // SAFETY: `ctx` is non-null and exclusively accessed for this call.
@@ -7488,7 +7488,10 @@ pub(crate) extern "C" fn jit_string_index_of(
     with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
         let str_val = JsValue::from_bits(str_bits);
         let search_val = JsValue::from_bits(search_bits);
-        Ok(crate::builtins::str_index_of(vm, str_val, &[search_val])?.to_bits())
+        let root_mark = vm.save_roots();
+        let res = crate::builtins::str_index_of(vm, str_val, &[search_val]);
+        vm.restore_roots(root_mark);
+        Ok(res?.to_bits())
     })
 }
 
@@ -8087,7 +8090,9 @@ pub(crate) extern "C" fn jit_string_slice_1(
             let new_h = vm.heap.alloc_sliced_utf16_string(h, s_idx, len)?;
             return Ok(JsValue::from_handle(new_h).to_bits());
         }
-        Ok(crate::builtins::str_slice(vm, str_val, &[start_val])?.to_bits())
+        vm.with_temp_roots(&[str_val, start_val], |vm| {
+            Ok(crate::builtins::str_slice(vm, str_val, &[start_val])?.to_bits())
+        })
     })
 }
 
@@ -8146,7 +8151,9 @@ pub(crate) extern "C" fn jit_string_split_1(
                 return Ok(out);
             }
         }
-        Ok(crate::builtins::str_split(vm, str_val, &[sep_val])?.to_bits())
+        vm.with_temp_roots(&[str_val, sep_val], |vm| {
+            Ok(crate::builtins::str_split(vm, str_val, &[sep_val])?.to_bits())
+        })
     })
 }
 
@@ -8234,7 +8241,10 @@ pub(crate) extern "C" fn jit_parse_int_2(
                 } else {
                     &args_buf[..2]
                 };
-                return Ok(f(vm, JsValue::undefined(), args)?.to_bits());
+                let root_mark = vm.save_roots();
+                let res = f(vm, JsValue::undefined(), args);
+                vm.restore_roots(root_mark);
+                return Ok(res?.to_bits());
             }
         }
         if let Some(pi_val) = vm.cur_realm.globals.get("parseInt").copied() {

@@ -141,6 +141,7 @@ fn alloc_error_object_opt_msg_val(
     }
     let res = (|| -> EcmaResult<JsValue> {
         let obj = vm.heap.alloc_object(proto)?;
+        vm.push_root(JsValue::from_handle(obj));
         let stack_msg = message_val.map(|v| vm.format_value(v)).unwrap_or_default();
         let stack_str = format_stack(vm, name, &stack_msg);
         let _ = vm
@@ -179,6 +180,7 @@ fn extract_cause(vm: &mut Vm, options: Option<&JsValue>) -> EcmaResult<Option<Js
     };
     let has_cause = if h.kind() == HeapKind::Proxy {
         let key = vm.heap.alloc_string("cause")?;
+        vm.push_root(key);
         crate::builtins::proxy_has(vm, h, key)?
     } else {
         vm.has_property_str(opt, "cause")
@@ -281,9 +283,11 @@ fn error_stack_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
     }
     if h.kind() == HeapKind::Proxy {
         let key_val = vm.heap.alloc_string("stack")?;
+        vm.push_root(key_val);
         let existing = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
         if existing.is_undefined() {
             let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+            vm.push_root(JsValue::from_handle(desc_obj));
             let def = PropertyDescriptor::data_default();
             let _ = vm
                 .heap
@@ -371,7 +375,11 @@ fn error_stack_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
 
 fn make_standard_error(vm: &mut Vm, error_name: &str, args: &[JsValue]) -> EcmaResult<JsValue> {
     let message_val = match args.first().copied() {
-        Some(v) if !v.is_undefined() => Some(vm.to_js_string_value(v)?),
+        Some(v) if !v.is_undefined() => {
+            let s = vm.to_js_string_value(v)?;
+            vm.push_root(s);
+            Some(s)
+        }
         _ => None,
     };
     let cause = extract_cause(vm, args.get(1))?;
@@ -431,22 +439,26 @@ fn iterable_to_list(vm: &mut Vm, val: JsValue) -> EcmaResult<Vec<JsValue>> {
 
 fn make_aggregate_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
     let message_val = match args.get(1).copied() {
-        Some(v) if !v.is_undefined() => Some(vm.to_js_string_value(v)?),
+        Some(v) if !v.is_undefined() => {
+            let s = vm.to_js_string_value(v)?;
+            vm.push_root(s);
+            Some(s)
+        }
         _ => None,
     };
     let cause = extract_cause(vm, args.get(2))?;
-    let errors_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let root_mark = vm.save_roots();
-    if let Some(m) = message_val {
-        vm.push_root(m);
-    }
     if let Some(c) = cause {
         vm.push_root(c);
     }
-    let items_res = iterable_to_list(vm, errors_arg);
-    vm.restore_roots(root_mark);
-    let items = items_res?;
+    let errors_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let root_mark = vm.save_roots();
+    let items = iterable_to_list(vm, errors_arg)?;
+    for &item in &items {
+        vm.push_root(item);
+    }
     let errors_val = JsValue::from_handle(vm.heap.alloc_array(items)?);
+    vm.restore_roots(root_mark);
+    vm.push_root(errors_val);
     let err_val = alloc_error_object_opt_msg_val(vm, "AggregateError", message_val, cause)?;
     if let Some(h) = err_val.as_handle() {
         let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
@@ -461,21 +473,30 @@ fn make_suppressed_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
     let error_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     let suppressed_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let message_val = match args.get(2).copied() {
-        Some(v) if !v.is_undefined() => Some(vm.to_js_string_value(v)?),
+        Some(v) if !v.is_undefined() => {
+            let s = vm.to_js_string_value(v)?;
+            vm.push_root(s);
+            Some(s)
+        }
         _ => None,
     };
     let cause = extract_cause(vm, args.get(3))?;
-    let err_val = alloc_error_object_opt_msg_val(vm, "SuppressedError", message_val, cause)?;
-    if let Some(h) = err_val.as_handle() {
-        let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
-        let _ = vm
-            .heap
-            .define_property(h, "error", error_arg, non_enum, &mut vm.shapes)?;
-        let _ =
-            vm.heap
-                .define_property(h, "suppressed", suppressed_arg, non_enum, &mut vm.shapes)?;
-    }
-    Ok(err_val)
+    alloc_error_object_opt_msg_val(vm, "SuppressedError", message_val, cause).and_then(|err_val| {
+        if let Some(h) = err_val.as_handle() {
+            let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+            let _ = vm
+                .heap
+                .define_property(h, "error", error_arg, non_enum, &mut vm.shapes)?;
+            let _ = vm.heap.define_property(
+                h,
+                "suppressed",
+                suppressed_arg,
+                non_enum,
+                &mut vm.shapes,
+            )?;
+        }
+        Ok(err_val)
+    })
 }
 
 /// Installs `Error`, `EvalError`, `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`,

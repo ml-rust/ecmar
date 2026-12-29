@@ -1391,6 +1391,7 @@ fn ab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
                 "ArrayBuffer constructor is not an object".into(),
             ));
         }
+        vm.push_root(ctor_val);
         let species = if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
             && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
             && species_sym
@@ -1512,6 +1513,7 @@ fn sab_slice(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                 "SharedArrayBuffer constructor is not an object".into(),
             ));
         }
+        vm.push_root(ctor_val);
         let species = if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
             && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
             && species_sym
@@ -1649,13 +1651,17 @@ fn alloc_backed_typed_array(
             detached: false,
             immutable: false,
         })))?;
-    vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(buf_handle));
+    let ta_res = vm.heap.alloc(HeapObject::TypedArray(JsTypedArray {
         kind,
         buffer: buf_handle,
         byte_offset: 0,
         length,
         auto_length: false,
-    }))
+    }));
+    vm.restore_roots(root_mark);
+    ta_res
 }
 
 fn construct_typed_array(
@@ -1790,12 +1796,18 @@ fn construct_typed_array(
                     vm.restore_roots(root_mark);
                     return Ok(JsValue::from_handle(ta_handle));
                 };
-                let ta_handle = alloc_backed_typed_array(vm, kind, items.len(), &items)?;
                 let root_mark = vm.save_roots();
-                vm.push_root(JsValue::from_handle(ta_handle));
                 for &item in &items {
                     vm.push_root(item);
                 }
+                let ta_handle = match alloc_backed_typed_array(vm, kind, items.len(), &items) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        vm.restore_roots(root_mark);
+                        return Err(e);
+                    }
+                };
+                vm.push_root(JsValue::from_handle(ta_handle));
                 for (i, val) in items.into_iter().enumerate() {
                     if let Err(e) = write_element_value(vm, ta_handle, i, val) {
                         vm.restore_roots(root_mark);
@@ -2002,7 +2014,10 @@ fn resolve_typed_array_species_ctor(
         return Err(EcmaError::TypeError(
             "TypedArray constructor property is not an object".into(),
         ));
-    } else if let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
+    } else if {
+        vm.push_root(ctor_prop);
+        true
+    } && let Some(sym_ctor) = vm.cur_realm.globals.get("Symbol").copied()
         && let Ok(species_sym) = vm.get_property(sym_ctor, "species")
         && species_sym
             .as_handle()
@@ -2349,20 +2364,35 @@ fn typed_array_static_from(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
         return Ok(target);
     };
 
-    let target = vm.exec_new_with_target(this, &[JsValue::from_f64(items.len() as f64)], None)?;
-    let (target_h, target_ta) = require_ta(vm, target)?;
-    ensure_ta_writable(vm, target_ta)?;
+    let root_mark = vm.save_roots();
+    for &item in &items {
+        vm.push_root(item);
+    }
+    let target = match vm.exec_new_with_target(this, &[JsValue::from_f64(items.len() as f64)], None)
+    {
+        Ok(t) => t,
+        Err(e) => {
+            vm.restore_roots(root_mark);
+            return Err(e);
+        }
+    };
+    vm.push_root(target);
+    let (target_h, target_ta) = match require_ta(vm, target) {
+        Ok(x) => x,
+        Err(e) => {
+            vm.restore_roots(root_mark);
+            return Err(e);
+        }
+    };
+    if let Err(e) = ensure_ta_writable(vm, target_ta) {
+        vm.restore_roots(root_mark);
+        return Err(e);
+    }
     if target_ta.length < items.len() {
+        vm.restore_roots(root_mark);
         return Err(EcmaError::TypeError(
             "Derived TypedArray constructor created an array which was too small".into(),
         ));
-    }
-    let root_mark = vm.save_roots();
-    vm.push_root(target);
-    if map_fn.is_some() {
-        for &item in &items {
-            vm.push_root(item);
-        }
     }
     for (i, val) in items.into_iter().enumerate() {
         let mapped = if let Some(mf) = map_fn {
@@ -3027,12 +3057,16 @@ fn typed_array_reduce(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
         if (i - start) & 0x3FF == 0 {
             vm.check_stop_signal()?;
         }
+        let mark = vm.save_roots();
+        vm.push_root(acc);
         let elem = element_or_undefined(vm, ta, i);
-        acc = vm.call_value(
+        let next = vm.call_value(
             cb,
             JsValue::undefined(),
             &[acc, elem, JsValue::from_f64(i as f64), this],
-        )?;
+        );
+        vm.restore_roots(mark);
+        acc = next?;
     }
     Ok(acc)
 }
@@ -3063,12 +3097,16 @@ fn typed_array_reduce_right(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecm
         if iters & 0x3FF == 0 {
             vm.check_stop_signal()?;
         }
+        let mark = vm.save_roots();
+        vm.push_root(acc);
         let elem = element_or_undefined(vm, ta, i);
-        acc = vm.call_value(
+        let next = vm.call_value(
             cb,
             JsValue::undefined(),
             &[acc, elem, JsValue::from_f64(i as f64), this],
-        )?;
+        );
+        vm.restore_roots(mark);
+        acc = next?;
     }
     Ok(acc)
 }
@@ -3576,14 +3614,20 @@ fn typed_array_to_locale_string(
         let elem = element_at(&mut vm.heap, ta, i);
         match elem {
             Some(v) if !v.is_nullish() => {
-                let s = vm.get_property(v, "toLocaleString")?;
-                if !Vm::is_callable_value(s) {
-                    return Err(EcmaError::TypeError(
-                        "toLocaleString is not a function".into(),
-                    ));
-                }
-                let res = vm.call_value(s, v, &[locales, options])?;
-                parts.push(to_string_checked(vm, res)?);
+                let mark = vm.save_roots();
+                vm.push_root(v);
+                let res = (|| -> EcmaResult<String> {
+                    let s = vm.get_property(v, "toLocaleString")?;
+                    if !Vm::is_callable_value(s) {
+                        return Err(EcmaError::TypeError(
+                            "toLocaleString is not a function".into(),
+                        ));
+                    }
+                    let res = vm.call_value(s, v, &[locales, options])?;
+                    to_string_checked(vm, res)
+                })();
+                vm.restore_roots(mark);
+                parts.push(res?);
             }
             _ => parts.push(String::new()),
         }
@@ -3836,6 +3880,9 @@ fn data_view_ctor(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         {
             return Err(EcmaError::RangeError("Invalid DataView length".into()));
         }
+    }
+    if let Some(ph) = custom_proto {
+        vm.push_root(JsValue::from_handle(ph));
     }
     let h = vm.heap.alloc(HeapObject::DataView(JsDataView {
         buffer: buf_h,
@@ -4188,6 +4235,9 @@ fn atomics_notify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
         }
         woken
     });
+    for &ph in &to_wake {
+        vm.push_root(JsValue::from_handle(ph));
+    }
     let mut woken_count = 0usize;
     for ph in to_wake {
         let is_pending = vm
@@ -4282,6 +4332,7 @@ fn atomics_wait_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
         to_int32(vm.to_number(cur)) == expected_i32
     };
     let obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+    vm.push_root(JsValue::from_handle(obj));
     if !matches {
         let s = vm.heap.alloc_string("not-equal")?;
         let _ = vm
@@ -4297,6 +4348,7 @@ fn atomics_wait_async(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResu
     } else {
         let ph = vm.heap.alloc_promise()?;
         let p = JsValue::from_handle(ph);
+        vm.push_root(p);
         if t.is_finite() {
             if t > 0.0 {
                 let ms = t.ceil().min(1000.0) as u64;
