@@ -1169,6 +1169,301 @@ impl<'a> LowerState<'a> {
         builder.switch_to_block(next_blk);
     }
 
+    /// Fast path for reading `.call` on `Object.prototype.hasOwnProperty`.
+    /// Guards `ob == ctx.obj_has_own_prop_bits && expected_ho != 0 && expected_call != 0`
+    /// and jumps to `done_blk` with `expected_call` on hit; falls through on miss.
+    fn emit_has_own_prop_call_prop_fast(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        ob: Value,
+        done_blk: Block,
+    ) {
+        let expected_ho = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, obj_has_own_prop_bits) as i32,
+        );
+        let expected_call = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, fn_call_bits) as i32,
+        );
+        let ho_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_ho, 0);
+        let call_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_call, 0);
+        let obj_eq_ho = builder.ins().icmp(IntCC::Equal, ob, expected_ho);
+        let ok = builder.ins().band(ho_nz, call_nz);
+        let ok = builder.ins().band(ok, obj_eq_ho);
+        let hit_blk = builder.create_block();
+        let miss_blk = builder.create_block();
+        builder.ins().brif(ok, hit_blk, &[], miss_blk, &[]);
+        builder.switch_to_block(hit_blk);
+        builder
+            .ins()
+            .jump(done_blk, &[BlockArg::Value(expected_call)]);
+        builder.switch_to_block(miss_blk);
+    }
+
+    /// Probes `mega_prop_cache` for `hasOwnProperty(target_v, key_v)`.
+    /// Jumps to `hit_blk` with `TAG_TRUE`/`TAG_FALSE` on hit, or `miss_blk` on miss.
+    fn emit_mega_has_own_prop(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        target_v: Value,
+        key_v: Value,
+        miss_blk: Block,
+        hit_blk: Block,
+    ) {
+        let global_this = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_this_bits) as i32,
+        );
+        let not_global = builder.ins().icmp(IntCC::NotEqual, target_v, global_this);
+        let base_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, mega_prop_cache_ptr) as i32,
+        );
+        let base_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, base_ptr, 0);
+        let arena_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+        let pre_ok = builder.ins().band(not_global, base_ok);
+        let pre_ok = builder.ins().band(pre_ok, arena_ok);
+        let check_obj_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(pre_ok, check_obj_blk, &[], miss_blk, &[]);
+
+        builder.switch_to_block(check_obj_blk);
+        let obj_prefix = builder.ins().ushr_imm_u(target_v, 32);
+        let want_obj_prefix = builder.ins().iconst(types::I64, OBJECT_HANDLE_PREFIX);
+        let obj_prefix_ok = builder
+            .ins()
+            .icmp(IntCC::Equal, obj_prefix, want_obj_prefix);
+        let obj_cell = builder.ins().ireduce(types::I32, target_v);
+        let obj_cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, obj_cell, 0);
+        let key_prefix = builder.ins().ushr_imm_u(key_v, 32);
+        let want_key_prefix = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+        let key_prefix_ok = builder
+            .ins()
+            .icmp(IntCC::Equal, key_prefix, want_key_prefix);
+        let key_cell = builder.ins().ireduce(types::I32, key_v);
+        let key_cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, key_cell, 0);
+        let handle_ok = builder.ins().band(obj_prefix_ok, obj_cell_ok);
+        let handle_ok = builder.ins().band(handle_ok, key_prefix_ok);
+        let handle_ok = builder.ins().band(handle_ok, key_cell_ok);
+        let hdr_blk = builder.create_block();
+        builder.ins().brif(handle_ok, hdr_blk, &[], miss_blk, &[]);
+
+        builder.switch_to_block(hdr_blk);
+        let obj_hdr = self.emit_arena_hdr(builder, obj_cell);
+        let forbidden = CellFlags::DICT_MODE.bits() | OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits();
+        let obj_flags = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), obj_hdr, 7);
+        let bad_flags = builder.ins().band_imm_s(obj_flags, i64::from(forbidden));
+        let flags_ok = builder.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
+        let key_hdr = self.emit_arena_hdr(builder, key_cell);
+        let atom_plus_one = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), key_hdr, 8);
+        let atom_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, atom_plus_one, 0);
+        let probe_ok = builder.ins().band(flags_ok, atom_nz);
+        let probe_blk = builder.create_block();
+        builder.ins().brif(probe_ok, probe_blk, &[], miss_blk, &[]);
+
+        builder.switch_to_block(probe_blk);
+        let obj_shape = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), obj_hdr, 0);
+        let hash_mul = builder
+            .ins()
+            .iconst(types::I32, i64::from(crate::vm::MEGA_PROP_HASH_MUL));
+        let h1 = builder.ins().imul(obj_shape, hash_mul);
+        let h2 = builder.ins().bxor(h1, atom_plus_one);
+        let idx_i32 = builder
+            .ins()
+            .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK));
+        let idx_ptr = if self.ptr_ty == types::I32 {
+            idx_i32
+        } else {
+            builder.ins().uextend(self.ptr_ty, idx_i32)
+        };
+        let byte_off = builder.ins().ishl_imm_s(idx_ptr, 5);
+        let entry_ptr = builder.ins().iadd(base_ptr, byte_off);
+
+        let cached_shape = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), entry_ptr, 0);
+        let cached_atom = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), entry_ptr, 4);
+        let slot_and_flags = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), entry_ptr, 8);
+        let flags = builder.ins().ushr_imm_u(
+            slot_and_flags,
+            i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
+        );
+
+        let sh_ok = builder.ins().icmp(IntCC::Equal, cached_shape, obj_shape);
+        let at_ok = builder.ins().icmp(IntCC::Equal, cached_atom, atom_plus_one);
+        let key_ok = builder.ins().band(sh_ok, at_ok);
+        let classify_blk = builder.create_block();
+        builder.ins().brif(key_ok, classify_blk, &[], miss_blk, &[]);
+
+        builder.switch_to_block(classify_blk);
+        let own_bit = builder
+            .ins()
+            .band_imm_s(flags, i64::from(crate::vm::MegaPropEntry::FLAG_OWN_DATA));
+        let is_own = builder.ins().icmp_imm_s(IntCC::NotEqual, own_bit, 0);
+        let absent_mask =
+            crate::vm::MegaPropEntry::FLAG_OWN_ABSENT | crate::vm::MegaPropEntry::FLAG_TRANSITION;
+        let abs_bit = builder.ins().band_imm_s(flags, i64::from(absent_mask));
+        let is_abs = builder.ins().icmp_imm_s(IntCC::NotEqual, abs_bit, 0);
+
+        let true_blk = builder.create_block();
+        let false_chk_blk = builder.create_block();
+        let false_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(is_own, true_blk, &[], false_chk_blk, &[]);
+
+        builder.switch_to_block(true_blk);
+        let true_v = builder.ins().iconst(types::I64, TAG_TRUE);
+        builder.ins().jump(hit_blk, &[BlockArg::Value(true_v)]);
+
+        builder.switch_to_block(false_chk_blk);
+        builder.ins().brif(is_abs, false_blk, &[], miss_blk, &[]);
+
+        builder.switch_to_block(false_blk);
+        let false_v = builder.ins().iconst(types::I64, TAG_FALSE);
+        builder.ins().jump(hit_blk, &[BlockArg::Value(false_v)]);
+    }
+
+    /// Emits guarded inline fast path for `obj.hasOwnProperty(key)` (`kind == 1`)
+    /// or `hasOwnProperty.call(obj, key)` (`kind == 2`).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_has_own_prop_call(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        id: ValId,
+        callee: ValId,
+        this_val: ValId,
+        args: &[ValId],
+        call_ic_idx: Option<u32>,
+        kind: u8,
+        frame: u32,
+    ) -> bool {
+        let Some((callee_raw, callee_repr)) = self.get_val(callee) else {
+            return false;
+        };
+        let Some((this_raw, this_repr)) = self.get_val(this_val) else {
+            return false;
+        };
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for &a in args {
+            let Some((av, ar)) = self.get_val(a) else {
+                return false;
+            };
+            arg_vals.push(self.box_to_i64(builder, av, ar));
+        }
+        let callee_v = self.box_to_i64(builder, callee_raw, callee_repr);
+        let this_v = self.box_to_i64(builder, this_raw, this_repr);
+
+        let probe_blk = builder.create_block();
+        let miss_blk = builder.create_block();
+        builder.set_cold_block(miss_blk);
+        let slow_blk = builder.create_block();
+        builder.set_cold_block(slow_blk);
+        let hit_blk = builder.create_block();
+        let hit_val = builder.append_block_param(hit_blk, types::I64);
+        let done_blk = builder.create_block();
+        let result_param = builder.append_block_param(done_blk, types::I64);
+
+        let expected_ho = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, obj_has_own_prop_bits) as i32,
+        );
+        let ho_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_ho, 0);
+        let is_direct = kind == 1;
+        let guard_ok = if is_direct {
+            let eq = builder.ins().icmp(IntCC::Equal, callee_v, expected_ho);
+            builder.ins().band(ho_nz, eq)
+        } else {
+            let expected_call = builder.ins().load(
+                types::I64,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, fn_call_bits) as i32,
+            );
+            let call_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected_call, 0);
+            let eq_call = builder.ins().icmp(IntCC::Equal, callee_v, expected_call);
+            let eq_ho = builder.ins().icmp(IntCC::Equal, this_v, expected_ho);
+            let ok = builder.ins().band(ho_nz, eq_ho);
+            let ok = builder.ins().band(ok, call_nz);
+            builder.ins().band(ok, eq_call)
+        };
+        builder.ins().brif(guard_ok, probe_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(probe_blk);
+        let (target_v, key_v) = if is_direct {
+            (this_v, arg_vals[0])
+        } else {
+            (arg_vals[0], arg_vals[1])
+        };
+        self.emit_mega_has_own_prop(builder, target_v, key_v, miss_blk, hit_blk);
+
+        builder.switch_to_block(miss_blk);
+        let leaf_fn = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, has_own_prop_call) as i32,
+        );
+        let leaf_call = builder.ins().call_indirect(
+            self.array_push_one_sig,
+            leaf_fn,
+            &[self.ctx_ptr, target_v, key_v],
+        );
+        let leaf_ret = builder.inst_results(leaf_call)[0];
+        let leaf_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, leaf_ret, TAG_EMPTY);
+        builder.ins().brif(
+            leaf_ok,
+            hit_blk,
+            &[BlockArg::Value(leaf_ret)],
+            slow_blk,
+            &[],
+        );
+
+        builder.switch_to_block(hit_blk);
+        builder.ins().jump(done_blk, &[BlockArg::Value(hit_val)]);
+
+        builder.switch_to_block(slow_blk);
+        self.emit_helper_call(
+            builder,
+            callee_v,
+            this_v,
+            &arg_vals,
+            call_ic_idx,
+            frame,
+            done_blk,
+        );
+
+        builder.switch_to_block(done_blk);
+        self.set_val(id, result_param, Repr::Boxed);
+        true
+    }
+
     /// Probes `mega_prop_cache` for `(hdr, obj_shape, atom_plus_one)` and jumps to
     /// `done_blk` with the loaded/absent value on hit, or `miss_blk` on miss.
     fn emit_mega_prop_probe(
@@ -5290,21 +5585,39 @@ impl<'a> LowerState<'a> {
                 args,
                 call_ic_idx,
                 expected_proto,
+                has_own_prop_kind,
                 pc,
                 frame,
                 ..
             } => {
-                if !self.emit_call(
-                    builder,
-                    id,
-                    *callee,
-                    *this_val,
-                    args,
-                    *call_ic_idx,
-                    *expected_proto,
-                    *pc,
-                    *frame,
-                ) {
+                let is_has_own_fast = expected_proto.is_none()
+                    && ((*has_own_prop_kind == 1 && args.len() == 1)
+                        || (*has_own_prop_kind == 2 && args.len() == 2));
+                let ok = if is_has_own_fast {
+                    self.emit_has_own_prop_call(
+                        builder,
+                        id,
+                        *callee,
+                        *this_val,
+                        args,
+                        *call_ic_idx,
+                        *has_own_prop_kind,
+                        *frame,
+                    )
+                } else {
+                    self.emit_call(
+                        builder,
+                        id,
+                        *callee,
+                        *this_val,
+                        args,
+                        *call_ic_idx,
+                        *expected_proto,
+                        *pc,
+                        *frame,
+                    )
+                };
+                if !ok {
                     return false;
                 }
             }
@@ -8397,6 +8710,7 @@ impl<'a> LowerState<'a> {
                 obj,
                 name_idx,
                 ic_idx,
+                is_call_prop,
                 frame,
                 ..
             } => {
@@ -8406,6 +8720,9 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
+                if *is_call_prop {
+                    self.emit_has_own_prop_call_prop_fast(builder, ob, done_blk);
+                }
                 self.flush_fuel(builder);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
@@ -9093,6 +9410,7 @@ impl<'a> LowerState<'a> {
                 name_atom,
                 ic_idx,
                 entries,
+                is_call_prop,
                 frame,
             } => {
                 let Some((ov, or)) = self.get_val(*obj) else {
@@ -9101,6 +9419,9 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
+                if *is_call_prop {
+                    self.emit_has_own_prop_call_prop_fast(builder, ob, done_blk);
+                }
                 let miss_blk = builder.create_block();
                 builder.set_cold_block(miss_blk);
                 let mega_blk = if *name_atom != 0 {
@@ -9915,6 +10236,7 @@ impl<'a> LowerState<'a> {
                 name_idx,
                 atom_id,
                 ic_idx,
+                is_call_prop,
                 frame,
             } => {
                 let Some((ov, or)) = self.get_val(*obj) else {
@@ -9923,6 +10245,9 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
+                if *is_call_prop {
+                    self.emit_has_own_prop_call_prop_fast(builder, ob, done_blk);
+                }
                 let miss_blk = builder.create_block();
                 builder.set_cold_block(miss_blk);
 

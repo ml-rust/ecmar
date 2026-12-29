@@ -1079,6 +1079,8 @@ pub enum Op {
         ic_idx: u16,
         /// True when the IC has recorded getter entries (routed to old tier 2 until inline getters land).
         has_getter: bool,
+        /// True when reading property `"call"` (enables `hasOwnProperty.call` fast path).
+        is_call_prop: bool,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -1095,6 +1097,8 @@ pub enum Op {
         ic_idx: u16,
         /// Cached shape entries (up to 8).
         entries: Box<[PropGetEntry]>,
+        /// True when reading property `"call"` (enables `hasOwnProperty.call` fast path).
+        is_call_prop: bool,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -1135,6 +1139,8 @@ pub enum Op {
         atom_id: u32,
         /// Inline cache slot index.
         ic_idx: u16,
+        /// True when reading property `"call"` (enables `hasOwnProperty.call` fast path).
+        is_call_prop: bool,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -1462,6 +1468,8 @@ pub enum Op {
         call_ic_idx: Option<u32>,
         /// Expected monomorphic callee prototype id from the call IC, if known.
         expected_proto: Option<u32>,
+        /// `0` = none, `1` = direct `obj.hasOwnProperty(key)`, `2` = `hasOwnProperty.call(obj, key)`.
+        has_own_prop_kind: u8,
         /// Caller bytecode PC (for cold fallback).
         pc: u32,
         /// Deopt frame state index.
@@ -3183,9 +3191,13 @@ fn op_is_general_form(
         }
         Op::Call {
             expected_proto: None,
+            has_own_prop_kind: 0,
             ..
         } => in_loop,
-        Op::GetProp { .. }
+        Op::GetProp {
+            is_call_prop: false,
+            ..
+        }
         | Op::SetProp { .. }
         | Op::GetIndexSlow { .. }
         | Op::GenericBit { .. }

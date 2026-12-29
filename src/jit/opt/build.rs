@@ -257,6 +257,46 @@ fn mono_proto_transition(
     None
 }
 
+/// Returns `true` if `name_idx` refers to the constant string `"call"`.
+#[inline]
+fn is_call_prop_name(proto: &FunctionProto, name_idx: u16) -> bool {
+    matches!(
+        proto.constants.get(name_idx as usize),
+        Some(Constant::String(s)) if s.as_ref() == "call"
+    )
+}
+
+/// Detects `obj.hasOwnProperty(key)` (`1`) or `hasOwnProperty.call(obj, key)` (`2`)
+/// by scanning back for the `GetPropIc` defining `callee`, matching `cranelift.rs`.
+fn detect_has_own_prop_kind(proto: &FunctionProto, pc: u32, callee: u16, argc: u16) -> u8 {
+    if !matches!(argc, 1 | 2) {
+        return 0;
+    }
+    let look_start = (pc as usize).saturating_sub(8);
+    let prev_prop_name =
+        proto.code[look_start..pc as usize]
+            .iter()
+            .rev()
+            .find_map(|op| match *op {
+                OpCode::GetPropIc {
+                    dst: prop_dst,
+                    name_idx,
+                    ..
+                } if prop_dst == callee => match proto.constants.get(name_idx as usize) {
+                    Some(Constant::String(s)) => Some(s.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            });
+    if argc == 1 && prev_prop_name == Some("hasOwnProperty") {
+        1
+    } else if argc == 2 && prev_prop_name == Some("call") {
+        2
+    } else {
+        0
+    }
+}
+
 /// Returns `true` if `GetPropIc` should use sequence `.length` (`Array`/`TypedArray`).
 fn is_seq_length_get(proto: &FunctionProto, name_idx: u16, ic_idx: u16) -> bool {
     let is_len = matches!(
@@ -2109,6 +2149,7 @@ pub fn build_graph_with_lookup<'a>(
                             name_idx: site.fn_name_idx,
                             ic_idx: site.fn_ic_idx,
                             has_getter: false,
+                            is_call_prop: false,
                             frame: fn_frame,
                         },
                         Repr::Boxed,
@@ -2162,6 +2203,7 @@ pub fn build_graph_with_lookup<'a>(
                                 name_idx,
                                 ic_idx,
                                 has_getter: false,
+                                is_call_prop: is_call_prop_name(proto, name_idx),
                                 frame,
                             },
                             Repr::Boxed,
@@ -2239,6 +2281,9 @@ pub fn build_graph_with_lookup<'a>(
                                 args,
                                 call_ic_idx: Some(u32::from(call_ic_idx)),
                                 expected_proto: None,
+                                has_own_prop_kind: detect_has_own_prop_kind(
+                                    proto, pc, callee, argc,
+                                ),
                                 pc,
                                 frame,
                             },
@@ -2627,6 +2672,7 @@ pub fn build_graph_with_lookup<'a>(
                                 args,
                                 call_ic_idx: Some(u32::from(call_ic_idx)),
                                 expected_proto,
+                                has_own_prop_kind: 0,
                                 pc,
                                 frame,
                             },
@@ -2828,6 +2874,9 @@ pub fn build_graph_with_lookup<'a>(
                                 args,
                                 call_ic_idx: Some(u32::from(call_ic_idx)),
                                 expected_proto,
+                                has_own_prop_kind: detect_has_own_prop_kind(
+                                    proto, pc, callee, argc,
+                                ),
                                 pc,
                                 frame,
                             },
@@ -2946,6 +2995,7 @@ pub fn build_graph_with_lookup<'a>(
                             }
                             Some(IcSlot::MonoOwn(_)) => false,
                         };
+                        let is_call_prop = is_call_prop_name(proto, name_idx);
                         let op = if !poly_entries.is_empty() {
                             let name_atom =
                                 mega_prop_atom(proto, name_idx).map_or(0, |atom_id| atom_id + 1);
@@ -2955,6 +3005,7 @@ pub fn build_graph_with_lookup<'a>(
                                 name_atom,
                                 ic_idx,
                                 entries: poly_entries.into_boxed_slice(),
+                                is_call_prop,
                                 frame,
                             }
                         } else if let Some((holder_idx, proto_shape, holder_slot)) =
@@ -2975,6 +3026,7 @@ pub fn build_graph_with_lookup<'a>(
                                 name_idx,
                                 atom_id,
                                 ic_idx,
+                                is_call_prop,
                                 frame,
                             }
                         } else {
@@ -2988,6 +3040,7 @@ pub fn build_graph_with_lookup<'a>(
                                 name_idx,
                                 ic_idx,
                                 has_getter,
+                                is_call_prop,
                                 frame,
                             }
                         };

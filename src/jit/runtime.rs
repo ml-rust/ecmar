@@ -3012,14 +3012,10 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                 && kh.kind() == HeapKind::String
                 && !vm.jit_stats_enabled
                 && !vm.needs_gc_safepoint()
+                && obj_bits != vm.cur_realm.global_this.to_bits()
+                && (vm.realms.len() <= 1 || vm.realm_of_global_this(h).is_none())
                 && !vm.heap.is_host_collection(h)
-                && vm.realm_of_global_this(h).is_none()
-                && let Some(obj_info) = vm
-                    .heap
-                    .obj(h)
-                    .map(|o| (o.is_dict(), o.shape(), o.has_host_data()))
             {
-                let (is_dict, shape, has_host_data) = obj_info;
                 let atom = vm.heap.string_cached_atom(kh).or_else(|| {
                     let s = vm.heap.string_as_flat_str(kh)?;
                     if crate::atom::parse_array_index(s).is_some() {
@@ -3031,9 +3027,12 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                 });
                 if let Some(atom) = atom
                     && atom.0 != u32::MAX
+                    && let Some(o) = vm.heap.obj(h)
                 {
                     let prop_key = crate::atom::PropertyKey::String(atom);
-                    if !is_dict {
+                    if !o.is_dict() {
+                        let shape = o.shape();
+                        let allow_writable = !o.frozen() && !o.is_prototype();
                         let atom_plus_one = atom.0 + 1;
                         let idx = crate::vm::mega_prop_hash(shape.0, atom_plus_one);
                         if let Some(entry) = vm.mega_prop_cache.get(idx)
@@ -3054,15 +3053,11 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                             && !vm.shapes.slot_attrs(shape, slot_idx).is_accessor()
                             && let Some(val) = vm.heap.get_object_slot(h, slot_idx)
                         {
-                            let allow_writable = vm
-                                .heap
-                                .obj(h)
-                                .is_some_and(|o| !o.frozen() && !o.is_prototype());
                             vm.record_mega_prop_own(shape, atom, slot_idx, allow_writable);
                             return val.to_bits();
                         }
-                    } else if !has_host_data
-                        && let Some(dict) = vm.heap.obj(h).and_then(|o| o.dict())
+                    } else if !o.has_host_data()
+                        && let Some(dict) = o.dict()
                         && let Some((val, desc)) = dict.get(prop_key)
                         && desc
                             .is_none_or(|d| matches!(d.kind, crate::property::PropertyKind::Data))
