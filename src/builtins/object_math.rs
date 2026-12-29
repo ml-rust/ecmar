@@ -5473,6 +5473,8 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
         if let Some(nid) = dirty_native_proto {
             vm.mark_native_proto_dirty(nid);
         }
+        #[cfg(feature = "jit")]
+        vm.sync_obj_has_own_prop_bits();
     }
     Ok(())
 }

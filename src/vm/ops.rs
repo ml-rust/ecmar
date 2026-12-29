@@ -4738,6 +4738,10 @@ impl Vm {
                         }
                     };
                     let _ = self.heap.set_property(bag, name, val, &mut self.shapes)?;
+                    #[cfg(feature = "jit")]
+                    if name == "call" {
+                        self.sync_obj_has_own_prop_bits();
+                    }
                     if self.heap.is_prototype_cell(handle)
                         || self.heap.is_prototype_cell(bag)
                         || self.symbol_has_instance_str.as_deref() == Some(name)
@@ -8199,6 +8203,10 @@ impl Vm {
                         )?;
                         return Ok(true);
                     }
+                    #[cfg(feature = "jit")]
+                    if deleted && k == "call" {
+                        self.sync_obj_has_own_prop_bits();
+                    }
                     if deleted
                         && (self.heap.is_prototype_cell(h) || self.heap.is_prototype_cell(bag))
                     {
@@ -8250,6 +8258,10 @@ impl Vm {
                             &mut self.shapes,
                         )?;
                         return Ok(true);
+                    }
+                    #[cfg(feature = "jit")]
+                    if deleted && k == "call" {
+                        self.sync_obj_has_own_prop_bits();
                     }
                     if deleted
                         && (self.heap.is_prototype_cell(h) || self.heap.is_prototype_cell(bag))

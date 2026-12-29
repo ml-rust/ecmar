@@ -6062,6 +6062,18 @@ impl Vm {
                             )
                     )
                 {
+                    if self.callable_proto(h) != self.cur_realm.function_proto {
+                        return 0;
+                    }
+                    let call_key = self.shapes.atoms.lookup_key("call");
+                    if self.native_props.get(&id.0).is_some_and(|&bag| {
+                        !matches!(
+                            self.own_property_of_handle(bag, "call", call_key),
+                            super::ops::OwnPropLookup::Absent
+                        )
+                    }) {
+                        return 0;
+                    }
                     return value.to_bits();
                 }
                 0
@@ -9613,7 +9625,10 @@ impl Vm {
         self.invalidate_proto(snap.target);
         self.recompute_iteration_intact();
         #[cfg(feature = "jit")]
-        self.sync_fn_call_apply_bits();
+        {
+            self.sync_fn_call_apply_bits();
+            self.sync_obj_has_own_prop_bits();
+        }
         if Some(snap.target) == self.cur_realm.global_this.as_handle() {
             self.bump_global_epoch();
         }
