@@ -1474,6 +1474,8 @@ pub struct VmConfig {
     /// Expose the experimental `ShadowRealm` global in every realm (default: `false`,
     /// matching V8's `--harmony-shadow-realm` flag).
     pub shadow_realm: bool,
+    /// Run a full GC at every collecting allocation (for testing).
+    pub gc_stress: bool,
 }
 
 impl std::fmt::Debug for VmConfig {
@@ -1494,6 +1496,7 @@ impl std::fmt::Debug for VmConfig {
             .field("max_native_stack_bytes", &self.max_native_stack_bytes)
             .field("max_jit_code_bytes", &self.max_jit_code_bytes)
             .field("shadow_realm", &self.shadow_realm)
+            .field("gc_stress", &self.gc_stress)
             .finish()
     }
 }
@@ -1520,6 +1523,7 @@ impl Default for VmConfig {
             max_native_stack_bytes: 0,
             max_jit_code_bytes: 64 * 1024 * 1024,
             shadow_realm: false,
+            gc_stress: false,
         }
     }
 }
@@ -2605,6 +2609,7 @@ impl Vm {
             cur_realm.lazy_builtins |= crate::vm::realm_state::LAZY_SHADOW_REALM;
         }
         let mut heap = Heap::new(config.max_heap_bytes);
+        heap.set_gc_stress(config.gc_stress);
         let initial_cell_bytes = crate::vm::VALIDITY_CELL_BYTES;
         heap.add_external_bytes(initial_cell_bytes);
         let mut small_int_strs =

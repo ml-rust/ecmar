@@ -15,6 +15,8 @@ impl Gc {
     /// explicitly after storing a handle.
     #[inline]
     pub fn barrier(&mut self, owner: u32) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(owner);
         if (self.arena.read(owner, 0) >> STATE_SHIFT) as u8 == CellState::Old.bits() {
             self.barrier_slow(owner);
         }
@@ -34,8 +36,12 @@ impl Gc {
     /// Non-handle values skip the barrier with one tag test.
     #[inline]
     pub fn write_value(&mut self, owner: u32, off: u32, bits: u64) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(owner);
         self.arena.write(owner, off, bits);
         if is_handle_value(bits) {
+            #[cfg(feature = "gc-poison")]
+            self.assert_live(bits as u32);
             self.barrier(owner);
         }
     }
@@ -45,8 +51,12 @@ impl Gc {
     /// Handle 0 (null) skips the barrier.
     #[inline]
     pub fn write_handle(&mut self, owner: u32, off: u32, handle: u32) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(owner);
         self.arena.write(owner, off, u64::from(handle));
         if handle != 0 {
+            #[cfg(feature = "gc-poison")]
+            self.assert_live(handle);
             self.barrier(owner);
         }
     }
@@ -56,11 +66,15 @@ impl Gc {
     /// Use it for numbers, lengths and packed scalars. Never store a handle with it.
     #[inline]
     pub fn write_raw(&mut self, owner: u32, off: u32, bits: u64) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(owner);
         self.arena.write(owner, off, bits);
     }
 
     /// Sets the proto handle of `owner`.
     pub fn set_proto(&mut self, owner: u32, proto: u32) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(owner);
         let w1 = self.arena.read(owner, 1);
         self.arena.write(owner, 1, word1_with_proto(w1, proto));
         if proto != 0 {
@@ -70,12 +84,16 @@ impl Gc {
 
     /// Sets the proto field of `owner` to a non-handle sentinel without running the write barrier.
     pub fn set_proto_raw(&mut self, owner: u32, proto: u32) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(owner);
         let w1 = self.arena.read(owner, 1);
         self.arena.write(owner, 1, word1_with_proto(w1, proto));
     }
 
     /// Sets the out-of-line storage handle of `owner`.
     pub fn set_storage(&mut self, owner: u32, storage: u32) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(owner);
         let w1 = self.arena.read(owner, 1);
         self.arena.write(owner, 1, word1_with_storage(w1, storage));
         if storage != 0 {
@@ -86,6 +104,8 @@ impl Gc {
     /// Sets the storage field of `owner` to a non-handle scalar without running the write barrier.
     #[inline]
     pub fn set_storage_raw(&mut self, owner: u32, storage: u32) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(owner);
         let w1 = self.arena.read(owner, 1);
         self.arena.write(owner, 1, word1_with_storage(w1, storage));
     }

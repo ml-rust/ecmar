@@ -3322,6 +3322,7 @@ impl Heap {
     #[inline]
     pub(crate) fn can_minor_collect(&self) -> bool {
         self.max_heap_bytes > 0
+            && !self.gc.gc_stress()
             && self.full_trigger_bytes() < self.next_full_trigger
             && !self.arena_pressure()
             && self.nursery_full()
@@ -3340,8 +3341,13 @@ impl Heap {
                 || self.arena_pressure())
     }
 
+    /// Returns `true` when GC stress mode is enabled.
+    #[inline]
+    pub(crate) fn gc_stress(&self) -> bool {
+        self.gc.gc_stress()
+    }
+
     /// Turns stress mode on or off: every safepoint collects.
-    #[cfg(test)]
     pub(crate) fn set_gc_stress(&mut self, on: bool) {
         self.gc.set_gc_stress(on);
     }

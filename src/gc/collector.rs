@@ -400,21 +400,41 @@ impl Gc {
         self.arena.state(cell)
     }
 
+    /// Panics if `cell` is non-zero and its header state is `Free`.
+    #[cfg(feature = "gc-poison")]
+    #[inline]
+    #[allow(clippy::panic)]
+    pub(super) fn assert_live(&self, cell: u32) {
+        if cell != 0 {
+            let w0 = self.arena.read(cell, 0);
+            if super::header::word0_state_bits(w0) == CellState::Free.bits() {
+                let kind = word0_kind(w0);
+                panic!("use-after-free: read freed GC cell handle={cell} kind={kind}");
+            }
+        }
+    }
+
     /// Returns the kind byte of `cell`.
     #[inline]
     pub fn kind(&self, cell: u32) -> u8 {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         word0_kind(self.arena.read(cell, 0))
     }
 
     /// Returns the shape id of `cell`.
     #[inline]
     pub fn shape(&self, cell: u32) -> u32 {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         word0_shape(self.arena.read(cell, 0))
     }
 
     /// Sets the shape id of `cell`. Shape ids are not handles, so no barrier runs.
     #[inline]
     pub fn set_shape(&mut self, cell: u32, shape: u32) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         let w0 = self.arena.read(cell, 0);
         self.arena.write(cell, 0, word0_with_shape(w0, shape));
     }
@@ -422,12 +442,16 @@ impl Gc {
     /// Returns the flags of `cell`.
     #[inline]
     pub fn flags(&self, cell: u32) -> CellFlags {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         word0_flags(self.arena.read(cell, 0))
     }
 
     /// Sets the flags of `cell`.
     #[inline]
     pub fn set_flags(&mut self, cell: u32, flags: CellFlags) {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         let w0 = self.arena.read(cell, 0);
         self.arena.write(cell, 0, word0_with_flags(w0, flags));
     }
@@ -435,36 +459,48 @@ impl Gc {
     /// Returns the proto handle of `cell`.
     #[inline]
     pub fn proto(&self, cell: u32) -> u32 {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         word1_proto(self.arena.read(cell, 1))
     }
 
     /// Returns the out-of-line storage handle of `cell`.
     #[inline]
     pub fn storage(&self, cell: u32) -> u32 {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         word1_storage(self.arena.read(cell, 1))
     }
 
     /// Reads word `off` of `cell`.
     #[inline]
     pub fn read(&self, cell: u32, off: u32) -> u64 {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         self.arena.read(cell, off)
     }
 
     /// Returns a contiguous slice of `len` words starting at word `off` of `cell`.
     #[inline]
     pub fn slice(&self, cell: u32, off: u32, len: u32) -> &[u64] {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         self.arena.slice(cell, off, len)
     }
 
     /// Returns a mutable contiguous slice of `len` words starting at word `off` of `cell`.
     #[inline]
     pub fn slice_mut(&mut self, cell: u32, off: u32, len: u32) -> &mut [u64] {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         self.arena.slice_mut(cell, off, len)
     }
 
     /// Reads the low 32 bits of word `off` of `cell` as a handle.
     #[inline]
     pub fn read_handle(&self, cell: u32, off: u32) -> u32 {
+        #[cfg(feature = "gc-poison")]
+        self.assert_live(cell);
         self.arena.read_handle(cell, off)
     }
 

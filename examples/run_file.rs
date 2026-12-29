@@ -11,6 +11,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if env::var_os("SYNC").is_some() {
         cfg.sync_jit = true;
     }
+    if env::var_os("GC_STRESS").is_some() {
+        cfg.gc_stress = true;
+    }
     if env::var_os("NOBASE").is_some() {
         cfg.baseline_threshold = u32::MAX;
     }

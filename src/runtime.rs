@@ -68,9 +68,8 @@ impl Realm {
         self.vm.eval_source_shared(source)
     }
 
-    /// Turns GC stress mode on or off for in-crate tests.
-    #[cfg(all(test, feature = "jit"))]
-    pub(crate) fn set_gc_stress(&mut self, on: bool) {
+    /// Turns GC stress mode on or off (runs a full GC at every collecting allocation).
+    pub fn set_gc_stress(&mut self, on: bool) {
         self.vm.heap.set_gc_stress(on);
     }
 

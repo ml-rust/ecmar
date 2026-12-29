@@ -155,6 +155,9 @@ impl WorkerProc {
         if opts.jit {
             cmd.arg("--jit");
         }
+        if opts.gc_stress {
+            cmd.arg("--gc-stress");
+        }
         if let Some(threshold) = opts.jit_threshold {
             cmd.arg("--jit-threshold").arg(threshold.to_string());
         }

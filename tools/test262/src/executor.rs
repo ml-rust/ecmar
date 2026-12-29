@@ -24,6 +24,8 @@ pub struct ExecOptions {
     pub max_heap_bytes: usize,
     /// Enables JIT compilation when executing test cases.
     pub jit: bool,
+    /// Enables GC stress mode (full GC at every collecting allocation).
+    pub gc_stress: bool,
     /// Optional override for baseline/hot JIT threshold.
     pub jit_threshold: Option<u32>,
     /// Test262 feature names treated as unsupported (skipped).
@@ -117,6 +119,7 @@ fn execute_in_realm(
         max_heap_bytes: opts.max_heap_bytes,
         fuel: opts.fuel,
         shadow_realm: true,
+        gc_stress: opts.gc_stress,
         ..Default::default()
     };
 

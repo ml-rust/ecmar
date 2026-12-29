@@ -10,6 +10,7 @@ publish = false
 default = []
 jit = ["ecmar/jit"]
 ic-check = ["ecmar/ic-check"]
+gc-poison = ["ecmar/gc-poison"]
 
 [dependencies]
 ecmar = { path = "../..", default-features = false }

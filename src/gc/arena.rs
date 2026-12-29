@@ -163,6 +163,7 @@ impl Arena {
     /// Rounds the start address up and the end address down to the OS page size
     /// so no byte outside the released blocks is ever touched.
     #[cfg(all(unix, feature = "jit"))]
+    #[cfg_attr(feature = "gc-poison", allow(dead_code))]
     pub(super) fn release_blocks_to_os(&mut self, start_block: u32, count_blocks: u32) {
         if count_blocks == 0 {
             return;
@@ -198,11 +199,13 @@ impl Arena {
 
     /// No-op on non-Unix targets or builds without `libc` (`jit` feature).
     #[cfg(not(all(unix, feature = "jit")))]
+    #[cfg_attr(feature = "gc-poison", allow(dead_code))]
     #[inline]
     pub(super) fn release_blocks_to_os(&mut self, _start_block: u32, _count_blocks: u32) {}
 }
 
 #[cfg(all(unix, feature = "jit"))]
+#[cfg_attr(feature = "gc-poison", allow(dead_code))]
 fn os_page_size() -> usize {
     static PAGE_SIZE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         // SAFETY: `sysconf(_SC_PAGESIZE)` is async-signal-safe and has no preconditions.

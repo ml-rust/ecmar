@@ -57,6 +57,10 @@ enum Commands {
         #[arg(long)]
         jit: bool,
 
+        /// Run a full GC at every collecting allocation.
+        #[arg(long)]
+        gc_stress: bool,
+
         /// Override baseline/hot JIT threshold.
         #[arg(long)]
         jit_threshold: Option<u32>,
@@ -120,6 +124,9 @@ enum Commands {
         jit: bool,
 
         #[arg(long)]
+        gc_stress: bool,
+
+        #[arg(long)]
         jit_threshold: Option<u32>,
 
         #[arg(long = "unsupported-feature")]
@@ -147,6 +154,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             workers,
             in_process,
             jit,
+            gc_stress,
             jit_threshold,
             compare_jit,
             expectations,
@@ -183,6 +191,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 fuel: fuel.unwrap_or(cfg.fuel),
                 max_heap_bytes: cfg.max_heap_bytes,
                 jit,
+                gc_stress,
                 jit_threshold,
                 unsupported_features: cfg
                     .unsupported_features
@@ -382,6 +391,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             fuel,
             max_heap_bytes,
             jit,
+            gc_stress,
             jit_threshold,
             unsupported_features,
         } => {
@@ -390,6 +400,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 fuel,
                 max_heap_bytes,
                 jit,
+                gc_stress,
                 jit_threshold,
                 unsupported_features: unsupported_features.into_iter().collect(),
             };

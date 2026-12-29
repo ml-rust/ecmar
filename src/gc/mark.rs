@@ -90,6 +90,8 @@ impl Gc {
         let dead_new = self.allocated_since_gc.saturating_sub(self.marked_bytes);
         self.live_bytes = live_before.saturating_sub(dead_new);
         self.stats.minor_collections += 1;
+        #[cfg(feature = "gc-poison")]
+        self.finish_sweeping(host);
     }
 
     fn full<H: GcHost + ?Sized>(&mut self, host: &mut H, live_before: u64) {
@@ -134,6 +136,8 @@ impl Gc {
         self.live_bytes = self.marked_bytes;
         self.policy.after_full(live_before, self.live_bytes);
         self.stats.full_collections += 1;
+        #[cfg(feature = "gc-poison")]
+        self.finish_sweeping(host);
     }
 
     /// Marks pending edges and traces gray cells until both stacks are empty.

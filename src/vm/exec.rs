@@ -2210,7 +2210,9 @@ impl Vm {
         gc_interval: &mut u64,
     ) -> EcmaResult<()> {
         self.check_stop_signal()?;
-        if self.heap.max_heap_bytes() > 0 && self.heap.live_bytes() >= self.heap.next_full_trigger()
+        if self.heap.gc_stress()
+            || (self.heap.max_heap_bytes() > 0
+                && self.heap.live_bytes() >= self.heap.next_full_trigger())
         {
             self.gc_safepoint()?;
             *last_gc_tick = *safepoint_ticks;
@@ -2400,6 +2402,9 @@ impl Vm {
 
     #[inline(never)]
     fn run_frame_loop_inner(&mut self, entry_idx: usize) -> EcmaResult<FrameExit> {
+        if self.heap.gc_stress() {
+            self.gc_safepoint()?;
+        }
         let mut safepoint_ticks: u64 = 0;
         let mut last_gc_tick: u64 = 0;
         let mut gc_interval: u64 = 64;

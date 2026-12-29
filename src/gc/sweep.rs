@@ -6,10 +6,12 @@
 //! ([`GcHost::needs_free_callback`]) and clears its header.
 
 use super::arena::Arena;
-#[cfg(feature = "ic-check")]
+#[cfg(any(feature = "ic-check", feature = "gc-poison"))]
 use super::block::BLOCK_WORDS;
 use super::block::{BlockUse, SweepState, block_start};
 use super::collector::Gc;
+#[cfg(feature = "gc-poison")]
+use super::header::KIND_SHIFT;
 use super::header::{CellState, HEADER_WORDS, word0_flags, word0_kind, word0_state_bits};
 use super::policy::Collection;
 use super::size_class::SizeClass;
@@ -17,11 +19,12 @@ use super::stats::GcStats;
 use super::trace::GcHost;
 
 /// Number of newly emptied 16 KiB blocks kept warm (2 MiB) instead of calling `MADV_DONTNEED`.
+#[cfg(not(feature = "gc-poison"))]
 const WARM_EMPTY_RESERVE_BLOCKS: u32 = 128;
 
-/// Poison pattern written to freed cell payload words under `ic-check`.
-#[cfg(feature = "ic-check")]
-const IC_CHECK_POISON_WORD: u64 = 0xDEAD_BEEF_DEAD_C0DE;
+/// Poison pattern written to freed cell payload words under `ic-check` or `gc-poison`.
+#[cfg(any(feature = "ic-check", feature = "gc-poison"))]
+const POISON_WORD: u64 = 0xDEAD_BEEF_DEAD_C0DE;
 
 /// Reports the dead cell at `cell` if the host needs it, then clears its header.
 #[inline]
@@ -31,7 +34,7 @@ fn release_cell<H: GcHost + ?Sized>(
     host: &mut H,
     cell: u32,
     word0: u64,
-    #[cfg(feature = "ic-check")] words: u32,
+    #[cfg(any(feature = "ic-check", feature = "gc-poison"))] words: u32,
 ) {
     let kind = word0_kind(word0);
     let flags = word0_flags(word0);
@@ -39,11 +42,16 @@ fn release_cell<H: GcHost + ?Sized>(
         let payload_word = arena.read(cell, HEADER_WORDS);
         host.cell_freed(cell, kind, flags, payload_word);
     }
-    arena.write(cell, 0, 0);
-    arena.write(cell, 1, 0);
-    #[cfg(feature = "ic-check")]
+    #[cfg(feature = "gc-poison")]
+    arena.write(cell, 0, u64::from(kind) << KIND_SHIFT);
+    #[cfg(not(feature = "gc-poison"))]
+    {
+        arena.write(cell, 0, 0);
+        arena.write(cell, 1, 0);
+    }
+    #[cfg(any(feature = "ic-check", feature = "gc-poison"))]
     for off in 1..words.min(4096) {
-        arena.write(cell, off, IC_CHECK_POISON_WORD);
+        arena.write(cell, off, POISON_WORD);
     }
     stats.cells_freed += 1;
 }
@@ -85,7 +93,7 @@ impl Gc {
                             host,
                             cell,
                             word0,
-                            #[cfg(feature = "ic-check")]
+                            #[cfg(any(feature = "ic-check", feature = "gc-poison"))]
                             w,
                         );
                         free += 1;
@@ -108,7 +116,7 @@ impl Gc {
                             host,
                             cell,
                             word0,
-                            #[cfg(feature = "ic-check")]
+                            #[cfg(any(feature = "ic-check", feature = "gc-poison"))]
                             w,
                         );
                         free += 1;
@@ -170,49 +178,56 @@ impl Gc {
         if self.pending_os_release.is_empty() {
             return;
         }
-        let mut ranges = std::mem::take(&mut self.pending_os_release);
-        ranges.sort_unstable_by_key(|&(start, _)| start);
-        let mut skip = WARM_EMPTY_RESERVE_BLOCKS;
-        let mut run_start = 0u32;
-        let mut run_len = 0u32;
-        for &(start, count) in &ranges {
-            let end = start.saturating_add(count);
-            for b in start..end {
-                let is_empty = self
-                    .space
-                    .meta(b)
-                    .is_some_and(|m| m.usage == BlockUse::Empty);
-                if !is_empty {
-                    if run_len > 0 {
-                        self.arena.release_blocks_to_os(run_start, run_len);
-                        run_len = 0;
+        #[cfg(feature = "gc-poison")]
+        {
+            self.pending_os_release.clear();
+        }
+        #[cfg(not(feature = "gc-poison"))]
+        {
+            let mut ranges = std::mem::take(&mut self.pending_os_release);
+            ranges.sort_unstable_by_key(|&(start, _)| start);
+            let mut skip = WARM_EMPTY_RESERVE_BLOCKS;
+            let mut run_start = 0u32;
+            let mut run_len = 0u32;
+            for &(start, count) in &ranges {
+                let end = start.saturating_add(count);
+                for b in start..end {
+                    let is_empty = self
+                        .space
+                        .meta(b)
+                        .is_some_and(|m| m.usage == BlockUse::Empty);
+                    if !is_empty {
+                        if run_len > 0 {
+                            self.arena.release_blocks_to_os(run_start, run_len);
+                            run_len = 0;
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if run_len > 0 && b < run_start.saturating_add(run_len) {
-                    continue;
-                }
-                if skip > 0 {
-                    skip -= 1;
-                    continue;
-                }
-                if run_len == 0 {
-                    run_start = b;
-                    run_len = 1;
-                } else if b == run_start.saturating_add(run_len) {
-                    run_len += 1;
-                } else {
-                    self.arena.release_blocks_to_os(run_start, run_len);
-                    run_start = b;
-                    run_len = 1;
+                    if run_len > 0 && b < run_start.saturating_add(run_len) {
+                        continue;
+                    }
+                    if skip > 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    if run_len == 0 {
+                        run_start = b;
+                        run_len = 1;
+                    } else if b == run_start.saturating_add(run_len) {
+                        run_len += 1;
+                    } else {
+                        self.arena.release_blocks_to_os(run_start, run_len);
+                        run_start = b;
+                        run_len = 1;
+                    }
                 }
             }
+            if run_len > 0 {
+                self.arena.release_blocks_to_os(run_start, run_len);
+            }
+            ranges.clear();
+            self.pending_os_release = ranges;
         }
-        if run_len > 0 {
-            self.arena.release_blocks_to_os(run_start, run_len);
-        }
-        ranges.clear();
-        self.pending_os_release = ranges;
     }
 
     /// Frees dead large cells at the end of a collection.
@@ -240,7 +255,7 @@ impl Gc {
                     host,
                     cell,
                     word0,
-                    #[cfg(feature = "ic-check")]
+                    #[cfg(any(feature = "ic-check", feature = "gc-poison"))]
                     blocks.saturating_mul(BLOCK_WORDS),
                 );
                 self.space.release_run(b, blocks);
