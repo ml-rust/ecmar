@@ -8427,6 +8427,19 @@ impl<'a> LowerState<'a> {
                 builder
                     .ins()
                     .store(MemFlagsData::trusted(), val_bits, var_ptr_param, 0);
+                let ge_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, global_epoch_ptr) as i32,
+                );
+                let cur_ge = builder
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), ge_ptr, 0);
+                let next_ge = builder.ins().iadd_imm_s(cur_ge, 1);
+                builder
+                    .ins()
+                    .store(MemFlagsData::trusted(), next_ge, ge_ptr, 0);
                 builder.ins().jump(done_blk, &[]);
 
                 builder.set_cold_block(slow_blk);

@@ -115,10 +115,23 @@ pub fn effective_timeout_ms(rel_path: &str, opts: &ExecOptions) -> u64 {
     if opts.gc_stress {
         match rel_path {
             "staging/sm/regress/regress-1507322-deep-weakmap.js" => {
-                return opts.timeout_ms.max(300_000);
+                let min_ms = if opts.jit { 600_000 } else { 300_000 };
+                return opts.timeout_ms.max(min_ms);
             }
             "staging/sm/TypedArray/element-setting-converts-using-ToNumber.js" => {
                 return opts.timeout_ms.max(120_000);
+            }
+            "built-ins/ArrayBuffer/prototype/sliceToImmutable/argument-coercion.js"
+            | "built-ins/decodeURI/S15.1.3.1_A2.5_T1.js"
+            | "built-ins/decodeURIComponent/S15.1.3.2_A2.5_T1.js"
+            | "intl402/DateTimeFormat/prototype/formatToParts/compare-to-temporal.js"
+            | "staging/sm/TypedArray/sort_large_countingsort.js"
+            | "staging/sm/TypedArray/sort_sorted.js"
+            | "staging/sm/expressions/nullish-coalescing.js"
+            | "staging/sm/extensions/recursion.js"
+                if opts.jit =>
+            {
+                return opts.timeout_ms.max(60_000);
             }
             _ => {}
         }

@@ -7860,6 +7860,19 @@ fn emit_set_global(
     builder
         .ins()
         .store(MemFlagsData::trusted(), val, resolved_var_ptr, 0);
+    let ge_ptr = builder.ins().load(
+        state.ptr_ty,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, global_epoch_ptr) as i32,
+    );
+    let cur_ge = builder
+        .ins()
+        .load(types::I64, MemFlagsData::trusted(), ge_ptr, 0);
+    let next_ge = builder.ins().iadd_imm_s(cur_ge, 1);
+    builder
+        .ins()
+        .store(MemFlagsData::trusted(), next_ge, ge_ptr, 0);
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);

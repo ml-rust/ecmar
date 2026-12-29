@@ -2237,6 +2237,10 @@ mod x86_64_impl {
             self.emit_ic_check_global_var_ptr(name_idx, 1);
             self.a.mov_rm(Reg::Rdx, REGS, reg_off(src));
             self.a.mov_mr(Reg::Rcx, 0, Reg::Rdx);
+            self.a.mov_rm(Reg::Rcx, CTX, OFF_GLOBAL_EPOCH_PTR);
+            self.a.mov_rm(Reg::Rdx, Reg::Rcx, 0);
+            self.a.add_ri64(Reg::Rdx, 1);
+            self.a.mov_mr(Reg::Rcx, 0, Reg::Rdx);
             let j_done = self.a.jmp_rel32();
 
             let slow_pos = self.a.pos();

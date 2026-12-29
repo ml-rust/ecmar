@@ -220,6 +220,51 @@ fn visit_block(
     let mut undo: Vec<UndoEntry> = Vec::new();
     let bi = bb.idx();
 
+    // At a merge block (`preds.len() > 1`), any path from `idom(bb)` to `bb`
+    // (including loop back-edges through `bb`) may write effects that invalidate
+    // effect-reading entries inherited from `idom(bb)`.
+    if graph.blocks[bi].preds.len() > 1 {
+        let stop = dom.idom[bi];
+        let mut seen = vec![false; graph.blocks.len()];
+        let mut stack: Vec<BlockId> = graph.blocks[bi].preds.clone();
+        let mut merge_eff = Effects::NONE;
+        while let Some(p) = stack.pop() {
+            let pi = p.idx();
+            if Some(p) == stop || seen[pi] {
+                continue;
+            }
+            seen[pi] = true;
+            for inst in &graph.blocks[pi].insts {
+                merge_eff = merge_eff.union(op_effects(&inst.op));
+            }
+            if merge_eff == Effects::ALL {
+                break;
+            }
+            for &pred in &graph.blocks[pi].preds {
+                if !seen[pred.idx()] && Some(pred) != stop {
+                    stack.push(pred);
+                }
+            }
+        }
+        if !merge_eff.is_empty() {
+            let killed: Vec<ExprKey> = avail
+                .iter()
+                .filter_map(|(&k, &(_, reads))| {
+                    if reads.intersects(merge_eff) {
+                        Some(k)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for k in killed {
+                if let Some(prev) = avail.remove(&k) {
+                    undo.push(UndoEntry::Removed(k, prev));
+                }
+            }
+        }
+    }
+
     for inst in &mut graph.blocks[bi].insts {
         if let Op::Copy(src) = inst.op {
             subst.insert(inst.id, src);
