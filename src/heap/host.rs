@@ -665,7 +665,10 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
                 if let Some(ctx) = g.context {
                     visit_handle(visitor, EdgeDesc::Internal("gen_context"), ctx);
                 }
-                for (_, _, _, ctx) in &g.try_stack {
+                for &v in &g.with_stack {
+                    visit_js_value(visitor, EdgeDesc::Internal("gen_with_object"), v);
+                }
+                for (_, _, _, ctx, _) in &g.try_stack {
                     if let Some(ctx) = ctx {
                         visit_handle(visitor, EdgeDesc::Internal("gen_try_context"), *ctx);
                     }

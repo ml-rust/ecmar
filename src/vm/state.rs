@@ -1916,6 +1916,31 @@ pub(crate) struct TryHandler {
     pub(crate) context: Option<Handle>,
 }
 
+impl TryHandler {
+    /// Converts to the form a suspended generator stores.
+    pub(crate) fn into_saved(self) -> (u32, u16, u32, Option<Handle>, usize) {
+        (
+            self.catch_target,
+            self.catch_reg,
+            self.finally_target,
+            self.context,
+            self.with_depth,
+        )
+    }
+
+    /// Converts from the form a suspended generator stores.
+    pub(crate) fn from_saved(saved: (u32, u16, u32, Option<Handle>, usize)) -> Self {
+        let (catch_target, catch_reg, finally_target, context, with_depth) = saved;
+        Self {
+            catch_target,
+            catch_reg,
+            finally_target,
+            with_depth,
+            context,
+        }
+    }
+}
+
 /// Calling function's context for a direct `eval`.
 pub(crate) struct DirectEvalCtx {
     pub(crate) strict: bool,

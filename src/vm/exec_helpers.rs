@@ -2862,6 +2862,7 @@ impl Vm {
             g.regs.clear();
             g.context = None;
             g.try_stack.clear();
+            g.with_stack.clear();
             g.pending_throws.clear();
         });
     }
@@ -2909,18 +2910,14 @@ impl Vm {
             {
                 tail.fill(JsValue::undefined());
             }
-            let has_extras =
-                needs_async_extras || !g.try_stack.is_empty() || !g.pending_throws.is_empty();
+            let has_extras = needs_async_extras
+                || !g.try_stack.is_empty()
+                || !g.with_stack.is_empty()
+                || !g.pending_throws.is_empty();
             if has_extras && let Some(e) = frames.extras_or_alloc(frame_idx) {
-                e.try_stack.extend(g.try_stack.drain(..).map(
-                    |(catch_target, catch_reg, finally_target, context)| TryHandler {
-                        catch_target,
-                        catch_reg,
-                        finally_target,
-                        with_depth: 0,
-                        context,
-                    },
-                ));
+                e.try_stack
+                    .extend(g.try_stack.drain(..).map(TryHandler::from_saved));
+                std::mem::swap(&mut e.with_stack, &mut g.with_stack);
                 std::mem::swap(&mut e.pending_throws, &mut g.pending_throws);
                 e.async_promise = async_promise;
                 e.generator = Some(gen_h);
@@ -2962,13 +2959,12 @@ impl Vm {
                 }
             }
             g.try_stack.clear();
+            g.with_stack.clear();
             g.pending_throws.clear();
             if let Some(e) = frames.extras_mut(frame_idx) {
-                g.try_stack.extend(
-                    e.try_stack
-                        .drain(..)
-                        .map(|h| (h.catch_target, h.catch_reg, h.finally_target, h.context)),
-                );
+                g.try_stack
+                    .extend(e.try_stack.drain(..).map(TryHandler::into_saved));
+                std::mem::swap(&mut g.with_stack, &mut e.with_stack);
                 std::mem::swap(&mut g.pending_throws, &mut e.pending_throws);
             }
             g.ip = frame.ip;
