@@ -128,7 +128,7 @@ pub fn run_types(graph: &mut OptGraph) {
     }
 
     // 2. Insert check/unbox/box conversions at representation boundaries.
-    insert_boundary_conversions(graph, &rpo, &mut reprs, &orig_frames);
+    insert_boundary_conversions(graph, &dom, &rpo, &mut reprs, &orig_frames);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -342,19 +342,87 @@ fn infer_inst(
     }
 }
 
+fn frame_dominates(
+    frame: &FrameState,
+    dom: &DomTree,
+    def_pos: &HashMap<ValId, (BlockId, usize)>,
+    use_bb: BlockId,
+    use_pos: usize,
+) -> bool {
+    let mut cur = Some(frame);
+    while let Some(f) = cur {
+        for &(_, v) in &f.live_regs {
+            let Some(&(def_bb, def_p)) = def_pos.get(&v) else {
+                return false;
+            };
+            if !dom.dominates(def_bb, use_bb) {
+                return false;
+            }
+            if def_bb == use_bb && def_p > use_pos {
+                return false;
+            }
+        }
+        cur = f.caller.as_deref();
+    }
+    true
+}
+
+fn resolve_fallback_frame(
+    graph: &mut OptGraph,
+    dom: &DomTree,
+    def_pos: &HashMap<ValId, (BlockId, usize)>,
+    use_bb: BlockId,
+    use_pos: usize,
+    pc: u32,
+    frame_opt: Option<u32>,
+) -> u32 {
+    if let Some(f) = frame_opt {
+        return f;
+    }
+    if let Some(idx) = graph.frames.iter().rposition(|f| {
+        f.proto_id == graph.proto_id
+            && f.pc == pc
+            && !f.live_regs.is_empty()
+            && frame_dominates(f, dom, def_pos, use_bb, use_pos)
+    }) {
+        return idx as u32;
+    }
+    graph.add_frame(FrameState {
+        proto_id: graph.proto_id,
+        pc,
+        live_regs: Vec::new(),
+        caller: None,
+    })
+}
+
 fn insert_boundary_conversions(
     graph: &mut OptGraph,
+    dom: &DomTree,
     rpo: &[BlockId],
     reprs: &mut HashMap<ValId, Repr>,
     orig_frames: &HashMap<ValId, u32>,
 ) {
+    // Map original ValIds to (block, pos) with phi=0, inst[i]=1+i so fallback
+    // FrameState lookups only reuse snapshots whose live_regs dominate the use.
+    let mut def_pos: HashMap<ValId, (BlockId, usize)> = HashMap::new();
+    for &bb in rpo {
+        let block = &graph.blocks[bb.idx()];
+        for phi in &block.phis {
+            def_pos.insert(phi.id, (bb, 0));
+        }
+        for (idx, inst) in block.insts.iter().enumerate() {
+            def_pos.insert(inst.id, (bb, 1 + idx));
+        }
+    }
+
     for &bb in rpo {
         let bi = bb.idx();
         let old_insts = std::mem::take(&mut graph.blocks[bi].insts);
         let mut new_insts: Vec<Inst> = Vec::with_capacity(old_insts.len());
 
         let no_deopt = graph.blocks[bi].no_deopt_speculation;
-        for mut inst in old_insts {
+        for (orig_idx, mut inst) in old_insts.into_iter().enumerate() {
+            let use_pos = 1 + orig_idx;
             let pc = inst.pc;
             let orig_frame = orig_frames.get(&inst.id).copied();
             let can_speculate = !no_deopt && !graph.deopted_pcs.contains(&pc);
@@ -397,22 +465,9 @@ fn insert_boundary_conversions(
                         id
                     }
                     (Repr::Boxed, Repr::I32) if can_speculate => {
-                        let frame = frame_opt
-                            .or_else(|| {
-                                graph
-                                    .frames
-                                    .iter()
-                                    .rposition(|f| f.pc == pc && !f.live_regs.is_empty())
-                                    .map(|i| i as u32)
-                            })
-                            .unwrap_or_else(|| {
-                                graph.add_frame(FrameState {
-                                    proto_id: graph.proto_id,
-                                    pc,
-                                    live_regs: Vec::new(),
-                                    caller: None,
-                                })
-                            });
+                        let frame = resolve_fallback_frame(
+                            graph, dom, &def_pos, bb, use_pos, pc, frame_opt,
+                        );
                         let chk = graph.fresh_val();
                         out.push(Inst {
                             id: chk,
@@ -433,22 +488,9 @@ fn insert_boundary_conversions(
                         unb
                     }
                     (Repr::Boxed, Repr::F64) if can_speculate => {
-                        let frame = frame_opt
-                            .or_else(|| {
-                                graph
-                                    .frames
-                                    .iter()
-                                    .rposition(|f| f.pc == pc && !f.live_regs.is_empty())
-                                    .map(|i| i as u32)
-                            })
-                            .unwrap_or_else(|| {
-                                graph.add_frame(FrameState {
-                                    proto_id: graph.proto_id,
-                                    pc,
-                                    live_regs: Vec::new(),
-                                    caller: None,
-                                })
-                            });
+                        let frame = resolve_fallback_frame(
+                            graph, dom, &def_pos, bb, use_pos, pc, frame_opt,
+                        );
                         let chk = graph.fresh_val();
                         out.push(Inst {
                             id: chk,
@@ -545,22 +587,9 @@ fn insert_boundary_conversions(
                         match reprs.get(&v).copied().unwrap_or(Repr::Boxed) {
                             Repr::I32 | Repr::U32 => v,
                             Repr::F64 | Repr::Boxed => {
-                                let frame = orig_frame
-                                    .or_else(|| {
-                                        graph
-                                            .frames
-                                            .iter()
-                                            .rposition(|f| f.pc == pc && !f.live_regs.is_empty())
-                                            .map(|i| i as u32)
-                                    })
-                                    .unwrap_or_else(|| {
-                                        graph.add_frame(FrameState {
-                                            proto_id: graph.proto_id,
-                                            pc,
-                                            live_regs: Vec::new(),
-                                            caller: None,
-                                        })
-                                    });
+                                let frame = resolve_fallback_frame(
+                                    graph, dom, &def_pos, bb, use_pos, pc, orig_frame,
+                                );
                                 let id = graph.fresh_val();
                                 out.push(Inst {
                                     id,

@@ -37,6 +37,16 @@ pub fn run_licm(graph: &mut OptGraph) {
             }
         }
 
+        let mut def_block: HashMap<ValId, BlockId> = HashMap::new();
+        for b in &graph.blocks {
+            for phi in &b.phis {
+                def_block.insert(phi.id, b.id);
+            }
+            for inst in &b.insts {
+                def_block.insert(inst.id, b.id);
+            }
+        }
+
         // Union of all effects executed anywhere inside the loop.
         let mut loop_effects = Effects::NONE;
         let mut loop_defs: HashSet<ValId> = HashSet::new();
@@ -173,6 +183,9 @@ pub fn run_licm(graph: &mut OptGraph) {
                             src_frame,
                             &loop_defs,
                             &header_phi_pre,
+                            &def_block,
+                            &dom,
+                            preheader,
                             Some(header_start_pc),
                             false,
                         ) {
@@ -195,6 +208,7 @@ pub fn run_licm(graph: &mut OptGraph) {
                     if matches!(moved.op, Op::Nop) {
                         continue;
                     }
+                    def_block.insert(moved.id, preheader);
                     moved_any = true;
                     hoisted.push(moved);
                 }
@@ -384,6 +398,9 @@ fn remap_frame_state_recursive(
     fs: &FrameState,
     loop_defs: &HashSet<ValId>,
     header_phi_pre: &HashMap<ValId, ValId>,
+    def_block: &HashMap<ValId, BlockId>,
+    dom: &DomTree,
+    preheader: BlockId,
     drop_loop_temps: bool,
 ) -> Option<(FrameState, bool)> {
     let mut changed = false;
@@ -391,19 +408,37 @@ fn remap_frame_state_recursive(
     for &(reg, vid) in &fs.live_regs {
         if loop_defs.contains(&vid) {
             if let Some(&pre_v) = header_phi_pre.get(&vid) {
+                if !def_block
+                    .get(&pre_v)
+                    .is_some_and(|&db| dom.dominates(db, preheader))
+                {
+                    return None;
+                }
                 new_live.push((reg, pre_v));
             } else if !drop_loop_temps {
                 return None;
             }
             changed = true;
+        } else if !def_block
+            .get(&vid)
+            .is_some_and(|&db| dom.dominates(db, preheader))
+        {
+            return None;
         } else {
             new_live.push((reg, vid));
         }
     }
     let new_caller = match &fs.caller {
         Some(c) => {
-            let (rc, c_changed) =
-                remap_frame_state_recursive(c, loop_defs, header_phi_pre, drop_loop_temps)?;
+            let (rc, c_changed) = remap_frame_state_recursive(
+                c,
+                loop_defs,
+                header_phi_pre,
+                def_block,
+                dom,
+                preheader,
+                drop_loop_temps,
+            )?;
             changed |= c_changed;
             Some(Box::new(rc))
         }
@@ -420,17 +455,28 @@ fn remap_frame_state_recursive(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remap_frame_for_preheader(
     graph: &mut OptGraph,
     frame_idx: u32,
     loop_defs: &HashSet<ValId>,
     header_phi_pre: &HashMap<ValId, ValId>,
+    def_block: &HashMap<ValId, BlockId>,
+    dom: &DomTree,
+    preheader: BlockId,
     override_pc: Option<u32>,
     drop_loop_temps: bool,
 ) -> Option<u32> {
     let fs = graph.frames.get(frame_idx as usize)?.clone();
-    let (mut new_fs, mut changed) =
-        remap_frame_state_recursive(&fs, loop_defs, header_phi_pre, drop_loop_temps)?;
+    let (mut new_fs, mut changed) = remap_frame_state_recursive(
+        &fs,
+        loop_defs,
+        header_phi_pre,
+        def_block,
+        dom,
+        preheader,
+        drop_loop_temps,
+    )?;
     if let Some(pc) = override_pc
         && new_fs.caller.is_none()
         && new_fs.pc != pc
