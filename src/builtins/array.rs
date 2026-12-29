@@ -398,10 +398,14 @@ fn close_raw_iterator_silent(vm: &mut Vm, iter_val: JsValue) {
     let root_mark = vm.save_roots();
     vm.push_root(target);
     let saved_exc = vm.pending_exception.take();
+    if let Some(exc) = saved_exc {
+        vm.push_root(exc);
+    }
     if let Ok(ret_fn) = vm.get_property(target, "return")
         && !ret_fn.is_nullish()
         && Vm::is_callable_value(ret_fn)
     {
+        vm.push_root(ret_fn);
         let _ = vm.call_value(ret_fn, target, &[]);
     }
     vm.pending_exception = saved_exc;
@@ -760,8 +764,12 @@ impl FromAsyncCtx {
 
 fn close_iter_and_reject(vm: &mut Vm, ctx: FromAsyncCtx, reason: JsValue) -> EcmaResult<()> {
     if !ctx.is_async_iter {
+        let root_mark = vm.save_roots();
+        vm.push_root(JsValue::from_handle(ctx.promise));
+        vm.push_root(reason);
         close_raw_iterator_silent(vm, ctx.iter_val);
         vm.reject_promise(ctx.promise, reason);
+        vm.restore_roots(root_mark);
         return Ok(());
     }
     let target = match ctx.iter_val.as_handle() {
@@ -785,17 +793,27 @@ fn close_iter_and_reject(vm: &mut Vm, ctx: FromAsyncCtx, reason: JsValue) -> Ecm
     vm.push_root(JsValue::from_handle(ctx.promise));
     vm.push_root(reason);
     let saved_exc = vm.pending_exception.take();
+    if let Some(exc) = saved_exc {
+        vm.push_root(exc);
+    }
     let ret_val = (|| -> Option<JsValue> {
         let ret_fn = vm.get_property(target, "return").ok()?;
         if ret_fn.is_nullish() || !Vm::is_callable_value(ret_fn) {
             return None;
         }
+        vm.push_root(ret_fn);
         vm.call_value(ret_fn, target, &[]).ok()
     })();
     vm.pending_exception = saved_exc;
     let awaited_prom = ret_val.and_then(|rv| {
         let saved = vm.pending_exception.take();
+        let inner_mark = vm.save_roots();
+        vm.push_root(rv);
+        if let Some(exc) = saved {
+            vm.push_root(exc);
+        }
         let p = coerce_thenable_to_promise(vm, rv).ok().flatten();
+        vm.restore_roots(inner_mark);
         vm.pending_exception = saved;
         p
     });
@@ -953,8 +971,12 @@ fn from_async_process_value(
                 let on_rej = vm.alloc_host_method_rooted(
                     Box::new(move |vm, _this, args| {
                         let reason = args.first().copied().unwrap_or_else(JsValue::undefined);
+                        let rm = vm.save_roots();
+                        vm.push_root(JsValue::from_handle(ctx.promise));
+                        vm.push_root(reason);
                         close_raw_iterator_silent(vm, ctx.iter_val);
                         vm.reject_promise(ctx.promise, reason);
+                        vm.restore_roots(rm);
                         Ok(JsValue::undefined())
                     }),
                     &ctx.roots(),
@@ -964,8 +986,12 @@ fn from_async_process_value(
                 Ok(false)
             }
             PromiseState::Rejected(r) => {
+                let rm = vm.save_roots();
+                vm.push_root(JsValue::from_handle(ctx.promise));
+                vm.push_root(r);
                 close_raw_iterator_silent(vm, ctx.iter_val);
                 vm.reject_promise(ctx.promise, r);
+                vm.restore_roots(rm);
                 Ok(false)
             }
             PromiseState::Fulfilled(fv) => {

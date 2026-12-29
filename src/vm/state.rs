@@ -9258,6 +9258,7 @@ impl Vm {
         if let Some(exc) = self.pending_exception {
             f("pending_exception", exc);
         }
+        crate::builtins::visit_wait_async_roots(self, |v| f("atomics_wait_async", v));
         for idx in 0..self.frames.len() {
             if let Some(e) = self.frames.extras(idx) {
                 for (_, _, exc) in &e.pending_throws {

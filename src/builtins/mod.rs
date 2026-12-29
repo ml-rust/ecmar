@@ -77,5 +77,5 @@ pub(crate) use string::{lookup_symbol_replace, str_replace_plain};
 pub(crate) use string::{str_index_of, str_slice, str_split};
 pub(crate) use typed_array::{
     typed_array_current_length, typed_array_get, typed_array_get_mut, typed_array_set_num,
-    write_element_value,
+    visit_wait_async_roots, write_element_value,
 };

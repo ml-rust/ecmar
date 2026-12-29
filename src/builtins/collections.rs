@@ -22,22 +22,35 @@ fn set_fn_meta(vm: &mut Vm, fn_val: JsValue, name: &str, length: i32) -> EcmaRes
     let Some(h) = fn_val.as_handle() else {
         return Ok(());
     };
-    let bag = vm.resolve_prop_target(h)?;
+    let root_mark = vm.save_roots();
+    vm.push_root(fn_val);
+    let bag = match vm.resolve_prop_target(h) {
+        Ok(b) => b,
+        Err(e) => {
+            vm.restore_roots(root_mark);
+            return Err(e);
+        }
+    };
+    vm.push_root(JsValue::from_handle(bag));
     let desc = crate::property::PropertyDescriptor::data(crate::property::PropertyAttributes::new(
         false, false, true,
     ));
-    let _ = vm.heap.define_property(
-        bag,
-        "length",
-        JsValue::from_int(length),
-        desc,
-        &mut vm.shapes,
-    )?;
-    let name_val = vm.heap.alloc_string(name)?;
-    let _ = vm
-        .heap
-        .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
-    Ok(())
+    let res = (|| -> EcmaResult<()> {
+        let _ = vm.heap.define_property(
+            bag,
+            "length",
+            JsValue::from_int(length),
+            desc,
+            &mut vm.shapes,
+        )?;
+        let name_val = vm.heap.alloc_string(name)?;
+        let _ = vm
+            .heap
+            .define_property(bag, "name", name_val, desc, &mut vm.shapes)?;
+        Ok(())
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn set_to_string_tag(vm: &mut Vm, proto: Handle, tag: &str) -> EcmaResult<()> {
@@ -126,10 +139,14 @@ fn new_promise_capability(vm: &mut Vm, ctor: JsValue) -> EcmaResult<PromiseCapab
         }),
         &[cap_box_val],
     )?;
-    set_fn_meta(vm, executor, "", 2)?;
     let root_mark = vm.save_roots();
+    vm.push_root(ctor);
     vm.push_root(cap_box_val);
     vm.push_root(executor);
+    if let Err(err) = set_fn_meta(vm, executor, "", 2) {
+        vm.restore_roots(root_mark);
+        return Err(err);
+    }
     let promise_res = vm.exec_new_with_target(ctor, &[executor], None);
     vm.restore_roots(root_mark);
     let promise = promise_res?;
@@ -157,13 +174,20 @@ fn reject_abrupt(vm: &mut Vm, cap: &PromiseCapability, err: &EcmaError) -> EcmaR
     if matches!(err, EcmaError::Timeout) {
         return Err(EcmaError::Timeout);
     }
-    let reason = err_to_js_value(vm, err)?;
     let root_mark = vm.save_roots();
     vm.push_root(cap.promise);
     vm.push_root(cap.reject);
+    let reason = match err_to_js_value(vm, err) {
+        Ok(r) => r,
+        Err(e) => {
+            vm.restore_roots(root_mark);
+            return Err(e);
+        }
+    };
     vm.push_root(reason);
-    let _ = vm.call_value(cap.reject, JsValue::undefined(), &[reason])?;
+    let res = vm.call_value(cap.reject, JsValue::undefined(), &[reason]);
     vm.restore_roots(root_mark);
+    let _ = res?;
     Ok(cap.promise)
 }
 
@@ -191,10 +215,14 @@ fn iterator_close_silent(vm: &mut Vm, iter_h: Handle) {
     let root_mark = vm.save_roots();
     vm.push_root(iter_val);
     let saved_exc = vm.pending_exception.take();
+    if let Some(exc) = saved_exc {
+        vm.push_root(exc);
+    }
     if let Ok(ret_fn) = vm.get_property(iter_val, "return")
         && !ret_fn.is_nullish()
         && Vm::is_callable_value(ret_fn)
     {
+        vm.push_root(ret_fn);
         let _ = vm.call_value(ret_fn, iter_val, &[]);
     }
     vm.pending_exception = saved_exc;
@@ -827,6 +855,8 @@ fn promise_species_constructor(vm: &mut Vm, obj: JsValue) -> EcmaResult<JsValue>
             "Promise constructor property is not an object".into(),
         ));
     }
+    let rm = vm.save_roots();
+    vm.push_root(ctor);
     let species_sym = vm
         .cur_realm
         .globals
@@ -836,10 +866,14 @@ fn promise_species_constructor(vm: &mut Vm, obj: JsValue) -> EcmaResult<JsValue>
     let Some(sym) =
         species_sym.filter(|s| s.as_handle().is_some_and(|h| h.kind() == HeapKind::Symbol))
     else {
+        vm.restore_roots(rm);
         return Ok(ctor);
     };
+    vm.push_root(sym);
     let key = vm.to_property_key(sym).into_owned();
-    let species = vm.get_property(ctor, &key)?;
+    let species_res = vm.get_property(ctor, &key);
+    vm.restore_roots(rm);
+    let species = species_res?;
     if species.is_nullish() {
         return Ok(default_ctor);
     }
@@ -858,85 +892,97 @@ fn promise_finally(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         ));
     }
     let on_finally = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let ctor = promise_species_constructor(vm, this)?;
-    let (then_arg, catch_arg) = if !Vm::is_callable_value(on_finally) {
-        (on_finally, on_finally)
-    } else {
-        let on_fulfill = vm.alloc_host_method_rooted(
-            Box::new(move |vm, _this, fargs| {
-                let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
-                let rm = vm.save_roots();
-                vm.push_root(val);
-                let result = vm.call_value(on_finally, JsValue::undefined(), &[]);
-                let result = match result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        vm.restore_roots(rm);
-                        return Err(e);
-                    }
-                };
-                let p = match promise_resolve(vm, ctor, &[result]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        vm.restore_roots(rm);
-                        return Err(e);
-                    }
-                };
-                vm.push_root(p);
-                let return_val =
-                    vm.alloc_host_method_rooted(Box::new(move |_vm, _this, _| Ok(val)), &[val])?;
-                set_fn_meta(vm, return_val, "", 0)?;
-                let res = vm
-                    .get_property(p, "then")
-                    .and_then(|then_fn| vm.call_value(then_fn, p, &[return_val]));
-                vm.restore_roots(rm);
-                res
-            }),
-            &[on_finally, ctor],
-        )?;
-        set_fn_meta(vm, on_fulfill, "", 1)?;
-        let on_reject = vm.alloc_host_method_rooted(
-            Box::new(move |vm, _this, rargs| {
-                let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
-                let rm = vm.save_roots();
-                vm.push_root(reason);
-                let result = vm.call_value(on_finally, JsValue::undefined(), &[]);
-                let result = match result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        vm.restore_roots(rm);
-                        return Err(e);
-                    }
-                };
-                let p = match promise_resolve(vm, ctor, &[result]) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        vm.restore_roots(rm);
-                        return Err(e);
-                    }
-                };
-                vm.push_root(p);
-                let thrower = vm.alloc_host_method_rooted(
-                    Box::new(move |vm, _this, _| {
-                        vm.pending_exception = Some(reason);
-                        Err(EcmaError::Thrown(String::new()))
-                    }),
-                    &[reason],
-                )?;
-                set_fn_meta(vm, thrower, "", 0)?;
-                let res = vm
-                    .get_property(p, "then")
-                    .and_then(|then_fn| vm.call_value(then_fn, p, &[thrower]));
-                vm.restore_roots(rm);
-                res
-            }),
-            &[on_finally, ctor],
-        )?;
-        set_fn_meta(vm, on_reject, "", 1)?;
-        (on_fulfill, on_reject)
-    };
-    let then_fn = vm.get_property(this, "then")?;
-    vm.call_value(then_fn, this, &[then_arg, catch_arg])
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(on_finally);
+    let res = (|| -> EcmaResult<JsValue> {
+        let ctor = promise_species_constructor(vm, this)?;
+        vm.push_root(ctor);
+        let (then_arg, catch_arg) = if !Vm::is_callable_value(on_finally) {
+            (on_finally, on_finally)
+        } else {
+            let on_fulfill = vm.alloc_host_method_rooted(
+                Box::new(move |vm, _this, fargs| {
+                    let val = fargs.first().copied().unwrap_or_else(JsValue::undefined);
+                    let rm = vm.save_roots();
+                    vm.push_root(val);
+                    let result = vm.call_value(on_finally, JsValue::undefined(), &[]);
+                    let result = match result {
+                        Ok(r) => r,
+                        Err(e) => {
+                            vm.restore_roots(rm);
+                            return Err(e);
+                        }
+                    };
+                    let p = match promise_resolve(vm, ctor, &[result]) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            vm.restore_roots(rm);
+                            return Err(e);
+                        }
+                    };
+                    vm.push_root(p);
+                    let return_val = vm
+                        .alloc_host_method_rooted(Box::new(move |_vm, _this, _| Ok(val)), &[val])?;
+                    vm.push_root(return_val);
+                    set_fn_meta(vm, return_val, "", 0)?;
+                    let res = vm
+                        .get_property(p, "then")
+                        .and_then(|then_fn| vm.call_value(then_fn, p, &[return_val]));
+                    vm.restore_roots(rm);
+                    res
+                }),
+                &[on_finally, ctor],
+            )?;
+            vm.push_root(on_fulfill);
+            set_fn_meta(vm, on_fulfill, "", 1)?;
+            let on_reject = vm.alloc_host_method_rooted(
+                Box::new(move |vm, _this, rargs| {
+                    let reason = rargs.first().copied().unwrap_or_else(JsValue::undefined);
+                    let rm = vm.save_roots();
+                    vm.push_root(reason);
+                    let result = vm.call_value(on_finally, JsValue::undefined(), &[]);
+                    let result = match result {
+                        Ok(r) => r,
+                        Err(e) => {
+                            vm.restore_roots(rm);
+                            return Err(e);
+                        }
+                    };
+                    let p = match promise_resolve(vm, ctor, &[result]) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            vm.restore_roots(rm);
+                            return Err(e);
+                        }
+                    };
+                    vm.push_root(p);
+                    let thrower = vm.alloc_host_method_rooted(
+                        Box::new(move |vm, _this, _| {
+                            vm.pending_exception = Some(reason);
+                            Err(EcmaError::Thrown(String::new()))
+                        }),
+                        &[reason],
+                    )?;
+                    vm.push_root(thrower);
+                    set_fn_meta(vm, thrower, "", 0)?;
+                    let res = vm
+                        .get_property(p, "then")
+                        .and_then(|then_fn| vm.call_value(then_fn, p, &[thrower]));
+                    vm.restore_roots(rm);
+                    res
+                }),
+                &[on_finally, ctor],
+            )?;
+            vm.push_root(on_reject);
+            set_fn_meta(vm, on_reject, "", 1)?;
+            (on_fulfill, on_reject)
+        };
+        let then_fn = vm.get_property(this, "then")?;
+        vm.call_value(then_fn, this, &[then_arg, catch_arg])
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn promise_with_resolvers(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -1336,36 +1382,49 @@ fn own_enumerable_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
 
 fn promise_all_keyed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cap = new_promise_capability(vm, this)?;
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(cap.promise);
+    vm.push_root(cap.resolve);
+    vm.push_root(cap.reject);
     let promise_resolve = match get_promise_resolve(vm, this) {
         Ok(f) => f,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
     };
+    vm.push_root(promise_resolve);
     let promises_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !is_object_value(promises_arg) {
+        vm.restore_roots(root_mark);
         return reject_abrupt(
             vm,
             &cap,
             &EcmaError::TypeError("Promise.allKeyed requires an object argument".into()),
         );
     }
+    vm.push_root(promises_arg);
     let keys = match own_enumerable_keys(vm, promises_arg) {
         Ok(k) => k,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
     };
-    let results_h = vm.heap.alloc_object(None)?;
+    let results_h = match vm.heap.alloc_object(None) {
+        Ok(h) => h,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return Err(err);
+        }
+    };
     let results_val = JsValue::from_handle(results_h);
+    vm.push_root(results_val);
     let remaining = std::rc::Rc::new(std::cell::Cell::new(1usize));
     let data_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, true, true),
     );
-    let root_mark = vm.save_roots();
-    vm.push_root(this);
-    vm.push_root(cap.promise);
-    vm.push_root(cap.resolve);
-    vm.push_root(cap.reject);
-    vm.push_root(promise_resolve);
-    vm.push_root(promises_arg);
-    vm.push_root(results_val);
     for key in &keys {
         let _ = vm.heap.define_property(
             results_h,
@@ -1443,48 +1502,64 @@ fn promise_all_keyed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult
         let rm = vm.save_roots();
         vm.push_root(cap.promise);
         vm.push_root(cap.resolve);
+        vm.push_root(cap.reject);
         vm.push_root(results_val);
         let res = vm.call_value(cap.resolve, JsValue::undefined(), &[results_val]);
-        vm.restore_roots(rm);
         if let Err(err) = res {
-            return reject_abrupt(vm, &cap, &err);
+            let out = reject_abrupt(vm, &cap, &err);
+            vm.restore_roots(rm);
+            return out;
         }
+        vm.restore_roots(rm);
     }
     Ok(cap.promise)
 }
 
 fn promise_all_settled_keyed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cap = new_promise_capability(vm, this)?;
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(cap.promise);
+    vm.push_root(cap.resolve);
+    vm.push_root(cap.reject);
     let promise_resolve = match get_promise_resolve(vm, this) {
         Ok(f) => f,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
     };
+    vm.push_root(promise_resolve);
     let promises_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
     if !is_object_value(promises_arg) {
+        vm.restore_roots(root_mark);
         return reject_abrupt(
             vm,
             &cap,
             &EcmaError::TypeError("Promise.allSettledKeyed requires an object argument".into()),
         );
     }
+    vm.push_root(promises_arg);
     let keys = match own_enumerable_keys(vm, promises_arg) {
         Ok(k) => k,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
     };
-    let results_h = vm.heap.alloc_object(None)?;
+    let results_h = match vm.heap.alloc_object(None) {
+        Ok(h) => h,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return Err(err);
+        }
+    };
     let results_val = JsValue::from_handle(results_h);
+    vm.push_root(results_val);
     let remaining = std::rc::Rc::new(std::cell::Cell::new(1usize));
     let data_desc = crate::property::PropertyDescriptor::data(
         crate::property::PropertyAttributes::new(true, true, true),
     );
-    let root_mark = vm.save_roots();
-    vm.push_root(this);
-    vm.push_root(cap.promise);
-    vm.push_root(cap.resolve);
-    vm.push_root(cap.reject);
-    vm.push_root(promise_resolve);
-    vm.push_root(promises_arg);
-    vm.push_root(results_val);
     for key in &keys {
         let _ = vm.heap.define_property(
             results_h,
@@ -1613,33 +1688,42 @@ fn promise_all_settled_keyed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
         let rm = vm.save_roots();
         vm.push_root(cap.promise);
         vm.push_root(cap.resolve);
+        vm.push_root(cap.reject);
         vm.push_root(results_val);
         let res = vm.call_value(cap.resolve, JsValue::undefined(), &[results_val]);
-        vm.restore_roots(rm);
         if let Err(err) = res {
-            return reject_abrupt(vm, &cap, &err);
+            let out = reject_abrupt(vm, &cap, &err);
+            vm.restore_roots(rm);
+            return out;
         }
+        vm.restore_roots(rm);
     }
     Ok(cap.promise)
 }
 
 fn promise_race(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cap = new_promise_capability(vm, this)?;
-    let promise_resolve = match get_promise_resolve(vm, this) {
-        Ok(f) => f,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
-    };
-    let iter_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let iter_h = match make_iterator_handle(vm, iter_arg) {
-        Ok(h) => h,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
-    };
     let root_mark = vm.save_roots();
     vm.push_root(this);
     vm.push_root(cap.promise);
     vm.push_root(cap.resolve);
     vm.push_root(cap.reject);
+    let promise_resolve = match get_promise_resolve(vm, this) {
+        Ok(f) => f,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
+    };
     vm.push_root(promise_resolve);
+    let iter_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let iter_h = match make_iterator_handle(vm, iter_arg) {
+        Ok(h) => h,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
+    };
     vm.push_root(JsValue::from_handle(iter_h));
     let loop_err: Option<EcmaError> = loop {
         let next_value = match next_iterator_value(vm, iter_h) {
@@ -1674,27 +1758,39 @@ fn promise_race(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
 
 fn promise_all_settled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cap = new_promise_capability(vm, this)?;
-    let promise_resolve = match get_promise_resolve(vm, this) {
-        Ok(f) => f,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
-    };
-    let iter_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let iter_h = match make_iterator_handle(vm, iter_arg) {
-        Ok(h) => h,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
-    };
-    let results_h = vm.heap.alloc_array(Vec::new())?;
-    let results_val = JsValue::from_handle(results_h);
-    let remaining = std::rc::Rc::new(std::cell::Cell::new(1usize));
-    let mut index = 0usize;
     let root_mark = vm.save_roots();
     vm.push_root(this);
     vm.push_root(cap.promise);
     vm.push_root(cap.resolve);
     vm.push_root(cap.reject);
+    let promise_resolve = match get_promise_resolve(vm, this) {
+        Ok(f) => f,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
+    };
     vm.push_root(promise_resolve);
+    let iter_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let iter_h = match make_iterator_handle(vm, iter_arg) {
+        Ok(h) => h,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
+    };
     vm.push_root(JsValue::from_handle(iter_h));
+    let results_h = match vm.heap.alloc_array(Vec::new()) {
+        Ok(h) => h,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return Err(err);
+        }
+    };
+    let results_val = JsValue::from_handle(results_h);
     vm.push_root(results_val);
+    let remaining = std::rc::Rc::new(std::cell::Cell::new(1usize));
+    let mut index = 0usize;
     let loop_err: Option<EcmaError> = loop {
         let next_value = match next_iterator_value(vm, iter_h) {
             Ok(Some(v)) => v,
@@ -1810,39 +1906,54 @@ fn promise_all_settled(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResu
         let rm = vm.save_roots();
         vm.push_root(cap.promise);
         vm.push_root(cap.resolve);
+        vm.push_root(cap.reject);
         vm.push_root(results_val);
         let res = vm.call_value(cap.resolve, JsValue::undefined(), &[results_val]);
-        vm.restore_roots(rm);
         if let Err(err) = res {
-            return reject_abrupt(vm, &cap, &err);
+            let out = reject_abrupt(vm, &cap, &err);
+            vm.restore_roots(rm);
+            return out;
         }
+        vm.restore_roots(rm);
     }
     Ok(cap.promise)
 }
 
 fn promise_any(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let cap = new_promise_capability(vm, this)?;
-    let promise_resolve = match get_promise_resolve(vm, this) {
-        Ok(f) => f,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
-    };
-    let iter_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
-    let iter_h = match make_iterator_handle(vm, iter_arg) {
-        Ok(h) => h,
-        Err(err) => return reject_abrupt(vm, &cap, &err),
-    };
-    let errors_h = vm.heap.alloc_array(Vec::new())?;
-    let errors_val = JsValue::from_handle(errors_h);
-    let remaining = std::rc::Rc::new(std::cell::Cell::new(1usize));
-    let mut index = 0usize;
     let root_mark = vm.save_roots();
     vm.push_root(this);
     vm.push_root(cap.promise);
     vm.push_root(cap.resolve);
     vm.push_root(cap.reject);
+    let promise_resolve = match get_promise_resolve(vm, this) {
+        Ok(f) => f,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
+    };
     vm.push_root(promise_resolve);
+    let iter_arg = args.first().copied().unwrap_or_else(JsValue::undefined);
+    let iter_h = match make_iterator_handle(vm, iter_arg) {
+        Ok(h) => h,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return reject_abrupt(vm, &cap, &err);
+        }
+    };
     vm.push_root(JsValue::from_handle(iter_h));
+    let errors_h = match vm.heap.alloc_array(Vec::new()) {
+        Ok(h) => h,
+        Err(err) => {
+            vm.restore_roots(root_mark);
+            return Err(err);
+        }
+    };
+    let errors_val = JsValue::from_handle(errors_h);
     vm.push_root(errors_val);
+    let remaining = std::rc::Rc::new(std::cell::Cell::new(1usize));
+    let mut index = 0usize;
     let loop_err: Option<EcmaError> = loop {
         let next_value = match next_iterator_value(vm, iter_h) {
             Ok(Some(v)) => v,

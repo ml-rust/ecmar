@@ -4188,6 +4188,19 @@ thread_local! {
     static WAIT_ASYNC_WAITERS: RefCell<Vec<WaitAsyncEntry>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Visits pending `Atomics.waitAsync` buffer and promise handles owned by `vm` as GC roots.
+pub(crate) fn visit_wait_async_roots(vm: &Vm, mut f: impl FnMut(JsValue)) {
+    let vm_addr = (vm as *const Vm) as usize;
+    WAIT_ASYNC_WAITERS.with(|cell| {
+        for entry in cell.borrow().iter() {
+            if entry.vm_addr == vm_addr {
+                f(JsValue::from_handle(entry.buffer));
+                f(JsValue::from_handle(entry.promise));
+            }
+        }
+    });
+}
+
 fn atomics_notify(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let ta_val = args.first().copied().unwrap_or_else(JsValue::undefined);
     let (_h, ta, len) = require_waitable_atomics_ta(vm, ta_val)?;

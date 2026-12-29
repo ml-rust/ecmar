@@ -2506,6 +2506,9 @@ impl Vm {
             let inst_val = JsValue::from_handle(instance);
             let root_mark = self.save_roots();
             self.push_root(inst_val);
+            for &v in args {
+                self.push_root(v);
+            }
             let effective_nt = new_target.unwrap_or(ctor);
             let prev_new_target = self.active_new_target.replace(effective_nt);
             let result = self.call_value_with_new_target(ctor, inst_val, args, effective_nt);

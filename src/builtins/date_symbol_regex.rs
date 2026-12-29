@@ -1075,6 +1075,8 @@ fn is_regexp_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool> {
 fn regexp_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let pattern = args.first().copied().unwrap_or_else(JsValue::undefined);
     let flags_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    vm.push_root(pattern);
+    vm.push_root(flags_arg);
     let pattern_is_re = is_regexp_value(vm, pattern)?;
     // ES2024 §22.2.4.1 step 4: When called without `new`, pattern is a RegExp, flags is
     // undefined, and SameValue(RegExp, pattern.constructor), return pattern unchanged.
@@ -1172,6 +1174,8 @@ fn regexp_compile(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
     }
     let pattern = args.first().copied().unwrap_or_else(JsValue::undefined);
     let flags_arg = args.get(1).copied().unwrap_or_else(JsValue::undefined);
+    vm.push_root(this);
+    vm.push_root(flags_arg);
     let (source, raw_flags) = if let Some(ph) = pattern.as_handle()
         && let Some(re) = vm.heap.regexp(ph)
     {
@@ -2093,6 +2097,7 @@ fn regexp_symbol_match_all(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ecma
     let flags_val = get_regexp_flags(vm, this)?;
     let flags = to_string_checked(vm, flags_val)?;
     let flags_arg = vm.heap.alloc_string(&flags)?;
+    vm.push_root(flags_arg);
     let matcher = vm.exec_new_with_target(ctor, &[this, flags_arg], None)?;
     vm.push_root(matcher);
 
@@ -2191,6 +2196,7 @@ pub(super) fn regexp_symbol_split(
         format!("{flags}y")
     };
     let new_flags_val = vm.heap.alloc_string(&new_flags)?;
+    vm.push_root(new_flags_val);
     let splitter = vm.exec_new_with_target(ctor, &[this, new_flags_val], None)?;
     vm.push_root(splitter);
 

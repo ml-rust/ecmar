@@ -63,3 +63,49 @@ jobs:
           name: test262-report
           path: test262-report.json
           if-no-files-found: warn
+
+  test262-gc-stress:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    env:
+      RUST_MIN_STACK: "33554432"
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - run: rustup toolchain install stable --profile minimal
+
+      - name: Cache Test262 suite
+        uses: actions/cache@v4
+        with:
+          path: .cache/test262
+          key: test262-${{ hashFiles('tools/test262/test262.toml') }}
+
+      - name: Cache runner build (gc-poison)
+        uses: actions/cache@v4
+        with:
+          path: tools/test262/target
+          key: test262-poison-${{ runner.os }}-${{ hashFiles('tools/test262/Cargo.lock', 'tools/test262/Cargo.toml', 'Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            test262-poison-${{ runner.os }}-
+
+      - name: Install legacy IANA tzdata links
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tzdata-legacy
+
+      - name: Build Test262 runner (gc-poison)
+        run: cargo build --manifest-path tools/test262/Cargo.toml --release --features gc-poison
+
+      - name: Fetch Test262 suite
+        run: |
+          if [ ! -d .cache/test262/test ]; then
+            ./tools/test262/target/release/ecmar-test262 fetch
+          fi
+
+      - name: Run Test262 with --gc-stress (shard ${{ matrix.shard }})
+        run: ./tools/test262/target/release/ecmar-test262 run --gc-stress --shard ${{ matrix.shard }} --timeout-ms 10000 --expectations tools/test262/expectations.txt

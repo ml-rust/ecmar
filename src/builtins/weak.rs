@@ -83,11 +83,20 @@ fn is_js_object(val: JsValue) -> bool {
 }
 
 fn close_iterator_silent(vm: &mut Vm, iter_val: JsValue) {
+    let root_mark = vm.save_roots();
+    vm.push_root(iter_val);
+    let saved_exc = vm.pending_exception.take();
+    if let Some(exc) = saved_exc {
+        vm.push_root(exc);
+    }
     if let Ok(ret) = vm.get_property(iter_val, "return")
         && Vm::is_callable_value(ret)
     {
+        vm.push_root(ret);
         let _ = vm.call_value(ret, iter_val, &[]);
     }
+    vm.pending_exception = saved_exc;
+    vm.restore_roots(root_mark);
 }
 
 fn wm_ctor(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {

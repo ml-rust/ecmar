@@ -45,6 +45,10 @@ enum Commands {
         #[arg(long)]
         filter: Option<String>,
 
+        /// Run only shard `K/N` (1-indexed, e.g. `1/4`) of the discovered cases.
+        #[arg(long)]
+        shard: Option<String>,
+
         /// Number of parallel worker processes (defaults to available parallelism).
         #[arg(long)]
         workers: Option<usize>,
@@ -151,6 +155,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             test262_dir,
             config,
             filter,
+            shard,
             workers,
             in_process,
             jit,
@@ -206,7 +211,29 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     .unwrap_or(1)
             });
 
-            let cases = discover_cases(&test_root, filter.as_deref(), &cfg.skip_paths)?;
+            let mut cases = discover_cases(&test_root, filter.as_deref(), &cfg.skip_paths)?;
+            if let Some(ref shard_spec) = shard {
+                let (k_str, n_str) = shard_spec
+                    .split_once('/')
+                    .ok_or_else(|| format!("invalid --shard '{shard_spec}': expected K/N"))?;
+                let k: usize = k_str
+                    .parse()
+                    .map_err(|_| format!("invalid --shard index '{k_str}'"))?;
+                let n: usize = n_str
+                    .parse()
+                    .map_err(|_| format!("invalid --shard total '{n_str}'"))?;
+                if n == 0 || k == 0 || k > n {
+                    return Err(format!(
+                        "invalid --shard '{shard_spec}': require 1 <= K <= N"
+                    ));
+                }
+                cases = cases
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| i % n == k - 1)
+                    .map(|(_, c)| c)
+                    .collect();
+            }
             let run_results = |dir: &Path,
                                cases: Vec<CaseKey>,
                                opts: &ExecOptions|

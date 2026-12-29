@@ -1312,71 +1312,100 @@ fn next_iterator_value_intrinsic(vm: &mut Vm, iter_h: Handle) -> EcmaResult<Opti
             callback,
             mut index,
             mut inner,
-        } => loop {
-            if let Some(in_val) = inner {
-                let in_h = match make_iterator_handle(vm, in_val) {
-                    Ok(h) => h,
-                    Err(e) => return iterator_close_abrupt(vm, JsValue::from_handle(source), e),
-                };
-                match next_iterator_value(vm, in_h) {
-                    Ok(Some(v)) => {
-                        if let Some(it) = vm.heap.iterator_mut(iter_h) {
-                            it.source = IteratorSource::FlatMapOp {
-                                source,
-                                callback,
-                                index,
-                                inner: Some(JsValue::from_handle(in_h)),
-                            };
+        } => {
+            let root_mark = vm.save_roots();
+            vm.push_root(JsValue::from_handle(iter_h));
+            vm.push_root(JsValue::from_handle(source));
+            vm.push_root(callback);
+            let res = loop {
+                let iter_mark = vm.save_roots();
+                if let Some(in_val) = inner {
+                    vm.push_root(in_val);
+                    let in_h = match make_iterator_handle(vm, in_val) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            vm.restore_roots(iter_mark);
+                            break iterator_close_abrupt(vm, JsValue::from_handle(source), e);
                         }
-                        return Ok(Some(v));
+                    };
+                    vm.push_root(JsValue::from_handle(in_h));
+                    match next_iterator_value(vm, in_h) {
+                        Ok(Some(v)) => {
+                            if let Some(it) = vm.heap.iterator_mut(iter_h) {
+                                it.source = IteratorSource::FlatMapOp {
+                                    source,
+                                    callback,
+                                    index,
+                                    inner: Some(JsValue::from_handle(in_h)),
+                                };
+                            }
+                            vm.restore_roots(iter_mark);
+                            break Ok(Some(v));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            vm.restore_roots(iter_mark);
+                            break iterator_close_abrupt(vm, JsValue::from_handle(source), e);
+                        }
                     }
-                    Ok(None) => {}
-                    Err(e) => return iterator_close_abrupt(vm, JsValue::from_handle(source), e),
+                    vm.restore_roots(iter_mark);
                 }
-            }
-            let Some(outer_v) = next_iterator_value(vm, source)? else {
+                let Some(outer_v) = (match next_iterator_value(vm, source) {
+                    Ok(opt) => opt,
+                    Err(e) => break Err(e),
+                }) else {
+                    if let Some(it) = vm.heap.iterator_mut(iter_h) {
+                        it.source = IteratorSource::FlatMapOp {
+                            source,
+                            callback,
+                            index,
+                            inner: None,
+                        };
+                    }
+                    break Ok(None);
+                };
+                let cur_idx = index;
+                index += 1;
+                let mapped = match vm.call_value(
+                    callback,
+                    JsValue::undefined(),
+                    &[outer_v, JsValue::from_int(cur_idx as i32)],
+                ) {
+                    Ok(m) => m,
+                    Err(e) => break iterator_close_abrupt(vm, JsValue::from_handle(source), e),
+                };
+                if !is_js_object(mapped) {
+                    break iterator_close_abrupt(
+                        vm,
+                        JsValue::from_handle(source),
+                        EcmaError::TypeError(
+                            "Iterator.flatMap mapper must return an object".into(),
+                        ),
+                    );
+                }
+                vm.push_root(mapped);
+                let in_h = match get_iterator_flattenable_handle(vm, mapped) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        vm.restore_roots(iter_mark);
+                        break iterator_close_abrupt(vm, JsValue::from_handle(source), e);
+                    }
+                };
+                let in_val = JsValue::from_handle(in_h);
                 if let Some(it) = vm.heap.iterator_mut(iter_h) {
                     it.source = IteratorSource::FlatMapOp {
                         source,
                         callback,
                         index,
-                        inner: None,
+                        inner: Some(in_val),
                     };
                 }
-                return Ok(None);
+                vm.restore_roots(iter_mark);
+                inner = Some(in_val);
             };
-            let cur_idx = index;
-            index += 1;
-            let mapped = match vm.call_value(
-                callback,
-                JsValue::undefined(),
-                &[outer_v, JsValue::from_int(cur_idx as i32)],
-            ) {
-                Ok(m) => m,
-                Err(e) => return iterator_close_abrupt(vm, JsValue::from_handle(source), e),
-            };
-            if !is_js_object(mapped) {
-                return iterator_close_abrupt(
-                    vm,
-                    JsValue::from_handle(source),
-                    EcmaError::TypeError("Iterator.flatMap mapper must return an object".into()),
-                );
-            }
-            let in_h = match get_iterator_flattenable_handle(vm, mapped) {
-                Ok(h) => h,
-                Err(e) => return iterator_close_abrupt(vm, JsValue::from_handle(source), e),
-            };
-            let in_val = JsValue::from_handle(in_h);
-            if let Some(it) = vm.heap.iterator_mut(iter_h) {
-                it.source = IteratorSource::FlatMapOp {
-                    source,
-                    callback,
-                    index,
-                    inner: Some(in_val),
-                };
-            }
-            inner = Some(in_val);
-        },
+            vm.restore_roots(root_mark);
+            res
+        }
     }
 }
 
@@ -1400,10 +1429,12 @@ fn require_iter_handle(vm: &mut Vm, this: JsValue) -> EcmaResult<Handle> {
             let wrapper = vm.heap.alloc_object(proto)?;
             vm.push_root(JsValue::from_handle(wrapper));
             let next_fn = vm.alloc_builtin(wrap_for_valid_iterator_next)?;
+            vm.push_root(next_fn);
             let _ = vm
                 .heap
                 .set_property(wrapper, "next", next_fn, &mut vm.shapes)?;
             let return_fn = vm.alloc_builtin(wrap_for_valid_iterator_return)?;
+            vm.push_root(return_fn);
             let _ = vm
                 .heap
                 .set_property(wrapper, "return", return_fn, &mut vm.shapes)?;
@@ -2049,12 +2080,18 @@ fn iterator_close_value(vm: &mut Vm, target: JsValue) -> EcmaResult<()> {
                     iterator_close_value(vm, JsValue::from_handle(source))?;
                 }
                 IteratorSource::FlatMapOp { source, inner, .. } => {
+                    let rm = vm.save_roots();
+                    vm.push_root(JsValue::from_handle(source));
                     if let Some(in_val) = inner
                         && let Err(e) = iterator_close_value(vm, in_val)
                     {
-                        return iterator_close_abrupt(vm, JsValue::from_handle(source), e);
+                        let res = iterator_close_abrupt(vm, JsValue::from_handle(source), e);
+                        vm.restore_roots(rm);
+                        return res;
                     }
-                    iterator_close_value(vm, JsValue::from_handle(source))?;
+                    let res = iterator_close_value(vm, JsValue::from_handle(source));
+                    vm.restore_roots(rm);
+                    res?;
                 }
                 IteratorSource::Array { .. }
                 | IteratorSource::ArrayLike { .. }
@@ -2214,13 +2251,18 @@ fn iter_return_method(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
 fn iter_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (source, callback) =
         require_iter_and_callback(vm, this, args, "Iterator.map requires a callback")?;
+    let mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(source));
+    vm.push_root(callback);
     let h = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::MapOp {
             source,
             callback,
             index: 0,
         },
-    }))?;
+    }));
+    vm.restore_roots(mark);
+    let h = h?;
     clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
@@ -2228,13 +2270,18 @@ fn iter_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue>
 fn iter_filter(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (source, callback) =
         require_iter_and_callback(vm, this, args, "Iterator.filter requires a callback")?;
+    let mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(source));
+    vm.push_root(callback);
     let h = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::FilterOp {
             source,
             callback,
             index: 0,
         },
-    }))?;
+    }));
+    vm.restore_roots(mark);
+    let h = h?;
     clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
@@ -2294,18 +2341,26 @@ fn require_iter_limit(
 
 fn iter_take(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (source, remaining) = require_iter_limit(vm, this, args, "take")?;
+    let mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(source));
     let h = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::TakeOp { source, remaining },
-    }))?;
+    }));
+    vm.restore_roots(mark);
+    let h = h?;
     clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
 
 fn iter_drop(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (source, remaining) = require_iter_limit(vm, this, args, "drop")?;
+    let mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(source));
     let h = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::DropOp { source, remaining },
-    }))?;
+    }));
+    vm.restore_roots(mark);
+    let h = h?;
     clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
@@ -2355,6 +2410,9 @@ fn iter_join(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
 fn iter_flat_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let (source, callback) =
         require_iter_and_callback(vm, this, args, "Iterator.flatMap requires a callback")?;
+    let mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(source));
+    vm.push_root(callback);
     let h = vm.heap.alloc(HeapObject::Iterator(JsIterator {
         source: IteratorSource::FlatMapOp {
             source,
@@ -2362,7 +2420,9 @@ fn iter_flat_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsV
             index: 0,
             inner: None,
         },
-    }))?;
+    }));
+    vm.restore_roots(mark);
+    let h = h?;
     clear_iter_helper_started(h);
     Ok(JsValue::from_handle(h))
 }
@@ -2433,9 +2493,9 @@ fn iter_to_array(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<Js
             }
         }
     }
+    let h = vm.heap.alloc_array(items);
     vm.restore_roots(root_mark);
-    let h = vm.heap.alloc_array(items)?;
-    Ok(JsValue::from_handle(h))
+    Ok(JsValue::from_handle(h?))
 }
 
 fn iter_for_each(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
