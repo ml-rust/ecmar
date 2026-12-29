@@ -1786,7 +1786,9 @@ impl Compiler {
                 }
                 let res = self.with_saved_regs(|c| {
                     let tmp = c.alloc_temp()?;
-                    if kind == VarKind::Var && c.cur()?.with_depth > 0 {
+                    if kind == VarKind::Var
+                        && let Some(max_depth) = c.with_check_depth(name)
+                    {
                         let hit_reg = c.alloc_temp()?;
                         let obj_reg = c.alloc_temp()?;
                         let name_idx = c.cur_mut()?.add_string_const(name)?;
@@ -1794,6 +1796,7 @@ impl Compiler {
                             dst: hit_reg,
                             name_idx,
                             out_obj: obj_reg,
+                            max_depth,
                         });
                         if let Some(e) = init {
                             c.compile_expr_named(e, tmp, name)?;
@@ -1894,6 +1897,7 @@ impl Compiler {
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                     }
                     self.with_saved_regs(|c| {
+                        let max_depth = c.with_check_depth(name).unwrap_or(0);
                         let tmp = c.alloc_temp()?;
                         let hit_reg = c.alloc_temp()?;
                         let obj_reg = c.alloc_temp()?;
@@ -1902,6 +1906,7 @@ impl Compiler {
                             dst: hit_reg,
                             name_idx,
                             out_obj: obj_reg,
+                            max_depth,
                         });
                         c.compile_expr_named(e, tmp, name)?;
                         let j_miss = c.cur_mut()?.emit(OpCode::JumpIfFalse {

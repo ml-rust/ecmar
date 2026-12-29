@@ -354,7 +354,7 @@ impl Compiler {
             self.cur_mut()?.emit(OpCode::LoadUndef { dst });
             return Ok(());
         }
-        if self.should_check_with(name) {
+        if let Some(max_depth) = self.with_check_depth(name) {
             let hit_reg = self.alloc_temp()?;
             let obj_reg = self.alloc_temp()?;
             let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -362,6 +362,7 @@ impl Compiler {
                 dst: hit_reg,
                 name_idx,
                 out_obj: obj_reg,
+                max_depth,
             });
             let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                 cond: hit_reg,
@@ -528,7 +529,7 @@ impl Compiler {
     }
 
     pub(super) fn emit_assign_ident(&mut self, name: &str, src: u16) -> EcmaResult<()> {
-        if self.should_check_with(name) {
+        if let Some(max_depth) = self.with_check_depth(name) {
             let hit_reg = self.alloc_temp()?;
             let obj_reg = self.alloc_temp()?;
             let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -536,6 +537,7 @@ impl Compiler {
                 dst: hit_reg,
                 name_idx,
                 out_obj: obj_reg,
+                max_depth,
             });
             let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                 cond: hit_reg,
@@ -1117,7 +1119,7 @@ impl Compiler {
         }
         if op == UnaryOp::Delete {
             match arg {
-                Expr::Ident(name) if self.should_check_with(name) => {
+                Expr::Ident(name) if let Some(max_depth) = self.with_check_depth(name) => {
                     let hit_reg = self.alloc_temp()?;
                     let obj_reg = self.alloc_temp()?;
                     let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -1125,6 +1127,7 @@ impl Compiler {
                         dst: hit_reg,
                         name_idx,
                         out_obj: obj_reg,
+                        max_depth,
                     });
                     let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                         cond: hit_reg,
@@ -1365,7 +1368,7 @@ impl Compiler {
                 Ok(())
             }
             // The binding is resolved once, so a getter that deletes it does not move the write.
-            Expr::Ident(name) if self.should_check_with(name) => {
+            Expr::Ident(name) if let Some(max_depth) = self.with_check_depth(name) => {
                 let hit_reg = self.alloc_temp()?;
                 let obj_reg = self.alloc_temp()?;
                 let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -1373,6 +1376,7 @@ impl Compiler {
                     dst: hit_reg,
                     name_idx,
                     out_obj: obj_reg,
+                    max_depth,
                 });
                 let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: hit_reg,
@@ -1545,7 +1549,7 @@ impl Compiler {
         // before evaluating AssignmentExpression (RHS).
         match target {
             Expr::Ident(name) => {
-                if self.should_check_with(name) {
+                if let Some(max_depth) = self.with_check_depth(name) {
                     let saved_regs = self.cur()?.next_reg;
                     let hit_reg = self.alloc_temp()?;
                     let obj_reg = self.alloc_temp()?;
@@ -1554,6 +1558,7 @@ impl Compiler {
                         dst: hit_reg,
                         name_idx,
                         out_obj: obj_reg,
+                        max_depth,
                     });
                     self.compile_expr_named(value, dst, name)?;
                     let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
@@ -2371,7 +2376,7 @@ impl Compiler {
         // exactly once before reading, evaluating RHS, and writing back.
         match target {
             Expr::Call { .. } if !is_logical => return self.emit_call_assign_target(target),
-            Expr::Ident(name) if self.should_check_with(name) => {
+            Expr::Ident(name) if let Some(max_depth) = self.with_check_depth(name) => {
                 let saved_regs = self.cur()?.next_reg;
                 let hit_reg = self.alloc_temp()?;
                 let obj_reg = self.alloc_temp()?;
@@ -2380,6 +2385,7 @@ impl Compiler {
                     dst: hit_reg,
                     name_idx,
                     out_obj: obj_reg,
+                    max_depth,
                 });
                 let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: hit_reg,
@@ -3040,7 +3046,10 @@ impl Compiler {
         }
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         match callee {
-            Expr::Ident(name) if self.should_check_with(name) && name != "undefined" => {
+            Expr::Ident(name)
+                if name != "undefined"
+                    && let Some(max_depth) = self.with_check_depth(name) =>
+            {
                 let hit_reg = self.alloc_temp()?;
                 let this_reg = self.alloc_temp()?;
                 let fn_reg = self.alloc_temp()?;
@@ -3049,6 +3058,7 @@ impl Compiler {
                     dst: hit_reg,
                     name_idx,
                     out_obj: this_reg,
+                    max_depth,
                 });
                 let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: hit_reg,
@@ -4046,8 +4056,8 @@ impl Compiler {
                 self.compile_expr(base, cur_reg)?;
             }
         } else if let Expr::Ident(name) = base
-            && self.should_check_with(name)
             && name != "undefined"
+            && let Some(max_depth) = self.with_check_depth(name)
             && let Some(Expr::Call { args, optional, .. }) = links.first()
         {
             let link_regs = self.cur()?.next_reg;
@@ -4059,6 +4069,7 @@ impl Compiler {
                 dst: hit_reg,
                 name_idx,
                 out_obj: this_reg,
+                max_depth,
             });
             let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                 cond: hit_reg,

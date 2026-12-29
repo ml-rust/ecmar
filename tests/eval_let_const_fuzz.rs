@@ -80,6 +80,8 @@ fn wi_with_inner_let_const_shadows_object() {
             ["param-visible", function (p) { with ({ b: 3 }) { return p; } }],
             ["param-with-overrides", function (p) { with ({ p: 3 }) { return p; } }],
             ["param-eval-write", function (p) { with ({ b: 3 }) { { eval("p=7"); const b = 5; } } return p; }],
+            ["nested-closure-param", function () { with ({ a: 4 }) { return (a => (() => a)())(8); } }],
+            ["nested-closure-eval", function () { with ({ a: 4 }) { return (a => (() => eval("a"))())(8); } }],
         ];
         var out = [];
         for (var iter = 0; iter < 16; iter++) {
@@ -107,6 +109,8 @@ fn wi_with_inner_let_const_shadows_object() {
         "param-visible=9",
         "param-with-overrides=3",
         "param-eval-write=7",
+        "nested-closure-param=8",
+        "nested-closure-eval=8",
     ]
     .join(",");
     assert_matches_all_modes(src, &expected);
@@ -407,4 +411,42 @@ fn ev_mjs_fuzz_seeds() {
             );
         }
     }
+}
+
+#[test]
+fn nested_with_respects_intermediate_lexical_binding() {
+    assert_matches_all_modes(
+        r#"
+        try {
+            with ({ a: 6 }) {
+                {
+                    with ({ c: 7 }) {
+                        a = a;
+                    }
+                    const a = 4;
+                }
+            }
+            "no error";
+        } catch (e) {
+            e.name;
+        }
+        "#,
+        "ReferenceError",
+    );
+
+    assert_matches_all_modes(
+        r#"
+        (function () {
+            with ({ a: 6 }) {
+                {
+                    const a = 4;
+                    with ({ c: 7 }) {
+                        return a;
+                    }
+                }
+            }
+        })();
+        "#,
+        "4",
+    );
 }

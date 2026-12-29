@@ -997,6 +997,8 @@ pub enum OpCode {
         name_idx: u16,
         /// Destination register receiving the matching scope object on hit.
         out_obj: u16,
+        /// Maximum number of innermost `with` objects to search (`0` = all).
+        max_depth: u16,
     },
     /// Completes a `finally` block, rethrowing any pending exception targeting it.
     EndFinally {

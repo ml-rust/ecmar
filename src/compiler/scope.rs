@@ -1059,31 +1059,49 @@ impl Compiler {
         }
     }
 
+    /// Returns the number of innermost `with` objects to search for `name`:
+    /// - `None` if no `with` object should be checked.
+    /// - `Some(0)` if all active `with` objects should be checked.
+    /// - `Some(k)` (`k >= 1`) if only the `k` innermost `with` objects should be checked.
+    pub(super) fn with_check_depth(&self, name: &str) -> Option<u16> {
+        let cur = self.funcs.last()?;
+        if cur.with_depth == 0 {
+            return None;
+        }
+        let mut withs_seen: u16 = 0;
+        for f_idx in (0..self.funcs.len()).rev() {
+            let func = &self.funcs[f_idx];
+            if let Some(pos) = self.find_local_pos(f_idx, name)
+                && let Some(local) = func.locals.get(pos)
+            {
+                let inner_withs = func
+                    .with_scope_depths
+                    .iter()
+                    .filter(|&&wd| wd >= local.depth)
+                    .count() as u16;
+                let total = withs_seen.saturating_add(inner_withs);
+                return if total == 0 { None } else { Some(total) };
+            }
+            withs_seen = withs_seen.saturating_add(func.with_scope_depths.len() as u16);
+        }
+        if self
+            .funcs
+            .first()
+            .is_some_and(|root| root.eval_inside_with.contains(name))
+        {
+            return if withs_seen == 0 {
+                None
+            } else {
+                Some(withs_seen)
+            };
+        }
+        Some(0)
+    }
+
     /// Returns true if an identifier lookup/write in the current function must check
     /// the dynamic `with` object chain before resolving lexically.
     pub(super) fn should_check_with(&self, name: &str) -> bool {
-        let Some(cur) = self.funcs.last() else {
-            return false;
-        };
-        if cur.with_depth == 0 {
-            return false;
-        }
-        let frame_idx = self.funcs.len() - 1;
-        if cur.with_depth > cur.outer_with_depth {
-            if let Some(&with_scope_depth) = cur.with_scope_depths.last()
-                && let Some(pos) = self.find_local_pos(frame_idx, name)
-                && let Some(local) = cur.locals.get(pos)
-                && local.depth > with_scope_depth
-            {
-                return false;
-            }
-            return true;
-        }
-        self.resolve_local_at(frame_idx, name).is_none()
-            && !self
-                .funcs
-                .first()
-                .is_some_and(|root| root.eval_inside_with.contains(name))
+        self.with_check_depth(name).is_some()
     }
 
     pub(super) fn cur(&self) -> EcmaResult<&FuncState> {
