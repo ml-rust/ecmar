@@ -3776,7 +3776,7 @@ impl Vm {
                             .get(src as usize)
                             .copied()
                             .unwrap_or_else(JsValue::undefined);
-                        if val.is_undefined() {
+                        if val.is_undefined() && self.frames[frame_idx].is_derived_ctor() {
                             if self.frames[frame_idx].this_val.is_empty() {
                                 let err = EcmaError::ReferenceError(
                                     "Must call super constructor in derived class before accessing 'this' or returning from derived constructor".into(),
@@ -3790,9 +3790,7 @@ impl Vm {
                                 }
                                 break 'step err;
                             }
-                            if self.frames[frame_idx].is_derived_ctor() {
-                                finish_return!('dispatch, self.frames[frame_idx].this_val);
-                            }
+                            finish_return!('dispatch, self.frames[frame_idx].this_val);
                         }
                         finish_return!('dispatch, val);
                     }

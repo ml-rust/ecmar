@@ -174,6 +174,12 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
     }
 }
 
+/// Returns the hidden class-scope local that holds the function which initializes the instance
+/// members of the derived class with home object binding `home`.
+pub(super) fn instance_init_name(home: &str) -> String {
+    format!("{home}_init")
+}
+
 pub(super) fn next_home_name() -> String {
     static NEXT_HOME_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let id = NEXT_HOME_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2152,6 +2158,31 @@ impl Compiler {
         Ok(())
     }
 
+    /// Initializes the instance members after a `super()` call that is not in the
+    /// constructor body itself, but in an arrow function, a parameter or a direct `eval`.
+    pub(super) fn emit_call_instance_init(&mut self, home: &str) -> EcmaResult<()> {
+        let name = instance_init_name(home);
+        let Some(b) = self.resolve_outer_binding(self.funcs.len() - 1, &name) else {
+            return Ok(());
+        };
+        self.with_saved_regs(|c| {
+            let callee = c.alloc_temp()?;
+            c.emit_load_ctx_ref(b, callee, &name)?;
+            let this_reg = c.alloc_temp()?;
+            c.emit_load_this(this_reg)?;
+            let call_ic_idx = c.cur_mut()?.alloc_call_ic();
+            c.cur_mut()?.emit(OpCode::CallMethod {
+                dst: callee,
+                this_reg,
+                callee,
+                base: 0,
+                argc: 0,
+                call_ic_idx,
+            });
+            Ok(())
+        })
+    }
+
     pub(super) fn emit_instance_inits(
         &mut self,
         fields: &[ClassField],
@@ -2829,10 +2860,10 @@ impl Compiler {
                 let fields_vec = fields.to_vec();
                 let pm_vec: Vec<ClassMethod> =
                     private_methods.iter().map(|&pm| pm.clone()).collect();
-                if is_derived_ctor {
+                if is_derived_ctor_return {
                     self.cur_mut()?.pending_instance_inits = Some((fields_vec, pm_vec));
                 } else {
-                    self.emit_instance_inits(&fields_vec, &pm_vec, false)?;
+                    self.emit_instance_inits(&fields_vec, &pm_vec, is_derived_ctor)?;
                 }
             }
 
@@ -3760,6 +3791,16 @@ impl Compiler {
             hoisted_inst_pm.push(stub);
         }
         let inst_private_methods: Vec<&ClassMethod> = hoisted_inst_pm.iter().collect();
+        let mut instance_init_reg = None;
+        if let Some((home, false)) = &inst_super_ctx
+            && !(inst_fields.is_empty() && inst_private_methods.is_empty())
+        {
+            if !pushed_super_scope {
+                self.push_scope()?;
+                pushed_super_scope = true;
+            }
+            instance_init_reg = Some(self.declare_local(&instance_init_name(home), true)?);
+        }
         self.compile_func_value_with_inits(
             &ctor_decl,
             dst,
@@ -3780,6 +3821,31 @@ impl Compiler {
                 proto.eval_allow_super_call = true;
                 proto.call_flags |= crate::bytecode::CALL_FLAG_USES_SUPER_CALL;
             }
+        }
+        // Most constructors initialize the members inline and never read this function.
+        if let Some(reg) = instance_init_reg.filter(|&reg| self.is_local_captured(reg)) {
+            let init_fn_decl = FuncDecl {
+                name: Some("<instance_init>".into()),
+                params: std::sync::Arc::from([]),
+                body: std::sync::Arc::from([]),
+                is_async: false,
+                is_generator: false,
+                is_arrow: false,
+                is_method: false,
+                source_span: (0, 0),
+            };
+            self.compile_func_value_with_inits(
+                &init_fn_decl,
+                reg,
+                &inst_fields,
+                &inst_private_methods,
+                &[],
+                &[],
+                None,
+                inst_super_ctx.clone(),
+                false,
+            )?;
+            self.emit_sync_local(reg)?;
         }
 
         if let Some((super_name, local_reg)) = &super_binding {

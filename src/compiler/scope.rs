@@ -1653,6 +1653,15 @@ impl Compiler {
             .is_some_and(|l| l.is_strict_only_const)
     }
 
+    /// Returns `true` if an inner function uses the local in `reg` of the current function.
+    pub(super) fn is_local_captured(&self, reg: u16) -> bool {
+        self.funcs.last().is_some_and(|state| {
+            state.local_for_reg(reg).is_some_and(|l| {
+                l.ctx_slot.is_some() || state.discovered_captures.contains(&l.decl_id)
+            })
+        })
+    }
+
     /// Installs the caller's environment on the entry frame of a direct `eval`.
     fn enter_eval_env(&mut self, env: &EvalEnv) -> EcmaResult<()> {
         let state = self.cur_mut()?;
@@ -1661,6 +1670,24 @@ impl Compiler {
         state.prebound = env.captures.clone();
         if !state.is_strict {
             state.eval_var_names = env.var_names.iter().cloned().collect();
+        }
+        if let Some(slots) = env.derived_this {
+            state.uses_derived_this_box = true;
+            state.eval_allow_super_call = true;
+            for (name, (depth, slot)) in ["__ecmar_super_init", "__ecmar_derived_this"]
+                .into_iter()
+                .zip(slots)
+            {
+                state.prebound.push(LazyCapture {
+                    name: name.to_owned(),
+                    depth,
+                    slot,
+                    is_const: false,
+                    tdz: false,
+                    strict_only_const: false,
+                    with_level: 0,
+                });
+            }
         }
         // The object scopes of the caller are outside every binding of the evaluated code.
         state.outer_with_depth = env.scopes.len() as u32;
@@ -1752,11 +1779,19 @@ impl Compiler {
         }
         let (mut captures, var_names, block_names, complete) = self.capture_visible_bindings()?;
         let frame_idx = self.funcs.len() - 1;
-        let internal = super_ctx.iter().map(|(name, _)| name).chain(
-            private_names
-                .iter()
-                .filter_map(|p| p.brand_binding.as_ref()),
-        );
+        let instance_init = super_ctx
+            .as_ref()
+            .filter(|_| allow_super_call)
+            .map(|(home, _)| super::stmt::instance_init_name(home));
+        let internal = super_ctx
+            .iter()
+            .map(|(name, _)| name)
+            .chain(&instance_init)
+            .chain(
+                private_names
+                    .iter()
+                    .filter_map(|p| p.brand_binding.as_ref()),
+            );
         for name in internal {
             if captures.iter().any(|c| c.name == *name) {
                 continue;
