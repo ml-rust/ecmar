@@ -638,10 +638,6 @@ staging/sm/Function/arguments-iterator.js	sloppy	FAIL
 staging/sm/Function/configurable-length-builtins.js	sloppy	FAIL
 staging/sm/Function/configurable-length.js	sloppy	FAIL
 staging/sm/Function/function-name-binding.js	strict	FAIL
-staging/sm/Function/function-name-computed-01.js	sloppy	FAIL
-staging/sm/Function/function-name-computed-01.js	strict	FAIL
-staging/sm/Function/function-name-computed-02.js	sloppy	FAIL
-staging/sm/Function/function-name-computed-02.js	strict	FAIL
 staging/sm/Function/function-name-for.js	sloppy	FAIL
 staging/sm/Function/function-name-property.js	sloppy	FAIL
 staging/sm/Function/function-name-property.js	strict	FAIL
