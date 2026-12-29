@@ -594,10 +594,6 @@ language/statements/if/tco-else-body.js	strict	FAIL
 language/statements/if/tco-if-body.js	strict	FAIL
 language/statements/labeled/tco.js	strict	FAIL
 language/statements/return/tco.js	strict	FAIL
-language/statements/switch/scope-lex-open-case.js	sloppy	FAIL
-language/statements/switch/scope-lex-open-case.js	strict	FAIL
-language/statements/switch/scope-lex-open-dflt.js	sloppy	FAIL
-language/statements/switch/scope-lex-open-dflt.js	strict	FAIL
 language/statements/switch/tco-case-body-dflt.js	strict	FAIL
 language/statements/switch/tco-case-body.js	strict	FAIL
 language/statements/switch/tco-dftl-body.js	strict	FAIL
@@ -851,7 +847,6 @@ staging/sm/global/parseInt-01.js	strict	FAIL
 staging/sm/lexical-environment/block-scoped-functions-annex-b-label.js	sloppy	FAIL
 staging/sm/lexical-environment/block-scoped-functions-annex-b-with.js	sloppy	FAIL
 staging/sm/lexical-environment/block-scoped-functions-deprecated-redecl.js	sloppy	FAIL
-staging/sm/lexical-environment/block-scoped-functions-hoisted-tdz.js	sloppy	FAIL
 staging/sm/lexical-environment/block-scoped-functions-strict.js	strict	FAIL
 staging/sm/lexical-environment/eval-has-lexical-environment.js	sloppy	FAIL
 staging/sm/lexical-environment/unscopables-proxy.js	sloppy	FAIL
