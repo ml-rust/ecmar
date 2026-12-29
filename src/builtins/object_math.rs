@@ -5830,11 +5830,7 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
                             if vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some()
                     )
                 });
-            if in_bag
-                || key.as_ref() == "length"
-                || key.as_ref() == "byteLength"
-                || key.as_ref() == "buffer"
-            {
+            if in_bag {
                 true
             } else if let Some(num_idx) = canonical_numeric_index_string(vm, &key) {
                 is_valid_integer_index(vm, h, num_idx).is_some()
@@ -5867,18 +5863,9 @@ fn has_own_prim_key_impl(vm: &mut Vm, target: JsValue, prim_key: JsValue) -> Ecm
                         )
                     }))
         }
-        HeapKind::Map | HeapKind::Set => {
-            key.as_ref() == "size"
-                || (vm.array_props_len > 0
-                    && prop_key.is_some_and(|k| {
-                        matches!(
-                            vm.array_props.get(&h),
-                            Some(&crate::vm::ArrayPropBag::Obj(bag))
-                                if vm.heap.get_own_property_key(bag, k, &vm.shapes).is_some()
-                        )
-                    }))
-        }
-        HeapKind::WeakMap
+        HeapKind::Map
+        | HeapKind::Set
+        | HeapKind::WeakMap
         | HeapKind::WeakSet
         | HeapKind::SharedArrayBuffer
         | HeapKind::DataView

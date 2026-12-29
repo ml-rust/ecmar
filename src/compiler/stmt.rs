@@ -2375,6 +2375,30 @@ impl Compiler {
                     if field.is_static {
                         c.emit_check_not_prototype_key(key_reg)?;
                     }
+                    if let Some(init) = &field.init {
+                        let is_anon = match init {
+                            Expr::Function(func) => func.name.as_deref().is_none_or(str::is_empty),
+                            Expr::Class(class) => {
+                                class.name.as_deref().is_none_or(str::is_empty)
+                                    && !class.methods.iter().any(|m| {
+                                        m.is_static
+                                            && !m.is_private
+                                            && m.computed_key.is_none()
+                                            && m.name == "name"
+                                    })
+                                    && !class.fields.iter().any(|f| {
+                                        f.is_static
+                                            && !f.is_private
+                                            && f.computed_key.is_none()
+                                            && f.name == "name"
+                                    })
+                            }
+                            _ => false,
+                        };
+                        if is_anon {
+                            c.emit_set_fn_name_from_key(val_reg, key_reg, "")?;
+                        }
+                    }
                     c.cur_mut()?.emit(OpCode::DefineOwnIndex {
                         obj: this_reg,
                         key: key_reg,

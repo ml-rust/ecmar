@@ -148,11 +148,17 @@ fn alloc_error_object_opt_msg_val(
             .heap
             .set_host_data(obj, Box::new(ErrorBrand { stack: stack_str }));
 
-        let name_val = vm.heap.alloc_string(name)?;
+        let has_proto_name = proto
+            .and_then(|p| vm.heap.get_own_property(p, "name", &vm.shapes))
+            .and_then(|v| vm.heap.as_str(v))
+            .is_some_and(|s| s == name);
         let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
-        let _ = vm
-            .heap
-            .define_property(obj, "name", name_val, non_enum, &mut vm.shapes)?;
+        if !has_proto_name {
+            let name_val = vm.heap.alloc_string(name)?;
+            let _ = vm
+                .heap
+                .define_property(obj, "name", name_val, non_enum, &mut vm.shapes)?;
+        }
         if let Some(msg_val) = message_val {
             let _ = vm
                 .heap
