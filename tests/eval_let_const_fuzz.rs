@@ -307,7 +307,12 @@ impl EvGen {
             }
             3 => format!("L.push(eval({}));", js_string_literal(&self.ex(2))),
             4 => format!("{{let {n}={};{}}}", self.r(9), self.bl(d - 1)),
-            5 => format!("{{{}const {n}={};{}}}", self.bl(d - 1), self.r(9), self.bl(d - 1)),
+            5 => format!(
+                "{{{}const {n}={};{}}}",
+                self.bl(d - 1),
+                self.r(9),
+                self.bl(d - 1)
+            ),
             6 => format!("for(let {n}=0,k=0;k<3;k++){{{}}}", self.bl(d - 1)),
             7 => format!(
                 "try{{{}}}catch({n}){{{n}={n}&&{n}.name||{n};{}}}",
@@ -395,10 +400,7 @@ fn ev_mjs_fuzz_seeds() {
         #[cfg(feature = "jit")]
         {
             let hot = eval_to_string(&src, hot_sync_cfg(), &format!("seed={seed} HOT=8 SYNC=1"));
-            assert_eq!(
-                hot, interp,
-                "seed={seed}: HOT=8 SYNC=1 mismatch vs NOJIT"
-            );
+            assert_eq!(hot, interp, "seed={seed}: HOT=8 SYNC=1 mismatch vs NOJIT");
 
             let nobase = eval_to_string(
                 &src,

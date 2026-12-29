@@ -1277,7 +1277,8 @@ impl Compiler {
                 None
             } else {
                 let r = self.alloc_temp()?;
-                self.cur_mut()?.emit(OpCode::LoadBool { dst: r, val: false });
+                self.cur_mut()?
+                    .emit(OpCode::LoadBool { dst: r, val: false });
                 Some(r)
             };
             let state = self.cur_mut()?;
