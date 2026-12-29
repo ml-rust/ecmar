@@ -3804,9 +3804,7 @@ impl Vm {
                                 }
                                 break 'step err;
                             }
-                            if self.frames[frame_idx].is_derived_ctor() {
-                                finish_return!('dispatch, self.frames[frame_idx].this_val);
-                            }
+                            finish_return!('dispatch, self.frames[frame_idx].this_val);
                         }
                         finish_return!('dispatch, val);
                     }

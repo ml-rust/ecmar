@@ -748,10 +748,6 @@ staging/sm/async-functions/await-in-arrow-parameters.js	strict	FAIL
 staging/sm/async-functions/create-function-parse-before-getprototype.js	sloppy	FAIL
 staging/sm/async-functions/create-function-parse-before-getprototype.js	strict	FAIL
 staging/sm/class/classHeritage.js	strict	FAIL
-staging/sm/class/derivedConstructorArrowEvalNestedSuperCall.js	sloppy	FAIL
-staging/sm/class/derivedConstructorArrowEvalNestedSuperCall.js	strict	FAIL
-staging/sm/class/derivedConstructorArrowEvalSuperCall.js	sloppy	FAIL
-staging/sm/class/derivedConstructorArrowEvalSuperCall.js	strict	FAIL
 staging/sm/class/newTargetEval.js	sloppy	FAIL
 staging/sm/class/newTargetEval.js	strict	FAIL
 staging/sm/class/strictExecution.js	sloppy	FAIL

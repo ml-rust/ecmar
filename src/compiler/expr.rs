@@ -3327,6 +3327,8 @@ impl Compiler {
                     if let Some((fields, priv_methods)) = self.cur()?.pending_instance_inits.clone()
                     {
                         self.emit_instance_inits(&fields, &priv_methods, true)?;
+                    } else {
+                        self.emit_call_instance_init(&super_ctx.0)?;
                     }
                     self.emit_load_this(dst)?;
                     return Ok(());

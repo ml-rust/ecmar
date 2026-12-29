@@ -4367,28 +4367,13 @@ impl Vm {
                     .and_then(|h| self.heap.func(h))
                     .and_then(|f| f.context())
             });
-            let out = self.run_direct_eval(
+            self.run_direct_eval(
                 entry_pid,
                 &c,
                 callee,
                 initial_context,
                 eval_src.as_bytes().contains(&b'`'),
-            );
-            if c.this_val.is_empty()
-                && let Some([init, this]) = c.env.as_ref().and_then(|env| env.derived_this)
-                && let Some(ctor_idx) = (0..self.frames.len())
-                    .rev()
-                    .find(|&i| self.frames.get(i).map(|f| f.callee) == Some(callee))
-                && let Some(this_val) = self.frames.get(ctor_idx).map(|f| f.this_val)
-                && !this_val.is_empty()
-            {
-                for ((depth, slot), val) in [(init, JsValue::from_bool(true)), (this, this_val)] {
-                    if let Some(ctx) = self.heap.context_at(initial_context, depth) {
-                        self.heap.set_context_slot(ctx, slot, val);
-                    }
-                }
-            }
-            out
+            )
         } else {
             self.run_script(entry_pid, eval_src.as_bytes().contains(&b'`'))
         }
