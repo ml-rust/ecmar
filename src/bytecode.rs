@@ -1268,9 +1268,9 @@ pub struct EvalEnv {
     /// Index in `scopes` of the variables that sloppy evaluated code declares. They are
     /// globals without it.
     pub var_scope: Option<u32>,
-    /// Names of block-scoped lexical bindings between the call and the calling function's
-    /// variables. `var` declarations of sloppy evaluated code must not repeat them.
-    pub block_names: Vec<String>,
+    /// Names of the bindings between the call and the scope that holds the variables of
+    /// sloppy evaluated code. Its `var` declarations must not repeat them.
+    pub conflict_names: Vec<String>,
 }
 
 /// `FunctionProto::call_flags`: function is declared `async`.
@@ -1404,10 +1404,6 @@ pub struct FunctionProto {
     pub eval_allow_new_target: bool,
     /// Whether direct `eval` inside this function runs inside a class field initializer or `static` block.
     pub eval_in_class_field_init: bool,
-    /// Non-simple parameter names declared by this function for direct-eval conflict checks.
-    pub eval_param_names: Vec<String>,
-    /// Top-level body lexical binding names (`let`/`const`/`class`) for non-strict direct-eval conflict checks.
-    pub eval_lex_names: Vec<String>,
     /// Environment of each direct `eval` call in `code`, as `(pc, env)` sorted by `pc`.
     pub eval_envs: Vec<(u32, std::sync::Arc<EvalEnv>)>,
     /// Exact source text for dynamic functions (`CreateDynamicFunction` `toString`).
@@ -1470,8 +1466,6 @@ impl Default for FunctionProto {
             eval_allow_super_call: false,
             eval_allow_new_target: false,
             eval_in_class_field_init: false,
-            eval_param_names: Vec::new(),
-            eval_lex_names: Vec::new(),
             eval_envs: Vec::new(),
             source_text: None,
             source_arc: None,
@@ -1878,8 +1872,6 @@ impl FunctionProto {
             eval_allow_super_call: self.eval_allow_super_call,
             eval_allow_new_target: self.eval_allow_new_target,
             eval_in_class_field_init: self.eval_in_class_field_init,
-            eval_param_names: Vec::new(),
-            eval_lex_names: Vec::new(),
             eval_envs: Vec::new(),
             source_text: self.source_text.clone(),
             source_arc: None,
@@ -2162,8 +2154,6 @@ impl FunctionProto {
         self.index_feedback = Vec::new();
         self.lazy_body = None;
         self.call_flags &= !CALL_FLAG_LAZY;
-        self.eval_param_names = Vec::new();
-        self.eval_lex_names = Vec::new();
         self.eval_envs = Vec::new();
         self.ic_gc_epoch = 0;
         self.has_ic_handles = false;

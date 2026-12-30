@@ -227,21 +227,12 @@ pub(crate) fn global_eval(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecma
         .and_then(|i| proto.eval_envs.get(i))
         .map(|(_, env)| std::sync::Arc::clone(env));
     let frame_idx = vm.frames.len() - 1;
-    let mut param_names = proto.eval_param_names.clone();
-    let block_names = env.as_ref().map_or(&[][..], |env| &env.block_names);
-    if !proto.is_strict
-        && !(proto.eval_lex_names.is_empty() && block_names.is_empty())
-        && !body_has_use_strict(&source)
-    {
-        param_names.extend(proto.eval_lex_names.iter().chain(block_names).cloned());
-    }
     let ctx = DirectEvalCtx {
         strict: proto.is_strict,
         allow_super_property: proto.eval_allow_super_property,
         allow_super_call: proto.eval_allow_super_call,
         allow_new_target: proto.eval_allow_new_target,
         in_class_field_init: proto.eval_in_class_field_init,
-        param_names,
         env,
         this_val: frame.this_val,
         new_target: vm.frames.new_target(frame_idx),
@@ -288,7 +279,7 @@ fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> usize {
 }
 
 /// Returns `true` if `body` begins with a `"use strict"` or `'use strict'` directive prologue.
-fn body_has_use_strict(body: &str) -> bool {
+pub(crate) fn body_has_use_strict(body: &str) -> bool {
     let bytes = body.as_bytes();
     let mut pos = 0;
     loop {
