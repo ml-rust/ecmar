@@ -601,8 +601,11 @@ fn is_direct_native_builtin(builtin_id: BuiltinId, argc: u16, is_method: bool) -
                 | (BuiltinId::ArraySlice, 0..=2)
                 | (BuiltinId::StringIndexOf, 1)
                 | (BuiltinId::StringToLowerCase, 0)
+                | (BuiltinId::StringCharCodeAt, 1)
+                | (BuiltinId::StringCharAt, 1)
                 | (BuiltinId::StringSlice, 1)
                 | (BuiltinId::StringSplit, 1)
+                | (BuiltinId::RegExpTest, 1)
                 | (BuiltinId::ObjectAssign, 2 | 3)
                 | (BuiltinId::ObjectHasOwnProperty, 1)
         ))
@@ -1385,9 +1388,9 @@ fn mono_super_proto_entry(proto: &FunctionProto, ic_idx: u16) -> Option<&crate::
         })
 }
 
-/// Returns the monomorphic 1-hop Array prototype data entry (e.g. `Array.prototype.push`)
-/// for `GetPropIc` when it is safe to load directly from the prototype slot.
-fn mono_array_proto_entry(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u32, u32)> {
+/// Returns the monomorphic 1-hop prototype data entry for `Array`, `String`, `RegExp`, `Map`,
+/// or `Set` receivers on `GetPropIc` when it is safe to load directly from the prototype slot.
+fn mono_proto_data_entry(proto: &FunctionProto, ic_idx: u16) -> Option<(HeapKind, u32, u32, u32)> {
     let Some(IcSlot::Full(ic)) = proto.ic_slot(ic_idx as usize) else {
         return None;
     };
@@ -1395,8 +1398,16 @@ fn mono_array_proto_entry(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u3
         return None;
     }
     let p = ic.proto_entries().first()?.as_ref()?;
-    if p.receiver_kind != HeapKind::Array
-        || p.getter.is_some()
+    if !matches!(
+        p.receiver_kind,
+        HeapKind::Array
+            | HeapKind::String
+            | HeapKind::RegExp
+            | HeapKind::Map
+            | HeapKind::Set
+            | HeapKind::WeakMap
+            | HeapKind::WeakSet
+    ) || p.getter.is_some()
         || p.holder_handle.index() == 0
         || p.expected_proto.is_some_and(|ep| ep != p.holder_handle)
     {
@@ -1406,7 +1417,19 @@ fn mono_array_proto_entry(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u3
     p.holder_slot
         .checked_mul(8)
         .and_then(|v| i32::try_from(v).ok())?;
-    Some((p.holder_handle.index(), proto_shape.0, p.holder_slot))
+    Some((
+        p.receiver_kind,
+        p.holder_handle.index(),
+        proto_shape.0,
+        p.holder_slot,
+    ))
+}
+
+/// Returns the monomorphic 1-hop Array prototype data entry (e.g. `Array.prototype.push`)
+/// for `GetPropIc` when it is safe to load directly from the prototype slot.
+fn mono_array_proto_entry(proto: &FunctionProto, ic_idx: u16) -> Option<(u32, u32, u32)> {
+    let (kind, holder_idx, proto_shape, holder_slot) = mono_proto_data_entry(proto, ic_idx)?;
+    (kind == HeapKind::Array).then_some((holder_idx, proto_shape, holder_slot))
 }
 
 fn op_supported_in_inline_callee<'a>(
@@ -3017,11 +3040,12 @@ pub fn build_graph_with_lookup<'a>(
                                 is_call_prop,
                                 frame,
                             }
-                        } else if let Some((holder_idx, proto_shape, holder_slot)) =
-                            mono_array_proto_entry(proto, ic_idx)
+                        } else if let Some((receiver_kind, holder_idx, proto_shape, holder_slot)) =
+                            mono_proto_data_entry(proto, ic_idx)
                         {
                             Op::GetArrayProtoProp {
                                 obj: obj_v,
+                                receiver_kind,
                                 name_idx,
                                 ic_idx,
                                 holder_idx,

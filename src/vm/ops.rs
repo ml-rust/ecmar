@@ -1020,7 +1020,14 @@ impl Vm {
         };
         let proto_shape = if matches!(
             handle.kind(),
-            HeapKind::Object | HeapKind::Array | HeapKind::Map | HeapKind::Set
+            HeapKind::Object
+                | HeapKind::Array
+                | HeapKind::String
+                | HeapKind::RegExp
+                | HeapKind::Map
+                | HeapKind::Set
+                | HeapKind::WeakMap
+                | HeapKind::WeakSet
         ) && getter.is_none()
             && Some(holder_handle) == expected_proto
         {

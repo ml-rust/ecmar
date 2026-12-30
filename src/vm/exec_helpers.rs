@@ -5424,6 +5424,52 @@ impl Vm {
     }
 
     #[cfg(feature = "jit")]
+    fn record_proto_opt_refusal(
+        &mut self,
+        proto_id: u32,
+        reason: Option<crate::jit::opt::OptRefusalReason>,
+    ) {
+        let Some(refusal) = reason else {
+            return;
+        };
+        let idx = proto_id as usize;
+        if self.jit_table.len() <= idx {
+            self.jit_table.resize_with(idx + 1, || None);
+        }
+        if let Some(slot) = self.jit_table.get_mut(idx) {
+            if let Some(entry) = slot.as_mut() {
+                if entry.opt_refusal.is_none() {
+                    entry.opt_refusal = Some(refusal);
+                }
+            } else {
+                *slot = Some(JitTableEntry {
+                    compiled: None,
+                    tier: JitCodeTier::CraneliftFast,
+                    deopt_count: 0,
+                    disabled: false,
+                    compiled_ic_epoch: 0,
+                    recompile_count: 0,
+                    optimized: false,
+                    fast_execs: 0,
+                    bg_pending: false,
+                    bg_cancel: None,
+                    eviction_count: 0,
+                    used: false,
+                    last_used_epoch: 0,
+                    evicted_in_cleanup_epoch: None,
+                    no_room_cleanup_epoch: None,
+                    baseline_unsupported: false,
+                    deopted_pcs: crate::fxhash::FxHashSet::default(),
+                    index_feedback: crate::fxhash::FxHashMap::default(),
+                    opt_disabled: true,
+                    opt_deopt_count: 0,
+                    opt_refusal: Some(refusal),
+                });
+            }
+        }
+    }
+
+    #[cfg(feature = "jit")]
     fn enqueue_bg_compile_inner(
         &mut self,
         kind: crate::jit::bg::BgJobKind,
@@ -6150,6 +6196,12 @@ impl Vm {
                                 },
                             );
                         }
+                    }
+                    if res.optimize
+                        && !res.inline_stats.used_opt
+                        && res.inline_stats.opt_refusal.is_some()
+                    {
+                        self.record_proto_opt_refusal(proto_id, res.inline_stats.opt_refusal);
                     }
                 }
             }
@@ -8631,6 +8683,7 @@ impl Vm {
                     .as_ref()
                     .and_then(|c| c.last_inline_stats().opt_refusal);
                 self.record_opt_refusal(refusal);
+                self.record_proto_opt_refusal(proto_id, refusal);
                 self.stats.jit_compile_failures += 1;
                 None
             }
@@ -8650,6 +8703,7 @@ impl Vm {
                 prev_index_feedback,
                 prev_opt_disabled,
                 prev_opt_deopt_count,
+                prev_opt_refusal,
             ) = slot.as_mut().map_or_else(
                 || {
                     (
@@ -8661,6 +8715,7 @@ impl Vm {
                         crate::fxhash::FxHashMap::default(),
                         false,
                         0,
+                        None,
                     )
                 },
                 |e| {
@@ -8673,6 +8728,7 @@ impl Vm {
                         std::mem::take(&mut e.index_feedback),
                         e.opt_disabled,
                         e.opt_deopt_count,
+                        e.opt_refusal,
                     )
                 },
             );
@@ -8704,7 +8760,7 @@ impl Vm {
                 index_feedback: prev_index_feedback,
                 opt_disabled: prev_opt_disabled,
                 opt_deopt_count: prev_opt_deopt_count,
-                opt_refusal: None,
+                opt_refusal: prev_opt_refusal,
             });
         }
         self.update_direct_call_target(proto_id);

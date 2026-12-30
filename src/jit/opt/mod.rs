@@ -1146,16 +1146,19 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
-    /// Fast path for reading a 1-hop data property (e.g. `.push`) from a dense/inline Array's
-    /// prototype (`Array.prototype`), falling back to `JitHelpers::get_prop` on miss.
+    /// Fast path for reading a 1-hop prototype data property (e.g. `.push`, `.slice`, `.test`)
+    /// from an `Array`, `String`, `RegExp`, `Map`, or `Set` receiver's monomorphic prototype,
+    /// falling back to `JitHelpers::get_prop` on miss.
     GetArrayProtoProp {
-        /// Receiver array value.
+        /// Receiver value.
         obj: ValId,
+        /// Expected receiver `HeapKind`.
+        receiver_kind: crate::value::HeapKind,
         /// Property name constant index.
         name_idx: u16,
         /// Inline cache slot index.
         ic_idx: u16,
-        /// Holder prototype arena cell index (`Array.prototype`).
+        /// Holder prototype arena cell index.
         holder_idx: u32,
         /// Expected `ShapeId` of `holder_idx`.
         proto_shape: u32,
