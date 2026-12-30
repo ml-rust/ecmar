@@ -176,7 +176,7 @@ type VisibleBindings = (Vec<LazyCapture>, Vec<String>, Vec<String>, bool);
 const SCRIPT_TDZ_FLAG_PREFIX: &str = "\0tdz:";
 
 /// Returns the hidden local name of the script TDZ flag for top-level lexical `name`.
-fn script_tdz_flag_name(name: &str) -> String {
+pub(super) fn script_tdz_flag_name(name: &str) -> String {
     format!("{SCRIPT_TDZ_FLAG_PREFIX}{name}")
 }
 
@@ -3166,6 +3166,9 @@ fn stmt_mutates_any(stmt: &Stmt, names: &HashSet<&str>) -> bool {
             f.name.as_deref().is_some_and(|n| names.contains(n))
                 || params_mutate_any(&f.params, names)
                 || stmts_mutate_any(&f.body, names)
+                || f.preparsed
+                    .as_ref()
+                    .is_some_and(|p| p.free_idents.iter().any(|n| names.contains(n.as_str())))
         }
         Stmt::Class(c) => class_mutates_any(c, names),
         Stmt::Labeled { body, .. } => stmt_mutates_any(body, names),

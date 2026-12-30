@@ -2629,6 +2629,10 @@ impl Compiler {
                         if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
                             captures.push(b.into_capture(name));
                         }
+                        let tdz_name = super::scope::script_tdz_flag_name(name);
+                        if let Some(b) = self.resolve_closure_capture(parent_idx, &tdz_name) {
+                            captures.push(b.into_capture(&tdz_name));
+                        }
                     }
                 }
                 Some((
@@ -2656,6 +2660,10 @@ impl Compiler {
                         }
                         if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
                             captures.push(b.into_capture(name));
+                        }
+                        let tdz_name = super::scope::script_tdz_flag_name(name);
+                        if let Some(b) = self.resolve_closure_capture(parent_idx, &tdz_name) {
+                            captures.push(b.into_capture(&tdz_name));
                         }
                     }
                 }
