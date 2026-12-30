@@ -3454,9 +3454,8 @@ fn collect_zip_keyed_own_keys(vm: &mut Vm, iterables: JsValue) -> EcmaResult<Vec
     }
     if let Some(o) = vm.heap.obj(h) {
         let raw = if let Some(dict) = o.dict() {
-            dict.entries
-                .iter()
-                .map(|(k, _, _)| *k)
+            dict.iter()
+                .map(|(k, _, _)| k)
                 .filter(|k| !k.is_private())
                 .map(|k| vm.shapes.key_name(k).into_owned())
                 .filter(|k| zip_keyed_visible_key(k))

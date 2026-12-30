@@ -1824,7 +1824,7 @@ fn obj_keys(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
         if let Some(dict) = obj.dict() {
             let mut indices: Vec<u32> = Vec::new();
             let mut strings: Vec<crate::atom::PropertyKey> = Vec::new();
-            for &(k, _, desc) in &dict.entries {
+            for (k, _, desc) in dict.iter() {
                 if !desc.is_none_or(|d| d.attrs.enumerable) {
                     continue;
                 }
@@ -2214,9 +2214,9 @@ fn own_enumerable_keys_with_symbols(
         && let Some(o) = vm.heap.obj(bag)
     {
         if let Some(dict) = o.dict() {
-            for (k, _, desc) in &dict.entries {
+            for (k, _, desc) in dict.iter() {
                 if k.is_symbol() && desc.is_none_or(|d| d.attrs.enumerable) {
-                    keys.push(vm.shapes.key_name(*k).into_owned());
+                    keys.push(vm.shapes.key_name(k).into_owned());
                 }
             }
         } else {
@@ -3271,9 +3271,8 @@ fn apply_array_set_length(vm: &mut Vm, array_h: Handle, desc_val: JsValue) -> Ec
         let mut indices: Vec<(u32, String)> = match vm.heap.obj(bag) {
             Some(o) => {
                 if let Some(dict) = o.dict() {
-                    dict.entries
-                        .iter()
-                        .filter_map(|(k, _, _)| match *k {
+                    dict.iter()
+                        .filter_map(|(k, _, _)| match k {
                             crate::atom::PropertyKey::Index(i) if i >= new_len => {
                                 Some((i, i.to_string()))
                             }
@@ -3593,10 +3592,9 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
     Ok(match vm.heap.cell(h) {
         Some(CellRef::Object(o)) => {
             let mut keys: Vec<String> = if let Some(dict) = o.dict() {
-                dict.entries
-                    .iter()
+                dict.iter()
                     .filter(|(k, _, _)| !k.is_private() && !k.is_symbol())
-                    .map(|(k, _, _)| vm.shapes.key_name(*k))
+                    .map(|(k, _, _)| vm.shapes.key_name(k))
                     .filter(|k| !k.starts_with('\0'))
                     .map(std::borrow::Cow::into_owned)
                     .collect()
@@ -3655,8 +3653,8 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
                     }
                 };
                 if let Some(dict) = o.dict() {
-                    for (k, _, _) in &dict.entries {
-                        push_key(*k);
+                    for (k, _, _) in dict.iter() {
+                        push_key(k);
                     }
                 } else {
                     for k in vm.shapes.keys(o.shape()) {
@@ -3710,8 +3708,8 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
                     }
                 };
                 if let Some(dict) = o.dict() {
-                    for (k, _, _) in &dict.entries {
-                        push_key(*k);
+                    for (k, _, _) in dict.iter() {
+                        push_key(k);
                     }
                 } else {
                     for k in vm.shapes.keys(o.shape()) {
@@ -3733,8 +3731,8 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
                 && let Some(o) = vm.heap.obj(bag)
             {
                 if let Some(dict) = o.dict() {
-                    for (k, _, _) in &dict.entries {
-                        let name = vm.shapes.key_name(*k);
+                    for (k, _, _) in dict.iter() {
+                        let name = vm.shapes.key_name(k);
                         if !k.is_private()
                             && !k.is_symbol()
                             && !name.starts_with('\0')
@@ -3765,10 +3763,9 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
                     Some(o) => {
                         if let Some(dict) = o.dict() {
                             Some(
-                                dict.entries
-                                    .iter()
+                                dict.iter()
                                     .filter(|(k, _, _)| !k.is_private() && !k.is_symbol())
-                                    .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
+                                    .map(|(k, _, _)| vm.shapes.key_name(k).into_owned())
                                     .collect::<Vec<_>>(),
                             )
                         } else {
@@ -3807,10 +3804,9 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
                     Some(o) => {
                         if let Some(dict) = o.dict() {
                             Some(
-                                dict.entries
-                                    .iter()
+                                dict.iter()
                                     .filter(|(k, _, _)| !k.is_private() && !k.is_symbol())
-                                    .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
+                                    .map(|(k, _, _)| vm.shapes.key_name(k).into_owned())
                                     .collect::<Vec<_>>(),
                             )
                         } else {
@@ -3869,10 +3865,9 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
                 && let Some(o) = vm.heap.obj(bag)
             {
                 if let Some(dict) = o.dict() {
-                    dict.entries
-                        .iter()
+                    dict.iter()
                         .filter(|(k, _, _)| !k.is_private() && !k.is_symbol())
-                        .map(|(k, _, _)| vm.shapes.key_name(*k))
+                        .map(|(k, _, _)| vm.shapes.key_name(k))
                         .filter(|k| !k.starts_with('\0'))
                         .map(std::borrow::Cow::into_owned)
                         .collect()
@@ -4277,10 +4272,9 @@ fn obj_get_own_property_descriptors(
             let sym_keys: Vec<String> = match vm.heap.obj(target_h) {
                 Some(o) => {
                     if let Some(dict) = o.dict() {
-                        dict.entries
-                            .iter()
+                        dict.iter()
                             .filter(|(k, _, _)| k.is_symbol())
-                            .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
+                            .map(|(k, _, _)| vm.shapes.key_name(k).into_owned())
                             .collect()
                     } else {
                         vm.shapes
@@ -4370,10 +4364,9 @@ fn obj_get_own_property_descriptors(
                 let bag_keys: Vec<String> = match vm.heap.obj(bag) {
                     Some(o) => {
                         if let Some(dict) = o.dict() {
-                            dict.entries
-                                .iter()
+                            dict.iter()
                                 .filter(|(k, _, _)| !k.is_private())
-                                .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
+                                .map(|(k, _, _)| vm.shapes.key_name(k).into_owned())
                                 .collect()
                         } else {
                             vm.shapes
@@ -4503,10 +4496,9 @@ fn obj_get_own_property_symbols(
             && let Some(o) = vm.heap.obj(bag)
         {
             if let Some(dict) = o.dict() {
-                dict.entries
-                    .iter()
+                dict.iter()
                     .filter(|(k, _, _)| k.is_symbol())
-                    .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
+                    .map(|(k, _, _)| vm.shapes.key_name(k).into_owned())
                     .collect()
             } else {
                 vm.shapes
@@ -5233,8 +5225,7 @@ fn obj_is_sealed(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             } else if o.extensible() {
                 false
             } else if let Some(dict) = o.dict() {
-                dict.entries
-                    .iter()
+                dict.iter()
                     .filter(|(k, _, _)| !k.is_private())
                     .all(|(_, _, desc_opt)| desc_opt.is_some_and(|desc| !desc.attrs.configurable))
             } else {
@@ -5274,8 +5265,7 @@ fn obj_is_frozen(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<Js
             } else if o.extensible() {
                 false
             } else if let Some(dict) = o.dict() {
-                dict.entries
-                    .iter()
+                dict.iter()
                     .filter(|(k, _, _)| !k.is_private())
                     .all(|(_, _, desc_opt)| {
                         desc_opt.is_some_and(|desc| {
@@ -5538,10 +5528,9 @@ fn proxy_own_keys_all(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<String>> {
             Some(CellRef::Proxy(_)) => cur = th,
             Some(CellRef::Object(o)) => {
                 let keys = if let Some(dict) = o.dict() {
-                    dict.entries
-                        .iter()
+                    dict.iter()
                         .filter(|(k, _, _)| !k.is_private())
-                        .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
+                        .map(|(k, _, _)| vm.shapes.key_name(k).into_owned())
                         .collect()
                 } else {
                     vm.shapes

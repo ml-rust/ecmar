@@ -161,13 +161,13 @@ fn read_own_prop_with_getter(
                 let Some(idx) = dict.get_index_str(&vm.shapes.atoms, name) else {
                     return Ok(None);
                 };
-                if let Some((_, v, desc_opt)) = dict.entries.get(idx) {
+                if let Some((_, v, desc_opt)) = dict.get_entry(idx) {
                     if let Some(desc) = desc_opt
                         && let PropertyKind::Accessor { getter, .. } = desc.kind
                     {
                         (None, Some(getter))
                     } else {
-                        (Some(*v), None)
+                        (Some(v), None)
                     }
                 } else {
                     return Ok(None);

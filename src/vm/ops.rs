@@ -1442,14 +1442,14 @@ impl Vm {
                         let hit = if is_dict {
                             o.dict().zip(key).and_then(|(d, k)| {
                                 let idx = d.get_index(k)?;
-                                let (_, val, desc) = d.entries.get(idx)?;
+                                let (_, val, desc) = d.get_entry(idx)?;
                                 let is_data = !matches!(
                                     desc,
                                     Some(pd) if matches!(pd.kind, PropertyKind::Accessor { .. })
                                 );
                                 Some((
                                     idx as u32,
-                                    *val,
+                                    val,
                                     is_data,
                                     (d as *const crate::heap::DictProperties) as usize,
                                     d.version,
@@ -2671,13 +2671,13 @@ impl Vm {
         let (val, getter) = match self.heap.obj(handle) {
             Some(o) => {
                 if let Some(dict) = o.dict() {
-                    if let Some((_, v, desc_opt)) = dict.entries.get(slot as usize) {
+                    if let Some((_, v, desc_opt)) = dict.get_entry(slot as usize) {
                         if let Some(desc) = desc_opt
                             && let PropertyKind::Accessor { getter, .. } = desc.kind
                         {
                             (None, Some(getter))
                         } else {
-                            (Some(*v), None)
+                            (Some(v), None)
                         }
                     } else {
                         (None, None)
@@ -4189,7 +4189,7 @@ impl Vm {
                             }
                             let d = o.dict()?;
                             let idx = d.get_index(key)?;
-                            let (_, _, desc) = d.entries.get(idx)?;
+                            let (_, _, desc) = d.get_entry(idx)?;
                             let writable_data = match desc {
                                 Some(pd) => {
                                     matches!(pd.kind, PropertyKind::Data) && pd.attrs.writable
@@ -5976,7 +5976,7 @@ impl Vm {
             return 0;
         };
         if let Some(dict) = o.dict() {
-            dict.entries.len()
+            dict.len()
         } else {
             self.shapes.keys(o.shape()).len()
         }
@@ -6024,7 +6024,7 @@ impl Vm {
                 return Ok(false);
             }
             if let Some(dict) = o.dict() {
-                for &(k, v, desc_opt) in &dict.entries {
+                for (k, v, desc_opt) in dict.iter() {
                     if let PropertyKey::Index(i) = k
                         && i < u32::MAX
                     {
@@ -6124,9 +6124,8 @@ impl Vm {
         let mut indices: Vec<(usize, bool)> = match self.heap.obj(bag) {
             Some(o) => {
                 if let Some(dict) = o.dict() {
-                    dict.entries
-                        .iter()
-                        .filter_map(|(k, _, desc_opt)| match *k {
+                    dict.iter()
+                        .filter_map(|(k, _, desc_opt)| match k {
                             PropertyKey::Index(i) if (i as usize) >= new_len && i < u32::MAX => {
                                 let configurable = desc_opt.is_none_or(|d| d.attrs.configurable);
                                 Some((i as usize, configurable))
@@ -6487,14 +6486,13 @@ impl Vm {
         match self.heap.cell(handle) {
             Some(CellRef::Object(o)) => {
                 if let Some(dict) = o.dict() {
-                    dict.entries
-                        .iter()
+                    dict.iter()
                         .filter(|(k, _, desc)| {
                             !k.is_symbol()
                                 && !k.is_private()
                                 && desc.is_none_or(|d| d.attrs.enumerable)
                         })
-                        .map(|(k, _, _)| self.shapes.key_name(*k).into_owned())
+                        .map(|(k, _, _)| self.shapes.key_name(k).into_owned())
                         .collect()
                 } else {
                     self.shapes
@@ -6633,8 +6631,8 @@ impl Vm {
             PropertyKey::String(_) => strings.push(self.shapes.key_name(k).into_owned()),
         };
         if let Some(dict) = o.dict() {
-            for (k, _, _) in &dict.entries {
-                push_key(*k);
+            for (k, _, _) in dict.iter() {
+                push_key(k);
             }
         } else {
             for (idx, k) in self.shapes.keys(o.shape()).iter().enumerate() {
@@ -6917,12 +6915,12 @@ impl Vm {
         let mut indices: Vec<(u32, bool)> = Vec::new();
         let mut strings: Vec<(String, bool)> = Vec::new();
         if let Some(dict) = o.dict() {
-            for (k, _, desc) in &dict.entries {
+            for (k, _, desc) in dict.iter() {
                 let enumerable = desc.is_none_or(|d| d.attrs.enumerable);
-                match *k {
+                match k {
                     PropertyKey::Index(i) => indices.push((i, enumerable)),
                     PropertyKey::String(_) => {
-                        strings.push((self.shapes.key_name(*k).into_owned(), enumerable));
+                        strings.push((self.shapes.key_name(k).into_owned(), enumerable));
                     }
                     PropertyKey::Symbol(_) | PropertyKey::Private(_) => {}
                 }

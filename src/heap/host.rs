@@ -450,7 +450,7 @@ fn visit_object_sparse<V: CellEdgeVisitor>(tables: &SideTables, cell: u32, visit
     if !tables.dict_props.is_empty()
         && let Some(dict) = tables.dict_props.get(&cell)
     {
-        for &(key, val, ref desc_opt) in &dict.entries {
+        for (key, val, desc_opt) in dict.iter() {
             visit_js_value(visitor, EdgeDesc::DictKey(key), val);
             if let Some(desc) = desc_opt
                 && let PropertyKind::Accessor { getter, setter } = desc.kind

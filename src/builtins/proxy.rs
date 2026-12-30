@@ -989,10 +989,9 @@ fn collect_obj_all_own_keys(vm: &Vm, h: Handle) -> Vec<String> {
     };
     if let Some(dict) = o.dict() {
         return dict
-            .entries
             .iter()
             .filter(|(k, _, _)| !k.is_private())
-            .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
+            .map(|(k, _, _)| vm.shapes.key_name(k).into_owned())
             .filter(|k| is_user_own_key(k))
             .collect();
     }

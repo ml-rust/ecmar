@@ -7045,7 +7045,7 @@ impl Vm {
         if flags.contains(crate::gc::CellFlags::DICT_MODE) {
             let dict = self.heap.side_tables().dict_props.get(&cell)?;
             let idx = dict.get_index(key)?;
-            let (_, _, opt_desc) = dict.entries.get(idx)?;
+            let (_, _, opt_desc) = dict.get_entry(idx)?;
             let desc = opt_desc.unwrap_or_else(crate::property::PropertyDescriptor::data_default);
             let is_writable = match desc.kind {
                 crate::property::PropertyKind::Data => {
@@ -8174,7 +8174,7 @@ impl Vm {
             return false;
         }
         if let Some(dict) = o.dict() {
-            dict.entries.is_empty()
+            dict.is_empty()
         } else {
             self.shapes.keys(o.shape()).is_empty()
         }
@@ -13424,7 +13424,7 @@ impl Vm {
                         if let Some(d) = o.dict()
                             && let Some(k) = key
                             && let Some(idx) = d.get_index(k)
-                            && let Some((_, val, desc)) = d.entries.get(idx)
+                            && let Some((_, val, desc)) = d.get_entry(idx)
                         {
                             if matches!(
                                 desc,

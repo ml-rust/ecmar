@@ -521,10 +521,10 @@ impl Vm {
                 break;
             };
             if let Some(dict) = obj.dict() {
-                if dict.entries.iter().any(|(k, _, desc)| {
+                if dict.iter().any(|(k, _, desc)| {
                     desc.is_none_or(|d| d.attrs.enumerable)
                         && matches!(
-                            *k,
+                            k,
                             crate::atom::PropertyKey::Index(_)
                                 | crate::atom::PropertyKey::String(_)
                         )

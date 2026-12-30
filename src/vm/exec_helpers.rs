@@ -7818,10 +7818,10 @@ impl Vm {
         let obj_clean = match self.cur_realm.object_proto.and_then(|h| self.heap.cell(h)) {
             Some(CellRef::Object(o)) => {
                 if let Some(dict) = o.dict() {
-                    dict.entries.iter().all(|(k, v, desc)| {
+                    dict.iter().all(|(k, v, desc)| {
                         v.is_empty()
                             || k.is_private()
-                            || self.shapes.key_name(*k) == "__proto__"
+                            || self.shapes.key_name(k) == "__proto__"
                             || desc.is_none_or(|d| {
                                 matches!(d.kind, crate::property::PropertyKind::Data)
                                     && d.attrs.writable
@@ -7846,7 +7846,7 @@ impl Vm {
         let arr_clean = match self.cur_realm.array_proto.and_then(|h| self.heap.cell(h)) {
             Some(CellRef::Object(o)) => {
                 if let Some(dict) = o.dict() {
-                    dict.entries.iter().all(|(k, v, desc)| {
+                    dict.iter().all(|(k, v, desc)| {
                         v.is_empty()
                             || k.is_symbol()
                             || k.is_private()

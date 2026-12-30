@@ -1359,9 +1359,9 @@ fn own_enumerable_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
         && let Some(o) = vm.heap.obj(h)
     {
         if let Some(dict) = o.dict() {
-            for (k, _, desc) in &dict.entries {
+            for (k, _, desc) in dict.iter() {
                 if k.is_symbol() && desc.is_none_or(|d| d.attrs.enumerable) {
-                    keys.push(vm.shapes.key_name(*k).into_owned());
+                    keys.push(vm.shapes.key_name(k).into_owned());
                 }
             }
         } else {

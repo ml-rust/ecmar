@@ -552,8 +552,19 @@ pub const DICT_MODE_THRESHOLD: usize = 64;
 /// dictionary mode, preserving prototype-chain ICs and `FastSlotMeta` on built-in prototypes.
 pub const PROTO_DICT_MODE_THRESHOLD: usize = 128;
 
-/// Entry stored in [`DictProperties::entries`].
-pub type DictEntry = (PropertyKey, JsValue, Option<PropertyDescriptor>);
+/// Slot stored in [`DictProperties::entries`].
+///
+/// `#[repr(C)]` keeps [`Self::value`] at a fixed offset for inline JIT dictionary loads/stores.
+/// Tombstones left by [`DictProperties::remove`] set `entry = None` and `value = JsValue::UNDEFINED`
+/// so GC never retains deleted values while keeping existing entry indices stable until compaction.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DictSlot {
+    /// Entry value at a fixed offset for inline JIT dictionary loads/stores.
+    pub value: JsValue,
+    /// Present entry key and descriptor, or `None` for a tombstone.
+    pub entry: Option<(PropertyKey, Option<PropertyDescriptor>)>,
+}
 
 /// Sentinel `atom_plus1` marking a removed entry in [`DictProperties::fast_slots`].
 ///
@@ -602,8 +613,10 @@ pub struct DictProperties {
     pub fast_ok: u8,
     /// Explicit padding to keep `#[repr(C)]` layout stable.
     pub _fast_pad: [u8; 3],
-    /// Insertion-ordered `(key, value, optional_descriptor)` entries.
-    pub entries: Vec<DictEntry>,
+    /// Insertion-ordered slots (with `entry == None` tombstones left by `remove`).
+    entries: Vec<DictSlot>,
+    /// Number of live (non-tombstone) entries currently in `entries`.
+    live_count: usize,
     /// Index into `entries` keyed by property key for O(1) lookup.
     pub index: FxHashMap<PropertyKey, usize>,
     /// Flat open-addressed string-atom probe table for inline JIT `GetIndex`.
@@ -628,15 +641,89 @@ impl DictProperties {
     /// Byte stride of each [`DictFastSlot`].
     pub const FAST_SLOT_STRIDE: usize = 8;
     /// Byte stride of each entry in `entries`.
-    pub const ENTRY_STRIDE: usize = std::mem::size_of::<DictEntry>();
-    /// Byte offset of the `JsValue` field inside each [`DictEntry`].
-    pub const ENTRY_VALUE_OFFSET: usize = std::mem::offset_of!(DictEntry, 1);
+    pub const ENTRY_STRIDE: usize = std::mem::size_of::<DictSlot>();
+    /// Byte offset of the `JsValue` field inside each [`DictSlot`].
+    pub const ENTRY_VALUE_OFFSET: usize = std::mem::offset_of!(DictSlot, value);
+
+    /// Creates an empty dictionary with pre-allocated capacity for `cap` entries.
+    pub fn with_capacity(cap: usize) -> Self {
+        let mut dict = Self {
+            version: 1,
+            entries_ptr: 0,
+            fast_ptr: 0,
+            fast_mask: 0,
+            fast_ok: 0,
+            _fast_pad: [0; 3],
+            entries: Vec::with_capacity(cap),
+            live_count: 0,
+            index: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            fast_slots: Vec::new(),
+            fast_live: 0,
+            fast_tombstones: 0,
+        };
+        dict.bump_version();
+        dict
+    }
 
     /// Bumps `version` and refreshes `entries_ptr` after a structural or metadata change.
     #[inline]
     pub fn bump_version(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.entries_ptr = self.entries.as_ptr() as usize;
+    }
+
+    /// Returns `(entries_ptr, raw_len)` for cached JIT global dictionary bounds checks.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn entries_ptr_len(&self) -> (*mut u8, u32) {
+        (
+            self.entries.as_ptr().cast_mut().cast::<u8>(),
+            self.entries.len() as u32,
+        )
+    }
+
+    /// Returns an iterator over live `(key, value, optional_descriptor)` entries in insertion order.
+    #[inline]
+    pub fn iter(
+        &self,
+    ) -> impl Iterator<Item = (PropertyKey, JsValue, Option<PropertyDescriptor>)> + '_ {
+        self.entries.iter().filter_map(|slot| {
+            let (k, desc) = slot.entry?;
+            Some((k, slot.value, desc))
+        })
+    }
+
+    /// Returns a mutable iterator over live `(key, &mut optional_descriptor)` entries.
+    #[inline]
+    pub fn iter_mut_desc(
+        &mut self,
+    ) -> impl Iterator<Item = (PropertyKey, &mut Option<PropertyDescriptor>)> + '_ {
+        self.entries.iter_mut().filter_map(|slot| {
+            let (k, desc) = slot.entry.as_mut()?;
+            Some((*k, desc))
+        })
+    }
+
+    /// Returns `(key, value, optional_descriptor)` at raw index `idx`, if in bounds and live.
+    #[inline]
+    pub fn get_entry(
+        &self,
+        idx: usize,
+    ) -> Option<(PropertyKey, JsValue, Option<PropertyDescriptor>)> {
+        let slot = self.entries.get(idx)?;
+        let (k, desc) = slot.entry?;
+        Some((k, slot.value, desc))
+    }
+
+    /// Returns `(key, &mut value, &mut optional_descriptor)` at raw index `idx`, if in bounds and live.
+    #[inline]
+    pub fn get_entry_mut(
+        &mut self,
+        idx: usize,
+    ) -> Option<(PropertyKey, &mut JsValue, &mut Option<PropertyDescriptor>)> {
+        let slot = self.entries.get_mut(idx)?;
+        let (k, desc) = slot.entry.as_mut()?;
+        Some((*k, &mut slot.value, desc))
     }
 
     /// Returns `atom.0 + 1` if `(key, desc)` is eligible for `fast_slots`.
@@ -675,21 +762,23 @@ impl DictProperties {
 
     /// Rebuilds the flat probe table for own data string properties.
     pub fn rebuild_fast_slots(&mut self) {
-        if self.entries.is_empty() || self.fast_ok == 0 {
+        if self.live_count == 0 || self.fast_ok == 0 {
             self.clear_fast_slots();
             return;
         }
         let cap = self
-            .entries
-            .len()
+            .live_count
             .saturating_mul(2)
             .next_power_of_two()
             .max(16);
         let mut table = vec![DictFastSlot::default(); cap];
         let mask = (cap - 1) as u32;
         let mut live = 0u32;
-        for (idx, (k, _, desc)) in self.entries.iter().enumerate() {
-            if let Some(atom_p1) = Self::fast_atom_plus1(*k, *desc) {
+        for (idx, entry_slot) in self.entries.iter().enumerate() {
+            let Some((k, desc)) = entry_slot.entry else {
+                continue;
+            };
+            if let Some(atom_p1) = Self::fast_atom_plus1(k, desc) {
                 let mut slot = atom_p1.wrapping_mul(0x9E37_79B1) & mask;
                 while table.get(slot as usize).is_some_and(|s| s.atom_plus1 != 0) {
                     slot = slot.wrapping_add(1) & mask;
@@ -805,7 +894,8 @@ impl DictProperties {
     #[inline]
     pub fn get(&self, key: PropertyKey) -> Option<(JsValue, Option<PropertyDescriptor>)> {
         let idx = *self.index.get(&key)?;
-        self.entries.get(idx).map(|(_, v, d)| (*v, *d))
+        let (_, v, d) = self.get_entry(idx)?;
+        Some((v, d))
     }
 
     /// Returns `(value, optional_descriptor)` for a string-encoded key, if present.
@@ -822,7 +912,8 @@ impl DictProperties {
     #[inline]
     pub fn get_value(&self, key: PropertyKey) -> Option<JsValue> {
         let idx = *self.index.get(&key)?;
-        self.entries.get(idx).map(|(_, v, _)| *v)
+        let (_, v, _) = self.get_entry(idx)?;
+        Some(v)
     }
 
     /// Inserts or updates `key`, returning `(entry_index, was_new)`.
@@ -836,12 +927,12 @@ impl DictProperties {
             let mut desc_changed = false;
             let mut old_fast = None;
             let mut new_fast = None;
-            if let Some(entry) = self.entries.get_mut(idx) {
-                entry.1 = value;
-                if entry.2 != desc {
-                    old_fast = Self::fast_atom_plus1(key, entry.2);
+            if let Some((_, v, d)) = self.get_entry_mut(idx) {
+                *v = value;
+                if *d != desc {
+                    old_fast = Self::fast_atom_plus1(key, *d);
                     new_fast = Self::fast_atom_plus1(key, desc);
-                    entry.2 = desc;
+                    *d = desc;
                     desc_changed = true;
                 }
             }
@@ -870,7 +961,11 @@ impl DictProperties {
         }
         let idx = self.entries.len();
         self.index.insert(key, idx);
-        self.entries.push((key, value, desc));
+        self.entries.push(DictSlot {
+            value,
+            entry: Some((key, desc)),
+        });
+        self.live_count = self.live_count.saturating_add(1);
         self.bump_version();
         if self.fast_ok != 0 {
             if self.fast_slots_need_rebuild() {
@@ -882,49 +977,90 @@ impl DictProperties {
         (idx, true)
     }
 
+    /// Compacts tombstones out of `entries` in place, rebuilding `index` and `fast_slots`.
+    fn compact(&mut self) {
+        let mut write = 0usize;
+        for read in 0..self.entries.len() {
+            let slot = self.entries[read];
+            if let Some((k, _)) = slot.entry {
+                if write != read {
+                    self.entries[write] = slot;
+                }
+                if let Some(idx_slot) = self.index.get_mut(&k) {
+                    *idx_slot = write;
+                }
+                write += 1;
+            }
+        }
+        self.entries.truncate(write);
+        self.live_count = write;
+        self.entries_ptr = self.entries.as_ptr() as usize;
+        if self.fast_ok != 0 {
+            self.rebuild_fast_slots();
+        }
+    }
+
     /// Removes `key` while preserving insertion order of remaining entries.
+    ///
+    /// Leaves a tombstone in O(1) for non-tail deletions and compacts once at least
+    /// half of `entries` are tombstones (with at least 16 raw slots).
     pub fn remove(&mut self, key: PropertyKey) -> Option<(JsValue, Option<PropertyDescriptor>)> {
         let idx = self.index.remove(&key)?;
-        let is_last = idx + 1 == self.entries.len();
-        let (_, val, desc) = if is_last {
-            self.entries.pop()?
-        } else {
-            let removed = self.entries.remove(idx);
-            for (k, _, _) in self.entries.iter().skip(idx) {
-                if let Some(slot) = self.index.get_mut(k) {
-                    *slot = slot.saturating_sub(1);
-                }
+        let slot = self.entries.get_mut(idx)?;
+        let (_, desc) = slot.entry.take()?;
+        let val = std::mem::take(&mut slot.value);
+        self.live_count = self.live_count.saturating_sub(1);
+
+        let mut compacted = false;
+        if self.live_count == 0 {
+            self.entries.clear();
+        } else if idx + 1 == self.entries.len() {
+            while self.entries.last().is_some_and(|s| s.entry.is_none()) {
+                self.entries.pop();
             }
-            removed
-        };
+        } else if self.entries.len() >= 16
+            && self.live_count.saturating_mul(2) <= self.entries.len()
+        {
+            self.compact();
+            compacted = true;
+        }
+
         self.bump_version();
-        if self.fast_ok != 0 {
-            if self.entries.is_empty() {
+        if self.fast_ok != 0 && !compacted {
+            if self.live_count == 0 {
                 self.clear_fast_slots();
-            } else if is_last {
-                if let Some(atom_p1) = Self::fast_atom_plus1(key, desc) {
-                    self.remove_fast_slot(atom_p1);
-                    if self.fast_slots_need_rebuild() {
-                        self.rebuild_fast_slots();
-                    }
+            } else if let Some(atom_p1) = Self::fast_atom_plus1(key, desc) {
+                self.remove_fast_slot(atom_p1);
+                if self.fast_slots_need_rebuild() {
+                    self.rebuild_fast_slots();
                 }
-            } else {
-                self.rebuild_fast_slots();
             }
         }
         Some((val, desc))
     }
 
-    /// Returns the number of entries in this dictionary, private names included.
+    /// Returns the number of live entries in this dictionary, private names included.
+    #[inline]
+    pub fn live_len(&self) -> usize {
+        self.live_count
+    }
+
+    /// Returns the number of live entries in this dictionary, private names included.
     #[inline]
     pub fn len(&self) -> usize {
+        self.live_count
+    }
+
+    /// Returns the backing entry-vec length including tombstones (for accounting and bounds).
+    #[inline]
+    pub fn raw_len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Returns `true` if this dictionary contains no entries.
+    /// Returns `true` if this dictionary contains no live entries.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.live_count == 0
     }
 }
 
@@ -1031,10 +1167,9 @@ impl JsObject {
     pub fn key_names(&self, shapes: &ShapeTable) -> Vec<String> {
         match self.dict.as_ref() {
             Some(dict) => dict
-                .entries
                 .iter()
                 .filter(|(k, _, _)| !k.is_private())
-                .map(|(k, _, _)| shapes.key_name(*k).into_owned())
+                .map(|(k, _, _)| shapes.key_name(k).into_owned())
                 .collect(),
             None => shapes
                 .keys(self.shape)
@@ -1051,10 +1186,9 @@ impl JsObject {
     pub fn key_descs(&self, shapes: &ShapeTable) -> Vec<(PropertyKey, PropertyDescriptor)> {
         match self.dict.as_ref() {
             Some(dict) => dict
-                .entries
                 .iter()
                 .filter(|(k, _, _)| !k.is_private())
-                .map(|(k, _, d)| (*k, d.unwrap_or_else(PropertyDescriptor::data_default)))
+                .map(|(k, _, d)| (k, d.unwrap_or_else(PropertyDescriptor::data_default)))
                 .collect(),
             None => shapes
                 .keys(self.shape)
@@ -2598,7 +2732,7 @@ impl HeapObject {
                 }
             },
             Self::Object(o) => o.dict.as_ref().map_or(0, |d| {
-                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+                arena_store::dict_side_cost(d.raw_len(), d.fast_slots.capacity())
             }),
             Self::Array(a) => arena_store::array_side_cost(a.len()),
             Self::Function(f) => f
@@ -2884,7 +3018,7 @@ impl Heap {
             return;
         };
         dict.fast_ok = u8::from(fast_ok);
-        if fast_ok && dict.fast_ptr == 0 && !dict.entries.is_empty() {
+        if fast_ok && dict.fast_ptr == 0 && !dict.is_empty() {
             dict.rebuild_fast_slots();
         } else if !fast_ok && dict.fast_ptr != 0 {
             dict.clear_fast_slots();
@@ -2911,8 +3045,9 @@ impl Heap {
             && self.gc.flags(cell).contains(CellFlags::DICT_MODE)
             && let Some(dict) = self.tables.dict_props.get(&cell)
         {
-            self.root_global_dict_ptr = dict.entries.as_ptr().cast_mut().cast::<u8>();
-            self.root_global_dict_len = dict.entries.len() as u32;
+            let (ptr, len) = dict.entries_ptr_len();
+            self.root_global_dict_ptr = ptr;
+            self.root_global_dict_len = len;
             return;
         }
         self.root_global_dict_ptr = std::ptr::null_mut();
@@ -6561,8 +6696,8 @@ impl Heap {
             let slot_count = dict.map_or(0, |d| d.len());
             let existing = dict.and_then(|d| d.get_index(key).map(|i| i as u32));
             let writable = existing
-                .and_then(|i| dict.and_then(|d| d.entries.get(i as usize)))
-                .and_then(|e| e.2)
+                .and_then(|i| dict.and_then(|d| d.get_entry(i as usize)))
+                .and_then(|(_, _, desc)| desc)
                 .is_none_or(|d| matches!(d.kind, PropertyKind::Data) && d.attrs.writable);
             (slot_count, existing, writable)
         } else {
@@ -6577,9 +6712,9 @@ impl Heap {
             }
             if is_dict {
                 if let Some(dict) = self.tables.dict_props.get_mut(&cell)
-                    && let Some(entry) = dict.entries.get_mut(slot as usize)
+                    && let Some((_, v, _)) = dict.get_entry_mut(slot as usize)
                 {
-                    entry.1 = value;
+                    *v = value;
                 }
                 self.gc.barrier(cell);
                 self.note_global_value_change(cell);
@@ -6600,7 +6735,7 @@ impl Heap {
         }
         if is_dict {
             let old_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
-                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+                arena_store::dict_side_cost(d.raw_len(), d.fast_slots.capacity())
             });
             self.check_budget(VALUE_BYTES)?;
             let dict = self.tables.dict_props.entry(cell).or_default();
@@ -6609,7 +6744,7 @@ impl Heap {
                 self.sync_dict_cell_meta(cell);
             }
             let new_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
-                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+                arena_store::dict_side_cost(d.raw_len(), d.fast_slots.capacity())
             });
             if new_cost >= old_cost {
                 self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
@@ -6659,20 +6794,7 @@ impl Heap {
         let shape = ShapeId(self.gc.shape(cell));
         let keys = shapes.keys(shape);
         let attrs = shapes.attrs(shape);
-        let mut dict = Box::new(DictProperties {
-            version: 1,
-            entries_ptr: 0,
-            fast_ptr: 0,
-            fast_mask: 0,
-            fast_ok: 0,
-            _fast_pad: [0; 3],
-            entries: Vec::with_capacity(keys.len()),
-            index: FxHashMap::with_capacity_and_hasher(keys.len(), Default::default()),
-            fast_slots: Vec::new(),
-            fast_live: 0,
-            fast_tombstones: 0,
-        });
-        dict.bump_version();
+        let mut dict = Box::new(DictProperties::with_capacity(keys.len()));
         for (i, (&k, &a)) in keys.iter().zip(attrs.iter()).enumerate() {
             let slot = i as u32;
             let val =
@@ -6706,7 +6828,7 @@ impl Heap {
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::DICT_MODE, true);
         self.sync_dict_cell_meta(cell);
         let dict_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
-            arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+            arena_store::dict_side_cost(d.raw_len(), d.fast_slots.capacity())
         });
         self.side_bytes = self.side_bytes.saturating_add(dict_cost);
         self.gc.barrier(cell);
@@ -6728,7 +6850,7 @@ impl Heap {
         }
         self.convert_cell_to_dict(cell, shapes);
         let old_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
-            arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+            arena_store::dict_side_cost(d.raw_len(), d.fast_slots.capacity())
         });
         let dict = self.tables.dict_props.entry(cell).or_default();
         let (entry, _) = dict.insert(key, value, desc);
@@ -6736,7 +6858,7 @@ impl Heap {
             self.sync_dict_cell_meta(cell);
         }
         let new_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
-            arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+            arena_store::dict_side_cost(d.raw_len(), d.fast_slots.capacity())
         });
         if new_cost >= old_cost {
             self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
@@ -6909,8 +7031,8 @@ impl Heap {
             let dict = self.tables.dict_props.get(&cell);
             let existing = dict.and_then(|d| d.get_index(key).map(|i| i as u32));
             let (ev, ed) = existing
-                .and_then(|i| dict.and_then(|d| d.entries.get(i as usize)))
-                .map_or((JsValue::undefined(), None), |(_, v, d)| (*v, *d));
+                .and_then(|i| dict.and_then(|d| d.get_entry(i as usize)))
+                .map_or((JsValue::undefined(), None), |(_, v, d)| (v, d));
             (dict.map_or(0, |d| d.len()), existing, ed, ev)
         } else {
             let slot_count = self.gc.read(cell, arena_store::OBJ_SLOT_LEN_OFFSET) as usize;
@@ -6975,7 +7097,7 @@ impl Heap {
         let stored_desc = desc.is_non_default().then_some(desc);
         if is_dict {
             let old_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
-                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+                arena_store::dict_side_cost(d.raw_len(), d.fast_slots.capacity())
             });
             if existing_slot.is_none() {
                 self.check_budget(VALUE_BYTES)?;
@@ -6986,7 +7108,7 @@ impl Heap {
                 self.sync_dict_cell_meta(cell);
             }
             let new_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
-                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+                arena_store::dict_side_cost(d.raw_len(), d.fast_slots.capacity())
             });
             if new_cost >= old_cost {
                 self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
@@ -7088,8 +7210,8 @@ impl Heap {
             self.tables
                 .dict_props
                 .get(&cell)
-                .and_then(|d| d.entries.get(slot as usize))
-                .and_then(|e| e.2)
+                .and_then(|d| d.get_entry(slot as usize))
+                .and_then(|(_, _, desc)| desc)
                 .is_none_or(|desc| desc.attrs.enumerable)
         } else {
             shapes
@@ -7134,7 +7256,7 @@ impl Heap {
         let done = if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
             match self.tables.dict_props.get_mut(&cell).and_then(|dict| {
                 let i = dict.get_index(key)?;
-                let d = dict.entries.get_mut(i)?.2.as_mut()?;
+                let d = dict.get_entry_mut(i)?.2.as_mut()?;
                 if matches!(d.kind, PropertyKind::Accessor { .. }) {
                     d.kind = PropertyKind::Accessor {
                         getter: pair.getter,
@@ -7234,12 +7356,11 @@ impl Heap {
                 return Vec::new();
             };
             return dict
-                .entries
                 .iter()
                 .map(|(k, v, desc_opt)| {
                     (
-                        *k,
-                        *v,
+                        k,
+                        v,
                         desc_opt.unwrap_or_else(PropertyDescriptor::data_default),
                     )
                 })
@@ -7305,12 +7426,13 @@ impl Heap {
                 return Ok(false);
             }
             let old_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
-                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+                arena_store::dict_side_cost(d.raw_len(), d.fast_slots.capacity())
             });
             if let Some(dict) = self.tables.dict_props.get_mut(&cell)
                 && dict.remove(key).is_some()
             {
-                let new_cost = arena_store::dict_side_cost(dict.len(), dict.fast_slots.capacity());
+                let new_cost =
+                    arena_store::dict_side_cost(dict.raw_len(), dict.fast_slots.capacity());
                 if new_cost >= old_cost {
                     self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
                 } else {
@@ -7440,7 +7562,7 @@ impl Heap {
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::EXTENSIBLE, false);
         if self.gc.flags(cell).contains(CellFlags::DICT_MODE) {
             if let Some(dict) = self.tables.dict_props.get_mut(&cell) {
-                for (k, _, desc_opt) in &mut dict.entries {
+                for (k, desc_opt) in dict.iter_mut_desc() {
                     if k.is_private() {
                         continue;
                     }
@@ -7916,18 +8038,18 @@ impl Heap {
         }
         let wrote = match self.tables.dict_props.get_mut(&cell).and_then(|dict| {
             let i = dict.get_index(key)?;
-            dict.entries.get_mut(i)
+            dict.get_entry_mut(i)
         }) {
-            Some(entry)
+            Some((_, v, desc))
                 if matches!(
-                    entry.2,
+                    *desc,
                     Some(PropertyDescriptor {
                         kind: PropertyKind::Data,
                         attrs: PropertyAttributes { writable: true, .. },
                     })
                 ) =>
             {
-                entry.1 = value;
+                *v = value;
                 true
             }
             _ => false,
@@ -9174,8 +9296,8 @@ mod tests {
             }
             assert_eq!(dict.fast_live, live_count, "fast_live drift");
             assert_eq!(dict.fast_tombstones, tomb_count, "fast_tombstones drift");
-            assert_eq!(dict.entries.len(), dict.index.len(), "entries/index len");
-            if dict.entries.is_empty() {
+            assert_eq!(dict.live_len(), dict.index.len(), "entries/index len");
+            if dict.is_empty() {
                 assert!(dict.fast_slots.is_empty());
                 assert_eq!(dict.fast_ptr, 0);
                 assert_eq!(dict.fast_mask, 0);
@@ -9187,14 +9309,15 @@ mod tests {
             for &key in universe {
                 let expected = dict.index.get(&key).copied().filter(|&idx| {
                     matches!(key, PropertyKey::String(a) if a.0 < u32::MAX - 1)
-                        && dict.entries[idx]
-                            .2
+                        && dict
+                            .get_entry(idx)
+                            .and_then(|(_, _, d)| d)
                             .is_none_or(|d| matches!(d.kind, PropertyKind::Data))
                 });
                 let got = probe_fast(dict, key);
                 assert_eq!(got, expected, "probe mismatch for {key:?}");
                 if let Some(idx) = expected {
-                    assert_eq!(dict.entries[idx].0, key);
+                    assert_eq!(dict.get_entry(idx).expect("live entry").0, key);
                 }
             }
         }
@@ -9247,7 +9370,7 @@ mod tests {
         assert_invariants(&dict, &universe);
 
         // Deleting the last entry pops and tombstones without rebuilding.
-        let last_key = dict.entries.last().expect("non-empty").0;
+        let last_key = dict.iter().last().expect("non-empty").0;
         let ptr_before = dict.fast_ptr;
         dict.remove(last_key);
         assert_eq!(dict.fast_ptr, ptr_before);
@@ -9272,13 +9395,14 @@ mod tests {
                     dict.insert(key, JsValue::from_int(step as i32), None);
                 }
                 // Delete random key (first, middle, or last).
-                3..=4 if !dict.entries.is_empty() => {
+                3..=4 if !dict.is_empty() => {
+                    let live_keys: Vec<PropertyKey> = dict.iter().map(|(k, _, _)| k).collect();
                     let pick = match next_u32() % 3 {
                         0 => 0,
-                        1 => dict.entries.len() / 2,
-                        _ => dict.entries.len() - 1,
+                        1 => live_keys.len() / 2,
+                        _ => live_keys.len() - 1,
                     };
-                    let target = dict.entries[pick].0;
+                    let target = live_keys[pick];
                     dict.remove(target);
                 }
                 // Data -> accessor (or update accessor).

@@ -970,11 +970,9 @@ pub extern "C" fn jit_ic_check_global_var_ptr(
                 let cell = gt.index();
                 vm.heap.side_tables().dict_props.get(&cell).map(|d| {
                     // SAFETY: `idx` comes from `dict.get_index(key)` which is in bounds.
+                    let (base_ptr, _) = d.entries_ptr_len();
                     unsafe {
-                        d.entries
-                            .as_ptr()
-                            .cast_mut()
-                            .cast::<u8>()
+                        base_ptr
                             .add(idx as usize * crate::heap::DictProperties::ENTRY_STRIDE)
                             .add(crate::heap::DictProperties::ENTRY_VALUE_OFFSET)
                             .cast::<u64>()
@@ -6846,9 +6844,8 @@ fn object_has_no_indexed_props(vm: &Vm, obj_h: Handle) -> bool {
         return false;
     };
     if let Some(dict) = o.dict() {
-        dict.entries.iter().all(|(k, v, _)| {
-            v.is_empty()
-                || crate::atom::parse_array_index(vm.shapes.key_name(*k).as_ref()).is_none()
+        dict.iter().all(|(k, v, _)| {
+            v.is_empty() || crate::atom::parse_array_index(vm.shapes.key_name(k).as_ref()).is_none()
         })
     } else {
         vm.shapes
