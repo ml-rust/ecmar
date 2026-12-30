@@ -342,7 +342,7 @@ impl<'a> Parser<'a> {
         }
         if self.in_class_field_init && name == "arguments" {
             return Err(EcmaError::SyntaxError(
-                "'arguments' is not allowed in class field initializer".into(),
+                "'arguments' is not allowed in class field initializer or static block".into(),
             ));
         }
         if self.is_strict && is_strict_mode_reserved_word(name) {

@@ -2511,11 +2511,12 @@ impl Compiler {
                 .unwrap_or((effective_super.is_some(), false, false, false))
         } else {
             let is_field_init = func.name.as_deref() == Some("<field_init>");
+            let is_static_init = func.name.as_deref() == Some("<static_init>");
             (
                 effective_super.is_some() || is_field_init,
                 is_derived_ctor_return && !is_field_init,
                 true,
-                is_field_init,
+                is_field_init || is_static_init,
             )
         };
         let eval_has_non_simple_params = func
@@ -4213,9 +4214,6 @@ impl Compiler {
                 if let Some(proto) = c.finished.last_mut() {
                     proto.eval_allow_super_property = true;
                     proto.eval_allow_new_target = true;
-                    if !static_fields.is_empty() && class.static_blocks.is_empty() {
-                        proto.eval_in_class_field_init = true;
-                    }
                 }
                 let ignore_dst = c.alloc_temp()?;
                 let call_ic_idx = c.cur_mut()?.alloc_call_ic();

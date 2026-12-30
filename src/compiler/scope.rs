@@ -297,7 +297,7 @@ pub(super) struct FuncState {
     pub(super) eval_allow_super_call: bool,
     /// Whether direct `eval` inside this function allows `new.target`.
     pub(super) eval_allow_new_target: bool,
-    /// Whether direct `eval` inside this function runs inside a class field initializer.
+    /// Whether direct `eval` inside this function runs inside a class field initializer or `static` block.
     pub(super) eval_in_class_field_init: bool,
     /// True while compiling a class `<static_init>` body executed synchronously during class definition.
     pub(super) is_static_init: bool,
