@@ -8351,12 +8351,72 @@ fn exec_to_array(
         vm.cur_realm.regexp_fast.put_spans(spans);
         return Ok((JsValue::null(), false));
     }
-    let (info, has_indices) = match vm.heap.regexp(h) {
-        Some(re) => (Arc::clone(&re.info), re.flags.contains('d')),
+    let (has_indices, has_named_groups) = match vm.heap.regexp(h) {
+        Some(re) => (re.flags.contains('d'), re.info.groups.is_some()),
+        None => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
+    };
+    let (start, end) = spans.first().copied().flatten().unwrap_or_default();
+    // Fast inline path: ASCII subject, no `d` indices, no named groups, fits inline array.
+    if matches!(
+        subject_cache,
+        crate::builtins::regexp_fast::CachedSubject::Ascii
+    ) && !has_indices
+        && !has_named_groups
+        && spans.len() <= crate::heap::arena_store::INLINE_ARRAY_CAP
+    {
+        let sh = s_val
+            .as_handle()
+            .filter(|h| h.kind() == crate::value::HeapKind::String)
+            .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
+        let total_len = vm.heap.string_as_flat_str(sh).map(str::len);
+        let mark = vm.save_roots();
+        vm.push_root(s_val);
+        let mut bits = [JsValue::undefined().to_bits(); crate::heap::arena_store::INLINE_ARRAY_CAP];
+        let span_len = spans.len();
+        let build_res = (|| -> EcmaResult<Handle> {
+            for (i, span) in spans.iter().enumerate() {
+                if let Some((a, b)) = *span {
+                    let len = b.saturating_sub(a);
+                    let val = if len == 0 {
+                        vm.heap.alloc_inline_ascii(b"").map(JsValue::from_handle)?
+                    } else if total_len == Some(len) && a == 0 {
+                        s_val
+                    } else if len == 1
+                        && let Some(byte) = vm
+                            .heap
+                            .string_as_flat_str(sh)
+                            .and_then(|s| s.as_bytes().get(a).copied())
+                    {
+                        vm.get_or_alloc_ascii_char(byte)?
+                    } else {
+                        vm.heap
+                            .alloc_sliced_string(sh, a, b)
+                            .map(JsValue::from_handle)?
+                    };
+                    if val != s_val {
+                        vm.push_root(val);
+                    }
+                    bits[i] = val.to_bits();
+                }
+            }
+            vm.heap.alloc_inline_array_bits(&bits[..span_len])
+        })();
+        vm.restore_roots(mark);
+        vm.cur_realm.regexp_fast.put_spans(spans);
+        let arr = build_res?;
+        vm.set_regexp_match(
+            arr,
+            u32::try_from(start).unwrap_or(u32::MAX),
+            s_val,
+            JsValue::undefined(),
+        );
+        return Ok((JsValue::from_handle(arr), start == end));
+    }
+    let info = match vm.heap.regexp(h) {
+        Some(re) => Arc::clone(&re.info),
         None => return Err(EcmaError::TypeError("Expected RegExp receiver".into())),
     };
     vm.push_root(s_val);
-    let (start, end) = spans.first().copied().flatten().unwrap_or_default();
     let mut items = vm.rooted_vec_with_capacity(spans.len());
     let (index, offsets) = match &subject_cache {
         crate::builtins::regexp_fast::CachedSubject::Ascii => {

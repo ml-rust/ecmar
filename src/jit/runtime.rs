@@ -649,6 +649,8 @@ pub struct JitHelpers {
     pub is_string_ctor: extern "C" fn(*mut JitContext, u64) -> i32,
     /// Fast path + full spec fallback for `Map.prototype.get(key)`.
     pub map_get: extern "C" fn(*mut JitContext, u64, u64) -> u64,
+    /// Direct fast path for `WeakMap.prototype.get(key)` (returns `TAG_EMPTY` on miss).
+    pub weakmap_get: extern "C" fn(*mut JitContext, u64, u64, u64) -> u64,
     /// Fast path + full spec fallback for `Map.prototype.set(key, val)`.
     pub map_set: extern "C" fn(*mut JitContext, u64, u64, u64) -> u64,
     /// Fast path + full spec fallback for `Map.prototype.has(key)`.
@@ -806,6 +808,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     i32_to_str: jit_i32_to_str,
     is_string_ctor: jit_is_string_ctor,
     map_get: jit_map_get,
+    weakmap_get: jit_weakmap_get_direct,
     map_set: jit_map_set,
     map_has: jit_map_has,
     set_has: jit_set_has,
@@ -7606,6 +7609,83 @@ pub(crate) extern "C" fn jit_array_join(ctx: *mut JitContext, arr_bits: u64, sep
                 }
                 return Ok(JsValue::from_handle(vm.heap.alloc_inline_ascii(b"")?).to_bits());
             }
+            // Single-pass stack-buffer fast path for short ASCII joins (zero heap/scratch alloc).
+            let sep_ascii_bytes: Option<&[u8]> = if sep_val.is_undefined() {
+                Some(b",")
+            } else if let Some(sh) = sep_val.as_handle() {
+                vm.heap
+                    .string_as_flat_str(sh)
+                    .filter(|s| s.is_ascii())
+                    .map(str::as_bytes)
+            } else {
+                None
+            };
+            if let Some(sep_b) = sep_ascii_bytes
+                && let Some(elems) = vm.heap.array(h)
+            {
+                let mut stack_buf = [0u8; 128];
+                let mut num_buf = [0u8; 12];
+                let mut pos = 0usize;
+                let mut stack_ok = true;
+                for i in 0..len {
+                    if i > 0 {
+                        let next_pos = pos.saturating_add(sep_b.len());
+                        if next_pos > stack_buf.len() {
+                            stack_ok = false;
+                            break;
+                        }
+                        stack_buf[pos..next_pos].copy_from_slice(sep_b);
+                        pos = next_pos;
+                    }
+                    let Some(elem) = elems.at(i) else {
+                        stack_ok = false;
+                        break;
+                    };
+                    if elem.is_empty() {
+                        stack_ok = false;
+                        break;
+                    }
+                    if elem.is_null() || elem.is_undefined() {
+                        continue;
+                    }
+                    if let Some(n) = elem.as_int() {
+                        let bytes = format_i32_stack(n, &mut num_buf);
+                        let next_pos = pos.saturating_add(bytes.len());
+                        if next_pos > stack_buf.len() {
+                            stack_ok = false;
+                            break;
+                        }
+                        stack_buf[pos..next_pos].copy_from_slice(bytes);
+                        pos = next_pos;
+                        continue;
+                    }
+                    if let Some(eh) = elem.as_handle()
+                        && eh.kind() == HeapKind::String
+                        && !vm.heap.string_has_lone_surrogate(eh)
+                        && let Some(s) = vm.heap.string_as_flat_str(eh)
+                        && s.is_ascii()
+                    {
+                        let sb = s.as_bytes();
+                        let next_pos = pos.saturating_add(sb.len());
+                        if next_pos > stack_buf.len() {
+                            stack_ok = false;
+                            break;
+                        }
+                        stack_buf[pos..next_pos].copy_from_slice(sb);
+                        pos = next_pos;
+                        continue;
+                    }
+                    stack_ok = false;
+                    break;
+                }
+                if stack_ok {
+                    if vm.needs_gc_safepoint() {
+                        vm.gc_safepoint()?;
+                    }
+                    let res = vm.heap.alloc_inline_ascii(&stack_buf[..pos])?;
+                    return Ok(JsValue::from_handle(res).to_bits());
+                }
+            }
             let sep_cow = if sep_val.is_undefined() {
                 None
             } else {
@@ -7885,6 +7965,68 @@ pub(crate) extern "C" fn jit_string_to_lower_case(
         Ok(h) => JsValue::from_handle(h).to_bits(),
         Err(_) => empty,
     }
+}
+
+/// Direct fast path for `WeakMap.prototype.get(key)`.
+/// Returns `TAG_EMPTY` if callee is not `WeakMap.prototype.get` or receiver is not a `WeakMap`
+/// without running user code or mutating VM state.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub(crate) extern "C" fn jit_weakmap_get_direct(
+    ctx: *mut JitContext,
+    callee_bits: u64,
+    this_bits: u64,
+    key_bits: u64,
+) -> u64 {
+    let empty = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty;
+    }
+    // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty;
+    }
+    // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
+    let vm = unsafe { &*vm_ptr };
+    let Some(ch) = JsValue::from_bits(callee_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::NativeFn)
+    else {
+        return empty;
+    };
+    let Some(id) = vm.heap.native_fn(ch) else {
+        return empty;
+    };
+    // `install_weak_map` allocates the 6 prototype methods (`get` at `id`) followed immediately
+    // by `WeakMap`'s `BuiltinCtor` at `id + 6` with `prototype == weak_map_proto`.
+    let id_idx = id.0 as usize;
+    if !matches!(
+        vm.natives.get(id_idx),
+        Some(NativeCallable::Builtin(_, None))
+    ) || !matches!(
+        vm.natives.get(id_idx + 6),
+        Some(NativeCallable::BuiltinCtor { prototype, .. })
+            if Some(*prototype) == vm.cur_realm.weak_map_proto
+    ) {
+        return empty;
+    }
+    let Some(wh) = JsValue::from_bits(this_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::WeakMap)
+    else {
+        return empty;
+    };
+    let Some(wm) = vm.heap.weak_map(wh) else {
+        return empty;
+    };
+    let Some(kh) = JsValue::from_bits(key_bits).as_handle() else {
+        return JsValue::undefined().to_bits();
+    };
+    wm.entries
+        .get(&kh)
+        .copied()
+        .unwrap_or_else(JsValue::undefined)
+        .to_bits()
 }
 
 /// Direct 0-arg `String.prototype.toLowerCase()` fast path for flat ASCII strings only.
@@ -8484,7 +8626,7 @@ pub(crate) extern "C" fn jit_string_split_1(
         {
             let _ = vm.heap.flatten_string_info(sh);
             let _ = vm.heap.flatten_string_info(nh);
-            let ranges = if !vm.heap.string_has_lone_surrogate(sh)
+            let scan_res = if !vm.heap.string_has_lone_surrogate(sh)
                 && !vm.heap.string_has_lone_surrogate(nh)
                 && let (Some(hay), Some(needle)) =
                     (vm.heap.as_str(str_val), vm.heap.as_str(sep_val))
@@ -8492,32 +8634,128 @@ pub(crate) extern "C" fn jit_string_split_1(
                 && needle.is_ascii()
                 && !needle.is_empty()
             {
-                let mut r = Vec::new();
-                let mut start = 0usize;
-                let needle_s = needle.as_ref();
-                let hay_s = hay.as_ref();
-                while let Some(rel) = hay_s[start..].find(needle_s) {
-                    let end = start + rel;
-                    r.push((start, end));
-                    start = end + needle_s.len();
+                let hay_b = hay.as_bytes();
+                let needle_b = needle.as_bytes();
+                let hay_len = hay_b.len();
+                let mut stack_ranges = [(0usize, 0usize); crate::heap::INLINE_ARRAY_CAP];
+                let mut stack_len = 0usize;
+                let mut heap_ranges: Option<Vec<(usize, usize)>> = None;
+                let mut push_range = |s: usize, e: usize| {
+                    if let Some(hr) = &mut heap_ranges {
+                        hr.push((s, e));
+                    } else if stack_len < crate::heap::INLINE_ARRAY_CAP {
+                        stack_ranges[stack_len] = (s, e);
+                        stack_len += 1;
+                    } else {
+                        let mut hr = Vec::with_capacity(crate::heap::INLINE_ARRAY_CAP * 2);
+                        hr.extend_from_slice(&stack_ranges);
+                        hr.push((s, e));
+                        heap_ranges = Some(hr);
+                    }
+                };
+                if needle_b.len() == 1 {
+                    let sep_byte = needle_b[0];
+                    let mut start = 0usize;
+                    for (i, &b) in hay_b.iter().enumerate() {
+                        if b == sep_byte {
+                            push_range(start, i);
+                            start = i + 1;
+                        }
+                    }
+                    push_range(start, hay_len);
+                } else {
+                    let needle_s = needle.as_ref();
+                    let hay_s = hay.as_ref();
+                    let mut start = 0usize;
+                    while let Some(rel) = hay_s[start..].find(needle_s) {
+                        let end = start + rel;
+                        push_range(start, end);
+                        start = end + needle_s.len();
+                    }
+                    push_range(start, hay_len);
                 }
-                r.push((start, hay_s.len()));
-                Some(r)
+                let mut single_bytes = [0u8; crate::heap::INLINE_ARRAY_CAP];
+                if heap_ranges.is_none() {
+                    for (i, &(s, e)) in stack_ranges[..stack_len].iter().enumerate() {
+                        if e.saturating_sub(s) == 1 {
+                            single_bytes[i] = hay_b[s];
+                        }
+                    }
+                }
+                Some((hay_len, stack_ranges, stack_len, heap_ranges, single_bytes))
             } else {
                 None
             };
-            if let Some(ranges) = ranges {
+            if let Some((hay_len, stack_ranges, stack_len, heap_ranges, single_bytes)) = scan_res {
+                let ranges = match &heap_ranges {
+                    Some(hr) => hr.as_slice(),
+                    None => &stack_ranges[..stack_len],
+                };
+                if ranges.len() <= crate::heap::INLINE_ARRAY_CAP {
+                    let mark = vm.save_roots();
+                    vm.push_root(str_val);
+                    let mut bits = [JsValue::undefined().to_bits(); crate::heap::INLINE_ARRAY_CAP];
+                    let build_res = (|| -> crate::EcmaResult<Handle> {
+                        if vm.needs_gc_safepoint() {
+                            vm.gc_safepoint()?;
+                        }
+                        for (i, &(s, e)) in ranges.iter().enumerate() {
+                            let len = e.saturating_sub(s);
+                            let val = if len == 0 {
+                                vm.heap.alloc_inline_ascii(b"").map(JsValue::from_handle)?
+                            } else if s == 0 && e == hay_len {
+                                str_val
+                            } else if len == 1 {
+                                vm.get_or_alloc_ascii_char(single_bytes[i])?
+                            } else {
+                                vm.heap
+                                    .alloc_sliced_string(sh, s, e)
+                                    .map(JsValue::from_handle)?
+                            };
+                            if val != str_val {
+                                vm.push_root(val);
+                            }
+                            bits[i] = val.to_bits();
+                        }
+                        vm.heap.alloc_inline_array_bits(&bits[..ranges.len()])
+                    })();
+                    vm.restore_roots(mark);
+                    return Ok(JsValue::from_handle(build_res?).to_bits());
+                }
                 let out = vm.with_temp_roots(&[str_val], |vm| {
                     if vm.needs_gc_safepoint() {
                         vm.gc_safepoint()?;
                     }
                     let mut elems = Vec::with_capacity(ranges.len());
-                    for (s, e) in ranges {
-                        let part = vm.heap.alloc_sliced_string(sh, s, e)?;
-                        elems.push(JsValue::from_handle(part));
-                    }
-                    let arr = vm.heap.alloc_array(elems)?;
-                    Ok::<u64, crate::EcmaError>(JsValue::from_handle(arr).to_bits())
+                    let mark = vm.save_roots();
+                    let build_res = (|| -> crate::EcmaResult<Handle> {
+                        for &(s, e) in ranges {
+                            let len = e.saturating_sub(s);
+                            let part = if len == 0 {
+                                vm.heap.alloc_inline_ascii(b"").map(JsValue::from_handle)?
+                            } else if s == 0 && e == hay_len {
+                                str_val
+                            } else if len == 1
+                                && let Some(byte) = vm
+                                    .heap
+                                    .string_as_flat_str(sh)
+                                    .and_then(|st| st.as_bytes().get(s).copied())
+                            {
+                                vm.get_or_alloc_ascii_char(byte)?
+                            } else {
+                                vm.heap
+                                    .alloc_sliced_string(sh, s, e)
+                                    .map(JsValue::from_handle)?
+                            };
+                            if part != str_val {
+                                vm.push_root(part);
+                            }
+                            elems.push(part);
+                        }
+                        vm.heap.alloc_array(elems)
+                    })();
+                    vm.restore_roots(mark);
+                    Ok::<u64, crate::EcmaError>(JsValue::from_handle(build_res?).to_bits())
                 })?;
                 return Ok(out);
             }

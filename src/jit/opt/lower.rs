@@ -1027,6 +1027,9 @@ fn lower_to_cranelift_inner(
         values: HashMap::with_capacity(graph.next_val as usize),
         known_obj_hdr: HashMap::new(),
         verified_cells: crate::fxhash::FxHashSet::default(),
+        pure_for_in_by_bb: HashMap::new(),
+        pure_for_in_dead_keys: crate::fxhash::FxHashSet::default(),
+        cur_bb: graph.entry,
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
         backedges,
@@ -1102,6 +1105,7 @@ fn lower_to_cranelift_inner(
     for &bb_id in &dom.rpo {
         state.known_obj_hdr.clear();
         state.verified_cells.clear();
+        state.cur_bb = bb_id;
         let bi = bb_id.idx();
         let cl_blk = state.cl_blocks[bi];
         builder.switch_to_block(cl_blk);
@@ -1134,6 +1138,15 @@ fn lower_to_cranelift_inner(
                 .intersects(super::Effects::SHAPES.union(super::Effects::CALLS_JS))
             {
                 state.verified_cells.clear();
+            }
+        }
+
+        // Emit preheader guards for any pure `for..in` loops entering from `bb_id`.
+        if matches!(term, Terminator::Jump(_)) {
+            for lp in &graph.pure_for_in_loops {
+                if lp.preheader == bb_id {
+                    state.emit_pure_for_in_preheader_guard(builder, lp);
+                }
             }
         }
 
@@ -1209,6 +1222,9 @@ struct LowerState<'a> {
     values: HashMap<ValId, (Value, Repr)>,
     known_obj_hdr: HashMap<ValId, (Value, Value)>,
     verified_cells: crate::fxhash::FxHashSet<(usize, u32)>,
+    pure_for_in_by_bb: HashMap<BlockId, (ValId, ValId, ValId, Variable, Value)>,
+    pure_for_in_dead_keys: crate::fxhash::FxHashSet<ValId>,
+    cur_bb: BlockId,
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
     backedges: HashSet<(BlockId, BlockId)>,
@@ -3732,6 +3748,244 @@ impl<'a> LowerState<'a> {
             .brif(is_err, err_blk, &[], done_blk, &[BlockArg::Value(slow_ret)]);
     }
 
+    /// Emits a preheader guard for a pure `for..in` loop and records `(flag, hdr)`
+    /// for all blocks in the loop body.
+    fn emit_pure_for_in_preheader_guard(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        lp: &super::PureForInLoop,
+    ) {
+        let (Some((ov, or)), Some((ssv, ssr)), Some((spv, spr)), Some((kv, kr))) = (
+            self.get_val(lp.obj),
+            self.get_val(lp.snap_shape),
+            self.get_val(lp.snap_packed),
+            self.get_val(lp.keys),
+        ) else {
+            return;
+        };
+        let ob = self.box_to_i64(builder, ov, or);
+        let snap_shape_b = self.box_to_i64(builder, ssv, ssr);
+        let snap_packed_b = self.box_to_i64(builder, spv, spr);
+        let kb = self.box_to_i64(builder, kv, kr);
+
+        let ok_hdr_blk = builder.create_block();
+        let ok_check_blk = builder.create_block();
+        let pass_blk = builder.create_block();
+        let fail_blk = builder.create_block();
+        builder.set_cold_block(fail_blk);
+        let merge_blk = builder.create_block();
+        let flag_param = builder.append_block_param(merge_blk, types::I8);
+        let hdr_param = builder.append_block_param(merge_blk, self.ptr_ty);
+
+        let pfx_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+        let ss_pfx = builder.ins().band(snap_shape_b, pfx_mask);
+        let ss_is_int = builder.ins().icmp_imm_s(IntCC::Equal, ss_pfx, TAG_INT);
+        let sp_valid = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, snap_packed_b, TAG_UNDEFINED);
+        let arena_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+        let obj_pfx = builder.ins().ushr_imm_u(ob, 32);
+        let want_obj_pfx = builder.ins().iconst(types::I64, OBJECT_HANDLE_PREFIX);
+        let obj_pfx_ok = builder.ins().icmp(IntCC::Equal, obj_pfx, want_obj_pfx);
+        let obj_cell = builder.ins().ireduce(types::I32, ob);
+        let obj_cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, obj_cell, 0);
+        let keys_pfx = builder.ins().ushr_imm_u(kb, 32);
+        let want_arr_pfx = builder.ins().iconst(types::I64, ARRAY_HANDLE_PREFIX);
+        let keys_pfx_ok = builder.ins().icmp(IntCC::Equal, keys_pfx, want_arr_pfx);
+        let keys_cell = builder.ins().ireduce(types::I32, kb);
+        let keys_cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, keys_cell, 0);
+        let pre_ok = builder.ins().band(ss_is_int, sp_valid);
+        let pre_ok = builder.ins().band(pre_ok, arena_ok);
+        let pre_ok = builder.ins().band(pre_ok, obj_pfx_ok);
+        let pre_ok = builder.ins().band(pre_ok, obj_cell_ok);
+        let global_this = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_this_bits) as i32,
+        );
+        let not_global = builder.ins().icmp(IntCC::NotEqual, ob, global_this);
+        let pre_ok = builder.ins().band(pre_ok, keys_pfx_ok);
+        let pre_ok = builder.ins().band(pre_ok, keys_cell_ok);
+        let pre_ok = builder.ins().band(pre_ok, not_global);
+        builder.ins().brif(pre_ok, ok_hdr_blk, &[], fail_blk, &[]);
+
+        builder.switch_to_block(ok_hdr_blk);
+        let hdr = self.emit_arena_hdr(builder, obj_cell);
+        let flags = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), hdr, 7);
+        let bad_mask = CellFlags::DICT_MODE.bits()
+            | OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits()
+            | CellFlags::HAS_HOST_DATA.bits();
+        let bad_flags = builder.ins().band_imm_s(flags, i64::from(bad_mask));
+        let flags_ok = builder.ins().icmp_imm_s(IntCC::Equal, bad_flags, 0);
+        let cur_shape = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), hdr, 0);
+        let snap_shape_i32 = builder.ins().ireduce(types::I32, snap_shape_b);
+        let shape_eq = builder.ins().icmp(IntCC::Equal, cur_shape, snap_shape_i32);
+        let non_packed = builder.ins().band_imm_u(
+            cur_shape,
+            i64::from(crate::shape::ShapeId::FLAG_NON_PACKED_ENUM),
+        );
+        let packed_ok = builder.ins().icmp_imm_s(IntCC::Equal, non_packed, 0);
+        let cur_proto_idx = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), hdr, 8);
+        let proto_clean = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, for_in_proto_clean) as i32,
+        );
+        let want_proto_idx = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, object_proto_idx) as i32,
+        );
+        let clean_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, proto_clean, 0);
+        let proto_eq = builder
+            .ins()
+            .icmp(IntCC::Equal, cur_proto_idx, want_proto_idx);
+        let chk0 = builder.ins().band(flags_ok, shape_eq);
+        let chk0 = builder.ins().band(chk0, packed_ok);
+        let chk0 = builder.ins().band(chk0, clean_ok);
+        let chk0 = builder.ins().band(chk0, proto_eq);
+        builder.ins().brif(chk0, ok_check_blk, &[], fail_blk, &[]);
+
+        builder.switch_to_block(ok_check_blk);
+        let slot_len = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            hdr,
+            (OBJ_SLOT_LEN_OFFSET * 8) as i32,
+        );
+        let keys_hdr = self.emit_arena_hdr(builder, keys_cell);
+        let keys_len = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), keys_hdr, 12);
+        let keys_nn = builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, keys_len, 0);
+        let keys_le_inline = builder.ins().icmp_imm_u(
+            IntCC::UnsignedLessThanOrEqual,
+            keys_len,
+            INLINE_PROP_SLOTS as i64,
+        );
+        let keys_le_slots = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, keys_len, slot_len);
+        let len_ok = builder.ins().band(keys_nn, keys_le_inline);
+        let len_ok = builder.ins().band(len_ok, keys_le_slots);
+        builder.ins().brif(len_ok, pass_blk, &[], fail_blk, &[]);
+
+        builder.switch_to_block(pass_blk);
+        let one = builder.ins().iconst(types::I8, 1);
+        builder
+            .ins()
+            .jump(merge_blk, &[BlockArg::Value(one), BlockArg::Value(hdr)]);
+
+        builder.switch_to_block(fail_blk);
+        let zero = builder.ins().iconst(types::I8, 0);
+        let zero_ptr = builder.ins().iconst(self.ptr_ty, 0);
+        builder.ins().jump(
+            merge_blk,
+            &[BlockArg::Value(zero), BlockArg::Value(zero_ptr)],
+        );
+
+        builder.switch_to_block(merge_blk);
+        let flag_var = builder.declare_var(types::I8);
+        builder.def_var(flag_var, flag_param);
+        for &bb in &lp.body {
+            self.pure_for_in_by_bb.insert(
+                bb,
+                (lp.obj, lp.snap_shape, lp.snap_packed, flag_var, hdr_param),
+            );
+        }
+        for &dead_id in &lp.dead_key_loads {
+            self.pure_for_in_dead_keys.insert(dead_id);
+        }
+    }
+
+    /// Clears the active pure `for..in` loop fast-path flag when a slow path may run user JS.
+    #[inline]
+    fn clear_pure_for_in_flag(&mut self, builder: &mut FunctionBuilder<'_>) {
+        if let Some(&(_, _, _, pflag_var, _)) = self.pure_for_in_by_bb.get(&self.cur_bb) {
+            let zero = builder.ins().iconst(types::I8, 0);
+            builder.def_var(pflag_var, zero);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_weakmap_get_call(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        id: ValId,
+        callee: ValId,
+        this_val: ValId,
+        arg0: ValId,
+        call_ic_idx: Option<u32>,
+        frame: u32,
+    ) -> bool {
+        let (Some((callee_raw, callee_repr)), Some((this_raw, this_repr)), Some((a0_raw, a0_repr))) = (
+            self.get_val(callee),
+            self.get_val(this_val),
+            self.get_val(arg0),
+        ) else {
+            return false;
+        };
+        let callee_v = self.box_to_i64(builder, callee_raw, callee_repr);
+        let this_v = self.box_to_i64(builder, this_raw, this_repr);
+        let arg0_v = self.box_to_i64(builder, a0_raw, a0_repr);
+
+        let slow_blk = builder.create_block();
+        builder.set_cold_block(slow_blk);
+        let done_blk = builder.create_block();
+        let result_param = builder.append_block_param(done_blk, types::I64);
+
+        let fn_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted().with_readonly(),
+            self.helpers_ptr,
+            offset_of!(JitHelpers, weakmap_get) as i32,
+        );
+        let call = builder.ins().call_indirect(
+            self.ctx_val_3_sig,
+            fn_ptr,
+            &[self.ctx_ptr, callee_v, this_v, arg0_v],
+        );
+        let fast_ret = builder.inst_results(call)[0];
+        let fast_ok = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, fast_ret, TAG_EMPTY);
+        builder.ins().brif(
+            fast_ok,
+            done_blk,
+            &[BlockArg::Value(fast_ret)],
+            slow_blk,
+            &[],
+        );
+
+        builder.switch_to_block(slow_blk);
+        self.emit_helper_call(
+            builder,
+            callee_v,
+            this_v,
+            &[arg0_v],
+            call_ic_idx,
+            frame,
+            done_blk,
+        );
+
+        builder.switch_to_block(done_blk);
+        self.set_val(id, result_param, Repr::Boxed);
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_string_trim_call(
         &mut self,
@@ -6003,6 +6257,16 @@ impl<'a> LowerState<'a> {
                         *call_ic_idx,
                         *frame,
                     )
+                } else if expected_proto.is_none() && *has_own_prop_kind == 5 && args.len() == 1 {
+                    self.emit_weakmap_get_call(
+                        builder,
+                        id,
+                        *callee,
+                        *this_val,
+                        args[0],
+                        *call_ic_idx,
+                        *frame,
+                    )
                 } else {
                     self.emit_call(
                         builder,
@@ -7043,6 +7307,7 @@ impl<'a> LowerState<'a> {
                         &[self.ctx_ptr, lb, rb],
                     );
                     let ret = builder.inst_results(call)[0];
+                    self.clear_pure_for_in_flag(builder);
                     self.emit_check_helper_error_to(
                         builder,
                         *frame,
@@ -9263,6 +9528,7 @@ impl<'a> LowerState<'a> {
                     offset_of!(JitContext, fuel) as i32,
                 );
                 builder.def_var(self.fuel_var, new_fuel);
+                self.clear_pure_for_in_flag(builder);
                 let has_err = builder.ins().load(
                     types::I32,
                     MemFlagsData::trusted(),
@@ -9557,6 +9823,7 @@ impl<'a> LowerState<'a> {
                     &[self.ctx_ptr, ni_v, val_bits],
                 );
                 self.emit_fast_call_restore_proto_id(builder, old_pid);
+                self.clear_pure_for_in_flag(builder);
                 self.emit_check_helper_error_to(builder, *frame, done_blk, &[]);
 
                 builder.switch_to_block(done_blk);
@@ -9908,8 +10175,42 @@ impl<'a> LowerState<'a> {
                         self.get_val(snap_packed_val),
                     )
                 {
+                    let pure_next_blk = if let Some(&(po, ps, pp, pflag_var, phdr)) =
+                        self.pure_for_in_by_bb.get(&self.cur_bb)
+                        && po == *obj
+                        && ps == snap_shape_val
+                        && pp == snap_packed_val
+                    {
+                        let pflag = builder.use_var(pflag_var);
+                        let pfast_blk = builder.create_block();
+                        let pslow_blk = builder.create_block();
+                        builder.set_cold_block(pslow_blk);
+                        builder.ins().brif(pflag, pfast_blk, &[], pslow_blk, &[]);
+                        builder.switch_to_block(pfast_blk);
+                        let p_idx_i32 = if ir == Repr::I32 {
+                            iv
+                        } else {
+                            let ib = self.box_to_i64(builder, iv, ir);
+                            builder.ins().ireduce(types::I32, ib)
+                        };
+                        let p_idx_ptr = self.idx_to_ptr(builder, p_idx_i32);
+                        let p_byte_off = builder.ins().ishl_imm_s(p_idx_ptr, 3);
+                        let p_addr = builder.ins().iadd(phdr, p_byte_off);
+                        let p_val =
+                            builder
+                                .ins()
+                                .load(types::I64, MemFlagsData::trusted(), p_addr, 16);
+                        builder.ins().jump(done_blk, &[BlockArg::Value(p_val)]);
+                        Some(pslow_blk)
+                    } else {
+                        None
+                    };
+                    if let Some(pslow_blk) = pure_next_blk {
+                        builder.switch_to_block(pslow_blk);
+                    }
                     let cached_hdr = self.known_obj_hdr.get(obj).map(|&(_, h)| h);
                     let mega_entry_blk = builder.create_block();
+                    builder.set_cold_block(mega_entry_blk);
                     let fi_hdr_blk = builder.create_block();
                     let fi_load_blk = builder.create_block();
 
@@ -10636,6 +10937,22 @@ impl<'a> LowerState<'a> {
                 builder.set_cold_block(slow_blk);
 
                 if let Some((snap_shape, snap_packed)) = *snap {
+                    if let Some(&(po, ps, pp, pflag_var, _)) =
+                        self.pure_for_in_by_bb.get(&self.cur_bb)
+                        && po == *obj
+                        && ps == snap_shape
+                        && pp == snap_packed
+                    {
+                        let pflag = builder.use_var(pflag_var);
+                        let pfast_blk = builder.create_block();
+                        let pslow_blk = builder.create_block();
+                        builder.set_cold_block(pslow_blk);
+                        builder.ins().brif(pflag, pfast_blk, &[], pslow_blk, &[]);
+                        builder.switch_to_block(pfast_blk);
+                        let true_v = builder.ins().iconst(types::I64, TAG_TRUE);
+                        builder.ins().jump(done_blk, &[BlockArg::Value(true_v)]);
+                        builder.switch_to_block(pslow_blk);
+                    }
                     let (Some((ssv, ssr)), Some((spv, spr))) =
                         (self.get_val(snap_shape), self.get_val(snap_packed))
                     else {
@@ -10649,10 +10966,15 @@ impl<'a> LowerState<'a> {
                     let check_shape_blk = builder.create_block();
                     let check_proto_blk = builder.create_block();
                     let null_proto_blk = builder.create_block();
+                    builder.set_cold_block(null_proto_blk);
                     let non_null_proto_blk = builder.create_block();
+                    builder.set_cold_block(non_null_proto_blk);
                     let ver_blk = builder.create_block();
+                    builder.set_cold_block(ver_blk);
                     let ok_blk = builder.create_block();
+                    builder.set_cold_block(ok_blk);
                     let cmp_packed_blk = builder.create_block();
+                    builder.set_cold_block(cmp_packed_blk);
                     let cur_packed_u64 = builder.append_block_param(cmp_packed_blk, types::I64);
                     let hit_blk = builder.create_block();
 
@@ -10725,6 +11047,7 @@ impl<'a> LowerState<'a> {
                         .icmp(IntCC::Equal, cur_proto_idx, want_proto_idx);
                     let fast_ok = builder.ins().band(clean_nz, proto_eq);
                     let check_null_blk = builder.create_block();
+                    builder.set_cold_block(check_null_blk);
                     builder
                         .ins()
                         .brif(fast_ok, hit_blk, &[], check_null_blk, &[]);
@@ -10834,6 +11157,7 @@ impl<'a> LowerState<'a> {
                 ic_idx,
                 entries,
                 is_call_prop,
+                is_fn_own,
                 frame,
             } => {
                 let Some((ov, or)) = self.get_val(*obj) else {
@@ -10862,6 +11186,33 @@ impl<'a> LowerState<'a> {
                         .all(|e| matches!(*e, PropGetEntry::Own { .. }));
                 let (cell_off, hdr) = if let Some(&cached) = self.known_obj_hdr.get(obj) {
                     cached
+                } else if all_own && *is_fn_own {
+                    // Straight-line fast path for `HeapKind::Function` own property bags:
+                    // avoid testing `OBJECT_HANDLE_PREFIX` first and jumping across merge blocks.
+                    let arena_ok = builder
+                        .ins()
+                        .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+                    let prefix = builder.ins().ushr_imm_u(ob, 32);
+                    let is_fn =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, FUNCTION_HANDLE_PREFIX);
+                    let cell_off_raw = builder.ins().ireduce(types::I32, ob);
+                    let cell_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, cell_off_raw, 0);
+                    let hdr_ok = builder.ins().band(arena_ok, is_fn);
+                    let hdr_ok = builder.ins().band(hdr_ok, cell_ok);
+                    self.branch_if_false(builder, hdr_ok, miss_blk);
+                    let fn_hdr = self.emit_arena_hdr(builder, cell_off_raw);
+                    let props_cell = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        fn_hdr,
+                        crate::heap::FN_PROPS_OFFSET,
+                    );
+                    let props_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, props_cell, 0);
+                    self.branch_if_false(builder, props_ok, miss_blk);
+                    let hdr = self.emit_arena_hdr(builder, props_cell);
+                    (props_cell, hdr)
                 } else if all_own {
                     let arena_ok = builder
                         .ins()
@@ -13238,6 +13589,21 @@ impl<'a> LowerState<'a> {
                     return false;
                 };
                 let ob = self.box_to_i64(builder, ov, or);
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I64);
+                if self.pure_for_in_dead_keys.contains(&id)
+                    && let Some(&(_, _, _, pflag_var, _)) = self.pure_for_in_by_bb.get(&self.cur_bb)
+                {
+                    let pflag = builder.use_var(pflag_var);
+                    let skip_blk = builder.create_block();
+                    let load_slow_blk = builder.create_block();
+                    builder.set_cold_block(load_slow_blk);
+                    builder.ins().brif(pflag, skip_blk, &[], load_slow_blk, &[]);
+                    builder.switch_to_block(skip_blk);
+                    let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(undef)]);
+                    builder.switch_to_block(load_slow_blk);
+                }
                 let idx_i32 = self.unbox_index_to_i32(builder, iv, ir, *frame);
                 let idx_ext = self.idx_to_ptr(builder, idx_i32);
 
@@ -13257,8 +13623,6 @@ impl<'a> LowerState<'a> {
                 let str_slow_blk = builder.create_block();
                 builder.set_cold_block(str_slow_blk);
                 let other_ta_blk = builder.create_block();
-                let done_blk = builder.create_block();
-                let out_param = builder.append_block_param(done_blk, types::I64);
                 builder.ins().brif(is_vec, arr_blk, &[], not_vec_blk, &[]);
 
                 // 1) Dense JS Array / inline Array element load + hole guard.

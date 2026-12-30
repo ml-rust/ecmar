@@ -3584,6 +3584,76 @@ fn try_arr_join_ascii_fast(
         }
         return None;
     }
+    // Fast single-pass path for short ASCII joins (avoids double string lookups and 1 KiB zeroing).
+    let mut small_buf = [0u8; 128];
+    let short_filled = {
+        let sep_bytes: &[u8] = match args.first() {
+            None => b",",
+            Some(v) if v.is_undefined() => b",",
+            Some(v) => {
+                let sh = v.as_handle()?;
+                if sh.kind() != HeapKind::String || !vm.heap.string_is_ascii(sh) {
+                    return None;
+                }
+                vm.heap.string_as_flat_str(sh)?.as_bytes()
+            }
+        };
+        let elems = vm.heap.array(arr_h)?;
+        let mut pos = 0usize;
+        let mut overflow = false;
+        for i in 0..len {
+            if i > 0 && !sep_bytes.is_empty() {
+                let end = pos.checked_add(sep_bytes.len())?;
+                if end > small_buf.len() {
+                    overflow = true;
+                    break;
+                }
+                small_buf[pos..end].copy_from_slice(sep_bytes);
+                pos = end;
+            }
+            let elem = elems.at(i)?;
+            if elem.is_empty() {
+                return None;
+            }
+            if elem.is_null() || elem.is_undefined() {
+                continue;
+            }
+            if let Some(n) = elem.as_int() {
+                let nlen = i32_decimal_len(n);
+                let end = pos.checked_add(nlen)?;
+                if end > small_buf.len() {
+                    overflow = true;
+                    break;
+                }
+                pos += write_i32_ascii(n, &mut small_buf[pos..]);
+                continue;
+            }
+            if let Some(eh) = elem.as_handle()
+                && eh.kind() == HeapKind::String
+                && vm.heap.string_is_ascii(eh)
+                && let Some(s) = vm.heap.string_as_flat_str(eh)
+            {
+                let bytes = s.as_bytes();
+                let end = pos.checked_add(bytes.len())?;
+                if end > small_buf.len() {
+                    overflow = true;
+                    break;
+                }
+                small_buf[pos..end].copy_from_slice(bytes);
+                pos = end;
+                continue;
+            }
+            return None;
+        }
+        (!overflow).then_some(pos)
+    };
+    if let Some(n) = short_filled {
+        return Some(
+            vm.heap
+                .alloc_inline_ascii(&small_buf[..n])
+                .map(JsValue::from_handle),
+        );
+    }
     // Check dense backing and compute exact ASCII byte length in pass 1.
     let mut stack_buf = [0u8; 1024];
     enum FastBuf {

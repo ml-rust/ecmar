@@ -255,6 +255,7 @@ fn key_buf(vm: &Vm, key: JsValue) -> KeyBuf<'_> {
 }
 
 /// Looks up a trap function on a proxy's handler object.
+#[inline]
 pub(crate) fn get_proxy_trap(
     vm: &mut Vm,
     handler: JsValue,
@@ -284,6 +285,16 @@ pub(crate) fn get_proxy_trap(
         }
         return Ok(Some(trap));
     }
+    get_proxy_trap_slow(vm, handler, trap_name)
+}
+
+#[cold]
+#[inline(never)]
+fn get_proxy_trap_slow(
+    vm: &mut Vm,
+    handler: JsValue,
+    trap_name: &str,
+) -> EcmaResult<Option<JsValue>> {
     let trap = vm.get_prop_ic(handler, trap_name, u32::MAX, 0)?;
     if trap.is_nullish() {
         return Ok(None);
@@ -449,6 +460,50 @@ fn check_get_invariants(
     if has_only_configurable_properties(vm, target) {
         return Ok(());
     }
+    if let Some(th) = target.as_handle()
+        && th.kind() == HeapKind::Object
+        && !vm.heap.is_host_collection(th)
+        && let Some(o) = vm.heap.obj(th)
+        && !o.is_dict()
+        && !o.frozen()
+        && !o.has_host_data()
+        && let Some(kh) = key.as_handle()
+        && kh.kind() == HeapKind::String
+    {
+        let pk = vm
+            .heap
+            .string_cached_atom(kh)
+            .map(PropertyKey::String)
+            .or_else(|| {
+                vm.heap
+                    .string_as_flat_str(kh)
+                    .and_then(|s| vm.shapes.atoms.lookup_key(s))
+            });
+        if let Some(pk) = pk {
+            match vm.shapes.lookup_key(o.shape(), pk) {
+                None => return Ok(()),
+                Some(slot) => {
+                    let attrs = vm.shapes.slot_attrs(o.shape(), slot);
+                    if attrs.configurable() || (!attrs.is_accessor() && attrs.writable()) {
+                        return Ok(());
+                    }
+                    if !attrs.is_accessor() {
+                        let target_val = vm
+                            .heap
+                            .get_object_slot(th, slot)
+                            .unwrap_or_else(JsValue::undefined);
+                        return if same_value(vm, result, target_val) {
+                            Ok(())
+                        } else {
+                            Err(EcmaError::TypeError(
+                                "'get' on proxy: property is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value".into(),
+                            ))
+                        };
+                    }
+                }
+            }
+        }
+    }
     let key_str = vm.copy_primitive_property_key_small(key);
     let Some((target_val, Some(td))) = target_own_descriptor(vm, target, key_str.as_str())? else {
         return Ok(());
@@ -526,9 +581,10 @@ pub(crate) fn proxy_get(
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
             vm.push_root(trap);
-            let result = vm.call_value(trap, handler, &[target, key, receiver])?;
-            vm.push_root(result);
+            let args = [target, key, receiver];
+            let result = vm.call_value(trap, handler, &args)?;
             if !has_only_configurable_properties(vm, target) {
+                vm.push_root(result);
                 check_get_invariants(vm, target, key, result)?;
             }
             return Ok(result);
@@ -538,7 +594,8 @@ pub(crate) fn proxy_get(
         {
             return proxy_get(vm, th, key, receiver);
         }
-        reflect_get(vm, JsValue::undefined(), &[target, key, receiver])
+        let args = [target, key, receiver];
+        reflect_get(vm, JsValue::undefined(), &args)
     })
 }
 
@@ -553,10 +610,12 @@ pub(crate) fn proxy_get_with_handle(
     with_proxy_guard(vm, |vm| {
         let key = if key.kind() == HeapKind::Symbol
             || (key.kind() == HeapKind::String
-                && vm.heap.string_as_flat_str(key).is_some_and(|s| {
-                    s.as_bytes().first().copied()
-                        != crate::vm::SYMBOL_KEY_PREFIX.as_bytes().first().copied()
-                })) {
+                && (vm.heap.string_cached_atom(key).is_some()
+                    || vm.heap.string_as_flat_str(key).is_some_and(|s| {
+                        s.as_bytes().first().copied()
+                            != crate::vm::SYMBOL_KEY_PREFIX.as_bytes().first().copied()
+                    })))
+        {
             JsValue::from_handle(key)
         } else {
             to_proxy_key(vm, JsValue::from_handle(key))?
@@ -568,9 +627,10 @@ pub(crate) fn proxy_get_with_handle(
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
             vm.push_root(trap);
-            let result = vm.call_value(trap, handler, &[target, key, receiver])?;
-            vm.push_root(result);
+            let args = [target, key, receiver];
+            let result = vm.call_value(trap, handler, &args)?;
             if !has_only_configurable_properties(vm, target) {
+                vm.push_root(result);
                 check_get_invariants(vm, target, key, result)?;
             }
             return Ok(result);
@@ -580,7 +640,8 @@ pub(crate) fn proxy_get_with_handle(
         {
             return proxy_get(vm, th, key, receiver);
         }
-        reflect_get(vm, JsValue::undefined(), &[target, key, receiver])
+        let args = [target, key, receiver];
+        reflect_get(vm, JsValue::undefined(), &args)
     })
 }
 

@@ -308,6 +308,8 @@ fn detect_has_own_prop_kind(proto: &FunctionProto, pc: u32, callee: u16, argc: u
         3
     } else if matches!(argc, 1 | 2) && prev_prop_name == Some("indexOf") {
         4
+    } else if argc == 1 && prev_prop_name == Some("get") {
+        5
     } else {
         0
     }
@@ -3805,6 +3807,23 @@ pub fn build_graph_with_lookup<'a>(
                             Some(IcSlot::MonoOwn(_)) => false,
                         };
                         let is_call_prop = is_call_prop_name(proto, name_idx);
+                        let is_fn_own = matches!(
+                            proto.ic_slot(ic_idx as usize),
+                            Some(IcSlot::Full(ic))
+                                if ic.entries().is_empty()
+                                    && ic.proto_count() > 0
+                                    && ic.proto_entries()[..ic.proto_count()].iter().all(|p_slot| {
+                                        matches!(
+                                            p_slot.as_ref(),
+                                            Some(p)
+                                                if p.receiver_kind == HeapKind::Function
+                                                    && p.proto_shape.is_none()
+                                                    && p.holder_handle.kind() == HeapKind::Function
+                                                    && p.getter.is_none()
+                                                    && p.is_cell_valid()
+                                        )
+                                    })
+                        );
                         let op = if !poly_entries.is_empty() {
                             let name_atom =
                                 mega_prop_atom(proto, name_idx).map_or(0, |atom_id| atom_id + 1);
@@ -3815,6 +3834,7 @@ pub fn build_graph_with_lookup<'a>(
                                 ic_idx,
                                 entries: poly_entries.into_boxed_slice(),
                                 is_call_prop,
+                                is_fn_own,
                                 frame,
                             }
                         } else if let Some((receiver_kind, holder_idx, proto_shape, holder_slot)) =

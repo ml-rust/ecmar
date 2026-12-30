@@ -1103,6 +1103,115 @@ pub(crate) fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
     let sep_h = string_handle(sep_val)?;
     let (_, this_is_ascii) = string_len(vm, this_h)?;
     let (sep_u16_len, sep_is_ascii) = string_len(vm, sep_h)?;
+    if this_is_ascii
+        && sep_is_ascii
+        && sep_u16_len == 1
+        && let (Some(hay_s), Some(sep_s)) = (
+            vm.heap.string_as_flat_str(this_h),
+            vm.heap.string_as_flat_str(sep_h),
+        )
+    {
+        let sep_b = sep_s.as_bytes()[0];
+        let hay_b = hay_s.as_bytes();
+        let hay_len = hay_b.len();
+        let mut stack_ranges = [(0usize, 0usize); 16];
+        let mut stack_len = 0usize;
+        let mut heap_ranges: Option<Vec<(usize, usize)>> = None;
+        let mut start = 0usize;
+        let mut iters = 0usize;
+        loop {
+            if iters & 0x3FF == 0 {
+                vm.check_stop_signal()?;
+            }
+            iters += 1;
+            let count = heap_ranges.as_ref().map_or(stack_len, Vec::len);
+            if count >= lim_usize {
+                break;
+            }
+            let found = hay_b[start..].iter().position(|&b| b == sep_b);
+            let (end, next) = match found {
+                Some(rel) => (start + rel, Some(start + rel + 1)),
+                None => (hay_len, None),
+            };
+            if let Some(hr) = &mut heap_ranges {
+                hr.push((start, end));
+            } else if stack_len < stack_ranges.len() {
+                stack_ranges[stack_len] = (start, end);
+                stack_len += 1;
+            } else {
+                let mut hr = Vec::with_capacity(stack_ranges.len() * 2);
+                hr.extend_from_slice(&stack_ranges);
+                hr.push((start, end));
+                heap_ranges = Some(hr);
+            }
+            match next {
+                Some(n) => start = n,
+                None => break,
+            }
+        }
+        let ranges = match &heap_ranges {
+            Some(hr) => hr.as_slice(),
+            None => &stack_ranges[..stack_len],
+        };
+        if ranges.len() <= crate::heap::arena_store::INLINE_ARRAY_CAP {
+            let mut single_bytes = [0u8; crate::heap::arena_store::INLINE_ARRAY_CAP];
+            for (i, &(s, e)) in ranges.iter().enumerate() {
+                if e.saturating_sub(s) == 1 {
+                    single_bytes[i] = hay_b[s];
+                }
+            }
+            let mark = vm.save_roots();
+            let mut bits =
+                [JsValue::undefined().to_bits(); crate::heap::arena_store::INLINE_ARRAY_CAP];
+            let build_res = (|| -> EcmaResult<Handle> {
+                for (i, &(s, e)) in ranges.iter().enumerate() {
+                    let len = e.saturating_sub(s);
+                    let val = if len == 0 {
+                        vm.heap.alloc_inline_ascii(b"").map(JsValue::from_handle)?
+                    } else if s == 0 && e == hay_len {
+                        this
+                    } else if len == 1 {
+                        vm.get_or_alloc_ascii_char(single_bytes[i])?
+                    } else {
+                        vm.heap
+                            .alloc_sliced_string(this_h, s, e)
+                            .map(JsValue::from_handle)?
+                    };
+                    if val != this {
+                        vm.push_root(val);
+                    }
+                    bits[i] = val.to_bits();
+                }
+                vm.heap.alloc_inline_array_bits(&bits[..ranges.len()])
+            })();
+            vm.restore_roots(mark);
+            return build_res.map(JsValue::from_handle);
+        }
+        let mut vals = vm.rooted_vec_with_capacity(ranges.len());
+        for &(s, e) in ranges {
+            let len = e.saturating_sub(s);
+            let part = if len == 0 {
+                vm.heap.alloc_inline_ascii(b"").map(JsValue::from_handle)?
+            } else if s == 0 && e == hay_len {
+                this
+            } else if len == 1
+                && let Some(byte) = vm
+                    .heap
+                    .string_as_flat_str(this_h)
+                    .and_then(|st| st.as_bytes().get(s).copied())
+            {
+                vm.get_or_alloc_ascii_char(byte)?
+            } else {
+                vm.heap
+                    .alloc_sliced_string(this_h, s, e)
+                    .map(JsValue::from_handle)?
+            };
+            vals.push(vm, part);
+        }
+        let items = vals.take(vm);
+        let h = vm.heap.alloc_array(items)?;
+        return Ok(JsValue::from_handle(h));
+    }
     let mut vals = vm.rooted_vec_with_capacity(4);
     if !this_is_ascii || !sep_is_ascii {
         let units = vm.heap.collect_utf16_units(this_h);
@@ -1139,64 +1248,6 @@ pub(crate) fn str_split(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaRes
                     None => break,
                 }
             }
-        }
-        let items = vals.take(vm);
-        let h = vm.heap.alloc_array(items)?;
-        return Ok(JsValue::from_handle(h));
-    }
-    if let (Some(hay_s), Some(sep_s)) = (
-        vm.heap.string_as_flat_str(this_h),
-        vm.heap.string_as_flat_str(sep_h),
-    ) && hay_s.is_ascii()
-        && sep_s.is_ascii()
-        && sep_s.len() == 1
-        && !vm.heap.string_has_lone_surrogate(this_h)
-        && !vm.heap.string_has_lone_surrogate(sep_h)
-    {
-        let sep_b = sep_s.as_bytes()[0];
-        let hay_b = hay_s.as_bytes();
-        let mut stack_ranges = [(0usize, 0usize); 16];
-        let mut stack_len = 0usize;
-        let mut heap_ranges: Option<Vec<(usize, usize)>> = None;
-        let mut start = 0usize;
-        let mut iters = 0usize;
-        loop {
-            if iters & 0x3FF == 0 {
-                vm.check_stop_signal()?;
-            }
-            iters += 1;
-            let count = heap_ranges.as_ref().map_or(stack_len, Vec::len);
-            if count >= lim_usize {
-                break;
-            }
-            let found = hay_b[start..].iter().position(|&b| b == sep_b);
-            let (end, next) = match found {
-                Some(rel) => (start + rel, Some(start + rel + 1)),
-                None => (hay_b.len(), None),
-            };
-            if let Some(hr) = &mut heap_ranges {
-                hr.push((start, end));
-            } else if stack_len < stack_ranges.len() {
-                stack_ranges[stack_len] = (start, end);
-                stack_len += 1;
-            } else {
-                let mut hr = Vec::with_capacity(stack_ranges.len() * 2);
-                hr.extend_from_slice(&stack_ranges);
-                hr.push((start, end));
-                heap_ranges = Some(hr);
-            }
-            match next {
-                Some(n) => start = n,
-                None => break,
-            }
-        }
-        let ranges = match &heap_ranges {
-            Some(hr) => hr.as_slice(),
-            None => &stack_ranges[..stack_len],
-        };
-        for &(s, e) in ranges {
-            let part = vm.heap.alloc_sliced_string(this_h, s, e)?;
-            vals.push(vm, JsValue::from_handle(part));
         }
         let items = vals.take(vm);
         let h = vm.heap.alloc_array(items)?;

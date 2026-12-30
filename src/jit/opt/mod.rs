@@ -1125,6 +1125,8 @@ pub enum Op {
         entries: Box<[PropGetEntry]>,
         /// True when reading property `"call"` (enables `hasOwnProperty.call` fast path).
         is_call_prop: bool,
+        /// True when all cached entries are own data properties on `HeapKind::Function`.
+        is_fn_own: bool,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -2376,6 +2378,30 @@ pub struct Block {
     pub no_deopt_speculation: bool,
 }
 
+/// Loop-invariant guard metadata for a pure `for..in` loop whose body cannot mutate
+/// objects, shapes, prototypes, or run user JS.
+#[derive(Debug, Clone)]
+pub struct PureForInLoop {
+    /// Loop header block.
+    pub header: BlockId,
+    /// Preheader block dominating `header` where the guard is emitted once.
+    pub preheader: BlockId,
+    /// All blocks in the loop body (including `header`).
+    pub body: Vec<BlockId>,
+    /// Target object value.
+    pub obj: ValId,
+    /// Shape snapshot value (`Op::ForInSnapShape`).
+    pub snap_shape: ValId,
+    /// Packed proto+ver snapshot value (`Op::ForInSnapPacked`).
+    pub snap_packed: ValId,
+    /// Keys array value (`Op::ObjectKeys`).
+    pub keys: ValId,
+    /// `Op::LoadSeqElement` results inside `body` whose values are only consumed by
+    /// `PureForInLoop` fast-pathed `ForInHasKey` / `GetIndexKeyed` ops in the same block
+    /// (with no intervening flag-clearing op and not live in any deopt frame).
+    pub dead_key_loads: Vec<ValId>,
+}
+
 /// Typed SSA control-flow graph for a single function (plus any inlined callees).
 #[derive(Debug, Clone)]
 pub struct OptGraph {
@@ -2406,6 +2432,8 @@ pub struct OptGraph {
     /// Set by `escape` when a non-escaping loop-local object could not be eliminated solely
     /// because of a surviving `FrameState` reference (needs virtual-object deopt materialization).
     pub needs_virtual_deopt_materialization: bool,
+    /// Pure `for..in` loops eligible for preheader-guarded fast enumeration.
+    pub pure_for_in_loops: Vec<PureForInLoop>,
 }
 
 impl OptGraph {
@@ -2425,6 +2453,7 @@ impl OptGraph {
             pc_dst: Vec::new(),
             validity_cells: Vec::new(),
             needs_virtual_deopt_materialization: false,
+            pure_for_in_loops: Vec::new(),
         }
     }
 
@@ -3242,6 +3271,243 @@ fn attach_for_in_slots(graph: &mut OptGraph) {
             }
         }
     }
+
+    // Identify pure `for..in` loops where a single loop-invariant `(obj, snap_shape, snap_packed)`
+    // can be checked once in the preheader and reused across the loop body.
+    let mut keys_by_snap: crate::fxhash::FxHashMap<(ValId, ValId), ValId> =
+        crate::fxhash::FxHashMap::default();
+    for (&keys_id, &s) in &snap_shape_by_keys {
+        if let Some(&p) = snap_packed_by_keys.get(&keys_id)
+            && obj_keys_src.contains_key(&keys_id)
+        {
+            keys_by_snap.insert((s, p), keys_id);
+        }
+    }
+    let loops = LoopInfo::find_loops(graph, &dom);
+    let mut pure_for_in_loops = Vec::new();
+    for lp in &loops.loops {
+        let Some(preheader) = lp.preheader else {
+            continue;
+        };
+        let mut target: Option<(ValId, ValId, ValId, ValId)> = None;
+        let mut saw_for_in_op = false;
+        let mut ok = true;
+        for &bb_id in &lp.body {
+            for inst in &graph.blocks[bb_id.idx()].insts {
+                match inst.op {
+                    Op::ForInHasKey {
+                        obj,
+                        snap: Some((s, p)),
+                        ..
+                    } => {
+                        let Some(&keys_v) = keys_by_snap.get(&(s, p)) else {
+                            ok = false;
+                            break;
+                        };
+                        if let Some(prev) = target {
+                            if prev != (obj, s, p, keys_v) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            target = Some((obj, s, p, keys_v));
+                        }
+                        saw_for_in_op = true;
+                    }
+                    Op::GetIndexKeyed {
+                        obj,
+                        for_in_slot: Some((_, s, p)),
+                        ..
+                    } => {
+                        let Some(&keys_v) = keys_by_snap.get(&(s, p)) else {
+                            ok = false;
+                            break;
+                        };
+                        if let Some(prev) = target {
+                            if prev != (obj, s, p, keys_v) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            target = Some((obj, s, p, keys_v));
+                        }
+                        saw_for_in_op = true;
+                    }
+                    Op::ForInHasKey { snap: None, .. }
+                    | Op::GetIndexKeyed {
+                        for_in_slot: None, ..
+                    } => {
+                        ok = false;
+                        break;
+                    }
+                    ref op => {
+                        let eff = op_effects(op);
+                        if eff != Effects::NONE
+                            && !matches!(
+                                op,
+                                Op::StoreCtx { .. }
+                                    | Op::StoreCtxFrom { checked: false, .. }
+                                    | Op::GetGlobal { .. }
+                                    | Op::SetGlobal { .. }
+                                    | Op::GenericArith {
+                                        op: ArithOp::Add,
+                                        ..
+                                    }
+                            )
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok || !saw_for_in_op {
+            continue;
+        }
+        let Some((obj, snap_shape, snap_packed, keys)) = target else {
+            continue;
+        };
+        let dom_preheader = |v: ValId| -> bool {
+            match def_loc.get(v.0 as usize).copied().flatten() {
+                Some((dbb, _)) => !lp.body_set.contains(&dbb) && dom.dominates(dbb, preheader),
+                None => false,
+            }
+        };
+        if dom_preheader(obj)
+            && dom_preheader(snap_shape)
+            && dom_preheader(snap_packed)
+            && dom_preheader(keys)
+        {
+            let mut dead_key_loads = Vec::new();
+            let mut frame_live_vals: crate::fxhash::FxHashSet<ValId> =
+                crate::fxhash::FxHashSet::default();
+            let mut collected_frames = false;
+            let mut phi_term_vals: crate::fxhash::FxHashSet<ValId> =
+                crate::fxhash::FxHashSet::default();
+            for &bb_id in &lp.body {
+                let bb = &graph.blocks[bb_id.idx()];
+                for (load_pos, load_inst) in bb.insts.iter().enumerate() {
+                    let Op::LoadSeqElement { obj: load_obj, .. } = load_inst.op else {
+                        continue;
+                    };
+                    if load_obj != keys {
+                        continue;
+                    }
+                    let load_id = load_inst.id;
+                    if !collected_frames {
+                        for fs in &graph.frames {
+                            let mut cur = Some(fs);
+                            while let Some(f) = cur {
+                                for &(_, v) in &f.live_regs {
+                                    frame_live_vals.insert(v);
+                                }
+                                cur = f.caller.as_deref();
+                            }
+                        }
+                        for b in &graph.blocks {
+                            for phi in &b.phis {
+                                for &(_, v) in &phi.args {
+                                    phi_term_vals.insert(v);
+                                }
+                            }
+                            match b.term {
+                                Terminator::Branch { cond, .. } => {
+                                    phi_term_vals.insert(cond);
+                                }
+                                Terminator::Return(v) => {
+                                    phi_term_vals.insert(v);
+                                }
+                                Terminator::Jump(_)
+                                | Terminator::Deopt { .. }
+                                | Terminator::Unreachable => {}
+                            }
+                        }
+                        collected_frames = true;
+                    }
+                    if frame_live_vals.contains(&load_id) || phi_term_vals.contains(&load_id) {
+                        continue;
+                    }
+                    let mut load_ok = true;
+                    let mut last_use_pos: Option<usize> = None;
+                    for (use_bb_idx, use_bb) in graph.blocks.iter().enumerate() {
+                        for (use_pos, use_inst) in use_bb.insts.iter().enumerate() {
+                            let mut uses_load = false;
+                            visit_op_operands(&use_inst.op, |v| {
+                                if v == load_id {
+                                    uses_load = true;
+                                }
+                            });
+                            if !uses_load {
+                                continue;
+                            }
+                            let is_matching_consumer = match use_inst.op {
+                                Op::ForInHasKey {
+                                    obj: o,
+                                    key: k,
+                                    snap: Some((s, p)),
+                                    ..
+                                } => {
+                                    o == obj && k == load_id && s == snap_shape && p == snap_packed
+                                }
+                                Op::GetIndexKeyed {
+                                    obj: o,
+                                    key: k,
+                                    for_in_slot: Some((_, s, p)),
+                                    ..
+                                } => {
+                                    o == obj && k == load_id && s == snap_shape && p == snap_packed
+                                }
+                                _ => false,
+                            };
+                            if !is_matching_consumer
+                                || use_bb_idx != bb_id.idx()
+                                || use_pos <= load_pos
+                            {
+                                load_ok = false;
+                                break;
+                            }
+                            last_use_pos =
+                                Some(last_use_pos.map_or(use_pos, |prev| prev.max(use_pos)));
+                        }
+                        if !load_ok {
+                            break;
+                        }
+                    }
+                    if load_ok
+                        && let Some(end_pos) = last_use_pos
+                        && !bb.insts[load_pos + 1..end_pos].iter().any(|mid| {
+                            matches!(
+                                mid.op,
+                                Op::GetGlobal { .. }
+                                    | Op::SetGlobal { .. }
+                                    | Op::GenericArith {
+                                        op: ArithOp::Add,
+                                        ..
+                                    }
+                            )
+                        })
+                    {
+                        dead_key_loads.push(load_id);
+                    }
+                }
+            }
+            pure_for_in_loops.push(PureForInLoop {
+                header: lp.header,
+                preheader,
+                body: lp.body.clone(),
+                obj,
+                snap_shape,
+                snap_packed,
+                keys,
+                dead_key_loads,
+            });
+        }
+    }
+    graph.pure_for_in_loops = pure_for_in_loops;
 }
 
 /// Runs optimiser passes 2 → 3 → 4 → 5 → 6 in order on `graph`.

@@ -2417,7 +2417,19 @@ pub(crate) fn builtin_exec_encoded(
         .last_index;
     // `lastIndex` coercion can run user code, including `compile`, so read the pattern after.
     let last_index = get_regexp_last_index(vm, this, rx, raw)?;
-    let pat = pattern(vm, rx)?;
+    // Skip `Arc::clone(&re.info)` — `builtin_exec_encoded` never reads capture group metadata.
+    let (shared, global, sticky, unicode) = {
+        let re = vm
+            .heap
+            .regexp(rx)
+            .ok_or_else(|| EcmaError::TypeError("Expected RegExp receiver".into()))?;
+        (
+            Arc::clone(&re.shared),
+            re.global,
+            re.sticky,
+            re.flags.contains('u') || re.flags.contains('v'),
+        )
+    };
     let subject = s_val
         .as_handle()
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
@@ -2432,7 +2444,7 @@ pub(crate) fn builtin_exec_encoded(
             "RegExp input exceeds maximum allowed length".into(),
         ));
     }
-    let stateful = pat.global || pat.sticky;
+    let stateful = global || sticky;
     let start = if !stateful {
         0
     } else if last_index > units {
@@ -2451,16 +2463,16 @@ pub(crate) fn builtin_exec_encoded(
                 gc_runs,
                 text,
                 last_index,
-                pat.unicode,
+                unicode,
                 *encoded,
                 *pua_surrogates,
-                pat.unicode,
+                unicode,
             ),
         }
     };
     let cached = if stateful || encoded {
         None
-    } else if let Some(Ok(regex)) = pat.shared.compiled.get() {
+    } else if let Some(Ok(regex)) = shared.compiled.get() {
         cached_match(vm, regex, subject, captures, spans)
     } else {
         None
@@ -2468,16 +2480,20 @@ pub(crate) fn builtin_exec_encoded(
     let matched = match cached {
         Some(matched) => matched,
         None => {
-            let anchored = pat.anchored()?;
+            let anchored = if sticky && shared.fast.is_none() {
+                sticky_anchored(&shared)?
+            } else {
+                None
+            };
             let found = match subject_cache {
                 CachedSubject::Ascii => {
                     let s = text(vm, s_val)?;
                     match_into(
-                        &pat.shared,
+                        &shared,
                         anchored.as_deref(),
                         &s,
                         start,
-                        pat.sticky,
+                        sticky,
                         captures,
                         false,
                         spans,
@@ -2489,7 +2505,7 @@ pub(crate) fn builtin_exec_encoded(
                     ..
                 } => {
                     if let Some(FastMatcher::AnchoredCodepointClassPlus { ranges, negated }) =
-                        pat.shared.fast.as_ref()
+                        shared.fast.as_ref()
                         && let Some(matched) = match_utf16_fast_anchored_class_plus(
                             vm, subject, text, start, ranges, *negated, spans,
                         )
@@ -2497,11 +2513,11 @@ pub(crate) fn builtin_exec_encoded(
                         Ok(matched)
                     } else {
                         match_into(
-                            &pat.shared,
+                            &shared,
                             anchored.as_deref(),
                             text,
                             start,
-                            pat.sticky,
+                            sticky,
                             captures,
                             true,
                             spans,
@@ -2513,11 +2529,11 @@ pub(crate) fn builtin_exec_encoded(
                     encoded: false,
                     ..
                 } => match_into(
-                    &pat.shared,
+                    &shared,
                     anchored.as_deref(),
                     text,
                     start,
-                    pat.sticky,
+                    sticky,
                     captures,
                     false,
                     spans,
@@ -2534,7 +2550,7 @@ pub(crate) fn builtin_exec_encoded(
             };
             if !stateful
                 && !encoded
-                && let Some(Ok(regex)) = pat.shared.compiled.get()
+                && let Some(Ok(regex)) = shared.compiled.get()
             {
                 let kept = (captures || !matched).then_some(spans.as_slice());
                 vm.store_last_regexp_hit(regex, subject, 0, matched, kept);
@@ -2557,7 +2573,7 @@ pub(crate) fn builtin_exec_encoded(
                     gc_runs,
                     text,
                     end,
-                    pat.unicode,
+                    unicode,
                     *encoded,
                     *pua_surrogates,
                 ),
@@ -2573,10 +2589,10 @@ pub(crate) fn builtin_exec_encoded(
                 encoded: true,
                 pua_surrogates,
                 ..
-            } => record_statics_encoded(vm, s_val, text, pat.unicode, *pua_surrogates, spans),
+            } => record_statics_encoded(vm, s_val, text, unicode, *pua_surrogates, spans),
             _ if captures => record_statics(vm, s_val, spans),
             _ => {
-                if let Some(Ok(regex)) = pat.shared.compiled.get() {
+                if let Some(Ok(regex)) = shared.compiled.get() {
                     vm.record_regexp_match_lazy(subject, Arc::clone(regex), start);
                 } else {
                     record_statics(vm, s_val, spans);
@@ -2995,6 +3011,35 @@ pub(crate) fn replace(
     Ok(Some(result_val))
 }
 
+#[inline]
+fn alloc_ascii_substring_fast(
+    vm: &mut Vm,
+    sh: Handle,
+    s_val: JsValue,
+    total_len: usize,
+    start: usize,
+    end: usize,
+) -> EcmaResult<JsValue> {
+    let len = end.saturating_sub(start);
+    if len == 0 {
+        return vm.heap.alloc_inline_ascii(b"").map(JsValue::from_handle);
+    }
+    if start == 0 && end == total_len {
+        return Ok(s_val);
+    }
+    if len == 1
+        && let Some(byte) = vm
+            .heap
+            .string_as_flat_str(sh)
+            .and_then(|s| s.as_bytes().get(start).copied())
+    {
+        return vm.get_or_alloc_ascii_char(byte);
+    }
+    vm.heap
+        .alloc_sliced_string(sh, start, end)
+        .map(JsValue::from_handle)
+}
+
 #[inline(always)]
 fn call_replace_cb(
     vm: &mut Vm,
@@ -3157,12 +3202,21 @@ fn replace_with_function(
                     .alloc_utf16_string_vec(out)
                     .map(JsValue::from_handle);
             }
-            let mut out = String::new();
+            let s_handle_ascii = if ascii {
+                s_val.as_handle().filter(|h| h.kind() == HeapKind::String)
+            } else {
+                None
+            };
+            let s_total_len = text(vm, s_val)?.len();
+            let mut out = String::with_capacity(s_total_len);
             let mut out_u16: Option<Vec<u16>> = None;
             let mut copied = 0;
             // Byte offset and its UTF-16 offset, advanced match by match.
             let (mut byte, mut unit) = (0, 0);
-            let mut args = if simple_match {
+            const STACK_ARGS_MAX: usize = 16;
+            let use_stack_args = !simple_match && names.is_none() && arg_count <= STACK_ARGS_MAX;
+            let mut stack_args = [JsValue::undefined(); STACK_ARGS_MAX];
+            let mut args = if simple_match || use_stack_args {
                 Vec::new()
             } else {
                 Vec::with_capacity(arg_count)
@@ -3175,9 +3229,17 @@ fn replace_with_function(
                     continue;
                 };
                 let result = if simple_match {
-                    let m_val = alloc_substring(vm, s_val, start, end)?;
-                    let s = text(vm, s_val)?;
-                    unit += byte_to_utf16_offset(&s[byte..], ascii, start - byte);
+                    let m_val = if let Some(sh) = s_handle_ascii {
+                        alloc_ascii_substring_fast(vm, sh, s_val, s_total_len, start, end)?
+                    } else {
+                        alloc_substring(vm, s_val, start, end)?
+                    };
+                    if ascii {
+                        unit = start;
+                    } else {
+                        let s = text(vm, s_val)?;
+                        unit += byte_to_utf16_offset(&s[byte..], false, start - byte);
+                    }
                     byte = start;
                     let fixed = [m_val, Vm::number_to_value(unit as f64), s_val];
                     call_replace_cb(
@@ -3187,19 +3249,64 @@ fn replace_with_function(
                         &mut fast_cb,
                         &fixed,
                     )?
+                } else if use_stack_args {
+                    let iter_mark = vm.save_roots();
+                    for (idx, span) in caps.iter().enumerate() {
+                        let v = match *span {
+                            Some((a, b)) => {
+                                let part = if let Some(sh) = s_handle_ascii {
+                                    alloc_ascii_substring_fast(vm, sh, s_val, s_total_len, a, b)?
+                                } else {
+                                    alloc_substring(vm, s_val, a, b)?
+                                };
+                                vm.push_root(part);
+                                part
+                            }
+                            None => JsValue::undefined(),
+                        };
+                        stack_args[idx] = v;
+                    }
+                    if ascii {
+                        unit = start;
+                    } else {
+                        let s = text(vm, s_val)?;
+                        unit += byte_to_utf16_offset(&s[byte..], false, start - byte);
+                    }
+                    byte = start;
+                    stack_args[stride] = Vm::number_to_value(unit as f64);
+                    stack_args[stride + 1] = s_val;
+                    let call_res = call_replace_cb(
+                        vm,
+                        function,
+                        #[cfg(feature = "jit")]
+                        &mut fast_cb,
+                        &stack_args[..stride + 2],
+                    );
+                    vm.restore_roots(iter_mark);
+                    call_res?
                 } else {
                     let iter_mark = vm.save_roots();
                     args.clear();
                     for span in caps {
                         let v = match *span {
-                            Some((a, b)) => alloc_substring(vm, s_val, a, b)?,
+                            Some((a, b)) => {
+                                if let Some(sh) = s_handle_ascii {
+                                    alloc_ascii_substring_fast(vm, sh, s_val, s_total_len, a, b)?
+                                } else {
+                                    alloc_substring(vm, s_val, a, b)?
+                                }
+                            }
                             None => JsValue::undefined(),
                         };
                         vm.push_root(v);
                         args.push(v);
                     }
-                    let s = text(vm, s_val)?;
-                    unit += byte_to_utf16_offset(&s[byte..], ascii, start - byte);
+                    if ascii {
+                        unit = start;
+                    } else {
+                        let s = text(vm, s_val)?;
+                        unit += byte_to_utf16_offset(&s[byte..], false, start - byte);
+                    }
                     byte = start;
                     let groups = match names {
                         Some(named) => Some(groups_object(vm, named, &args)?),
@@ -3231,20 +3338,30 @@ fn replace_with_function(
                     vm.heap.alloc_string(s)?
                 };
                 if start >= copied {
-                    let has_lone = js_string_has_lone_surrogate(vm, result_val);
-                    if has_lone && out_u16.is_none() {
-                        out_u16 = Some(out.encode_utf16().collect());
-                    }
-                    if let Some(buf) = out_u16.as_mut() {
-                        let s = text(vm, s_val)?;
-                        let mid: Vec<u16> = s[copied..start].encode_utf16().collect();
-                        push_utf16_slice(buf, &mid, max_len)?;
-                        let rep_u16 = js_string_to_utf16_vec(vm, result_val)?;
-                        push_utf16_slice(buf, &rep_u16, max_len)?;
+                    if out_u16.is_none()
+                        && let Some(res_h) = result_val.as_handle()
+                        && let Some(rep) = vm.heap.string_as_flat_str(res_h)
+                        && let Some(sh) = s_val.as_handle()
+                        && let Some(s) = vm.heap.string_as_flat_str(sh)
+                    {
+                        push(&mut out, &s[copied..start], max_len)?;
+                        push(&mut out, rep, max_len)?;
                     } else {
-                        let rep = text(vm, result_val)?;
-                        push(&mut out, &text(vm, s_val)?[copied..start], max_len)?;
-                        push(&mut out, &rep, max_len)?;
+                        let has_lone = js_string_has_lone_surrogate(vm, result_val);
+                        if has_lone && out_u16.is_none() {
+                            out_u16 = Some(out.encode_utf16().collect());
+                        }
+                        if let Some(buf) = out_u16.as_mut() {
+                            let s = text(vm, s_val)?;
+                            let mid: Vec<u16> = s[copied..start].encode_utf16().collect();
+                            push_utf16_slice(buf, &mid, max_len)?;
+                            let rep_u16 = js_string_to_utf16_vec(vm, result_val)?;
+                            push_utf16_slice(buf, &rep_u16, max_len)?;
+                        } else {
+                            let rep = text(vm, result_val)?;
+                            push(&mut out, &text(vm, s_val)?[copied..start], max_len)?;
+                            push(&mut out, &rep, max_len)?;
+                        }
                     }
                     copied = end;
                 }

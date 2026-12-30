@@ -2160,11 +2160,12 @@ impl Vm {
                 self.get_proto_property_keyed(eff_proto, obj, name, key)
             }
             HeapKind::Proxy => {
-                let key_val = self.heap.alloc_string(name)?;
+                let key_val = if let Some(pk) = key.or_else(|| self.shapes.atoms.lookup_key(name)) {
+                    self.get_or_alloc_atom_str(pk)?
+                } else {
+                    self.heap.alloc_string(name)?
+                };
                 if let Some(kh) = key_val.as_handle() {
-                    if let Some(PropertyKey::String(atom)) = key {
-                        self.heap.set_string_cached_atom(kh, atom);
-                    }
                     crate::builtins::proxy_get_with_handle(self, handle, kh, obj)
                 } else {
                     crate::builtins::proxy_get(self, handle, key_val, obj)
@@ -3163,11 +3164,13 @@ impl Vm {
                     };
                 }
                 OwnPropLookup::Proxy(ph) => {
-                    let key_val = self.heap.alloc_string(name)?;
+                    let key_val =
+                        if let Some(pk) = key.or_else(|| self.shapes.atoms.lookup_key(name)) {
+                            self.get_or_alloc_atom_str(pk)?
+                        } else {
+                            self.heap.alloc_string(name)?
+                        };
                     return if let Some(kh) = key_val.as_handle() {
-                        if let Some(PropertyKey::String(atom)) = key {
-                            self.heap.set_string_cached_atom(kh, atom);
-                        }
                         crate::builtins::proxy_get_with_handle(self, ph, kh, receiver)
                     } else {
                         crate::builtins::proxy_get(self, ph, key_val, receiver)
