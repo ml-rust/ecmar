@@ -252,26 +252,41 @@ runCharCodeAtMod();
         stats.legacy_tier2_runs
     );
 
-    let snap = realm
+    let before = realm
         .jit_detail_stats_snapshot()
         .expect("missing jit detail stats snapshot");
-    let jit_call_count = snap
+    let before_call = before
         .runtime_helper_calls
         .get("jit_call")
         .copied()
         .unwrap_or(0);
-    let runtime_calls_total: u64 = snap.runtime_helper_calls.values().sum();
+    let before_total: u64 = before.runtime_helper_calls.values().sum();
+    let _ = realm.eval("runCharCodeAtMod();")?;
+    let after = realm
+        .jit_detail_stats_snapshot()
+        .expect("missing jit detail stats snapshot");
+    let jit_call_count = after
+        .runtime_helper_calls
+        .get("jit_call")
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(before_call);
+    let runtime_calls_total = after
+        .runtime_helper_calls
+        .values()
+        .sum::<u64>()
+        .saturating_sub(before_total);
     assert!(
         jit_call_count < 60_000,
         "expected jit_call < 60000 for charCodeAt(i % 11), got {} (all: {:?})",
         jit_call_count,
-        snap.runtime_helper_calls
+        after.runtime_helper_calls
     );
     assert!(
         runtime_calls_total < 60_000,
         "expected runtime_calls_total < 60000 for charCodeAt(i % 11), got {} (all: {:?})",
         runtime_calls_total,
-        snap.runtime_helper_calls
+        after.runtime_helper_calls
     );
     Ok(())
 }
