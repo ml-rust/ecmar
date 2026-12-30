@@ -552,7 +552,7 @@ pub const DICT_MODE_THRESHOLD: usize = 64;
 /// dictionary mode, preserving prototype-chain ICs and `FastSlotMeta` on built-in prototypes.
 pub const PROTO_DICT_MODE_THRESHOLD: usize = 128;
 
-/// Slot stored in [`DictProperties::entries`].
+/// Slot stored in `DictProperties::entries`.
 ///
 /// `#[repr(C)]` keeps [`Self::value`] at a fixed offset for inline JIT dictionary loads/stores.
 /// Tombstones left by [`DictProperties::remove`] set `entry = None` and `value = JsValue::UNDEFINED`
@@ -584,7 +584,7 @@ pub const FAST_SLOT_TOMBSTONE: u32 = u32::MAX;
 pub struct DictFastSlot {
     /// `atom.0 + 1`, `0` for an empty slot, or [`FAST_SLOT_TOMBSTONE`].
     pub atom_plus1: u32,
-    /// Index into [`DictProperties::entries`].
+    /// Index into `DictProperties::entries`.
     pub entry_idx: u32,
 }
 
