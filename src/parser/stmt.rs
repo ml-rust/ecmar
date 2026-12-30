@@ -69,6 +69,7 @@ pub struct Parser<'a> {
     pub(super) paren_depth: u32,
     pub(super) with_depth: u32,
     pub(super) class_depth: u32,
+    pub(super) disable_preparse: bool,
     pub(super) active_labels: Vec<(String, bool)>,
 }
 
@@ -106,6 +107,7 @@ impl<'a> Parser<'a> {
             paren_depth: 0,
             with_depth: 0,
             class_depth: 0,
+            disable_preparse: false,
             active_labels: Vec::new(),
         }
     }
@@ -605,6 +607,7 @@ impl<'a> Parser<'a> {
         parser.in_derived_ctor = allow_super_call;
         parser.in_new_target = allow_new_target;
         parser.in_class_field_init = in_class_field_init;
+        parser.disable_preparse = true;
         let program = parser.parse_program_with_initial_strict(false, strict, private_names)?;
         if !param_names.is_empty() {
             let mut var_names = Vec::new();
@@ -1526,7 +1529,7 @@ impl<'a> Parser<'a> {
         self.in_function = true;
         self.in_new_target = true;
         self.in_class_field_init = false;
-        let skip_preparse = self.paren_depth > 0;
+        let skip_preparse = self.paren_depth > 0 || saved.in_function || self.disable_preparse;
         self.loop_depth = 0;
         self.switch_depth = 0;
         self.paren_depth = 0;
