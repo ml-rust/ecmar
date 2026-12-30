@@ -8672,6 +8672,115 @@ fn emit_arena_kind_hdr(
     (cell_off, hdr)
 }
 
+/// Returns an `i8` boolean (`0` or `1`) that is `1` when `actual_proto` matches
+/// `want_proto_idx`, or (when `want_proto_idx != 0`) when `actual_proto` is a
+/// live non-dict `HeapKind::Object` whose own `[[Prototype]]` is a clean
+/// `Object.prototype` and whose shape has no accessor or read-only data slots.
+fn emit_proto_or_clean_obj_proto_ok(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    actual_proto: Value,
+    want_proto_idx: u32,
+) -> Value {
+    let exact_ok = builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, actual_proto, i64::from(want_proto_idx));
+    if want_proto_idx == 0 {
+        return exact_ok;
+    }
+    let fast_blk = builder.create_block();
+    let check_clean_blk = builder.create_block();
+    let check_hdr_blk = builder.create_block();
+    let fail_blk = builder.create_block();
+    let merge_blk = builder.create_block();
+    builder.append_block_param(merge_blk, types::I8);
+
+    builder
+        .ins()
+        .brif(exact_ok, fast_blk, &[], check_clean_blk, &[]);
+
+    builder.switch_to_block(fast_blk);
+    let one = builder.ins().iconst(types::I8, 1);
+    builder.ins().jump(merge_blk, &[BlockArg::Value(one)]);
+
+    builder.switch_to_block(check_clean_blk);
+    let ap_nonzero = builder.ins().icmp_imm_s(IntCC::NotEqual, actual_proto, 0);
+    let op_clean = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, object_proto_clean) as i32,
+    );
+    let op_clean_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, op_clean, 0);
+    let op_idx = builder.ins().load(
+        types::I32,
+        MemFlagsData::trusted(),
+        state.ctx_ptr,
+        offset_of!(JitContext, object_proto_idx) as i32,
+    );
+    let op_idx_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, op_idx, 0);
+    let arena_ok = builder
+        .ins()
+        .icmp_imm_s(IntCC::NotEqual, state.arena_base, 0);
+    let pre_ok1 = builder.ins().band(ap_nonzero, op_clean_ok);
+    let pre_ok2 = builder.ins().band(op_idx_ok, arena_ok);
+    let pre_ok = builder.ins().band(pre_ok1, pre_ok2);
+    builder
+        .ins()
+        .brif(pre_ok, check_hdr_blk, &[], fail_blk, &[]);
+
+    builder.switch_to_block(check_hdr_blk);
+    let ap_hdr = emit_arena_hdr(builder, state, actual_proto);
+    let ap_shape = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), ap_hdr, 0);
+    let ap_kind = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), ap_hdr, 4);
+    let ap_state = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), ap_hdr, 5);
+    let ap_flags = builder
+        .ins()
+        .load(types::I8, MemFlagsData::trusted(), ap_hdr, 7);
+    let ap_proto = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), ap_hdr, 8);
+    let kind_ok = builder.ins().icmp_imm_s(
+        IntCC::Equal,
+        ap_kind,
+        i64::from(crate::value::HeapKind::Object as u8),
+    );
+    let live_ok = builder.ins().icmp_imm_s(
+        IntCC::NotEqual,
+        ap_state,
+        i64::from(crate::gc::header::CellState::Free as u8),
+    );
+    let dict_bits = builder.ins().band_imm_s(
+        ap_flags,
+        i64::from(crate::gc::header::CellFlags::DICT_MODE.bits()),
+    );
+    let not_dict = builder.ins().icmp_imm_s(IntCC::Equal, dict_bits, 0);
+    let proto_match = builder.ins().icmp(IntCC::Equal, ap_proto, op_idx);
+    let bad_shape_bits = builder.ins().band_imm_s(
+        ap_shape,
+        i64::from(crate::shape::ShapeId::FLAG_ACCESSOR | crate::shape::ShapeId::FLAG_READONLY),
+    );
+    let shape_clean = builder.ins().icmp_imm_s(IntCC::Equal, bad_shape_bits, 0);
+    let ok1 = builder.ins().band(kind_ok, live_ok);
+    let ok2 = builder.ins().band(not_dict, proto_match);
+    let ok3 = builder.ins().band(ok1, ok2);
+    let ok = builder.ins().band(ok3, shape_clean);
+    builder.ins().jump(merge_blk, &[BlockArg::Value(ok)]);
+
+    builder.switch_to_block(fail_blk);
+    let zero = builder.ins().iconst(types::I8, 0);
+    builder.ins().jump(merge_blk, &[BlockArg::Value(zero)]);
+
+    builder.switch_to_block(merge_blk);
+    builder.block_params(merge_blk)[0]
+}
+
 /// Emits short-circuit validity-cell version checks for `guards`, branching
 /// immediately to `fail_blk` on the first mismatch.
 ///
@@ -17061,9 +17170,7 @@ fn emit_set_prop(
             .ins()
             .load(types::I32, MemFlagsData::trusted(), hdr_ptr, 8);
         let proto_ok =
-            builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, actual_proto, i64::from(want_proto_idx));
+            emit_proto_or_clean_obj_proto_ok(builder, state, actual_proto, want_proto_idx);
         guard_ok = builder.ins().band(guard_ok, is_ext);
         guard_ok = builder.ins().band(guard_ok, len_ok);
         guard_ok = builder.ins().band(guard_ok, proto_ok);
@@ -17256,7 +17363,8 @@ fn emit_set_prop(
                 let proto_v = builder.ins().iconst(types::I32, i64::from(want_proto_idx));
                 let shape_ok = builder.ins().icmp(IntCC::Equal, actual_shape, old_shape_v);
                 let len_ok = builder.ins().icmp(IntCC::Equal, actual_len, slot_v);
-                let proto_ok = builder.ins().icmp(IntCC::Equal, actual_proto, proto_v);
+                let proto_ok =
+                    emit_proto_or_clean_obj_proto_ok(builder, state, actual_proto, want_proto_idx);
                 let tr_ok = builder.ins().band(shape_ok, len_ok);
                 let tr_ok = builder.ins().band(tr_ok, proto_ok);
 

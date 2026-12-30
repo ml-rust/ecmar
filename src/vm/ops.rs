@@ -4261,7 +4261,51 @@ impl Vm {
                 if bump_proto {
                     self.on_proto_mutated(handle);
                 }
-                let tr_cell = if cacheable && !bump_proto && still_plain && name != "__proto__" {
+                let is_clean_obj_proto_child = |p: Option<Handle>| -> bool {
+                    let (Some(p), Some(op)) = (p, self.cur_realm.object_proto) else {
+                        return false;
+                    };
+                    let Some(o) = self.heap.obj(p) else {
+                        return false;
+                    };
+                    !o.is_dict()
+                        && o.proto() == Some(op)
+                        && !o.shape().has_accessor()
+                        && !o.shape().has_readonly()
+                };
+                let skip_dup_transition = cacheable
+                    && !bump_proto
+                    && still_plain
+                    && name != "__proto__"
+                    && self.is_virtual_alloc_proto_clean()
+                    && is_clean_obj_proto_child(obj_proto)
+                    && pre_transition.is_some_and(|(old_shape, old_slot_len)| {
+                        new_shape != old_shape
+                            && new_slot_len == old_slot_len + 1
+                            && self
+                                .protos
+                                .get(proto_id as usize)
+                                .and_then(|p| p.ic_slot(ic_idx as usize))
+                                .and_then(|s| s.as_full())
+                                .is_some_and(|ic| {
+                                    ic.transition_entries()[..ic.transition_count()]
+                                        .iter()
+                                        .flatten()
+                                        .any(|e| {
+                                            e.is_cell_valid()
+                                                && e.old_shape == old_shape
+                                                && e.new_shape == new_shape
+                                                && e.slot == old_slot_len
+                                                && is_clean_obj_proto_child(e.proto)
+                                        })
+                                })
+                    });
+                let tr_cell = if cacheable
+                    && !bump_proto
+                    && still_plain
+                    && name != "__proto__"
+                    && !skip_dup_transition
+                {
                     self.validity_cell_guard_for(obj_proto)
                 } else {
                     None
@@ -4277,6 +4321,7 @@ impl Vm {
                     ext_delta += d1;
                     if still_plain
                         && name != "__proto__"
+                        && !skip_dup_transition
                         && let Some((old_shape, old_slot_len)) = pre_transition
                         && new_shape != old_shape
                         && new_slot_len == old_slot_len + 1

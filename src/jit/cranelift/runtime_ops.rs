@@ -2147,19 +2147,15 @@ fn emit_construct(
         .construct_ic(pc)
         .filter(|ic| ic.has_proto_target())
         .cloned();
-    // Prefer Fast Path 2 (callee_bits + ValidityCell) when available because it
-    // handles ES6 class constructors (which have `props_bag_idx != 0`) as well
-    // as plain functions, and still inline-allocates via `emit_inline_object_with_proto`.
-    let has_valid_cell_ic = ic_opt
-        .as_ref()
-        .is_some_and(|ic| ic.is_valid() && ic.prototype_idx() != 0 && ic.cell.is_some());
-    if !has_valid_cell_ic
-        && let Some(ic) = ic_opt.as_ref()
+    // Prefer Fast Path 1 (match callee by `proto_id` and read `prototype`
+    // dynamically from the constructor function cell) whenever the constructor
+    // is non-derived and fits in inline slots. This survives both reloads and
+    // repeated `class P { ... }` evaluations that create distinct closures and
+    // `.prototype` objects sharing the same `proto_id`.
+    if let Some(ic) = ic_opt.as_ref()
         && !ic.is_derived
         && usize::from(ic.learned_slot_cap) <= INLINE_PROP_SLOTS
     {
-        // Reload-surviving path: match callee by `proto_id` and read `prototype`
-        // dynamically from the constructor function cell (no embedded object handles).
         crate::jit::record_embedded_proto_id(
             &mut state.embedded_proto_ids.borrow_mut(),
             ic.proto_id,
@@ -2192,7 +2188,6 @@ fn emit_construct(
             fn_hdr,
             super::FN_PROTOTYPE_OFFSET + 4,
         );
-        let no_props_bag = builder.ins().icmp_imm_s(IntCC::Equal, props_bag_idx, 0);
         let fn_state =
             builder
                 .ins()
@@ -2210,9 +2205,8 @@ fn emit_construct(
             .ins()
             .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
         let fn_ok1 = builder.ins().band(pid_ok, is_direct);
-        let fn_ok2 = builder.ins().band(is_non_derived, no_props_bag);
+        let fn_ok2 = builder.ins().band(is_non_derived, same_realm);
         let fn_ok = builder.ins().band(fn_ok1, fn_ok2);
-        let fn_ok = builder.ins().band(fn_ok, same_realm);
         let ic_proto_blk = builder.create_block();
         builder.ins().brif(fn_ok, ic_proto_blk, &[], slow_blk, &[]);
 
@@ -2263,11 +2257,49 @@ fn emit_construct(
             target_ptr,
             offset_of!(DirectCallTarget, construct_fn_ptr) as i32,
         );
+        let plain_fn_ptr = builder.ins().load(
+            state.ptr_ty,
+            MemFlagsData::trusted(),
+            target_ptr,
+            offset_of!(DirectCallTarget, fn_ptr) as i32,
+        );
         let has_ctor = builder.ins().icmp_imm_s(IntCC::NotEqual, ctor_fn_ptr, 0);
+        // For ES6 class constructors (`fn_ptr == 0` with `construct_fn_ptr != 0`),
+        // `.prototype` is non-writable and non-configurable, so `props_bag_idx != 0`
+        // cannot shadow it with an accessor or primitive. For plain functions, require
+        // `props_bag_idx == 0`.
+        let no_props_bag = builder.ins().icmp_imm_s(IntCC::Equal, props_bag_idx, 0);
+        let is_class_ctor = builder.ins().icmp_imm_s(IntCC::Equal, plain_fn_ptr, 0);
+        let props_ok = builder.ins().bor(no_props_bag, is_class_ctor);
+        let target_ok = builder.ins().band(has_ctor, props_ok);
+        let ic_check_proto_cell_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(target_ok, ic_check_proto_cell_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(ic_check_proto_cell_blk);
+        // Ensure `proto_idx` points to a live `HeapKind::Object` cell.
+        let proto_hdr = super::emit_arena_hdr(builder, state, proto_idx);
+        let proto_kind = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), proto_hdr, 4);
+        let proto_state = builder
+            .ins()
+            .load(types::I8, MemFlagsData::trusted(), proto_hdr, 5);
+        let proto_is_obj =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, proto_kind, i64::from(HeapKind::Object as u8));
+        let proto_is_live = builder.ins().icmp_imm_s(
+            IntCC::NotEqual,
+            proto_state,
+            i64::from(CellState::Free as u8),
+        );
+        let proto_cell_ok = builder.ins().band(proto_is_obj, proto_is_live);
         let ic_alloc_blk = builder.create_block();
         builder
             .ins()
-            .brif(has_ctor, ic_alloc_blk, &[], slow_blk, &[]);
+            .brif(proto_cell_ok, ic_alloc_blk, &[], slow_blk, &[]);
 
         builder.switch_to_block(ic_alloc_blk);
         let proto_word = builder.ins().uextend(types::I64, proto_idx);
