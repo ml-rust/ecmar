@@ -5116,7 +5116,6 @@ impl Vm {
             index_feedback: crate::fxhash::FxHashMap::default(),
             opt_disabled: false,
             opt_deopt_count: 0,
-            opt_refusal: None,
         });
         let first_refusal_without_code =
             entry.compiled.is_none() && entry.no_room_cleanup_epoch.is_none();
@@ -5429,44 +5428,13 @@ impl Vm {
         proto_id: u32,
         reason: Option<crate::jit::opt::OptRefusalReason>,
     ) {
+        if !self.jit_stats_enabled {
+            return;
+        }
         let Some(refusal) = reason else {
             return;
         };
-        let idx = proto_id as usize;
-        if self.jit_table.len() <= idx {
-            self.jit_table.resize_with(idx + 1, || None);
-        }
-        if let Some(slot) = self.jit_table.get_mut(idx) {
-            if let Some(entry) = slot.as_mut() {
-                if entry.opt_refusal.is_none() {
-                    entry.opt_refusal = Some(refusal);
-                }
-            } else {
-                *slot = Some(JitTableEntry {
-                    compiled: None,
-                    tier: JitCodeTier::CraneliftFast,
-                    deopt_count: 0,
-                    disabled: false,
-                    compiled_ic_epoch: 0,
-                    recompile_count: 0,
-                    optimized: false,
-                    fast_execs: 0,
-                    bg_pending: false,
-                    bg_cancel: None,
-                    eviction_count: 0,
-                    used: false,
-                    last_used_epoch: 0,
-                    evicted_in_cleanup_epoch: None,
-                    no_room_cleanup_epoch: None,
-                    baseline_unsupported: false,
-                    deopted_pcs: crate::fxhash::FxHashSet::default(),
-                    index_feedback: crate::fxhash::FxHashMap::default(),
-                    opt_disabled: true,
-                    opt_deopt_count: 0,
-                    opt_refusal: Some(refusal),
-                });
-            }
-        }
+        self.opt_refusals.entry(proto_id).or_insert(refusal);
     }
 
     #[cfg(feature = "jit")]
@@ -5960,10 +5928,14 @@ impl Vm {
                             if res.optimize {
                                 entry.optimized = true;
                                 if res.inline_stats.used_opt {
-                                    entry.opt_refusal = None;
+                                    if self.jit_stats_enabled {
+                                        self.opt_refusals.remove(&proto_id);
+                                    }
                                 } else if let Some(refusal) = res.inline_stats.opt_refusal {
-                                    entry.opt_refusal = Some(refusal);
                                     entry.opt_disabled = true;
+                                    if self.jit_stats_enabled {
+                                        self.opt_refusals.entry(proto_id).or_insert(refusal);
+                                    }
                                 }
                             }
                             if failed {
@@ -6006,12 +5978,14 @@ impl Vm {
                                     && !res.inline_stats.used_opt
                                     && res.inline_stats.opt_refusal.is_some(),
                                 opt_deopt_count: 0,
-                                opt_refusal: if res.optimize && !res.inline_stats.used_opt {
-                                    res.inline_stats.opt_refusal
-                                } else {
-                                    None
-                                },
                             });
+                            if self.jit_stats_enabled && res.optimize {
+                                if res.inline_stats.used_opt {
+                                    self.opt_refusals.remove(&proto_id);
+                                } else if let Some(refusal) = res.inline_stats.opt_refusal {
+                                    self.opt_refusals.entry(proto_id).or_insert(refusal);
+                                }
+                            }
                             if self.jit_stats_enabled
                                 && let Some(new_bytes) = installed_bytes
                             {
@@ -8161,7 +8135,6 @@ impl Vm {
                         index_feedback: crate::fxhash::FxHashMap::default(),
                         opt_disabled: false,
                         opt_deopt_count: 0,
-                        opt_refusal: None,
                     });
                     entry.baseline_unsupported = true;
                 }
@@ -8247,7 +8220,6 @@ impl Vm {
                 index_feedback: prev_index_feedback,
                 opt_disabled: prev_opt_disabled,
                 opt_deopt_count: prev_opt_deopt_count,
-                opt_refusal: None,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -8540,9 +8512,13 @@ impl Vm {
                     entry.optimized = optimize;
                     if optimize {
                         if used_opt {
-                            entry.opt_refusal = None;
-                        } else if let Some(refusal) = fg_opt_refusal {
-                            entry.opt_refusal = Some(refusal);
+                            if self.jit_stats_enabled {
+                                self.opt_refusals.remove(&proto_id);
+                            }
+                        } else if let Some(refusal) = fg_opt_refusal
+                            && self.jit_stats_enabled
+                        {
+                            self.opt_refusals.entry(proto_id).or_insert(refusal);
                         }
                     }
                     if !is_first_install {
@@ -8566,8 +8542,10 @@ impl Vm {
                 } else {
                     entry.optimized = true;
                     entry.recompile_count = max_recompiles;
-                    if let Some(refusal) = fg_opt_refusal {
-                        entry.opt_refusal = Some(refusal);
+                    if let Some(refusal) = fg_opt_refusal
+                        && self.jit_stats_enabled
+                    {
+                        self.opt_refusals.entry(proto_id).or_insert(refusal);
                     }
                     if entry.compiled.is_none() {
                         entry.disabled = true;
@@ -8703,7 +8681,6 @@ impl Vm {
                 prev_index_feedback,
                 prev_opt_disabled,
                 prev_opt_deopt_count,
-                prev_opt_refusal,
             ) = slot.as_mut().map_or_else(
                 || {
                     (
@@ -8715,7 +8692,6 @@ impl Vm {
                         crate::fxhash::FxHashMap::default(),
                         false,
                         0,
-                        None,
                     )
                 },
                 |e| {
@@ -8728,7 +8704,6 @@ impl Vm {
                         std::mem::take(&mut e.index_feedback),
                         e.opt_disabled,
                         e.opt_deopt_count,
-                        e.opt_refusal,
                     )
                 },
             );
@@ -8760,7 +8735,6 @@ impl Vm {
                 index_feedback: prev_index_feedback,
                 opt_disabled: prev_opt_disabled,
                 opt_deopt_count: prev_opt_deopt_count,
-                opt_refusal: prev_opt_refusal,
             });
         }
         self.update_direct_call_target(proto_id);
@@ -14634,7 +14608,6 @@ mod code_cache_limit_tests {
             index_feedback: crate::fxhash::FxHashMap::default(),
             opt_disabled: false,
             opt_deopt_count: 0,
-            opt_refusal: None,
         });
         entry.bg_pending = true;
         realm.vm_mut().pending_bg_jobs.insert(key.clone());
@@ -15275,7 +15248,6 @@ mod code_cache_limit_tests {
                 index_feedback: crate::fxhash::FxHashMap::default(),
                 opt_disabled: false,
                 opt_deopt_count: 0,
-                opt_refusal: None,
             });
             let before = vm.stats.jit_compile_failures;
             for _ in 0..1000 {
@@ -15342,7 +15314,6 @@ mod code_cache_limit_tests {
             index_feedback: crate::fxhash::FxHashMap::default(),
             opt_disabled: false,
             opt_deopt_count: 0,
-            opt_refusal: None,
         });
         vm.pending_bg_jobs.insert(key.clone());
         vm.bg_pending_estimates.insert(key.clone(), 1024);
@@ -15502,7 +15473,6 @@ mod code_cache_limit_tests {
             index_feedback: crate::fxhash::FxHashMap::default(),
             opt_disabled: false,
             opt_deopt_count: 0,
-            opt_refusal: None,
         });
         vm.pending_bg_jobs.insert(key.clone());
         vm.bg_pending_estimates.insert(key.clone(), 1024);

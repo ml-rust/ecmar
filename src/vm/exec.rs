@@ -2151,7 +2151,7 @@ impl Vm {
         if is_hot
             && matches!(
                 self.jit_table.get(proto_id as usize),
-                Some(Some(e)) if e.compiled.is_none()
+                Some(Some(e)) if e.disabled
             )
         {
             return false;
@@ -3775,7 +3775,7 @@ impl Vm {
                                 && hotness >= osr_thresh
                                 && !matches!(
                                     self.jit_table.get(proto_id as usize),
-                                    Some(Some(e)) if e.compiled.is_none()
+                                    Some(Some(e)) if e.disabled
                                 )
                         };
                         #[cfg(not(feature = "jit"))]
@@ -5825,7 +5825,7 @@ impl Vm {
                         && hotness >= osr_thresh
                         && !matches!(
                             self.jit_table.get(proto_id as usize),
-                            Some(Some(e)) if e.compiled.is_none()
+                            Some(Some(e)) if e.disabled
                         )
                 };
                 #[cfg(not(feature = "jit"))]

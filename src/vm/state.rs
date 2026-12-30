@@ -2418,6 +2418,9 @@ pub struct Vm {
     /// Flat O(1) table mapping `proto_id` to compiled native code and deopt state.
     #[cfg(feature = "jit")]
     pub(crate) jit_table: Vec<Option<JitTableEntry>>,
+    /// Side-table mapping `proto_id` to its last typed SSA optimiser refusal reason when `jit_stats_enabled`.
+    #[cfg(feature = "jit")]
+    pub(crate) opt_refusals: std::collections::BTreeMap<u32, crate::jit::opt::OptRefusalReason>,
     /// Accumulated loop backedge / OSR work per `proto_id`, used to gate Tier-2 promotion.
     #[cfg(feature = "jit")]
     pub(crate) proto_backedge_work: Vec<u32>,
@@ -2637,8 +2640,6 @@ pub(crate) struct JitTableEntry {
     pub(crate) opt_disabled: bool,
     /// Number of bailouts recorded from optimizing (`opt`) tier code.
     pub(crate) opt_deopt_count: u8,
-    /// Last typed SSA optimiser refusal reason for this entry, cleared on `opt` compile success.
-    pub(crate) opt_refusal: Option<crate::jit::opt::OptRefusalReason>,
 }
 
 #[cfg(feature = "jit")]
@@ -2665,7 +2666,6 @@ impl Default for JitTableEntry {
             index_feedback: crate::fxhash::FxHashMap::default(),
             opt_disabled: false,
             opt_deopt_count: 0,
-            opt_refusal: None,
         }
     }
 }
@@ -2948,6 +2948,8 @@ impl Vm {
             #[cfg(feature = "jit")]
             jit_table: Vec::new(),
             #[cfg(feature = "jit")]
+            opt_refusals: std::collections::BTreeMap::new(),
+            #[cfg(feature = "jit")]
             proto_backedge_work: Vec::new(),
             #[cfg(feature = "jit")]
             jit_direct_targets: Vec::new(),
@@ -3093,6 +3095,7 @@ impl Vm {
                     self.osr_unboxed_cache.clear();
                     self.osr_boxed_cache.clear();
                 }
+                self.opt_refusals.clear();
                 self.jit_direct_targets.clear();
                 self.jit_direct_promote_queue.clear();
             }
@@ -10816,6 +10819,7 @@ impl Vm {
                 if let Some(work) = self.proto_backedge_work.get_mut(pid) {
                     *work = 0;
                 }
+                self.opt_refusals.remove(&(pid as u32));
                 if let Some(slot) = self.jit_table.get_mut(pid)
                     && let Some(mut entry) = slot.take()
                 {
@@ -11049,7 +11053,10 @@ impl Vm {
             let len = self.protos.len();
             self.free_protos.retain(|&p| (p as usize) < len);
             #[cfg(feature = "jit")]
-            self.pinned_dead_protos.retain(|&p| (p as usize) < len);
+            {
+                self.pinned_dead_protos.retain(|&p| (p as usize) < len);
+                self.opt_refusals.retain(|&p, _| (p as usize) < len);
+            }
         }
         let _ = reclaimed_any;
     }
@@ -11240,14 +11247,8 @@ impl Vm {
                 *runs_by_proto.entry(c.proto_id).or_insert(0) += c.run_count;
             }
             let mut refused_fns = Vec::new();
-            for (pid, slot) in self.jit_table.iter().enumerate() {
-                let Some(entry) = slot.as_ref() else {
-                    continue;
-                };
-                let Some(refusal) = entry.opt_refusal else {
-                    continue;
-                };
-                let pid_u32 = pid as u32;
+            for (&pid_u32, &refusal) in &self.opt_refusals {
+                let pid = pid_u32 as usize;
                 let (reason, pc, in_loop) = match refusal {
                     crate::jit::opt::OptRefusalReason::CodeTooLarge => ("code_len", 0, false),
                     crate::jit::opt::OptRefusalReason::TooManyRegs => ("reg_count", 0, false),
@@ -11263,7 +11264,12 @@ impl Vm {
                         .get(pid)
                         .map_or(0, |t| u64::from(t.runs))
                 });
-                let runs = compiled_runs.saturating_add(u64::from(entry.fast_execs));
+                let fast_execs = self
+                    .jit_table
+                    .get(pid)
+                    .and_then(Option::as_ref)
+                    .map_or(0, |e| e.fast_execs);
+                let runs = compiled_runs.saturating_add(u64::from(fast_execs));
                 let name = self
                     .protos
                     .get(pid)
