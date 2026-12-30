@@ -358,6 +358,7 @@ fn op_frame_idx(op: &Op) -> Option<u32> {
         | Op::LoadDenseVecLen { frame, .. }
         | Op::LoadDenseVecDataPtr { frame, .. }
         | Op::GetGlobal { frame, .. }
+        | Op::GetGlobalDirect { frame, .. }
         | Op::LoadCtx { frame, .. }
         | Op::LoadCtxFrom { frame, .. } => Some(*frame),
         _ => None,
@@ -390,6 +391,7 @@ fn set_op_frame_idx(op: &mut Op, new_frame: u32) {
         | Op::LoadDenseVecLen { frame, .. }
         | Op::LoadDenseVecDataPtr { frame, .. }
         | Op::GetGlobal { frame, .. }
+        | Op::GetGlobalDirect { frame, .. }
         | Op::LoadCtx { frame, .. }
         | Op::LoadCtxFrom { frame, .. } => *frame = new_frame,
         _ => {}
@@ -521,6 +523,7 @@ fn is_check_op(op: &Op) -> bool {
             | Op::LoadDenseVecLen { .. }
             | Op::LoadDenseVecDataPtr { .. }
             | Op::GetGlobal { .. }
+            | Op::GetGlobalDirect { .. }
             | Op::LoadCtx { checked: true, .. }
             | Op::LoadCtxFrom { checked: true, .. }
     )
@@ -556,6 +559,7 @@ fn is_hoistable_kind(op: &Op) -> bool {
             | Op::LoadDenseVecDataPtr { .. }
             | Op::LoadSeqTag { .. }
             | Op::GetGlobal { .. }
+            | Op::GetGlobalDirect { .. }
             | Op::LoadCtx { .. }
             | Op::LoadFnCtx { .. }
             | Op::LoadCtxFrom { .. }

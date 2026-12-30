@@ -277,10 +277,11 @@ fn is_call_prop_name(proto: &FunctionProto, name_idx: u16) -> bool {
     )
 }
 
-/// Detects `obj.hasOwnProperty(key)` (`1`) or `hasOwnProperty.call(obj, key)` (`2`)
-/// by scanning back for the `GetPropIc` defining `callee`, matching `cranelift.rs`.
+/// Detects `obj.hasOwnProperty(key)` (`1`), `hasOwnProperty.call(obj, key)` (`2`),
+/// `str.trim()` (`3`), or `arr.indexOf(x[, from])` (`4`) by scanning back for the
+/// `GetPropIc` defining `callee`, matching `cranelift.rs`.
 fn detect_has_own_prop_kind(proto: &FunctionProto, pc: u32, callee: u16, argc: u16) -> u8 {
-    if !matches!(argc, 1 | 2) {
+    if argc > 2 {
         return 0;
     }
     let look_start = (pc as usize).saturating_sub(8);
@@ -303,6 +304,10 @@ fn detect_has_own_prop_kind(proto: &FunctionProto, pc: u32, callee: u16, argc: u
         1
     } else if argc == 2 && prev_prop_name == Some("call") {
         2
+    } else if argc == 0 && prev_prop_name == Some("trim") {
+        3
+    } else if matches!(argc, 1 | 2) && prev_prop_name == Some("indexOf") {
+        4
     } else {
         0
     }
@@ -603,7 +608,7 @@ fn is_direct_native_builtin(builtin_id: BuiltinId, argc: u16, is_method: bool) -
                 | (BuiltinId::StringToLowerCase, 0)
                 | (BuiltinId::StringCharCodeAt, 1)
                 | (BuiltinId::StringCharAt, 1)
-                | (BuiltinId::StringSlice, 1)
+                | (BuiltinId::StringSlice, 1 | 2)
                 | (BuiltinId::StringSplit, 1)
                 | (BuiltinId::RegExpTest, 1)
                 | (BuiltinId::ObjectAssign, 2 | 3)
@@ -614,6 +619,7 @@ fn is_direct_native_builtin(builtin_id: BuiltinId, argc: u16, is_method: bool) -
             (BuiltinId::ParseInt, 1 | 2)
                 | (BuiltinId::ArrayIsArray, 1)
                 | (BuiltinId::StringCtor, 1)
+                | (BuiltinId::MathMin | BuiltinId::MathMax, 2)
         )
 }
 
@@ -648,6 +654,7 @@ enum ForwardTargetLoad {
     Global {
         caller_name_idx: u16,
     },
+    GlobalDirect(crate::jit::cranelift::GlobalIcSnapshot),
 }
 
 #[derive(Clone, Copy)]
@@ -676,11 +683,11 @@ fn find_caller_const_string(
 
 /// Matches a simple rest-forwarding wrapper of the form `function sp(...r) { return fn(...r); }`.
 fn match_spread_forward_wrapper(
-    wrapper: &FunctionProto,
+    wrapper_view: &ProtoView<'_>,
     caller: &FunctionProto,
 ) -> Option<SpreadForwardWrapper> {
-    if !wrapper.has_rest
-        || wrapper.is_generator
+    let wrapper = wrapper_view.proto;
+    if wrapper.is_generator
         || wrapper.is_async
         || wrapper.is_class_ctor
         || wrapper.arguments_reg.is_some()
@@ -692,7 +699,6 @@ fn match_spread_forward_wrapper(
         return None;
     }
     let unsupported_flags = CALL_FLAG_HAS_ARGUMENTS
-        | CALL_FLAG_UNESCAPED_ARGS
         | CALL_FLAG_USES_NEW_TARGET
         | CALL_FLAG_USES_SUPER_CALL
         | CALL_FLAG_HAS_TRY_OR_WITH;
@@ -703,10 +709,7 @@ fn match_spread_forward_wrapper(
     let mut undef_regs: Vec<u16> = Vec::new();
     let mut call_result: Option<(u16, u16)> = None; // (dst_reg, call_ic_idx)
     let mut returned = false;
-    for (idx, op) in wrapper.code.iter().enumerate() {
-        if returned {
-            return None;
-        }
+    for op in wrapper.code.iter() {
         match *op {
             OpCode::Nop => {}
             OpCode::LoadUndef { dst } => {
@@ -742,9 +745,22 @@ fn match_spread_forward_wrapper(
                 ));
             }
             OpCode::GetGlobal { dst, name_idx } if target.is_none() && call_result.is_none() => {
-                let caller_name_idx = find_caller_const_string(wrapper, name_idx, caller)?;
+                let load = if let Some(caller_name_idx) =
+                    find_caller_const_string(wrapper, name_idx, caller)
+                {
+                    ForwardTargetLoad::Global { caller_name_idx }
+                } else {
+                    let snap = wrapper_view.global_ic(name_idx)?;
+                    let is_lex = snap.lex_slot != u32::MAX;
+                    let is_var = snap.var_struct_epoch != 0
+                        && (snap.var_slot_idx != u32::MAX || snap.var_dict_idx != u32::MAX);
+                    if !is_lex && !is_var {
+                        return None;
+                    }
+                    ForwardTargetLoad::GlobalDirect(snap)
+                };
                 undef_regs.retain(|&r| r != dst);
-                target = Some((dst, ForwardTargetLoad::Global { caller_name_idx }));
+                target = Some((dst, load));
             }
             OpCode::Move { dst, src } => {
                 if let Some((ret_reg, ic_idx)) = call_result {
@@ -781,10 +797,11 @@ fn match_spread_forward_wrapper(
             }
             OpCode::Return { src: val } => {
                 let (ret_reg, _) = call_result?;
-                if val != ret_reg || idx + 1 != wrapper.code.len() {
+                if val != ret_reg {
                     return None;
                 }
                 returned = true;
+                break;
             }
             _ => return None,
         }
@@ -832,7 +849,7 @@ fn try_inline_spread_forward_wrapper<'a>(
         return None;
     };
     let wrapper_view = lookup_callee(wrapper_pid)?;
-    let fwd = match_spread_forward_wrapper(wrapper_view.proto, caller_proto)?;
+    let fwd = match_spread_forward_wrapper(&wrapper_view, caller_proto)?;
 
     let caller_frame = push_frame(graph, pc, cur_regs);
     let _ = emit_inst(
@@ -893,6 +910,20 @@ fn try_inline_spread_forward_wrapper<'a>(
             Op::GetGlobal {
                 name_idx: caller_name_idx,
                 allow_missing_for_typeof: false,
+                frame: caller_frame,
+            },
+            Repr::Boxed,
+            Facts::unknown(),
+        ),
+        ForwardTargetLoad::GlobalDirect(snap) => emit_inst(
+            graph,
+            bb,
+            pc,
+            Op::GetGlobalDirect {
+                lex_slot: snap.lex_slot,
+                var_slot_idx: snap.var_slot_idx,
+                var_struct_epoch: snap.var_struct_epoch,
+                var_dict_idx: snap.var_dict_idx,
                 frame: caller_frame,
             },
             Repr::Boxed,
@@ -979,9 +1010,10 @@ fn try_inline_spread_forward_wrapper<'a>(
 /// Matches a simple `apply`-forwarding wrapper of the form
 /// `function ap() { return ad.apply(this, arguments); }`.
 fn match_apply_forward_wrapper(
-    wrapper: &FunctionProto,
+    wrapper_view: &ProtoView<'_>,
     caller: &FunctionProto,
 ) -> Option<SpreadForwardWrapper> {
+    let wrapper = wrapper_view.proto;
     if wrapper.has_rest
         || wrapper.is_arrow
         || wrapper.is_generator
@@ -1003,10 +1035,7 @@ fn match_apply_forward_wrapper(
     let mut this_regs: Vec<u16> = Vec::new();
     let mut call_result: Option<(u16, u16)> = None; // (dst_reg, call_ic_idx)
     let mut returned = false;
-    for (idx, op) in wrapper.code.iter().enumerate() {
-        if returned {
-            return None;
-        }
+    for op in wrapper.code.iter() {
         match *op {
             OpCode::Nop => {}
             OpCode::LoadThis { dst } if call_result.is_none() => {
@@ -1042,9 +1071,22 @@ fn match_apply_forward_wrapper(
                 ));
             }
             OpCode::GetGlobal { dst, name_idx } if target.is_none() && call_result.is_none() => {
-                let caller_name_idx = find_caller_const_string(wrapper, name_idx, caller)?;
+                let load = if let Some(caller_name_idx) =
+                    find_caller_const_string(wrapper, name_idx, caller)
+                {
+                    ForwardTargetLoad::Global { caller_name_idx }
+                } else {
+                    let snap = wrapper_view.global_ic(name_idx)?;
+                    let is_lex = snap.lex_slot != u32::MAX;
+                    let is_var = snap.var_struct_epoch != 0
+                        && (snap.var_slot_idx != u32::MAX || snap.var_dict_idx != u32::MAX);
+                    if !is_lex && !is_var {
+                        return None;
+                    }
+                    ForwardTargetLoad::GlobalDirect(snap)
+                };
                 this_regs.retain(|&r| r != dst);
-                target = Some((dst, ForwardTargetLoad::Global { caller_name_idx }));
+                target = Some((dst, load));
             }
             OpCode::Move { dst, src } => {
                 if let Some((ret_reg, ic_idx)) = call_result {
@@ -1081,10 +1123,11 @@ fn match_apply_forward_wrapper(
             }
             OpCode::Return { src: val } => {
                 let (ret_reg, _) = call_result?;
-                if val != ret_reg || idx + 1 != wrapper.code.len() {
+                if val != ret_reg {
                     return None;
                 }
                 returned = true;
+                break;
             }
             _ => return None,
         }
@@ -1135,7 +1178,7 @@ fn try_inline_apply_forward_wrapper<'a>(
         return None;
     };
     let wrapper_view = lookup_callee(wrapper_pid)?;
-    let fwd = match_apply_forward_wrapper(wrapper_view.proto, caller_proto)?;
+    let fwd = match_apply_forward_wrapper(&wrapper_view, caller_proto)?;
 
     let caller_frame = push_frame(graph, pc, cur_regs);
     let _ = emit_inst(
@@ -1186,6 +1229,20 @@ fn try_inline_apply_forward_wrapper<'a>(
             Op::GetGlobal {
                 name_idx: caller_name_idx,
                 allow_missing_for_typeof: false,
+                frame: caller_frame,
+            },
+            Repr::Boxed,
+            Facts::unknown(),
+        ),
+        ForwardTargetLoad::GlobalDirect(snap) => emit_inst(
+            graph,
+            bb,
+            pc,
+            Op::GetGlobalDirect {
+                lex_slot: snap.lex_slot,
+                var_slot_idx: snap.var_slot_idx,
+                var_struct_epoch: snap.var_struct_epoch,
+                var_dict_idx: snap.var_dict_idx,
                 frame: caller_frame,
             },
             Repr::Boxed,
@@ -2168,7 +2225,7 @@ const MAX_OPT_REGS: u16 = 256;
 const MAX_OPT_CODE_LEN: usize = 2048;
 
 /// Exhaustively returns the destination register written by `op`, if any.
-fn op_dst_reg(op: &OpCode) -> Option<u16> {
+pub(super) fn op_dst_reg(op: &OpCode) -> Option<u16> {
     match op {
         OpCode::LoadConst { dst, .. }
         | OpCode::LoadSmi { dst, .. }
@@ -2470,6 +2527,7 @@ pub fn build_graph_with_lookup<'a>(
     graph.index_feedback = index_feedback;
     graph.osr_entry = osr_entry;
     graph.pc_dst = code.iter().map(op_dst_reg).collect();
+    let mut for_in_key_snaps: HashMap<ValId, (ValId, ValId, ValId)> = HashMap::new();
     let mut pc_to_block: HashMap<u32, BlockId> =
         HashMap::with_capacity(leaders.len() + usize::from(pc0_has_pred));
     let mut block_ranges: Vec<(u32, u32)> =
@@ -3297,10 +3355,13 @@ pub fn build_graph_with_lookup<'a>(
                             None
                         }
                     } else {
+                        None
+                    };
+                    let inlined = inlined.or_else(|| {
                         let callee_v = get_reg(&cur_regs, callee);
                         let args: Vec<ValId> =
                             (0..argc).map(|i| get_reg(&cur_regs, base + i)).collect();
-                        if let Some((ret_bb, ret_v)) = try_inline_spread_forward_wrapper(
+                        let (ret_bb, ret_v) = try_inline_spread_forward_wrapper(
                             &mut graph,
                             bb,
                             pc,
@@ -3326,17 +3387,14 @@ pub fn build_graph_with_lookup<'a>(
                                 0,
                                 lookup_callee,
                             )
-                        }) {
-                            if ret_bb != bb {
-                                bb = ret_bb;
-                                val_defs_in_block.clear();
-                                scalar_ctx_vals = None;
-                            }
-                            Some(ret_v)
-                        } else {
-                            None
+                        })?;
+                        if ret_bb != bb {
+                            bb = ret_bb;
+                            val_defs_in_block.clear();
+                            scalar_ctx_vals = None;
                         }
-                    };
+                        Some(ret_v)
+                    });
                     let ret_v = inlined.unwrap_or_else(|| {
                         let callee_v = get_reg(&cur_regs, callee);
                         let this_v = emit_inst(
@@ -3457,10 +3515,13 @@ pub fn build_graph_with_lookup<'a>(
                             None
                         }
                     } else {
+                        None
+                    };
+                    let inlined = inlined.or_else(|| {
                         let callee_v = get_reg(&cur_regs, callee);
                         let args: Vec<ValId> =
                             (0..argc).map(|i| get_reg(&cur_regs, base + i)).collect();
-                        if let Some((ret_bb, ret_v)) = try_inline_spread_forward_wrapper(
+                        let (ret_bb, ret_v) = try_inline_spread_forward_wrapper(
                             &mut graph,
                             bb,
                             pc,
@@ -3487,17 +3548,14 @@ pub fn build_graph_with_lookup<'a>(
                                 0,
                                 lookup_callee,
                             )
-                        }) {
-                            if ret_bb != bb {
-                                bb = ret_bb;
-                                val_defs_in_block.clear();
-                                scalar_ctx_vals = None;
-                            }
-                            Some(ret_v)
-                        } else {
-                            None
+                        })?;
+                        if ret_bb != bb {
+                            bb = ret_bb;
+                            val_defs_in_block.clear();
+                            scalar_ctx_vals = None;
                         }
-                    };
+                        Some(ret_v)
+                    });
                     let ret_v = inlined.unwrap_or_else(|| {
                         let callee_v = get_reg(&cur_regs, callee);
                         let this_v = get_reg(&cur_regs, this_reg);
@@ -4050,12 +4108,41 @@ pub fn build_graph_with_lookup<'a>(
                     let is_obj_keys = |id: ValId| {
                         find_inst(id).is_some_and(|def| matches!(def.op, Op::ObjectKeys { .. }))
                     };
-                    let key_has_string_fact = !is_deopted
-                        && find_inst(key_v).is_some_and(|i| {
-                            if i.facts.ty == super::ValueType::String {
-                                return true;
+                    let for_in_slot = if !is_deopted {
+                        find_inst(key_v).and_then(|i| match i.op {
+                            Op::LoadSeqElement { obj, idx, .. } => for_in_key_snaps
+                                .get(&obj)
+                                .copied()
+                                .filter(|(ko, _, _)| *ko == obj_v)
+                                .map(|(_, s, p)| (idx, s, p)),
+                            Op::GetIndexKeyed { obj, key: idx, .. }
+                            | Op::GetIndexSlow { obj, key: idx, .. } => for_in_key_snaps
+                                .get(&obj)
+                                .copied()
+                                .filter(|(ko, _, _)| *ko == obj_v)
+                                .map(|(_, s, p)| (idx, s, p)),
+                            Op::LoadDenseVecElem { data, idx, .. } => {
+                                find_inst(data).and_then(|def| match def.op {
+                                    Op::LoadDenseVecDataPtr { obj, .. } => for_in_key_snaps
+                                        .get(&obj)
+                                        .copied()
+                                        .filter(|(ko, _, _)| *ko == obj_v)
+                                        .map(|(_, s, p)| (idx, s, p)),
+                                    _ => None,
+                                })
                             }
-                            match i.op {
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    let key_has_string_fact = !is_deopted
+                        && (for_in_slot.is_some()
+                            || find_inst(key_v).is_some_and(|i| {
+                                if i.facts.ty == super::ValueType::String {
+                                    return true;
+                                }
+                                match i.op {
                                 Op::LoadSeqElement { obj, .. }
                                 | Op::GetIndexKeyed { obj, .. }
                                 | Op::GetIndexSlow { obj, .. } => is_obj_keys(obj),
@@ -4069,7 +4156,7 @@ pub fn build_graph_with_lookup<'a>(
                                 }
                                 _ => false,
                             }
-                        });
+                            }));
                     let obj_is_object = !is_deopted
                         && find_inst(obj_v).is_some_and(|i| {
                             i.facts.ty == super::ValueType::Object
@@ -4110,6 +4197,7 @@ pub fn build_graph_with_lookup<'a>(
                                 Op::GetIndexKeyed {
                                     obj: obj_v,
                                     key: key_v,
+                                    for_in_slot,
                                     frame,
                                 },
                                 Repr::Boxed,
@@ -4792,7 +4880,10 @@ pub fn build_graph_with_lookup<'a>(
                         pc,
                         Op::ObjectKeys { obj: obj_v, frame },
                         Repr::Boxed,
-                        Facts::unknown(),
+                        Facts {
+                            ty: super::ValueType::Array,
+                            ..Facts::unknown()
+                        },
                     );
                     set_reg(&mut cur_regs, dst, keys_id);
                     if snap != u16::MAX {
@@ -4814,6 +4905,7 @@ pub fn build_graph_with_lookup<'a>(
                         );
                         set_reg(&mut cur_regs, snap, snap_shape);
                         set_reg(&mut cur_regs, snap + 1, snap_packed);
+                        for_in_key_snaps.insert(keys_id, (obj_v, snap_shape, snap_packed));
                     }
                 }
                 OpCode::ForInHasKey {

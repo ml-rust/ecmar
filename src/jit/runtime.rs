@@ -962,7 +962,7 @@ pub extern "C" fn jit_ic_check_global_var_ptr(
     let name = name_arc.as_deref().unwrap_or("");
     let computed = vm.global_var_cell_info(name);
     let ok = match computed {
-        Some(crate::vm::GlobalVarSlot::ArenaPtr(computed_ptr, computed_writable)) => {
+        Some(crate::vm::GlobalVarSlot::ArenaPtr(computed_ptr, _, computed_writable)) => {
             computed_ptr == cached_ptr && (is_write == 0 || computed_writable != 0)
         }
         Some(crate::vm::GlobalVarSlot::DictIdx(idx, computed_writable)) => {
@@ -2449,6 +2449,7 @@ pub extern "C" fn jit_get_global(
                             slot.lex_slot = lex_slot;
                             slot.lex_is_const = u8::from(lex_is_const);
                             slot.var_cell_ptr = std::ptr::null_mut();
+                            slot.var_slot_idx = u32::MAX;
                             slot.var_dict_idx = u32::MAX;
                             slot.var_struct_epoch = 0;
                             slot.var_writable = 0;
@@ -2488,13 +2489,19 @@ pub extern "C" fn jit_get_global(
                             slot.lex_is_const = 0;
                             if let Some(info) = var_cell {
                                 match info {
-                                    crate::vm::GlobalVarSlot::ArenaPtr(ptr, writable) => {
+                                    crate::vm::GlobalVarSlot::ArenaPtr(
+                                        ptr,
+                                        prop_slot,
+                                        writable,
+                                    ) => {
                                         slot.var_cell_ptr = ptr;
+                                        slot.var_slot_idx = prop_slot;
                                         slot.var_dict_idx = u32::MAX;
                                         slot.var_writable = writable;
                                     }
                                     crate::vm::GlobalVarSlot::DictIdx(idx, writable) => {
                                         slot.var_cell_ptr = std::ptr::null_mut();
+                                        slot.var_slot_idx = u32::MAX;
                                         slot.var_dict_idx = idx;
                                         slot.var_writable = writable;
                                     }
@@ -2506,6 +2513,7 @@ pub extern "C" fn jit_get_global(
                             } else if is_plain {
                                 if vm.current_realm.index() == 0 {
                                     slot.var_cell_ptr = std::ptr::null_mut();
+                                    slot.var_slot_idx = u32::MAX;
                                     slot.var_dict_idx = u32::MAX;
                                     slot.var_struct_epoch = 0;
                                     slot.var_writable = 0;
@@ -2521,6 +2529,7 @@ pub extern "C" fn jit_get_global(
                                 }
                             } else if cache_missing_typeof {
                                 slot.var_cell_ptr = std::ptr::null_mut();
+                                slot.var_slot_idx = u32::MAX;
                                 slot.var_dict_idx = u32::MAX;
                                 slot.var_writable = 0;
                                 slot.missing_typeof = 1;
@@ -2537,6 +2546,7 @@ pub extern "C" fn jit_get_global(
                         .and_then(|r| r.get_mut(n_idx))
                 {
                     slot.var_cell_ptr = std::ptr::null_mut();
+                    slot.var_slot_idx = u32::MAX;
                     slot.var_dict_idx = u32::MAX;
                     slot.var_struct_epoch = 0;
                     slot.var_writable = 0;
@@ -2579,6 +2589,7 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                         slot.lex_slot = lex_slot;
                         slot.lex_is_const = u8::from(lex_is_const);
                         slot.var_cell_ptr = std::ptr::null_mut();
+                        slot.var_slot_idx = u32::MAX;
                         slot.var_dict_idx = u32::MAX;
                         slot.var_struct_epoch = 0;
                         slot.var_writable = 0;
@@ -2603,13 +2614,15 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                         slot.lex_is_const = 0;
                         slot.missing_typeof = 0;
                         match info {
-                            crate::vm::GlobalVarSlot::ArenaPtr(ptr, writable) => {
+                            crate::vm::GlobalVarSlot::ArenaPtr(ptr, prop_slot, writable) => {
                                 slot.var_cell_ptr = ptr;
+                                slot.var_slot_idx = prop_slot;
                                 slot.var_dict_idx = u32::MAX;
                                 slot.var_writable = writable;
                             }
                             crate::vm::GlobalVarSlot::DictIdx(idx, writable) => {
                                 slot.var_cell_ptr = std::ptr::null_mut();
+                                slot.var_slot_idx = u32::MAX;
                                 slot.var_dict_idx = idx;
                                 slot.var_writable = writable;
                             }
@@ -2625,6 +2638,7 @@ pub extern "C" fn jit_set_global(ctx: *mut JitContext, name_idx: u32, val_bits: 
                 .and_then(|r| r.get_mut(n_idx))
             {
                 slot.var_cell_ptr = std::ptr::null_mut();
+                slot.var_slot_idx = u32::MAX;
                 slot.var_dict_idx = u32::MAX;
                 slot.var_struct_epoch = 0;
                 slot.var_writable = 0;

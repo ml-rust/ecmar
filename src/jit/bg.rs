@@ -82,8 +82,17 @@ pub struct BgCompileJob {
     /// Target VM's `main.live_proto_ics.len()` for bounds checks without cloning `live_proto_ics`.
     pub main_live_proto_ics_len: usize,
     /// Minimal snapshots of reachable monomorphic callees paired with
-    /// `(proto_gen, live_proto_ics_base, live_proto_ics_len)`.
-    pub callees: FxHashMap<u32, (FunctionProto, u32, usize, usize)>,
+    /// `(proto_gen, live_proto_ics_base, live_proto_ics_len, global_ics)`.
+    pub callees: FxHashMap<
+        u32,
+        (
+            FunctionProto,
+            u32,
+            usize,
+            usize,
+            Vec<crate::jit::cranelift::GlobalIcSnapshot>,
+        ),
+    >,
     /// Extra boxed local registers (e.g. lazily captured or active frame-boxed locals).
     pub extra_boxed: Box<[u16]>,
     /// Bytecode PCs that have previously deoptimized out of compiled code for this function.
@@ -333,14 +342,18 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             proto: &job.main,
             live_proto_ics_base: job.main_live_proto_ics_base,
             live_proto_ics_len: job.main_live_proto_ics_len,
+            global_ics: &[],
+            live_global_ics: &[],
         };
         let lookup = |pid: u32| {
             job.callees
                 .get(&pid)
-                .map(|(proto, _, base, len)| ProtoView {
+                .map(|(proto, _, base, len, global_ics)| ProtoView {
                     proto,
                     live_proto_ics_base: *base,
                     live_proto_ics_len: *len,
+                    global_ics,
+                    live_global_ics: &[],
                 })
         };
 
@@ -377,7 +390,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
         let callee_live_bases = job
             .callees
             .iter()
-            .map(|(&pid, (_, proto_gen, base, _))| (pid, *proto_gen, *base))
+            .map(|(&pid, (_, proto_gen, base, _, _))| (pid, *proto_gen, *base))
             .collect();
         let result = BgCompileResult {
             kind: job.kind,

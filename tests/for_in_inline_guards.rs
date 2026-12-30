@@ -369,3 +369,116 @@ fn for_in_indexed_keys() {
         "indexed 0=zero,2=two,10=ten,b=1,a=2",
     );
 }
+
+const MID_LOOP_SHAPE_AND_ATTR_GUARDS_JS: &str = r#"
+function runMidLoopDelete() {
+  var o = { a: 1, b: 2, c: 3, d: 4 };
+  var out = [];
+  for (var k in o) {
+    out.push(k + "=" + o[k]);
+    if (k === "a") delete o.c;
+  }
+  return out.join(",");
+}
+function runMidLoopAdd() {
+  var o = { a: 1, b: 2, c: 3 };
+  var sum = 0;
+  var count = 0;
+  for (var k in o) {
+    sum += o[k];
+    count++;
+    if (k === "a") o.newProp = 99;
+  }
+  return count + ":" + sum + ":" + o.newProp;
+}
+function runMidLoopAccessor() {
+  var o = { a: 1, b: 2, c: 3, d: 4 };
+  var out = [];
+  for (var k in o) {
+    out.push(k + "=" + o[k]);
+    if (k === "a") {
+      Object.defineProperty(o, "c", { get: function () { return 42; }, enumerable: true, configurable: true });
+    }
+  }
+  return out.join(",");
+}
+function runNonEnumMiddle() {
+  var o = { a: 1, b: 2, c: 3, d: 4 };
+  Object.defineProperty(o, "b", { enumerable: false });
+  var out = [];
+  for (var k in o) out.push(k + "=" + o[k]);
+  return out.join(",");
+}
+function runSymbolMiddle() {
+  var sym = Symbol("mid");
+  var o = { a: 1 };
+  o[sym] = 999;
+  o.c = 3;
+  var out = [];
+  for (var k in o) out.push(k + "=" + o[k]);
+  return out.join(",");
+}
+function runArrayIndexMiddle() {
+  var o = { a: 1, 0: 2, b: 3 };
+  var out = [];
+  for (var k in o) out.push(k + "=" + o[k]);
+  return out.join(",");
+}
+function runEnumProto() {
+  var proto = { p: 10 };
+  var o = Object.create(proto);
+  o.a = 1;
+  o.b = 2;
+  var out = [];
+  for (var k in o) out.push(k + "=" + o[k]);
+  return out.join(",");
+}
+function runProxyTarget() {
+  var target = { a: 1, b: 2, c: 3 };
+  var p = new Proxy(target, {
+    get: function (t, k) { return t[k] * 10; }
+  });
+  var out = [];
+  for (var k in p) out.push(k + "=" + p[k]);
+  return out.join(",");
+}
+
+var r1 = "", r2 = "", r3 = "", r4 = "", r5 = "", r6 = "", r7 = "", r8 = "";
+for (var i = 0; i < 600; i++) {
+  r1 = runMidLoopDelete();
+  r2 = runMidLoopAdd();
+  r3 = runMidLoopAccessor();
+  r4 = runNonEnumMiddle();
+  r5 = runSymbolMiddle();
+  r6 = runArrayIndexMiddle();
+  r7 = runEnumProto();
+  r8 = runProxyTarget();
+}
+console.log([
+  "del " + r1,
+  "add " + r2,
+  "acc " + r3,
+  "nonenum " + r4,
+  "sym " + r5,
+  "arridx " + r6,
+  "proto " + r7,
+  "proxy " + r8
+].join("\n"));
+"#;
+
+#[test]
+fn for_in_inline_slot_guards() {
+    assert_all_modes(
+        "for_in_inline_slot_guards",
+        MID_LOOP_SHAPE_AND_ATTR_GUARDS_JS,
+        "\
+del a=1,b=2,d=4
+add 3:6:99
+acc a=1,b=2,c=42,d=4
+nonenum a=1,c=3,d=4
+sym a=1,c=3
+arridx 0=2,a=1,b=3
+proto a=1,b=2,p=10
+proxy a=10,b=20,c=30",
+    );
+}

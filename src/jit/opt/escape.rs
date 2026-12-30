@@ -886,6 +886,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::LoadSeqElement { frame, .. }
         | Op::StoreSeqElement { frame, .. }
         | Op::GetGlobal { frame, .. }
+        | Op::GetGlobalDirect { frame, .. }
         | Op::SetGlobal { frame, .. }
         | Op::LoadCtx { frame, .. }
         | Op::LoadCtxFrom { frame, .. }

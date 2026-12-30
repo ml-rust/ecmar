@@ -168,6 +168,33 @@ pub enum JitOutcome {
     },
 }
 
+/// Thread-safe (`Send + Sync`) snapshot of a [`GlobalIcSlot`]'s direct-load fields
+/// copied into [`BgCompileJob`](crate::jit::bg::BgCompileJob).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlobalIcSnapshot {
+    /// Slot index in realm 0's `global_lex_cells` (`u32::MAX` if not a lexical global).
+    pub lex_slot: u32,
+    /// Shape slot index on realm 0 `globalThis` (`u32::MAX` if dict-mode, lexical, or none).
+    pub var_slot_idx: u32,
+    /// `Vm::global_struct_epoch` under which `var_slot_idx` / `var_dict_idx` is valid (`0` = invalid).
+    pub var_struct_epoch: u64,
+    /// Entry index in realm 0 `globalThis`'s `DictProperties::entries` (`u32::MAX` if none).
+    pub var_dict_idx: u32,
+}
+
+impl GlobalIcSnapshot {
+    /// Captures the direct-load fields of `slot` as plain integers (`Send + Sync`).
+    #[inline]
+    pub fn from_slot(slot: &GlobalIcSlot) -> Self {
+        Self {
+            lex_slot: slot.lex_slot,
+            var_slot_idx: slot.var_slot_idx,
+            var_struct_epoch: slot.var_struct_epoch,
+            var_dict_idx: slot.var_dict_idx,
+        }
+    }
+}
+
 /// Read-only view of a [`FunctionProto`] paired with its target VM's `live_proto_ics` base address.
 ///
 /// The background worker never dereferences `live_proto_ics_base`; it only emits
@@ -180,12 +207,25 @@ pub struct ProtoView<'a> {
     pub live_proto_ics_base: usize,
     /// Target VM's `proto.live_proto_ics.len()` (bounds check without cloning the slice).
     pub live_proto_ics_len: usize,
+    /// Copied snapshot of `proto_global_ic[proto_id]` (used by background JIT).
+    pub global_ics: &'a [GlobalIcSnapshot],
+    /// Live slice of `proto_global_ic[proto_id]` (used by foreground JIT).
+    pub live_global_ics: &'a [GlobalIcSlot],
 }
 
 impl<'a> ProtoView<'a> {
     /// Creates a view referencing `proto`'s own `live_proto_ics` backing slice.
     #[inline]
     pub fn from_live(proto: &'a FunctionProto) -> Self {
+        Self::from_live_with_globals(proto, &[])
+    }
+
+    /// Creates a view referencing `proto`'s own `live_proto_ics` and a live `proto_global_ic` row.
+    #[inline]
+    pub fn from_live_with_globals(
+        proto: &'a FunctionProto,
+        live_global_ics: &'a [GlobalIcSlot],
+    ) -> Self {
         let live_proto_ics_base = if proto.live_proto_ics.is_empty() {
             0
         } else {
@@ -195,7 +235,22 @@ impl<'a> ProtoView<'a> {
             proto,
             live_proto_ics_base,
             live_proto_ics_len: proto.live_proto_ics.len(),
+            global_ics: &[],
+            live_global_ics,
         }
+    }
+
+    /// Returns the direct-load global IC snapshot at `name_idx`, checking both
+    /// the background snapshot slice and the foreground live slice.
+    #[inline]
+    pub fn global_ic(&self, name_idx: u16) -> Option<GlobalIcSnapshot> {
+        let idx = name_idx as usize;
+        if let Some(snap) = self.global_ics.get(idx) {
+            return Some(*snap);
+        }
+        self.live_global_ics
+            .get(idx)
+            .map(GlobalIcSnapshot::from_slot)
     }
 
     /// Computes the target-VM address of `live_proto_ics[ic_idx]` without dereferencing it.
@@ -779,6 +834,7 @@ impl JitCompiler {
             &empty_deopted,
             &empty_index_fb,
             protos,
+            &[],
             scalar_repl_guard,
             string_proto_guard,
             object_proto_clean,
@@ -799,6 +855,7 @@ impl JitCompiler {
         deopted_pcs: &crate::fxhash::FxHashSet<u32>,
         index_feedback: &crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
         protos: &[FunctionProto],
+        proto_global_ic: &[Vec<GlobalIcSlot>],
         scalar_repl_guard: &crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
         object_proto_clean: bool,
@@ -815,10 +872,22 @@ impl JitCompiler {
             .position(|p| std::ptr::eq(p, proto))
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
-        let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
+        let lookup = |pid: u32| {
+            protos.get(pid as usize).map(|p| {
+                let gics = proto_global_ic
+                    .get(pid as usize)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                ProtoView::from_live_with_globals(p, gics)
+            })
+        };
+        let main_gics = proto_global_ic
+            .get(caller_proto_id as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids, validity_cells)) = self
             .compile_bytes_with_view(
-                ProtoView::from_live(proto),
+                ProtoView::from_live_with_globals(proto, main_gics),
                 caller_proto_id,
                 None,
                 extra_boxed,
@@ -898,6 +967,7 @@ impl JitCompiler {
             &empty_deopted,
             &empty_index_fb,
             protos,
+            &[],
             scalar_repl_guard,
             string_proto_guard,
             object_proto_clean,
@@ -919,6 +989,7 @@ impl JitCompiler {
         deopted_pcs: &crate::fxhash::FxHashSet<u32>,
         index_feedback: &crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
         protos: &[FunctionProto],
+        proto_global_ic: &[Vec<GlobalIcSlot>],
         scalar_repl_guard: &crate::vm::ValidityCellGuard,
         string_proto_guard: Option<&crate::vm::ValidityCellGuard>,
         object_proto_clean: bool,
@@ -932,10 +1003,22 @@ impl JitCompiler {
             .position(|p| std::ptr::eq(p, proto))
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
-        let lookup = |pid: u32| protos.get(pid as usize).map(ProtoView::from_live);
+        let lookup = |pid: u32| {
+            protos.get(pid as usize).map(|p| {
+                let gics = proto_global_ic
+                    .get(pid as usize)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                ProtoView::from_live_with_globals(p, gics)
+            })
+        };
+        let main_gics = proto_global_ic
+            .get(caller_proto_id as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids, validity_cells)) = self
             .compile_bytes_with_view(
-                ProtoView::from_live(proto),
+                ProtoView::from_live_with_globals(proto, main_gics),
                 caller_proto_id,
                 Some(entry_pc),
                 initial_boxed,
@@ -15377,6 +15460,8 @@ fn emit_get_prop(
             proto: state.proto,
             live_proto_ics_base: state.live_proto_ics_base,
             live_proto_ics_len: state.live_proto_ics_len,
+            global_ics: &[],
+            live_global_ics: &[],
         }
         .live_proto_ic_addr(ic_idx)
         .map(|addr| builder.ins().iconst(state.ptr_ty, addr as i64));
@@ -15737,6 +15822,8 @@ fn emit_get_prop(
                     proto: state.proto,
                     live_proto_ics_base: state.live_proto_ics_base,
                     live_proto_ics_len: state.live_proto_ics_len,
+                    global_ics: &[],
+                    live_global_ics: &[],
                 }
                 .live_proto_ic_addr(ic_idx)
             })
@@ -16569,6 +16656,8 @@ fn emit_get_super_prop_ic(
         proto: state.proto,
         live_proto_ics_base: state.live_proto_ics_base,
         live_proto_ics_len: state.live_proto_ics_len,
+        global_ics: &[],
+        live_global_ics: &[],
     }
     .live_proto_ic_addr(ic_idx);
 

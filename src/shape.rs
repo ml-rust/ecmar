@@ -48,9 +48,15 @@ impl ShapeId {
     pub const FLAG_NON_DEFAULT: u32 = 1 << 26;
     /// Some slot holds a private name.
     pub const FLAG_PRIVATE: u32 = 1 << 27;
+    /// Some slot is non-enumerable, an accessor, a private name, a symbol key, or an array-index key.
+    /// When unset, `enum_keys[i]` maps 1-to-1 to own data slot `i`.
+    pub const FLAG_NON_PACKED_ENUM: u32 = 1 << 28;
     /// All summary flag bits.
-    pub const FLAG_MASK: u32 =
-        Self::FLAG_ACCESSOR | Self::FLAG_READONLY | Self::FLAG_NON_DEFAULT | Self::FLAG_PRIVATE;
+    pub const FLAG_MASK: u32 = Self::FLAG_ACCESSOR
+        | Self::FLAG_READONLY
+        | Self::FLAG_NON_DEFAULT
+        | Self::FLAG_PRIVATE
+        | Self::FLAG_NON_PACKED_ENUM;
 
     /// Returns the shape table index.
     #[inline]
@@ -88,6 +94,13 @@ impl ShapeId {
     #[inline]
     pub const fn is_plain_public(self) -> bool {
         self.0 & (Self::FLAG_NON_DEFAULT | Self::FLAG_PRIVATE) == 0
+    }
+
+    /// Returns `true` when every own slot is an enumerable string-keyed data property
+    /// in insertion order, so `enum_keys[i]` maps 1-to-1 to own data slot `i`.
+    #[inline]
+    pub const fn is_packed_enum(self) -> bool {
+        self.0 & Self::FLAG_NON_PACKED_ENUM == 0
     }
 }
 
@@ -204,16 +217,19 @@ impl Default for SlotAttrs {
 #[inline]
 const fn slot_flags(key: PropertyKey, attrs: SlotAttrs) -> u32 {
     if key.is_private() {
-        return ShapeId::FLAG_PRIVATE;
+        return ShapeId::FLAG_PRIVATE | ShapeId::FLAG_NON_PACKED_ENUM;
     }
     let mut flags = 0;
     if attrs.0 != SlotAttrs::DEFAULT.0 {
         flags |= ShapeId::FLAG_NON_DEFAULT;
     }
     if attrs.is_accessor() {
-        flags |= ShapeId::FLAG_ACCESSOR;
+        flags |= ShapeId::FLAG_ACCESSOR | ShapeId::FLAG_NON_PACKED_ENUM;
     } else if !attrs.writable() {
         flags |= ShapeId::FLAG_READONLY;
+    }
+    if !matches!(key, PropertyKey::String(_)) || !attrs.enumerable() {
+        flags |= ShapeId::FLAG_NON_PACKED_ENUM;
     }
     flags
 }

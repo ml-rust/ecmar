@@ -1549,8 +1549,8 @@ pub struct GlobalIcSlot {
     pub var_struct_epoch: u64,
     /// Entry index in realm 0 `globalThis`'s `DictProperties::entries` (`u32::MAX` if none).
     pub var_dict_idx: u32,
-    /// Padding to keep `GlobalIcSlot` 64 bytes (8-byte aligned).
-    pub _pad2: u32,
+    /// Shape slot index on realm 0 `globalThis` (`u32::MAX` if dict-mode, lexical, or none).
+    pub var_slot_idx: u32,
 }
 
 impl GlobalIcSlot {
@@ -1573,7 +1573,7 @@ impl GlobalIcSlot {
         var_cell_ptr: std::ptr::null_mut(),
         var_struct_epoch: 0,
         var_dict_idx: u32::MAX,
-        _pad2: 0,
+        var_slot_idx: u32::MAX,
     };
 }
 

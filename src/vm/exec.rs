@@ -909,9 +909,10 @@ impl Vm {
         this_val: JsValue,
         args_base: usize,
         argc: usize,
-        _proto_id: u32,
-        _call_ic_idx: u16,
+        proto_id: u32,
+        call_ic_idx: u16,
     ) -> EcmaResult<JsValue> {
+        self.record_call_ic(proto_id, call_ic_idx, callee_val);
         let mut stack_buf = [JsValue::undefined(); INLINE_ARGS_CAP];
         let heap_buf;
         let args: &[JsValue] = if argc <= INLINE_ARGS_CAP {
@@ -991,9 +992,10 @@ impl Vm {
         this_val: JsValue,
         args_base: usize,
         argc: usize,
-        _proto_id: u32,
-        _call_ic_idx: u16,
+        proto_id: u32,
+        call_ic_idx: u16,
     ) -> EcmaResult<JsValue> {
+        self.record_call_ic(proto_id, call_ic_idx, callee_val);
         let mut stack_buf = [JsValue::undefined(); INLINE_ARGS_CAP];
         let heap_buf;
         let args: &[JsValue] = if argc <= INLINE_ARGS_CAP {
@@ -2635,13 +2637,15 @@ impl Vm {
                 slot.lex_is_const = 0;
                 slot.missing_typeof = 0;
                 match info {
-                    crate::vm::state::GlobalVarSlot::ArenaPtr(ptr, writable) => {
+                    crate::vm::state::GlobalVarSlot::ArenaPtr(ptr, prop_slot, writable) => {
                         slot.var_cell_ptr = ptr;
+                        slot.var_slot_idx = prop_slot;
                         slot.var_dict_idx = u32::MAX;
                         slot.var_writable = writable;
                     }
                     crate::vm::state::GlobalVarSlot::DictIdx(idx, writable) => {
                         slot.var_cell_ptr = std::ptr::null_mut();
+                        slot.var_slot_idx = u32::MAX;
                         slot.var_dict_idx = idx;
                         slot.var_writable = writable;
                     }
@@ -2665,6 +2669,7 @@ impl Vm {
                 slot.lex_slot = u32::MAX;
                 slot.lex_is_const = 0;
                 slot.var_cell_ptr = std::ptr::null_mut();
+                slot.var_slot_idx = u32::MAX;
                 slot.var_dict_idx = u32::MAX;
                 slot.var_writable = 0;
                 slot.missing_typeof = 1;

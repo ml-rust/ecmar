@@ -25,8 +25,8 @@ pub(crate) use super::frame::{
 #[cfg(feature = "jit")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GlobalVarSlot {
-    /// Arena inline or overflow slot pointer with writable flag (`1`/`0`).
-    ArenaPtr(*mut u64, u8),
+    /// Arena inline or overflow slot pointer, shape slot index, and writable flag (`1`/`0`).
+    ArenaPtr(*mut u64, u32, u8),
     /// Entry index in `DictProperties::entries` with writable flag (`1`/`0`).
     DictIdx(u32, u8),
 }
@@ -7081,6 +7081,7 @@ impl Vm {
             let base = self.heap.arena_base_mut();
             return Some(GlobalVarSlot::ArenaPtr(
                 base.wrapping_add(word_off),
+                slot,
                 u8::from(is_writable),
             ));
         }
@@ -7102,6 +7103,7 @@ impl Vm {
         let base = self.heap.arena_base_mut();
         Some(GlobalVarSlot::ArenaPtr(
             base.wrapping_add(word_off),
+            slot,
             u8::from(is_writable),
         ))
     }

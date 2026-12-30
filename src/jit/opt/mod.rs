@@ -999,6 +999,22 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Reads a global binding from a snapshotted `GlobalIcSlot` (used by inlined
+    /// forwarding wrappers whose target global name is absent from the caller's constants).
+    /// Guards realm 0 plus `global_lex_ptr[lex_slot].initialized` (lexical) or
+    /// `global_struct_epoch == var_struct_epoch` (`var`); deopts cleanly on mismatch.
+    GetGlobalDirect {
+        /// `GlobalIcSlot::lex_slot` (`u32::MAX` if not a lexical global).
+        lex_slot: u32,
+        /// Shape slot index on realm 0 `globalThis` (`u32::MAX` if dict-mode, lexical, or none).
+        var_slot_idx: u32,
+        /// `Vm::global_struct_epoch` under which `var_slot_idx` / `var_dict_idx` is valid.
+        var_struct_epoch: u64,
+        /// `GlobalIcSlot::var_dict_idx` (`u32::MAX` if none).
+        var_dict_idx: u32,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Writes a global binding via `ctx.global_ics_ptr[name_idx]`.
     SetGlobal {
         /// Name constant index in `FunctionProto::constants`.
@@ -1198,6 +1214,8 @@ pub enum Op {
         obj: ValId,
         /// Computed property key value.
         key: ValId,
+        /// Optional `(idx, snap_shape, snap_packed)` from the enclosing `for..in` `ObjectKeys`.
+        for_in_slot: Option<(ValId, ValId, ValId)>,
         /// Deopt frame state index.
         frame: u32,
     },
@@ -1481,7 +1499,8 @@ pub enum Op {
         call_ic_idx: Option<u32>,
         /// Expected monomorphic callee prototype id from the call IC, if known.
         expected_proto: Option<u32>,
-        /// `0` = none, `1` = direct `obj.hasOwnProperty(key)`, `2` = `hasOwnProperty.call(obj, key)`.
+        /// `0` = none, `1` = direct `obj.hasOwnProperty(key)`, `2` = `hasOwnProperty.call(obj, key)`,
+        /// `3` = direct `str.trim()`, `4` = direct `arr.indexOf(x[, from])`.
         has_own_prop_kind: u8,
         /// Caller bytecode PC (for cold fallback).
         pc: u32,
@@ -1586,6 +1605,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::LoadDenseVecDataPtr { .. }
         | Op::LoadDenseVecElem { .. }
         | Op::GetGlobal { .. }
+        | Op::GetGlobalDirect { .. }
         | Op::LoadCtx { .. }
         | Op::LoadFnCtx { .. }
         | Op::LoadCtxFrom { .. }
@@ -1674,7 +1694,10 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::CheckTypedArray { .. }
         | Op::CheckSeq { .. }
         | Op::LoadSeqTag { .. } => Effects::SHAPES | Effects::LENGTHS,
-        Op::GetGlobal { .. } | Op::LoadCtx { .. } | Op::LoadCtxFrom { .. } => Effects::GLOBALS,
+        Op::GetGlobal { .. }
+        | Op::GetGlobalDirect { .. }
+        | Op::LoadCtx { .. }
+        | Op::LoadCtxFrom { .. } => Effects::GLOBALS,
         Op::CheckIterationIntact { .. }
         | Op::CheckFnApplyIntact { .. }
         | Op::CheckArrayMethod { .. }
@@ -1794,6 +1817,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::CheckValidityCell { .. }
         | Op::CheckIterationIntact { .. }
         | Op::GetGlobal { .. }
+        | Op::GetGlobalDirect { .. }
         | Op::LoadCtx { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
@@ -1862,9 +1886,23 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
                 f(*a1);
             }
         }
-        Op::GetIndexSlow { obj, key, .. } | Op::GetIndexKeyed { obj, key, .. } => {
+        Op::GetIndexSlow { obj, key, .. } => {
             f(*obj);
             f(*key);
+        }
+        Op::GetIndexKeyed {
+            obj,
+            key,
+            for_in_slot,
+            ..
+        } => {
+            f(*obj);
+            f(*key);
+            if let Some((idx, s, p)) = for_in_slot {
+                f(*idx);
+                f(*s);
+                f(*p);
+            }
         }
         Op::HasProp { key, obj, .. } => {
             f(*key);
@@ -2017,6 +2055,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::CheckValidityCell { .. }
         | Op::CheckIterationIntact { .. }
         | Op::GetGlobal { .. }
+        | Op::GetGlobalDirect { .. }
         | Op::LoadCtx { .. }
         | Op::AllocObject { .. }
         | Op::AllocClosure { .. }
@@ -2087,9 +2126,23 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
                 *a1 = f(*a1);
             }
         }
-        Op::GetIndexSlow { obj, key, .. } | Op::GetIndexKeyed { obj, key, .. } => {
+        Op::GetIndexSlow { obj, key, .. } => {
             *obj = f(*obj);
             *key = f(*key);
+        }
+        Op::GetIndexKeyed {
+            obj,
+            key,
+            for_in_slot,
+            ..
+        } => {
+            *obj = f(*obj);
+            *key = f(*key);
+            if let Some((idx, s, p)) = for_in_slot {
+                *idx = f(*idx);
+                *s = f(*s);
+                *p = f(*p);
+            }
         }
         Op::HasProp { key, obj, .. } => {
             *key = f(*key);
@@ -2741,6 +2794,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::LoadSeqElement { frame, .. }
         | Op::StoreSeqElement { frame, .. }
         | Op::GetGlobal { frame, .. }
+        | Op::GetGlobalDirect { frame, .. }
         | Op::SetGlobal { frame, .. }
         | Op::LoadCtx { frame, .. }
         | Op::LoadCtxFrom { frame, .. }
@@ -3059,12 +3113,92 @@ impl LoopInfo {
     }
 }
 
+/// Attaches `for_in_slot` metadata to `Op::GetIndexKeyed` after trivial Phis have been
+/// simplified by GVN/BCE, so `for (var k in o) ... o[k]` reads inline slots directly
+/// while `o` keeps its loop-entry shape.
+fn attach_for_in_slots(graph: &mut OptGraph) {
+    let mut obj_keys_src: crate::fxhash::FxHashMap<ValId, ValId> =
+        crate::fxhash::FxHashMap::default();
+    let mut snap_by_obj: crate::fxhash::FxHashMap<ValId, (ValId, ValId)> =
+        crate::fxhash::FxHashMap::default();
+    let mut dense_data_obj: crate::fxhash::FxHashMap<ValId, ValId> =
+        crate::fxhash::FxHashMap::default();
+    let mut key_src: crate::fxhash::FxHashMap<ValId, (ValId, ValId)> =
+        crate::fxhash::FxHashMap::default();
+
+    for bb in &graph.blocks {
+        for inst in &bb.insts {
+            match inst.op {
+                Op::ObjectKeys { obj, .. } => {
+                    obj_keys_src.insert(inst.id, obj);
+                }
+                Op::ForInHasKey {
+                    obj,
+                    snap: Some((s, p)),
+                    ..
+                } => {
+                    snap_by_obj.entry(obj).or_insert((s, p));
+                }
+                Op::LoadDenseVecDataPtr { obj, .. } => {
+                    dense_data_obj.insert(inst.id, obj);
+                }
+                _ => {}
+            }
+        }
+    }
+    if obj_keys_src.is_empty() || snap_by_obj.is_empty() {
+        return;
+    }
+    for bb in &graph.blocks {
+        for inst in &bb.insts {
+            match inst.op {
+                Op::LoadSeqElement { obj, idx, .. }
+                | Op::GetIndexKeyed { obj, key: idx, .. }
+                | Op::GetIndexSlow { obj, key: idx, .. } => {
+                    if obj_keys_src.contains_key(&obj) {
+                        key_src.insert(inst.id, (obj, idx));
+                    }
+                }
+                Op::LoadDenseVecElem { data, idx, .. } => {
+                    if let Some(&obj) = dense_data_obj.get(&data)
+                        && obj_keys_src.contains_key(&obj)
+                    {
+                        key_src.insert(inst.id, (obj, idx));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if key_src.is_empty() {
+        return;
+    }
+    for bb in &mut graph.blocks {
+        for inst in &mut bb.insts {
+            if let Op::GetIndexKeyed {
+                obj,
+                key,
+                ref mut for_in_slot,
+                ..
+            } = inst.op
+                && for_in_slot.is_none()
+                && let Some(&(keys_v, idx_v)) = key_src.get(&key)
+                && obj_keys_src.get(&keys_v).copied() == Some(obj)
+                && let Some(&(s, p)) = snap_by_obj.get(&obj)
+            {
+                *for_in_slot = Some((idx_v, s, p));
+            }
+        }
+    }
+}
+
 /// Runs optimiser passes 2 → 3 → 4 → 5 → 6 in order on `graph`.
 pub fn optimize(graph: &mut OptGraph) {
     types::run_types(graph);
     gvn::run_gvn(graph);
     licm::run_licm(graph);
     bce::run_bce(graph);
+    attach_for_in_slots(graph);
     escape::run_escape(graph);
 }
 
@@ -3186,10 +3320,42 @@ fn general_form_name(op: &Op, code: &[crate::bytecode::OpCode]) -> &'static str 
     }
 }
 
+fn prev_call_prop_name(proto: &crate::bytecode::FunctionProto, pc: u32) -> Option<&str> {
+    let idx = pc as usize;
+    if idx == 0 {
+        return None;
+    }
+    let callee = match proto.code.get(idx)? {
+        crate::bytecode::OpCode::CallMethod { callee, .. }
+        | crate::bytecode::OpCode::Call { callee, .. } => *callee,
+        _ => return None,
+    };
+    let start = idx.saturating_sub(12);
+    for prev_idx in (start..idx).rev() {
+        let op = proto.code.get(prev_idx)?;
+        if let crate::bytecode::OpCode::GetPropIc { dst, name_idx, .. } = op
+            && *dst == callee
+        {
+            return proto
+                .constants
+                .get(*name_idx as usize)
+                .and_then(|c| match c {
+                    crate::bytecode::Constant::String(s) => Some(s.as_ref()),
+                    _ => None,
+                });
+        }
+        if build::op_dst_reg(op) == Some(callee) {
+            return None;
+        }
+    }
+    None
+}
+
 /// Returns `true` for runtime-call fallback ops where old tier 2 has a faster form.
 fn op_is_general_form(
     op: &Op,
-    code: &[crate::bytecode::OpCode],
+    inst_pc: u32,
+    proto: &crate::bytecode::FunctionProto,
     in_loop: bool,
     _omit_try_ops: bool,
 ) -> bool {
@@ -3198,20 +3364,61 @@ fn op_is_general_form(
         Op::BytecodeOp { pc, .. } => {
             in_loop
                 || !matches!(
-                    code.get(*pc as usize),
+                    proto.code.get(*pc as usize),
                     Some(
                         OpCode::ObjectSpread { .. }
                             | OpCode::New { .. }
                             | OpCode::PushContext { .. }
                             | OpCode::PopContext
+                            | OpCode::MakeClosure { .. }
+                            | OpCode::NewRegExp { .. }
+                            | OpCode::ConcatN { .. }
                     )
                 )
         }
         Op::Call {
             expected_proto: None,
             has_own_prop_kind: 0,
+            call_ic_idx: Some(ic_idx),
+            args,
+            pc,
             ..
-        } => in_loop,
+        } => {
+            if !in_loop {
+                return false;
+            }
+            if matches!(
+                proto.call_ics.get(*ic_idx as usize).map(|ic| ic.target),
+                Some(crate::ic::CallTarget::BoundFn { .. })
+            ) {
+                return true;
+            }
+            if let Some(name) = prev_call_prop_name(proto, *pc) {
+                matches!((name, args.len()), ("concat", 1) | ("splice", 2))
+            } else {
+                false
+            }
+        }
+        Op::DirectNativeCall {
+            builtin_id: crate::ic::BuiltinId::StringSlice,
+            args,
+            ..
+        } if in_loop && args.len() == 2 => {
+            if let Some(
+                OpCode::CallMethod { dst: slice_dst, .. } | OpCode::Call { dst: slice_dst, .. },
+            ) = proto.code.get(inst_pc as usize)
+                && let Some(OpCode::GetPropIc { obj, name_idx, .. }) =
+                    proto.code.get(inst_pc as usize + 1)
+                && obj == slice_dst
+            {
+                matches!(
+                    proto.constants.get(*name_idx as usize),
+                    Some(crate::bytecode::Constant::String(s)) if s.as_ref() == "length"
+                )
+            } else {
+                false
+            }
+        }
         Op::GetProp {
             is_call_prop: false,
             ..
@@ -3295,7 +3502,7 @@ pub fn try_build_ir<'a>(
             if matches!(inst.op, Op::Nop) {
                 continue;
             }
-            let is_general = op_is_general_form(&inst.op, &proto.code, in_loop, omit_try_ops);
+            let is_general = op_is_general_form(&inst.op, inst.pc, proto, in_loop, omit_try_ops);
             if in_loop {
                 if is_general {
                     return Err(OptRefusalReason::GeneralForm {

@@ -5505,7 +5505,13 @@ impl Vm {
         );
         let mut callees: crate::fxhash::FxHashMap<
             u32,
-            (crate::bytecode::FunctionProto, u32, usize, usize),
+            (
+                crate::bytecode::FunctionProto,
+                u32,
+                usize,
+                usize,
+                Vec<crate::jit::cranelift::GlobalIcSnapshot>,
+            ),
         > = crate::fxhash::FxHashMap::default();
         let mut head = 0usize;
         while head < worklist.len() && callees.len() < MAX_BG_CALLEE_SNAPSHOTS {
@@ -5522,6 +5528,15 @@ impl Vm {
             let snap = cp.snapshot_for_bg_jit();
             let live_base = Self::proto_live_ics_base(cp);
             let live_len = cp.live_proto_ics.len();
+            let global_ics = self
+                .proto_global_ic
+                .get(pid as usize)
+                .map(|row| {
+                    row.iter()
+                        .map(crate::jit::cranelift::GlobalIcSnapshot::from_slot)
+                        .collect()
+                })
+                .unwrap_or_default();
             if depth < MAX_BG_CALLEE_DEPTH {
                 Self::collect_direct_callee_protos(
                     &snap,
@@ -5531,11 +5546,14 @@ impl Vm {
                     &mut worklist,
                 );
             }
-            callees.insert(pid, (snap, self.proto_gen(pid), live_base, live_len));
+            callees.insert(
+                pid,
+                (snap, self.proto_gen(pid), live_base, live_len, global_ics),
+            );
         }
         let mut handles = Vec::new();
         main.collect_ic_handles(&mut handles);
-        for (cp, _, _, _) in callees.values() {
+        for (cp, _, _, _, _) in callees.values() {
             cp.collect_ic_handles(&mut handles);
         }
         let job_id = if handles.is_empty() {
@@ -6513,6 +6531,7 @@ impl Vm {
                                 deopted_pcs,
                                 index_feedback,
                                 &self.protos,
+                                &self.proto_global_ic,
                                 &scalar_repl_guard,
                                 string_proto_guard.as_ref(),
                                 virtual_alloc_clean,
@@ -6663,6 +6682,7 @@ impl Vm {
                                         deopted_pcs,
                                         index_feedback,
                                         &self.protos,
+                                        &self.proto_global_ic,
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
                                         virtual_alloc_clean,
@@ -6795,6 +6815,7 @@ impl Vm {
                                         deopted_pcs,
                                         index_feedback,
                                         &self.protos,
+                                        &self.proto_global_ic,
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
                                         virtual_alloc_clean,
@@ -7163,6 +7184,7 @@ impl Vm {
                                 deopted_pcs,
                                 index_feedback,
                                 &self.protos,
+                                &self.proto_global_ic,
                                 &scalar_repl_guard,
                                 string_proto_guard.as_ref(),
                                 virtual_alloc_clean,
@@ -7311,6 +7333,7 @@ impl Vm {
                                         deopted_pcs,
                                         index_feedback,
                                         &self.protos,
+                                        &self.proto_global_ic,
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
                                         virtual_alloc_clean,
@@ -7433,6 +7456,7 @@ impl Vm {
                                         deopted_pcs,
                                         index_feedback,
                                         &self.protos,
+                                        &self.proto_global_ic,
                                         &scalar_repl_guard,
                                         string_proto_guard.as_ref(),
                                         virtual_alloc_clean,
@@ -8418,6 +8442,7 @@ impl Vm {
                             deopted_pcs,
                             index_feedback,
                             &self.protos,
+                            &self.proto_global_ic,
                             &scalar_repl_guard,
                             string_proto_guard.as_ref(),
                             virtual_alloc_clean,
@@ -8614,6 +8639,7 @@ impl Vm {
                 deopted_pcs,
                 index_feedback,
                 &self.protos,
+                &self.proto_global_ic,
                 &scalar_repl_guard,
                 string_proto_guard.as_ref(),
                 virtual_alloc_clean,
