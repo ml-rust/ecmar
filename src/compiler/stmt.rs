@@ -216,9 +216,20 @@ fn pattern_has_super(pat: &Pattern) -> bool {
     }
 }
 
+fn class_header_has_super(c: &crate::ast::ClassDecl) -> bool {
+    c.super_class.as_deref().is_some_and(expr_has_super)
+        || c.methods
+            .iter()
+            .any(|m| m.computed_key.as_ref().is_some_and(expr_has_super))
+        || c.fields
+            .iter()
+            .any(|f| f.computed_key.as_ref().is_some_and(expr_has_super))
+}
+
 fn stmt_has_super(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::Function(_) | Stmt::Class(_) => false,
+        Stmt::Function(_) => false,
+        Stmt::Class(c) => class_header_has_super(c),
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
         Stmt::Expr(e) | Stmt::Throw(e) => expr_has_super(e),
         Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_super),
@@ -294,7 +305,7 @@ fn node_has_super(expr: &Expr) -> bool {
     match expr {
         Expr::Super => true,
         Expr::Function(f) => f.is_arrow && func_has_super(f),
-        Expr::Class(_) => false,
+        Expr::Class(c) => class_header_has_super(c),
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
@@ -2528,9 +2539,6 @@ impl Compiler {
             for p in func.params.iter() {
                 super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut refs);
             }
-            if !func.is_arrow {
-                refs.insert("arguments");
-            }
             refs.into_iter().map(str::to_owned).collect()
         } else {
             Vec::new()
@@ -2889,7 +2897,11 @@ impl Compiler {
             .any(|p| pattern_binds_name(&p.pattern, "arguments"));
         let has_eval = !func.is_arrow
             && !param_shadows_arguments
-            && func.body.iter().any(stmt_has_direct_eval);
+            && (func.body.iter().any(stmt_has_direct_eval)
+                || func.params.iter().any(|p| {
+                    pattern_has_direct_eval_mode(&p.pattern, false)
+                        || p.default.as_ref().is_some_and(expr_has_direct_eval)
+                }));
         if !func.is_arrow
             && !param_shadows_arguments
             && (has_eval
@@ -3454,7 +3466,11 @@ impl Compiler {
             .any(|p| pattern_binds_name(&p.pattern, "arguments"));
         let has_eval = !lazy.is_arrow
             && !param_shadows_arguments
-            && lazy.body.iter().any(stmt_has_direct_eval);
+            && (lazy.body.iter().any(stmt_has_direct_eval)
+                || lazy.params.iter().any(|p| {
+                    pattern_has_direct_eval_mode(&p.pattern, false)
+                        || p.default.as_ref().is_some_and(expr_has_direct_eval)
+                }));
         if !lazy.is_arrow
             && !param_shadows_arguments
             && (has_eval
@@ -3656,7 +3672,7 @@ impl Compiler {
             } else {
                 None
             };
-        type HomeBinding = Option<(String, Option<u16>)>;
+        type HomeBinding = Option<(String, u16)>;
         let has_super_class = class.super_class.is_some();
         let needs_inst_home = has_super_class
             || class
@@ -3682,31 +3698,23 @@ impl Compiler {
                 .any(|b| b.iter().any(stmt_has_super));
         let inst_home_binding: HomeBinding = if needs_inst_home {
             let name = next_home_name();
-            if self.cur()?.is_script {
-                Some((name, None))
-            } else {
-                if !pushed_super_scope {
-                    self.push_scope()?;
-                    pushed_super_scope = true;
-                }
-                let hreg = self.declare_local(&name, true)?;
-                Some((name, Some(hreg)))
+            if !pushed_super_scope {
+                self.push_scope()?;
+                pushed_super_scope = true;
             }
+            let hreg = self.declare_local(&name, true)?;
+            Some((name, hreg))
         } else {
             None
         };
         let static_home_binding: HomeBinding = if needs_static_home {
             let name = next_home_name();
-            if self.cur()?.is_script {
-                Some((name, None))
-            } else {
-                if !pushed_super_scope {
-                    self.push_scope()?;
-                    pushed_super_scope = true;
-                }
-                let hreg = self.declare_local(&name, true)?;
-                Some((name, Some(hreg)))
+            if !pushed_super_scope {
+                self.push_scope()?;
+                pushed_super_scope = true;
             }
+            let hreg = self.declare_local(&name, true)?;
+            Some((name, hreg))
         } else {
             None
         };
@@ -3772,47 +3780,25 @@ impl Compiler {
         for field in &mut hoisted_fields {
             if let Some(key_expr) = field.computed_key.take() {
                 let key_name = next_home_name();
-                if self.cur()?.is_script {
-                    self.with_saved_regs(|c| {
-                        let key_reg = c.alloc_temp()?;
-                        c.compile_expr(&key_expr, key_reg)?;
-                        let dummy = c.alloc_temp()?;
-                        c.cur_mut()?.emit(OpCode::LoadBool {
-                            dst: dummy,
-                            val: false,
-                        });
-                        c.cur_mut()?.emit(OpCode::PrepareIndexKey {
-                            obj: dummy,
-                            key: key_reg,
-                        });
-                        let name_idx = c.cur_mut()?.add_string_const(&key_name)?;
-                        c.cur_mut()?.emit(OpCode::SetGlobal {
-                            name_idx,
-                            src: key_reg,
-                        });
-                        Ok(())
-                    })?;
-                } else {
-                    if !pushed_super_scope {
-                        self.push_scope()?;
-                        pushed_super_scope = true;
-                    }
-                    let kreg = self.declare_local(&key_name, true)?;
-                    self.with_saved_regs(|c| {
-                        c.compile_expr(&key_expr, kreg)?;
-                        let dummy = c.alloc_temp()?;
-                        c.cur_mut()?.emit(OpCode::LoadBool {
-                            dst: dummy,
-                            val: false,
-                        });
-                        c.cur_mut()?.emit(OpCode::PrepareIndexKey {
-                            obj: dummy,
-                            key: kreg,
-                        });
-                        c.emit_sync_local(kreg)?;
-                        Ok(())
-                    })?;
+                if !pushed_super_scope {
+                    self.push_scope()?;
+                    pushed_super_scope = true;
                 }
+                let kreg = self.declare_local(&key_name, true)?;
+                self.with_saved_regs(|c| {
+                    c.compile_expr(&key_expr, kreg)?;
+                    let dummy = c.alloc_temp()?;
+                    c.cur_mut()?.emit(OpCode::LoadBool {
+                        dst: dummy,
+                        val: false,
+                    });
+                    c.cur_mut()?.emit(OpCode::PrepareIndexKey {
+                        obj: dummy,
+                        key: kreg,
+                    });
+                    c.emit_sync_local(kreg)?;
+                    Ok(())
+                })?;
                 field.computed_key = Some(Expr::Ident(key_name));
             }
         }
@@ -4000,7 +3986,7 @@ impl Compiler {
             }
         }
 
-        if let Some((home_name, local_reg)) = &inst_home_binding {
+        if let Some((_, hreg)) = &inst_home_binding {
             self.with_saved_regs(|c| {
                 let proto_reg = c.alloc_temp()?;
                 let name_idx = c.cur_mut()?.add_string_const("prototype")?;
@@ -4011,36 +3997,20 @@ impl Compiler {
                     name_idx,
                     ic_idx,
                 });
-                if let Some(hreg) = local_reg {
-                    c.cur_mut()?.emit(OpCode::Move {
-                        dst: *hreg,
-                        src: proto_reg,
-                    });
-                    c.emit_sync_local(*hreg)?;
-                } else {
-                    let g_idx = c.cur_mut()?.add_string_const(home_name)?;
-                    c.cur_mut()?.emit(OpCode::SetGlobal {
-                        name_idx: g_idx,
-                        src: proto_reg,
-                    });
-                }
+                c.cur_mut()?.emit(OpCode::Move {
+                    dst: *hreg,
+                    src: proto_reg,
+                });
+                c.emit_sync_local(*hreg)?;
                 Ok(())
             })?;
         }
-        if let Some((home_name, local_reg)) = &static_home_binding {
-            if let Some(hreg) = local_reg {
-                self.cur_mut()?.emit(OpCode::Move {
-                    dst: *hreg,
-                    src: dst,
-                });
-                self.emit_sync_local(*hreg)?;
-            } else {
-                let g_idx = self.cur_mut()?.add_string_const(home_name)?;
-                self.cur_mut()?.emit(OpCode::SetGlobal {
-                    name_idx: g_idx,
-                    src: dst,
-                });
-            }
+        if let Some((_, hreg)) = &static_home_binding {
+            self.cur_mut()?.emit(OpCode::Move {
+                dst: *hreg,
+                src: dst,
+            });
+            self.emit_sync_local(*hreg)?;
         }
 
         for method in &class.methods {

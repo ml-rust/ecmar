@@ -795,20 +795,14 @@ impl Compiler {
         let mut pushed_home_scope = false;
         let home_super_ctx: Option<(String, bool)> = if needs_home {
             let home_name = super::stmt::next_home_name();
-            if self.cur()?.is_script {
-                let name_idx = self.cur_mut()?.add_string_const(&home_name)?;
-                self.cur_mut()?
-                    .emit(OpCode::SetGlobal { name_idx, src: dst });
-            } else {
-                self.push_scope()?;
-                pushed_home_scope = true;
-                let hreg = self.declare_local(&home_name, true)?;
-                self.cur_mut()?.emit(OpCode::Move {
-                    dst: hreg,
-                    src: dst,
-                });
-                self.emit_sync_local(hreg)?;
-            }
+            self.push_scope()?;
+            pushed_home_scope = true;
+            let hreg = self.declare_local(&home_name, true)?;
+            self.cur_mut()?.emit(OpCode::Move {
+                dst: hreg,
+                src: dst,
+            });
+            self.emit_sync_local(hreg)?;
             Some((home_name, true))
         } else {
             None
