@@ -2313,8 +2313,10 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         if target_is_plain
             && !vm.heap.is_host_collection(src_h)
             && let Some((src_shape, src_len)) = vm.heap.obj(src_h).and_then(|sobj| {
-                (!sobj.is_dict() && sobj.shape().is_plain_public())
-                    .then_some((sobj.shape(), sobj.slot_len() as usize))
+                (!sobj.is_dict()
+                    && sobj.shape().is_plain_public()
+                    && !vm.shapes.has_proto_key(sobj.shape()))
+                .then_some((sobj.shape(), sobj.slot_len() as usize))
             })
         {
             let target_is_empty = vm
@@ -4362,6 +4364,46 @@ fn obj_get_own_property_descriptors(
             let _ =
                 vm.heap
                     .define_property(out, "length", len_desc, out_data_desc, &mut vm.shapes)?;
+            if vm.array_props_len > 0
+                && let Some(&crate::vm::ArrayPropBag::Obj(bag)) = vm.array_props.get(&target_h)
+            {
+                let bag_keys: Vec<String> = match vm.heap.obj(bag) {
+                    Some(o) => {
+                        if let Some(dict) = o.dict() {
+                            dict.entries
+                                .iter()
+                                .filter(|(k, _, _)| !k.is_private())
+                                .map(|(k, _, _)| vm.shapes.key_name(*k).into_owned())
+                                .collect()
+                        } else {
+                            vm.shapes
+                                .keys(o.shape())
+                                .iter()
+                                .filter(|k| !k.is_private())
+                                .map(|k| vm.shapes.key_name(*k).into_owned())
+                                .collect()
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                for key in bag_keys {
+                    if key == "length" {
+                        continue;
+                    }
+                    if let Some((val, desc)) =
+                        vm.heap.get_property_descriptor(bag, &key, &vm.shapes)
+                    {
+                        let desc_obj = build_property_descriptor(vm, val, desc)?;
+                        let _ = vm.heap.define_property(
+                            out,
+                            &key,
+                            desc_obj,
+                            out_data_desc,
+                            &mut vm.shapes,
+                        )?;
+                    }
+                }
+            }
         }
         HeapKind::RegExp => {
             for key in all_own_string_keys(vm, target)? {
