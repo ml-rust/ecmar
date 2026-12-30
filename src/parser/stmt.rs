@@ -4813,10 +4813,10 @@ impl<'a> Parser<'a> {
             return None;
         };
 
+        let _ = fn_name;
         let mut free_idents: Vec<String> = Vec::new();
         for name in pre.used_idents.iter() {
             if name == "arguments"
-                || fn_name == Some(name)
                 || param_names.contains(&name)
                 || pre.var_decls.contains(name)
                 || pre.lex_decls.iter().any(|(n, d)| *n == name && *d == 0)
