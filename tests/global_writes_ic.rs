@@ -406,3 +406,77 @@ ok && threw;
     }
     Ok(())
 }
+
+#[test]
+fn typeof_global_prototype_mutations_match_node() -> EcmaResult<()> {
+    let script = r#"
+const g=(0,eval)("this");function t(){return typeof zzq}const hot=()=>{let r;for(let i=0;i<2000;i++)r=t();return r};
+const ob=Object.getPrototypeOf(g);hot();Object.setPrototypeOf(g,Object.create(ob,{zzq:{value:"x"}}));print("p2",hot());Object.setPrototypeOf(g,ob);print("back",hot());g.__proto__={zzq:1,__proto__:ob};print("proto",hot());g.__proto__=ob;hot();
+const q=Object.create(ob);Object.setPrototypeOf(g,q);hot();Object.setPrototypeOf(q,{zzq:1n,__proto__:ob});print("deep",hot());
+Object.setPrototypeOf(g,ob);hot();Object.setPrototypeOf(g,new Proxy({},{has:(_,k)=>k==="zzq",get:(_,k)=>k==="zzq"?7:undefined}));print("px",hot());
+"#;
+    let expected = "\
+p2 string
+back undefined
+proto number
+deep bigint
+px number";
+    for mode in modes() {
+        let actual = eval_captured(&mode, script)?;
+        assert_eq!(actual, expected, "mode={}", mode.name);
+    }
+    Ok(())
+}
+
+#[test]
+fn typeof_global_all_mutations_match_node() -> EcmaResult<()> {
+    let script = r#"
+const g=(0,eval)("this");function t(){return typeof zzq}function t2(){return typeof zzp}
+const hot=()=>{let r;for(let i=0;i<3000;i++)r=t();return r};const say=n=>print(n,hot(),t2());
+say("miss");g.zzq=1;say("set");delete g.zzq;say("del");Object.prototype.zzq="s";say("op");delete Object.prototype.zzq;say("op del");
+Object.defineProperty(g,"zzq",{get(){return {}},configurable:true});say("getter");delete g.zzq;say("del");
+Object.defineProperty(Object.prototype,"zzq",{get(){return 1n},configurable:true});say("proto getter");delete Object.prototype.zzq;say("d");
+(0,eval)("var zzp=5");say("var");(0,eval)("zzq=3");say("sloppy");delete g.zzq;say("d");
+for(let i=0;i<300;i++)Object.prototype["f"+i]=1;say("dict");Object.prototype.zzq=true;say("dict op");Object.prototype.zzq="s";say("dict op2");delete Object.prototype.zzq;say("dict del");for(let i=0;i<300;i++)delete Object.prototype["f"+i];
+Object.assign(g,{zzq:()=>1});say("assign");Reflect.deleteProperty(g,"zzq");say("rd");Reflect.set(g,"zzq",1);say("rs");Reflect.deleteProperty(g,"zzq");say("rd");
+Object.defineProperties(Object.prototype,{zzq:{value:1,configurable:true}});say("dp");delete Object.prototype.zzq;say("d");
+const ob=Object.getPrototypeOf(g);try{const p={};Object.setPrototypeOf(p,ob);Object.setPrototypeOf(g,p);say("sp");p.zzq=1;say("p set");delete p.zzq;say("p del");const p2=Object.create(ob,{zzq:{value:"x"}});Object.setPrototypeOf(g,p2);say("p2");Object.setPrototypeOf(g,ob);say("back");Object.setPrototypeOf(p,{zzq:1});Object.setPrototypeOf(g,p);say("deep");Object.setPrototypeOf(g,ob)}catch(e){print(e.name)}
+function rr(){return zzr}try{rr()}catch(e){print(e.name)}for(let i=0;i<500;i++)try{rr()}catch(e){}g.zzr=4;print(rr());
+"#;
+    let expected = "\
+miss undefined undefined
+set number undefined
+del undefined undefined
+op string undefined
+op del undefined undefined
+getter object undefined
+del undefined undefined
+proto getter bigint undefined
+d undefined undefined
+var undefined number
+sloppy number number
+d undefined number
+dict undefined number
+dict op boolean number
+dict op2 string number
+dict del undefined number
+assign function number
+rd undefined number
+rs number number
+rd undefined number
+dp number number
+d undefined number
+sp undefined number
+p set number number
+p del undefined number
+p2 string number
+back undefined number
+deep number number
+ReferenceError
+4";
+    for mode in modes() {
+        let actual = eval_captured(&mode, script)?;
+        assert_eq!(actual, expected, "mode={}", mode.name);
+    }
+    Ok(())
+}

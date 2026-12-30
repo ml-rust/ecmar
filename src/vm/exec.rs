@@ -2609,9 +2609,15 @@ impl Vm {
             && self.current_realm.index() == 0
             && var_cell.is_none()
             && !is_plain
-            && self.proxy_global_this().is_none()
+            && self.global_proto_chain_dynamic_link().is_none()
             && !self.cur_realm.globals.contains_key(name_str)
             && !self.has_property_str(self.cur_realm.global_this, name_str);
+        if cache_missing_typeof
+            && let Some(gt) = self.cur_realm.global_this.as_handle()
+            && let Some(proto) = self.direct_proto_of_handle(gt)
+        {
+            self.mark_proto_chain_as_prototype(proto);
+        }
         if var_cell.is_some() || is_plain || cache_missing_typeof {
             let struct_epoch = self.heap.global_struct_epoch;
             if self.proto_global_ic.len() <= p_idx {

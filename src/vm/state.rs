@@ -6637,14 +6637,54 @@ impl Vm {
     }
 
     /// Returns `globalThis` when the embedder installed a `Proxy` in its place.
-    ///
-    /// A proxy keeps its properties behind traps, so own-property lookup on it finds nothing.
     #[inline]
-    pub(crate) fn proxy_global_this(&self) -> Option<Handle> {
+    fn direct_proxy_global_this(&self) -> Option<Handle> {
         self.cur_realm
             .global_this
             .as_handle()
             .filter(|h| h.kind() == crate::value::HeapKind::Proxy)
+    }
+
+    /// Walks `globalThis` and its `[[Prototype]]` chain, returning the first `Proxy`
+    /// or host collection (or the last visited link if the chain exceeds 64 hops).
+    #[inline]
+    pub(crate) fn global_proto_chain_dynamic_link(&self) -> Option<Handle> {
+        let mut cur = self.cur_realm.global_this.as_handle()?;
+        let mut guard = 0usize;
+        while guard <= 64 {
+            guard += 1;
+            if cur.kind() == crate::value::HeapKind::Proxy || self.heap.is_host_collection(cur) {
+                return Some(cur);
+            }
+            cur = self.direct_proto_of_handle(cur)?;
+        }
+        Some(cur)
+    }
+
+    /// Returns the first `Proxy` on `start`'s `[[Prototype]]` chain, if any.
+    #[inline]
+    fn first_proxy_in_proto_chain(&self, start: Handle) -> Option<Handle> {
+        let mut cur = self.direct_proto_of_handle(start);
+        let mut guard = 0usize;
+        while let Some(h) = cur {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            if h.kind() == crate::value::HeapKind::Proxy {
+                return Some(h);
+            }
+            cur = self.direct_proto_of_handle(h);
+        }
+        None
+    }
+
+    /// Returns a handle when `globalThis` or its `[[Prototype]]` chain contains a
+    /// `Proxy` or host collection, preventing missing-global `typeof` IC caching.
+    #[inline]
+    #[cfg(feature = "jit")]
+    pub(crate) fn proxy_global_this(&self) -> Option<Handle> {
+        self.global_proto_chain_dynamic_link()
     }
 
     pub(crate) fn get_global_value(
@@ -6681,7 +6721,7 @@ impl Vm {
             }
             return Ok(v);
         }
-        if let Some(proxy) = self.proxy_global_this() {
+        if let Some(proxy) = self.direct_proxy_global_this() {
             let receiver = self.cur_realm.global_this;
             let key = self.heap.alloc_string(name)?;
             let found = self.with_temp_roots(&[receiver, key], |vm| {
@@ -6696,11 +6736,37 @@ impl Vm {
             if let Some(val) = found {
                 return Ok(val);
             }
-        } else if !self.cur_realm.global_this.is_undefined()
-            && self.has_property_str(self.cur_realm.global_this, name)
-        {
-            let name_owned = name.to_owned();
-            return self.get_property(self.cur_realm.global_this, &name_owned);
+        } else if let Some(gt) = self.cur_realm.global_this.as_handle() {
+            if self.first_proxy_in_proto_chain(gt).is_some() {
+                let shape_key = self.shapes.atoms.lookup_key(name);
+                match self.reflect_has_walk(gt, name, shape_key, 64)? {
+                    Ok(true) => {
+                        let name_owned = name.to_owned();
+                        return self.get_property(self.cur_realm.global_this, &name_owned);
+                    }
+                    Ok(false) => {}
+                    Err(proxy_h) => {
+                        let receiver = self.cur_realm.global_this;
+                        let key = self.heap.alloc_string(name)?;
+                        let found = self.with_temp_roots(&[receiver, key], |vm| {
+                            if !crate::builtins::proxy_has(vm, proxy_h, key)? {
+                                return Ok(None);
+                            }
+                            let Some(key_h) = key.as_handle() else {
+                                return Ok(None);
+                            };
+                            crate::builtins::proxy_get_with_handle(vm, proxy_h, key_h, receiver)
+                                .map(Some)
+                        })?;
+                        if let Some(val) = found {
+                            return Ok(val);
+                        }
+                    }
+                }
+            } else if self.has_property_str(self.cur_realm.global_this, name) {
+                let name_owned = name.to_owned();
+                return self.get_property(self.cur_realm.global_this, &name_owned);
+            }
         }
         if allow_missing_for_typeof {
             return Ok(JsValue::undefined());
@@ -6763,7 +6829,7 @@ impl Vm {
             return Ok(());
         }
 
-        if let Some(proxy) = self.proxy_global_this()
+        if let Some(proxy) = self.direct_proxy_global_this()
             && !self.cur_realm.globals.contains_key(name)
         {
             let receiver = self.cur_realm.global_this;
@@ -7408,8 +7474,8 @@ impl Vm {
 
     /// Handles a `[[Prototype]]` change on `obj`.
     ///
-    /// Does nothing if `obj` is not tracked in `self.proto_cells` (zero bumps for plain
-    /// objects that are nobody's prototype).
+    /// Marks `new_proto`'s chain as `IS_PROTOTYPE` and bumps `global_struct_epoch`
+    /// whenever `obj` is a global object or already marked `IS_PROTOTYPE`.
     pub(crate) fn on_set_prototype_of(
         &mut self,
         obj: Handle,
@@ -7418,6 +7484,12 @@ impl Vm {
     ) {
         if old_proto == new_proto {
             return;
+        }
+        if let Some(new_p) = new_proto {
+            self.mark_proto_chain_as_prototype(new_p);
+        }
+        if self.heap.is_global_cell(obj.index()) || self.heap.is_prototype_cell(obj) {
+            self.bump_global_struct_epoch();
         }
         if !self.proto_cells.contains_key(&obj) {
             return;
