@@ -2152,6 +2152,73 @@ impl<'a> LowerState<'a> {
         builder.ins().bor(int_flag, f64_flag)
     }
 
+    /// Extracts an `i32` string index from a boxed JS value (SMI or IEEE-754 `f64`).
+    ///
+    /// - SMI: jumps to `have_idx_blk(idx_i32)`.
+    /// - Boxed `f64`:
+    ///   - `NaN`: jumps to `have_idx_blk(0i32)` (`ToIntegerOrInfinity(NaN) == 0`).
+    ///   - `-1.0 < f < 2^31`: truncates toward zero (`-0.0`, `-0.5` -> `0`) and jumps to `have_idx_blk(idx_i32)`.
+    ///   - Out of range (`<= -1.0`, `>= 2^31`, `±Infinity`): jumps to `out_of_range_blk`.
+    /// - Non-number (`undefined`, string, object, bool, null): jumps to `slow_blk`.
+    fn emit_extract_string_idx_i32(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        arg_v: Value,
+        have_idx_blk: Block,
+        out_of_range_blk: Block,
+        slow_blk: Block,
+    ) {
+        let smi_idx_blk = builder.create_block();
+        let f64_idx_blk = builder.create_block();
+        let f64_val_blk = builder.create_block();
+        let f64_range_blk = builder.create_block();
+        let f64_in_range_blk = builder.create_block();
+        let is_smi = self.is_int(builder, arg_v);
+        builder
+            .ins()
+            .brif(is_smi, smi_idx_blk, &[], f64_idx_blk, &[]);
+
+        builder.switch_to_block(smi_idx_blk);
+        let smi_i32 = builder.ins().ireduce(types::I32, arg_v);
+        builder
+            .ins()
+            .jump(have_idx_blk, &[BlockArg::Value(smi_i32)]);
+
+        builder.switch_to_block(f64_idx_blk);
+        let is_f64 = self.is_f64(builder, arg_v);
+        builder.ins().brif(is_f64, f64_val_blk, &[], slow_blk, &[]);
+
+        builder.switch_to_block(f64_val_blk);
+        let f = builder
+            .ins()
+            .bitcast(types::F64, MemFlagsData::new(), arg_v);
+        let is_nan = builder.ins().fcmp(FloatCC::Unordered, f, f);
+        let zero_i32 = builder.ins().iconst(types::I32, 0);
+        builder.ins().brif(
+            is_nan,
+            have_idx_blk,
+            &[BlockArg::Value(zero_i32)],
+            f64_range_blk,
+            &[],
+        );
+
+        builder.switch_to_block(f64_range_blk);
+        let neg_one = builder.ins().f64const(-1.0);
+        let upper = builder.ins().f64const(2_147_483_648.0);
+        let gt_neg_one = builder.ins().fcmp(FloatCC::GreaterThan, f, neg_one);
+        let lt_upper = builder.ins().fcmp(FloatCC::LessThan, f, upper);
+        let in_range = builder.ins().band(gt_neg_one, lt_upper);
+        builder
+            .ins()
+            .brif(in_range, f64_in_range_blk, &[], out_of_range_blk, &[]);
+
+        builder.switch_to_block(f64_in_range_blk);
+        let trunc_i32 = builder.ins().fcvt_to_sint_sat(types::I32, f);
+        builder
+            .ins()
+            .jump(have_idx_blk, &[BlockArg::Value(trunc_i32)]);
+    }
+
     #[inline]
     fn box_i32(&self, builder: &mut FunctionBuilder<'_>, val: Value) -> Value {
         let ext = builder.ins().uextend(types::I64, val);
@@ -5900,12 +5967,20 @@ impl<'a> LowerState<'a> {
                     );
                 } else if (*builtin_id, arg_vals.len()) == (BuiltinId::StringCharAt, 1) {
                     let arg0_v = arg_vals[0];
-                    let tag = builder.ins().band_imm_s(arg0_v, TAG_PREFIX_MASK);
-                    let is_smi = builder.ins().icmp_imm_s(IntCC::Equal, tag, TAG_INT);
+                    let prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let want_str = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
+                    let is_str = builder.ins().icmp(IntCC::Equal, prefix, want_str);
+                    let check_idx_blk = builder.create_block();
                     let call_blk = builder.create_block();
-                    builder.ins().brif(is_smi, call_blk, &[], slow_blk, &[]);
+                    let idx_i32 = builder.append_block_param(call_blk, types::I32);
+                    builder
+                        .ins()
+                        .brif(is_str, check_idx_blk, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(check_idx_blk);
+                    self.emit_extract_string_idx_i32(builder, arg0_v, call_blk, slow_blk, slow_blk);
+
                     builder.switch_to_block(call_blk);
-                    let idx_i32 = builder.ins().ireduce(types::I32, arg0_v);
                     let fn_ptr = builder.ins().load(
                         self.ptr_ty,
                         MemFlagsData::trusted().with_readonly(),
@@ -5933,16 +6008,28 @@ impl<'a> LowerState<'a> {
                     let prefix = builder.ins().ushr_imm_u(this_v, 32);
                     let want_str = builder.ins().iconst(types::I64, STRING_HANDLE_PREFIX);
                     let is_str = builder.ins().icmp(IntCC::Equal, prefix, want_str);
-                    let is_smi = self.is_int(builder, arg0_v);
-                    let ok = builder.ins().band(is_str, is_smi);
-                    let check_slot_blk = builder.create_block();
+                    let check_idx_blk = builder.create_block();
+                    let have_idx_blk = builder.create_block();
+                    let idx_i32 = builder.append_block_param(have_idx_blk, types::I32);
                     let check_meta_blk = builder.create_block();
                     let fast_load_blk = builder.create_block();
+                    let nan_blk = builder.create_block();
                     let call_blk = builder.create_block();
-                    builder.ins().brif(ok, check_slot_blk, &[], slow_blk, &[]);
+                    builder
+                        .ins()
+                        .brif(is_str, check_idx_blk, &[], slow_blk, &[]);
+
+                    builder.switch_to_block(check_idx_blk);
+                    self.emit_extract_string_idx_i32(
+                        builder,
+                        arg0_v,
+                        have_idx_blk,
+                        nan_blk,
+                        slow_blk,
+                    );
 
                     // Inline ASCII fast path via String arena header (STR_FLAG_ASCII + data_ptr != 0).
-                    builder.switch_to_block(check_slot_blk);
+                    builder.switch_to_block(have_idx_blk);
                     let arena_ok = builder
                         .ins()
                         .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
@@ -5961,7 +6048,6 @@ impl<'a> LowerState<'a> {
                         str_hdr,
                         STR_UTF16_LEN_BYTE_OFFSET as i32,
                     );
-                    let idx_i32 = builder.ins().ireduce(types::I32, arg0_v);
                     let idx_nonneg =
                         builder
                             .ins()
@@ -5972,7 +6058,7 @@ impl<'a> LowerState<'a> {
                     let meta_ok = builder.ins().band(idx_nonneg, idx_lt_len);
                     builder
                         .ins()
-                        .brif(meta_ok, fast_load_blk, &[], call_blk, &[]);
+                        .brif(meta_ok, fast_load_blk, &[], nan_blk, &[]);
 
                     let non_ascii_blk = builder.create_block();
                     let large_utf16_blk = builder.create_block();
@@ -6136,7 +6222,12 @@ impl<'a> LowerState<'a> {
                     let boxed_unit = builder.ins().bor(unit_u64, tag_int_u16);
                     builder.ins().jump(done_blk, &[BlockArg::Value(boxed_unit)]);
 
+                    builder.switch_to_block(nan_blk);
+                    let nan_bits = builder.ins().iconst(types::I64, CANONICAL_NAN);
+                    builder.ins().jump(done_blk, &[BlockArg::Value(nan_bits)]);
+
                     builder.switch_to_block(call_blk);
+                    let boxed_idx = self.box_i32(builder, idx_i32);
                     let fn_ptr = builder.ins().load(
                         self.ptr_ty,
                         MemFlagsData::trusted().with_readonly(),
@@ -6146,7 +6237,7 @@ impl<'a> LowerState<'a> {
                     let call = builder.ins().call_indirect(
                         self.array_push_one_sig,
                         fn_ptr,
-                        &[self.ctx_ptr, this_v, arg0_v],
+                        &[self.ctx_ptr, this_v, boxed_idx],
                     );
                     let call_ret = builder.inst_results(call)[0];
                     let empty_v = builder.ins().iconst(types::I64, TAG_EMPTY);

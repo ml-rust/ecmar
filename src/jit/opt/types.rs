@@ -228,7 +228,7 @@ fn infer_inst(
             if (both_i32 || opt_phi_i32)
                 && matches!(
                     arith_op,
-                    ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Neg
+                    ArithOp::Add | ArithOp::Sub | ArithOp::Mul | ArithOp::Mod | ArithOp::Neg
                 )
             {
                 (
