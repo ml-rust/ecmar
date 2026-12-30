@@ -130,7 +130,7 @@ console.log(out.join(","));
 "#;
     assert_eq!(
         eval_string(src),
-        "len:0,obj:args0,typeof:object,arrow:args0,var:undefined,fn:undefined"
+        "len:0,obj:args0,typeof:object,arrow:args0,var!SyntaxError,fn!SyntaxError"
     );
 }
 

@@ -2539,6 +2539,9 @@ impl Compiler {
             for p in func.params.iter() {
                 super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut refs);
             }
+            if !func.is_arrow {
+                refs.insert("arguments");
+            }
             refs.into_iter().map(str::to_owned).collect()
         } else {
             Vec::new()
