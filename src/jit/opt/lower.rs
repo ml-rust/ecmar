@@ -1790,7 +1790,10 @@ impl<'a> LowerState<'a> {
         );
         let reg_count = usize::from(self.graph.reg_count);
         let mut written = vec![false; reg_count];
-        if let Some(fs) = self.graph.frames.get(frame_idx as usize) {
+        if let Some(mut fs) = self.graph.frames.get(frame_idx as usize) {
+            while let Some(parent) = fs.caller.as_deref() {
+                fs = parent;
+            }
             for &(reg, vid) in &fs.live_regs {
                 if let Some((val, repr)) = self.get_val(vid) {
                     let boxed = self.box_to_i64(builder, val, repr);
