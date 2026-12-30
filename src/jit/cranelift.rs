@@ -21252,6 +21252,14 @@ fn emit_call(
                     emit_ret_or_slow(builder, ret);
                 }
                 (crate::ic::BuiltinId::StringToLowerCase, 0) => {
+                    let prefix = builder.ins().ushr_imm_u(this_v, 32);
+                    let is_str =
+                        builder
+                            .ins()
+                            .icmp_imm_s(IntCC::Equal, prefix, STRING_HANDLE_PREFIX);
+                    let call_blk = builder.create_block();
+                    builder.ins().brif(is_str, call_blk, &[], slow_blk, &[]);
+                    builder.switch_to_block(call_blk);
                     let fn_ptr = state
                         .load_helper_fn(builder, offset_of!(JitHelpers, string_to_lower_direct));
                     let call_inst = builder.ins().call_indirect(

@@ -7876,53 +7876,50 @@ pub(crate) extern "C" fn jit_string_to_lower_case(
     }
 }
 
-/// Direct 0-arg `String.prototype.toLowerCase()` fast path + full spec fallback.
+/// Direct 0-arg `String.prototype.toLowerCase()` fast path for flat ASCII strings only.
 /// Used by `DirectNativeCall` where the callee identity is already guarded.
-#[cold]
-#[inline(never)]
-fn jit_string_to_lower_slow(ctx: *mut JitContext, recv_bits: u64) -> u64 {
-    record_rt_call_ctx(ctx, "jit_string_to_lower_direct");
-    let empty = JsValue::empty().to_bits();
-    with_ctx_vm_rooted(ctx, empty, |vm, _fi, _pid| {
-        let recv_val = JsValue::from_bits(recv_bits);
-        let root_mark = vm.save_roots();
-        let res = crate::builtins::string::str_to_lower(vm, recv_val, &[]);
-        vm.restore_roots(root_mark);
-        Ok(res?.to_bits())
-    })
-}
-
+/// Returns `TAG_EMPTY` on any guard miss, non-ASCII, rope, long string, or GC safepoint
+/// without running user code or mutating VM state.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub(crate) extern "C" fn jit_string_to_lower_direct(ctx: *mut JitContext, recv_bits: u64) -> u64 {
-    if !ctx.is_null() {
-        // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
-        let vm_ptr = unsafe { (*ctx).vm };
-        if !vm_ptr.is_null() {
-            // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
-            let vm = unsafe { &mut *vm_ptr };
-            if let Some(sh) = JsValue::from_bits(recv_bits)
-                .as_handle()
-                .filter(|h| h.kind() == HeapKind::String)
-                && vm.heap.string_is_ascii(sh)
-                && let Some(s) = vm.heap.string_as_flat_str(sh)
-            {
-                let bytes = s.as_bytes();
-                if !bytes.iter().any(|&b| b.is_ascii_uppercase()) {
-                    return recv_bits;
-                }
-                let len = bytes.len();
-                if len <= 32 && !vm.needs_gc_safepoint() {
-                    let mut buf = [0u8; 32];
-                    buf[..len].copy_from_slice(bytes);
-                    buf[..len].make_ascii_lowercase();
-                    if let Ok(h) = vm.heap.alloc_inline_ascii(&buf[..len]) {
-                        return JsValue::from_handle(h).to_bits();
-                    }
-                }
-            }
-        }
+    let empty = JsValue::empty().to_bits();
+    if ctx.is_null() {
+        return empty;
     }
-    jit_string_to_lower_slow(ctx, recv_bits)
+    // SAFETY: `ctx` and `(*ctx).vm` remain live for this synchronous call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return empty;
+    }
+    // SAFETY: the JIT holds no Rust references into `Vm` across this helper call.
+    let vm = unsafe { &mut *vm_ptr };
+    let Some(sh) = JsValue::from_bits(recv_bits)
+        .as_handle()
+        .filter(|h| h.kind() == HeapKind::String)
+    else {
+        return empty;
+    };
+    if !vm.heap.string_is_ascii(sh) {
+        return empty;
+    }
+    let Some(s) = vm.heap.string_as_flat_str(sh) else {
+        return empty;
+    };
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b.is_ascii_uppercase()) {
+        return recv_bits;
+    }
+    let len = bytes.len();
+    if len > 32 || vm.needs_gc_safepoint() {
+        return empty;
+    }
+    let mut buf = [0u8; 32];
+    buf[..len].copy_from_slice(bytes);
+    buf[..len].make_ascii_lowercase();
+    match vm.heap.alloc_inline_ascii(&buf[..len]) {
+        Ok(h) => JsValue::from_handle(h).to_bits(),
+        Err(_) => empty,
+    }
 }
 
 /// Fast path for 0-arg `String.prototype.trim()` bypassing `with_ctx_vm_rooted`.

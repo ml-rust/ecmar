@@ -5772,35 +5772,49 @@ impl<'a> LowerState<'a> {
                     );
                 } else if matches!(
                     (*builtin_id, arg_vals.len()),
-                    (BuiltinId::ObjectAssign, 2 | 3)
+                    (BuiltinId::ObjectAssign, 2 | 3) | (BuiltinId::StringToLowerCase, 0)
                 ) {
-                    let call_ret = if arg_vals.len() == 2 {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, object_assign_one) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.array_push_one_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, arg_vals[0], arg_vals[1]],
-                        );
-                        builder.inst_results(call)[0]
-                    } else {
-                        let fn_ptr = builder.ins().load(
-                            self.ptr_ty,
-                            MemFlagsData::trusted().with_readonly(),
-                            self.helpers_ptr,
-                            offset_of!(JitHelpers, object_assign_two) as i32,
-                        );
-                        let call = builder.ins().call_indirect(
-                            self.ctx_val_3_sig,
-                            fn_ptr,
-                            &[self.ctx_ptr, arg_vals[0], arg_vals[1], arg_vals[2]],
-                        );
-                        builder.inst_results(call)[0]
-                    };
+                    let call_ret =
+                        if (*builtin_id, arg_vals.len()) == (BuiltinId::StringToLowerCase, 0) {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, string_to_lower_direct) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.typeof_val_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, this_v],
+                            );
+                            builder.inst_results(call)[0]
+                        } else if arg_vals.len() == 2 {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, object_assign_one) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.array_push_one_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, arg_vals[0], arg_vals[1]],
+                            );
+                            builder.inst_results(call)[0]
+                        } else {
+                            let fn_ptr = builder.ins().load(
+                                self.ptr_ty,
+                                MemFlagsData::trusted().with_readonly(),
+                                self.helpers_ptr,
+                                offset_of!(JitHelpers, object_assign_two) as i32,
+                            );
+                            let call = builder.ins().call_indirect(
+                                self.ctx_val_3_sig,
+                                fn_ptr,
+                                &[self.ctx_ptr, arg_vals[0], arg_vals[1], arg_vals[2]],
+                            );
+                            builder.inst_results(call)[0]
+                        };
                     let empty_v = builder.ins().iconst(types::I64, TAG_EMPTY);
                     let is_miss = builder.ins().icmp(IntCC::Equal, call_ret, empty_v);
                     builder.ins().brif(
@@ -5929,20 +5943,6 @@ impl<'a> LowerState<'a> {
                                 self.array_push_one_sig,
                                 fn_ptr,
                                 &[self.ctx_ptr, this_v, arg_vals[0]],
-                            );
-                            builder.inst_results(call)[0]
-                        }
-                        (BuiltinId::StringToLowerCase, 0) => {
-                            let fn_ptr = builder.ins().load(
-                                self.ptr_ty,
-                                MemFlagsData::trusted().with_readonly(),
-                                self.helpers_ptr,
-                                offset_of!(JitHelpers, string_to_lower_direct) as i32,
-                            );
-                            let call = builder.ins().call_indirect(
-                                self.typeof_val_sig,
-                                fn_ptr,
-                                &[self.ctx_ptr, this_v],
                             );
                             builder.inst_results(call)[0]
                         }
