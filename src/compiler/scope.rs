@@ -2365,7 +2365,15 @@ impl Compiler {
 
     pub(super) fn is_enclosing_script_tdz(&self, name: &str) -> bool {
         if self.funcs.len() <= 1 {
-            return false;
+            let Some(cur) = self.funcs.first() else {
+                return false;
+            };
+            if cur.is_script || cur.prebound.is_empty() {
+                return false;
+            }
+            let tdz_name = script_tdz_flag_name(name);
+            return cur.prebound.iter().any(|c| c.name == tdz_name)
+                && self.resolve_local_at(0, name).is_none();
         }
         let Some(root) = self.funcs.first() else {
             return false;
@@ -2387,7 +2395,15 @@ impl Compiler {
     /// Resolves the script frame's TDZ flag for top-level lexical `name` from an inner function.
     pub(super) fn resolve_script_tdz_flag(&mut self, name: &str) -> Option<CtxRef> {
         if self.funcs.len() <= 1 {
-            return None;
+            let cur = self.funcs.first()?;
+            if cur.is_script || cur.prebound.is_empty() {
+                return None;
+            }
+            let tdz_name = script_tdz_flag_name(name);
+            if !cur.prebound.iter().any(|c| c.name == tdz_name) {
+                return None;
+            }
+            return self.resolve_outer_binding(0, &tdz_name);
         }
         self.funcs.first()?.script_tdz_flags.get(name)?;
         let frame_idx = self.funcs.len() - 1;
