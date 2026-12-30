@@ -639,6 +639,649 @@ fn lookup_mono_js_callee<'a>(
 }
 
 #[derive(Clone, Copy)]
+enum ForwardTargetLoad {
+    Ctx {
+        depth: u16,
+        slot: u16,
+        checked: bool,
+    },
+    Global {
+        caller_name_idx: u16,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct SpreadForwardWrapper {
+    target: ForwardTargetLoad,
+    call_ic_idx: u16,
+}
+
+fn find_caller_const_string(
+    wrapper: &FunctionProto,
+    wrapper_name_idx: u16,
+    caller: &FunctionProto,
+) -> Option<u16> {
+    let Some(Constant::String(name)) = wrapper.constants.get(wrapper_name_idx as usize) else {
+        return None;
+    };
+    caller
+        .constants
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match c {
+            Constant::String(s) if s.as_ref() == name.as_ref() => u16::try_from(i).ok(),
+            _ => None,
+        })
+}
+
+/// Matches a simple rest-forwarding wrapper of the form `function sp(...r) { return fn(...r); }`.
+fn match_spread_forward_wrapper(
+    wrapper: &FunctionProto,
+    caller: &FunctionProto,
+) -> Option<SpreadForwardWrapper> {
+    if !wrapper.has_rest
+        || wrapper.is_generator
+        || wrapper.is_async
+        || wrapper.is_class_ctor
+        || wrapper.arguments_reg.is_some()
+        || wrapper.param_count != 0
+        || wrapper.reg_count > MAX_OPT_REGS
+        || wrapper.code.is_empty()
+        || wrapper.code.len() > 12
+    {
+        return None;
+    }
+    let unsupported_flags = CALL_FLAG_HAS_ARGUMENTS
+        | CALL_FLAG_UNESCAPED_ARGS
+        | CALL_FLAG_USES_NEW_TARGET
+        | CALL_FLAG_USES_SUPER_CALL
+        | CALL_FLAG_HAS_TRY_OR_WITH;
+    if (wrapper.call_flags & unsupported_flags) != 0 {
+        return None;
+    }
+    let mut target: Option<(u16, ForwardTargetLoad)> = None;
+    let mut undef_regs: Vec<u16> = Vec::new();
+    let mut call_result: Option<(u16, u16)> = None; // (dst_reg, call_ic_idx)
+    let mut returned = false;
+    for (idx, op) in wrapper.code.iter().enumerate() {
+        if returned {
+            return None;
+        }
+        match *op {
+            OpCode::Nop => {}
+            OpCode::LoadUndef { dst } => {
+                if !undef_regs.contains(&dst) {
+                    undef_regs.push(dst);
+                }
+                if target.is_some_and(|(r, _)| r == dst) {
+                    target = None;
+                }
+            }
+            OpCode::LoadCtx { dst, depth, slot } if target.is_none() && call_result.is_none() => {
+                undef_regs.retain(|&r| r != dst);
+                target = Some((
+                    dst,
+                    ForwardTargetLoad::Ctx {
+                        depth,
+                        slot,
+                        checked: false,
+                    },
+                ));
+            }
+            OpCode::LoadCtxChecked {
+                dst, depth, slot, ..
+            } if target.is_none() && call_result.is_none() => {
+                undef_regs.retain(|&r| r != dst);
+                target = Some((
+                    dst,
+                    ForwardTargetLoad::Ctx {
+                        depth,
+                        slot,
+                        checked: true,
+                    },
+                ));
+            }
+            OpCode::GetGlobal { dst, name_idx } if target.is_none() && call_result.is_none() => {
+                let caller_name_idx = find_caller_const_string(wrapper, name_idx, caller)?;
+                undef_regs.retain(|&r| r != dst);
+                target = Some((dst, ForwardTargetLoad::Global { caller_name_idx }));
+            }
+            OpCode::Move { dst, src } => {
+                if let Some((ret_reg, ic_idx)) = call_result {
+                    if src == ret_reg {
+                        call_result = Some((dst, ic_idx));
+                    } else {
+                        return None;
+                    }
+                } else {
+                    undef_regs.retain(|&r| r != dst);
+                    if undef_regs.contains(&src) {
+                        undef_regs.push(dst);
+                    }
+                    if let Some((treg, load)) = target {
+                        if src == treg {
+                            target = Some((dst, load));
+                        } else if dst == treg {
+                            target = None;
+                        }
+                    }
+                }
+            }
+            OpCode::CallSpreadArgs {
+                dst,
+                callee,
+                this_arg,
+                call_ic_idx,
+            } if call_result.is_none() => {
+                let (treg, _) = target?;
+                if callee != treg || !undef_regs.contains(&this_arg) {
+                    return None;
+                }
+                call_result = Some((dst, call_ic_idx));
+            }
+            OpCode::Return { src: val } => {
+                let (ret_reg, _) = call_result?;
+                if val != ret_reg || idx + 1 != wrapper.code.len() {
+                    return None;
+                }
+                returned = true;
+            }
+            _ => return None,
+        }
+    }
+    if !returned {
+        return None;
+    }
+    let (_, load) = target?;
+    let (_, call_ic_idx) = call_result?;
+    Some(SpreadForwardWrapper {
+        target: load,
+        call_ic_idx,
+    })
+}
+
+/// Attempts to inline a monomorphic `CallSpreadArgs` forwarding wrapper (`function sp(...r) { return fn(...r); }`).
+///
+/// Guards:
+/// - `CheckCallee` on the wrapper closure.
+/// - `CheckIterationIntact` so any mutation of `Array.prototype[Symbol.iterator]` deopts cleanly.
+/// - If the forwarded target is also an inlineable monomorphic JS function, emits `CheckCallee` on
+///   the target (rejecting `Proxy`, wrong proto, non-direct, wrong realm) and inlines it directly;
+///   otherwise emits a regular `Op::Call` with `this = undefined`.
+#[allow(clippy::too_many_arguments)]
+fn try_inline_spread_forward_wrapper<'a>(
+    graph: &mut OptGraph,
+    bb: BlockId,
+    pc: u32,
+    caller_proto: &FunctionProto,
+    call_ic_idx: u16,
+    wrapper_v: ValId,
+    args: &[ValId],
+    cur_regs: &[ValId],
+    depth: usize,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> Option<(BlockId, ValId)> {
+    if depth >= MAX_INLINE_DEPTH {
+        return None;
+    }
+    let ic = caller_proto.call_ics.get(call_ic_idx as usize)?;
+    let CallTarget::JsProto {
+        proto_id: wrapper_pid,
+    } = ic.target
+    else {
+        return None;
+    };
+    let wrapper_view = lookup_callee(wrapper_pid)?;
+    let fwd = match_spread_forward_wrapper(wrapper_view.proto, caller_proto)?;
+
+    let caller_frame = push_frame(graph, pc, cur_regs);
+    let _ = emit_inst(
+        graph,
+        bb,
+        pc,
+        Op::CheckCallee {
+            callee: wrapper_v,
+            proto_id: wrapper_pid,
+            frame: caller_frame,
+        },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    let _ = emit_inst(
+        graph,
+        bb,
+        pc,
+        Op::CheckIterationIntact {
+            frame: caller_frame,
+        },
+        Repr::Bool,
+        Facts::unknown(),
+    );
+    let target_v = match fwd.target {
+        ForwardTargetLoad::Ctx {
+            depth: ctx_depth,
+            slot,
+            checked,
+        } => {
+            let ctx_id = emit_inst(
+                graph,
+                bb,
+                pc,
+                Op::LoadFnCtx { func: wrapper_v },
+                Repr::I32,
+                Facts::int32(None),
+            );
+            emit_inst(
+                graph,
+                bb,
+                pc,
+                Op::LoadCtxFrom {
+                    ctx_id,
+                    depth: ctx_depth,
+                    slot,
+                    checked,
+                    frame: caller_frame,
+                },
+                Repr::Boxed,
+                Facts::unknown(),
+            )
+        }
+        ForwardTargetLoad::Global { caller_name_idx } => emit_inst(
+            graph,
+            bb,
+            pc,
+            Op::GetGlobal {
+                name_idx: caller_name_idx,
+                allow_missing_for_typeof: false,
+                frame: caller_frame,
+            },
+            Repr::Boxed,
+            Facts::unknown(),
+        ),
+    };
+    let fwd_this = emit_inst(graph, bb, pc, Op::ConstUndef, Repr::Boxed, Facts::undef());
+    let caller_fs = graph.frames[caller_frame as usize].clone();
+
+    if let Some((ad_pid, ad_view)) = lookup_mono_js_callee(
+        wrapper_view.proto,
+        fwd.call_ic_idx,
+        depth + 1,
+        lookup_callee,
+    ) {
+        let ad_saved_blocks = graph.blocks.len();
+        let ad_saved_insts = graph.blocks[bb.idx()].insts.len();
+        let ad_saved_frames = graph.frames.len();
+        let ad_saved_next_val = graph.next_val;
+        let _ = emit_inst(
+            graph,
+            bb,
+            pc,
+            Op::CheckCallee {
+                callee: target_v,
+                proto_id: ad_pid,
+                frame: caller_frame,
+            },
+            Repr::Boxed,
+            Facts::unknown(),
+        );
+        if let Some((ret_bb, ret_v)) = inline_straight_line_callee(
+            graph,
+            bb,
+            pc,
+            ad_pid,
+            ad_view.proto,
+            Some(target_v),
+            fwd_this,
+            args,
+            Some(caller_fs),
+            None,
+            depth + 2,
+            lookup_callee,
+        ) {
+            return Some((ret_bb, ret_v));
+        }
+        graph.blocks.truncate(ad_saved_blocks);
+        graph.blocks[bb.idx()].insts.truncate(ad_saved_insts);
+        graph.block_mut(bb).term = Terminator::Unreachable;
+        graph.frames.truncate(ad_saved_frames);
+        graph.next_val = ad_saved_next_val;
+    }
+
+    let expected_proto = match wrapper_view
+        .proto
+        .call_ics
+        .get(fwd.call_ic_idx as usize)
+        .map(|ic| ic.target)
+    {
+        Some(CallTarget::JsProto { proto_id }) => Some(proto_id),
+        _ => None,
+    };
+    let ret_v = emit_inst(
+        graph,
+        bb,
+        pc,
+        Op::Call {
+            callee: target_v,
+            this_val: fwd_this,
+            args: args.to_vec().into_boxed_slice(),
+            call_ic_idx: None,
+            expected_proto,
+            has_own_prop_kind: 0,
+            pc,
+            frame: caller_frame,
+        },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    Some((bb, ret_v))
+}
+
+/// Matches a simple `apply`-forwarding wrapper of the form
+/// `function ap() { return ad.apply(this, arguments); }`.
+fn match_apply_forward_wrapper(
+    wrapper: &FunctionProto,
+    caller: &FunctionProto,
+) -> Option<SpreadForwardWrapper> {
+    if wrapper.has_rest
+        || wrapper.is_arrow
+        || wrapper.is_generator
+        || wrapper.is_async
+        || wrapper.is_class_ctor
+        || wrapper.param_count != 0
+        || wrapper.reg_count > MAX_OPT_REGS
+        || wrapper.code.is_empty()
+        || wrapper.code.len() > 12
+    {
+        return None;
+    }
+    let unsupported_flags =
+        CALL_FLAG_USES_NEW_TARGET | CALL_FLAG_USES_SUPER_CALL | CALL_FLAG_HAS_TRY_OR_WITH;
+    if (wrapper.call_flags & unsupported_flags) != 0 {
+        return None;
+    }
+    let mut target: Option<(u16, ForwardTargetLoad)> = None;
+    let mut this_regs: Vec<u16> = Vec::new();
+    let mut call_result: Option<(u16, u16)> = None; // (dst_reg, call_ic_idx)
+    let mut returned = false;
+    for (idx, op) in wrapper.code.iter().enumerate() {
+        if returned {
+            return None;
+        }
+        match *op {
+            OpCode::Nop => {}
+            OpCode::LoadThis { dst } if call_result.is_none() => {
+                if !this_regs.contains(&dst) {
+                    this_regs.push(dst);
+                }
+                if target.is_some_and(|(r, _)| r == dst) {
+                    target = None;
+                }
+            }
+            OpCode::LoadCtx { dst, depth, slot } if target.is_none() && call_result.is_none() => {
+                this_regs.retain(|&r| r != dst);
+                target = Some((
+                    dst,
+                    ForwardTargetLoad::Ctx {
+                        depth,
+                        slot,
+                        checked: false,
+                    },
+                ));
+            }
+            OpCode::LoadCtxChecked {
+                dst, depth, slot, ..
+            } if target.is_none() && call_result.is_none() => {
+                this_regs.retain(|&r| r != dst);
+                target = Some((
+                    dst,
+                    ForwardTargetLoad::Ctx {
+                        depth,
+                        slot,
+                        checked: true,
+                    },
+                ));
+            }
+            OpCode::GetGlobal { dst, name_idx } if target.is_none() && call_result.is_none() => {
+                let caller_name_idx = find_caller_const_string(wrapper, name_idx, caller)?;
+                this_regs.retain(|&r| r != dst);
+                target = Some((dst, ForwardTargetLoad::Global { caller_name_idx }));
+            }
+            OpCode::Move { dst, src } => {
+                if let Some((ret_reg, ic_idx)) = call_result {
+                    if src == ret_reg {
+                        call_result = Some((dst, ic_idx));
+                    } else {
+                        return None;
+                    }
+                } else {
+                    this_regs.retain(|&r| r != dst);
+                    if this_regs.contains(&src) {
+                        this_regs.push(dst);
+                    }
+                    if let Some((treg, load)) = target {
+                        if src == treg {
+                            target = Some((dst, load));
+                        } else if dst == treg {
+                            target = None;
+                        }
+                    }
+                }
+            }
+            OpCode::CallApplyArgs {
+                dst,
+                callee,
+                this_arg,
+                call_ic_idx,
+            } if call_result.is_none() => {
+                let (treg, _) = target?;
+                if callee != treg || !this_regs.contains(&this_arg) {
+                    return None;
+                }
+                call_result = Some((dst, call_ic_idx));
+            }
+            OpCode::Return { src: val } => {
+                let (ret_reg, _) = call_result?;
+                if val != ret_reg || idx + 1 != wrapper.code.len() {
+                    return None;
+                }
+                returned = true;
+            }
+            _ => return None,
+        }
+    }
+    if !returned {
+        return None;
+    }
+    let (_, load) = target?;
+    let (_, call_ic_idx) = call_result?;
+    Some(SpreadForwardWrapper {
+        target: load,
+        call_ic_idx,
+    })
+}
+
+/// Attempts to inline a monomorphic `CallApplyArgs` forwarding wrapper
+/// (`function ap() { return ad.apply(this, arguments); }`).
+///
+/// Guards:
+/// - `CheckCallee` on the wrapper closure.
+/// - `CheckFnApplyIntact` on the loaded target function so any override of
+///   `Function.prototype.apply`, target `[[Prototype]]`, or own `.apply` deopts cleanly.
+/// - If the forwarded target is also an inlineable monomorphic JS function, emits `CheckCallee` on
+///   the target (rejecting `Proxy`, wrong proto, non-direct, wrong realm) and inlines it directly;
+///   otherwise emits a regular `Op::Call` with `caller_this` (or `undefined` when `None`).
+#[allow(clippy::too_many_arguments)]
+fn try_inline_apply_forward_wrapper<'a>(
+    graph: &mut OptGraph,
+    bb: BlockId,
+    pc: u32,
+    caller_proto: &FunctionProto,
+    call_ic_idx: u16,
+    wrapper_v: ValId,
+    caller_this: Option<ValId>,
+    args: &[ValId],
+    cur_regs: &[ValId],
+    depth: usize,
+    lookup_callee: &dyn Fn(u32) -> Option<ProtoView<'a>>,
+) -> Option<(BlockId, ValId)> {
+    if depth >= MAX_INLINE_DEPTH {
+        return None;
+    }
+    let ic = caller_proto.call_ics.get(call_ic_idx as usize)?;
+    let CallTarget::JsProto {
+        proto_id: wrapper_pid,
+    } = ic.target
+    else {
+        return None;
+    };
+    let wrapper_view = lookup_callee(wrapper_pid)?;
+    let fwd = match_apply_forward_wrapper(wrapper_view.proto, caller_proto)?;
+
+    let caller_frame = push_frame(graph, pc, cur_regs);
+    let _ = emit_inst(
+        graph,
+        bb,
+        pc,
+        Op::CheckCallee {
+            callee: wrapper_v,
+            proto_id: wrapper_pid,
+            frame: caller_frame,
+        },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    let target_v = match fwd.target {
+        ForwardTargetLoad::Ctx {
+            depth: ctx_depth,
+            slot,
+            checked,
+        } => {
+            let ctx_id = emit_inst(
+                graph,
+                bb,
+                pc,
+                Op::LoadFnCtx { func: wrapper_v },
+                Repr::I32,
+                Facts::int32(None),
+            );
+            emit_inst(
+                graph,
+                bb,
+                pc,
+                Op::LoadCtxFrom {
+                    ctx_id,
+                    depth: ctx_depth,
+                    slot,
+                    checked,
+                    frame: caller_frame,
+                },
+                Repr::Boxed,
+                Facts::unknown(),
+            )
+        }
+        ForwardTargetLoad::Global { caller_name_idx } => emit_inst(
+            graph,
+            bb,
+            pc,
+            Op::GetGlobal {
+                name_idx: caller_name_idx,
+                allow_missing_for_typeof: false,
+                frame: caller_frame,
+            },
+            Repr::Boxed,
+            Facts::unknown(),
+        ),
+    };
+    let _ = emit_inst(
+        graph,
+        bb,
+        pc,
+        Op::CheckFnApplyIntact {
+            callee: target_v,
+            frame: caller_frame,
+        },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    let fwd_this = caller_this
+        .unwrap_or_else(|| emit_inst(graph, bb, pc, Op::ConstUndef, Repr::Boxed, Facts::undef()));
+    let caller_fs = graph.frames[caller_frame as usize].clone();
+
+    if let Some((ad_pid, ad_view)) = lookup_mono_js_callee(
+        wrapper_view.proto,
+        fwd.call_ic_idx,
+        depth + 1,
+        lookup_callee,
+    ) {
+        let ad_saved_blocks = graph.blocks.len();
+        let ad_saved_insts = graph.blocks[bb.idx()].insts.len();
+        let ad_saved_frames = graph.frames.len();
+        let ad_saved_next_val = graph.next_val;
+        let _ = emit_inst(
+            graph,
+            bb,
+            pc,
+            Op::CheckCallee {
+                callee: target_v,
+                proto_id: ad_pid,
+                frame: caller_frame,
+            },
+            Repr::Boxed,
+            Facts::unknown(),
+        );
+        if let Some((ret_bb, ret_v)) = inline_straight_line_callee(
+            graph,
+            bb,
+            pc,
+            ad_pid,
+            ad_view.proto,
+            Some(target_v),
+            fwd_this,
+            args,
+            Some(caller_fs),
+            None,
+            depth + 2,
+            lookup_callee,
+        ) {
+            return Some((ret_bb, ret_v));
+        }
+        graph.blocks.truncate(ad_saved_blocks);
+        graph.blocks[bb.idx()].insts.truncate(ad_saved_insts);
+        graph.block_mut(bb).term = Terminator::Unreachable;
+        graph.frames.truncate(ad_saved_frames);
+        graph.next_val = ad_saved_next_val;
+    }
+
+    let expected_proto = match wrapper_view
+        .proto
+        .call_ics
+        .get(fwd.call_ic_idx as usize)
+        .map(|ic| ic.target)
+    {
+        Some(CallTarget::JsProto { proto_id }) => Some(proto_id),
+        _ => None,
+    };
+    let ret_v = emit_inst(
+        graph,
+        bb,
+        pc,
+        Op::Call {
+            callee: target_v,
+            this_val: fwd_this,
+            args: args.to_vec().into_boxed_slice(),
+            call_ic_idx: None,
+            expected_proto,
+            has_own_prop_kind: 0,
+            pc,
+            frame: caller_frame,
+        },
+        Repr::Boxed,
+        Facts::unknown(),
+    );
+    Some((bb, ret_v))
+}
+
+#[derive(Clone, Copy)]
 struct ArrayPushSite {
     fn_pc: u32,
     call_pc: u32,
@@ -2654,7 +3297,45 @@ pub fn build_graph_with_lookup<'a>(
                             None
                         }
                     } else {
-                        None
+                        let callee_v = get_reg(&cur_regs, callee);
+                        let args: Vec<ValId> =
+                            (0..argc).map(|i| get_reg(&cur_regs, base + i)).collect();
+                        if let Some((ret_bb, ret_v)) = try_inline_spread_forward_wrapper(
+                            &mut graph,
+                            bb,
+                            pc,
+                            proto,
+                            call_ic_idx,
+                            callee_v,
+                            &args,
+                            &cur_regs,
+                            0,
+                            lookup_callee,
+                        )
+                        .or_else(|| {
+                            try_inline_apply_forward_wrapper(
+                                &mut graph,
+                                bb,
+                                pc,
+                                proto,
+                                call_ic_idx,
+                                callee_v,
+                                None,
+                                &args,
+                                &cur_regs,
+                                0,
+                                lookup_callee,
+                            )
+                        }) {
+                            if ret_bb != bb {
+                                bb = ret_bb;
+                                val_defs_in_block.clear();
+                                scalar_ctx_vals = None;
+                            }
+                            Some(ret_v)
+                        } else {
+                            None
+                        }
                     };
                     let ret_v = inlined.unwrap_or_else(|| {
                         let callee_v = get_reg(&cur_regs, callee);
@@ -2776,7 +3457,46 @@ pub fn build_graph_with_lookup<'a>(
                             None
                         }
                     } else {
-                        None
+                        let callee_v = get_reg(&cur_regs, callee);
+                        let args: Vec<ValId> =
+                            (0..argc).map(|i| get_reg(&cur_regs, base + i)).collect();
+                        if let Some((ret_bb, ret_v)) = try_inline_spread_forward_wrapper(
+                            &mut graph,
+                            bb,
+                            pc,
+                            proto,
+                            call_ic_idx,
+                            callee_v,
+                            &args,
+                            &cur_regs,
+                            0,
+                            lookup_callee,
+                        )
+                        .or_else(|| {
+                            let this_v = get_reg(&cur_regs, this_reg);
+                            try_inline_apply_forward_wrapper(
+                                &mut graph,
+                                bb,
+                                pc,
+                                proto,
+                                call_ic_idx,
+                                callee_v,
+                                Some(this_v),
+                                &args,
+                                &cur_regs,
+                                0,
+                                lookup_callee,
+                            )
+                        }) {
+                            if ret_bb != bb {
+                                bb = ret_bb;
+                                val_defs_in_block.clear();
+                                scalar_ctx_vals = None;
+                            }
+                            Some(ret_v)
+                        } else {
+                            None
+                        }
                     };
                     let ret_v = inlined.unwrap_or_else(|| {
                         let callee_v = get_reg(&cur_regs, callee);

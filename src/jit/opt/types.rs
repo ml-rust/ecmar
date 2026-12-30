@@ -725,6 +725,7 @@ fn insert_boundary_conversions(
                     *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, f);
                 }
                 Op::CheckCallee { callee, frame, .. }
+                | Op::CheckFnApplyIntact { callee, frame, .. }
                 | Op::CheckArrayMethod { callee, frame, .. } => {
                     let f = Some(*frame);
                     *callee = coerce_for(graph, &mut new_insts, reprs, *callee, Repr::Boxed, f);

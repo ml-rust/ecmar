@@ -866,6 +866,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::CheckValidityCell { frame, .. }
         | Op::CheckNotHole { frame, .. }
         | Op::CheckIterationIntact { frame, .. }
+        | Op::CheckFnApplyIntact { frame, .. }
         | Op::CheckArrayMethod { frame, .. }
         | Op::CheckArrayProtoMethod { frame, .. }
         | Op::CheckCollectionProtoMethod { frame, .. }

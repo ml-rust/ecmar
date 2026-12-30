@@ -703,6 +703,14 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Guard that `Function.prototype.apply` is unmodified and `callee` is a plain
+    /// `Function` with default `[[Prototype]]` and no own properties.
+    CheckFnApplyIntact {
+        /// Target function value on which `.apply` is being forwarded.
+        callee: ValId,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Guard that `callee` matches `ctx.builtin_fn_bits[builtin_id]`.
     CheckArrayMethod {
         /// Callee value loaded from `.forEach`/`.reduce`/`.map`/`.filter`.
@@ -1543,6 +1551,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::CheckValidityCell { .. }
         | Op::CheckNotHole { .. }
         | Op::CheckIterationIntact { .. }
+        | Op::CheckFnApplyIntact { .. }
         | Op::CheckArrayMethod { .. }
         | Op::CheckArrayProtoMethod { .. }
         | Op::CheckCollectionProtoMethod { .. }
@@ -1667,6 +1676,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::LoadSeqTag { .. } => Effects::SHAPES | Effects::LENGTHS,
         Op::GetGlobal { .. } | Op::LoadCtx { .. } | Op::LoadCtxFrom { .. } => Effects::GLOBALS,
         Op::CheckIterationIntact { .. }
+        | Op::CheckFnApplyIntact { .. }
         | Op::CheckArrayMethod { .. }
         | Op::CheckArrayProtoMethod { .. }
         | Op::CheckCollectionProtoMethod { .. }
@@ -1833,7 +1843,9 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             f(*idx);
             f(*len);
         }
-        Op::CheckCallee { callee, .. } | Op::CheckArrayMethod { callee, .. } => f(*callee),
+        Op::CheckCallee { callee, .. }
+        | Op::CheckFnApplyIntact { callee, .. }
+        | Op::CheckArrayMethod { callee, .. } => f(*callee),
         Op::CheckArraySpeciesOk { arr, .. } | Op::CheckArrayProtoMethod { arr, .. } => f(*arr),
         Op::CheckCollectionProtoMethod { recv, .. } => f(*recv),
         Op::ArrayNewDense { cap, .. } => f(*cap),
@@ -2054,9 +2066,9 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
             *idx = f(*idx);
             *len = f(*len);
         }
-        Op::CheckCallee { callee, .. } | Op::CheckArrayMethod { callee, .. } => {
-            *callee = f(*callee)
-        }
+        Op::CheckCallee { callee, .. }
+        | Op::CheckFnApplyIntact { callee, .. }
+        | Op::CheckArrayMethod { callee, .. } => *callee = f(*callee),
         Op::CheckArraySpeciesOk { arr, .. } | Op::CheckArrayProtoMethod { arr, .. } => {
             *arr = f(*arr)
         }
@@ -2709,6 +2721,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::CheckValidityCell { frame, .. }
         | Op::CheckNotHole { frame, .. }
         | Op::CheckIterationIntact { frame, .. }
+        | Op::CheckFnApplyIntact { frame, .. }
         | Op::CheckArrayMethod { frame, .. }
         | Op::CheckArrayProtoMethod { frame, .. }
         | Op::CheckCollectionProtoMethod { frame, .. }

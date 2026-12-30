@@ -25,6 +25,7 @@ enum ExprKey {
     CheckValidityCell(u32, u32),
     CheckNotHole(ValId),
     CheckIterationIntact,
+    CheckFnApplyIntact(ValId),
     CheckArrayMethod(ValId, u8),
     CheckArrayProtoMethod(ValId, u8),
     CheckCollectionProtoMethod(ValId, u8),
@@ -83,6 +84,7 @@ impl ExprKey {
             } => Some((Self::CheckValidityCell(cell_id, expected_version), true)),
             Op::CheckNotHole { val, .. } => Some((Self::CheckNotHole(val), true)),
             Op::CheckIterationIntact { .. } => Some((Self::CheckIterationIntact, true)),
+            Op::CheckFnApplyIntact { callee, .. } => Some((Self::CheckFnApplyIntact(callee), true)),
             Op::CheckArrayMethod {
                 callee, builtin_id, ..
             } => Some((Self::CheckArrayMethod(callee, builtin_id), true)),

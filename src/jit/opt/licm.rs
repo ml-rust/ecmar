@@ -348,6 +348,7 @@ fn op_frame_idx(op: &Op) -> Option<u32> {
         | Op::CheckValidityCell { frame, .. }
         | Op::CheckNotHole { frame, .. }
         | Op::CheckIterationIntact { frame, .. }
+        | Op::CheckFnApplyIntact { frame, .. }
         | Op::CheckArrayMethod { frame, .. }
         | Op::CheckArrayProtoMethod { frame, .. }
         | Op::CheckCollectionProtoMethod { frame, .. }
@@ -379,6 +380,7 @@ fn set_op_frame_idx(op: &mut Op, new_frame: u32) {
         | Op::CheckValidityCell { frame, .. }
         | Op::CheckNotHole { frame, .. }
         | Op::CheckIterationIntact { frame, .. }
+        | Op::CheckFnApplyIntact { frame, .. }
         | Op::CheckArrayMethod { frame, .. }
         | Op::CheckArrayProtoMethod { frame, .. }
         | Op::CheckCollectionProtoMethod { frame, .. }
@@ -509,6 +511,7 @@ fn is_check_op(op: &Op) -> bool {
             | Op::CheckValidityCell { .. }
             | Op::CheckNotHole { .. }
             | Op::CheckIterationIntact { .. }
+            | Op::CheckFnApplyIntact { .. }
             | Op::CheckArrayMethod { .. }
             | Op::CheckArrayProtoMethod { .. }
             | Op::CheckCollectionProtoMethod { .. }
@@ -539,6 +542,7 @@ fn is_hoistable_kind(op: &Op) -> bool {
             | Op::CheckValidityCell { .. }
             | Op::ArrayLen { .. }
             | Op::CheckIterationIntact { .. }
+            | Op::CheckFnApplyIntact { .. }
             | Op::CheckArrayMethod { .. }
             | Op::CheckArrayProtoMethod { .. }
             | Op::CheckCollectionProtoMethod { .. }
