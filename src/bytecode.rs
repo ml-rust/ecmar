@@ -1373,7 +1373,7 @@ pub struct FunctionProto {
     pub eval_allow_super_call: bool,
     /// Whether direct `eval` inside this function allows `new.target`.
     pub eval_allow_new_target: bool,
-    /// Whether direct `eval` inside this function runs inside a class field initializer.
+    /// Whether direct `eval` inside this function runs inside a class field initializer or `static` block.
     pub eval_in_class_field_init: bool,
     /// Non-simple parameter names declared by this function for direct-eval conflict checks.
     pub eval_param_names: Vec<String>,
