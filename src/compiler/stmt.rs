@@ -2391,6 +2391,7 @@ impl Compiler {
                             is_arrow: false,
                             is_method: false,
                             source_span: (0, 0),
+                            preparsed: None,
                         };
                         let fn_reg = c.alloc_temp()?;
                         c.compile_func_value_with_super(&field_fn, fn_reg, super_ctx.clone())?;
@@ -2546,7 +2547,7 @@ impl Compiler {
         } else {
             Vec::new()
         };
-        let eval_lex_names: Vec<String> = if !is_strict {
+        let eval_lex_names: Vec<String> = if !is_strict && !func.body.is_empty() {
             let mut lex = std::collections::HashSet::new();
             for stmt in func.body.iter() {
                 super::scope::collect_stmt_lex_names(stmt, false, &mut lex);
@@ -2556,7 +2557,9 @@ impl Compiler {
             Vec::new()
         };
 
-        let can_defer = !func.is_async
+        let is_simple_empty = func.preparsed.is_none()
+            && func.body.is_empty()
+            && !func.is_async
             && !func.is_generator
             && !self.is_module
             && fields.is_empty()
@@ -2565,25 +2568,108 @@ impl Compiler {
             && bind_this_as.is_none()
             && effective_super.is_none()
             && self.private_scopes.is_empty()
-            && self.cur()?.with_depth() == 0
-            && func.body.len() >= 3;
-        if can_defer
-            && let Some(candidate_names) =
-                super::scope::collect_free_identifiers(&func.params, &func.body)
-        {
-            let parent_idx = self.funcs.len() - 1;
-            let mut captures: Vec<LazyCapture> = Vec::new();
-            let mut seen_captures: crate::fxhash::FxHashSet<&str> =
-                crate::fxhash::FxHashSet::default();
-            for name in candidate_names {
-                self.bump_steps(1);
-                if !seen_captures.insert(name) {
-                    continue;
-                }
-                if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
-                    captures.push(b.into_capture(name));
-                }
+            && func.params.iter().all(|p| {
+                !p.is_rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_))
+            });
+        if is_simple_empty {
+            let param_count = func.params.len() as u16;
+            let mut proto = crate::bytecode::FunctionProto::default();
+            proto.name = func.name.clone();
+            proto.param_count = param_count;
+            proto.reg_count = param_count.max(1);
+            proto.is_arrow = func.is_arrow;
+            proto.is_strict = is_strict;
+            proto.source_start = func.source_span.0;
+            proto.source_end = func.source_span.1;
+            proto.code = std::sync::Arc::new(vec![
+                OpCode::LoadUndef { dst: 0 },
+                OpCode::Return { src: 0 },
+            ]);
+            proto.eval_allow_super_property = eval_allow_super_property;
+            proto.eval_allow_super_call = eval_allow_super_call;
+            proto.eval_allow_new_target = eval_allow_new_target;
+            proto.eval_in_class_field_init = eval_in_class_field_init;
+            proto.eval_param_names = eval_param_names;
+            proto.eval_lex_names = eval_lex_names;
+            if func.is_arrow && eval_allow_new_target {
+                proto.call_flags |= crate::bytecode::CALL_FLAG_USES_NEW_TARGET;
             }
+            if func.is_method {
+                proto.call_flags |= crate::bytecode::CALL_FLAG_NON_CONSTRUCTOR;
+            }
+            proto.sync_call_flags();
+            let proto_id = self.finished.len() as u32;
+            self.finished.push(proto);
+            self.cur_mut()?.emit(OpCode::MakeClosure { dst, proto_id });
+            return Ok(());
+        }
+
+        let can_defer_base = !func.is_async
+            && !func.is_generator
+            && !self.is_module
+            && fields.is_empty()
+            && private_methods.is_empty()
+            && extra_stmts.is_empty()
+            && bind_this_as.is_none()
+            && effective_super.is_none()
+            && self.private_scopes.is_empty()
+            && self.cur()?.with_depth() == 0;
+        let lazy_candidate: Option<(Vec<LazyCapture>, crate::bytecode::LazyBodyRepr)> =
+            if can_defer_base && let Some(pre) = &func.preparsed {
+                let parent_idx = self.funcs.len() - 1;
+                let mut captures: Vec<LazyCapture> = Vec::new();
+                if !pre.free_idents.is_empty() {
+                    let mut seen_captures: crate::fxhash::FxHashSet<&str> =
+                        crate::fxhash::FxHashSet::default();
+                    for name in pre.free_idents.iter().map(String::as_str) {
+                        self.bump_steps(1);
+                        if !seen_captures.insert(name) {
+                            continue;
+                        }
+                        if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
+                            captures.push(b.into_capture(name));
+                        }
+                    }
+                }
+                Some((
+                    captures,
+                    crate::bytecode::LazyBodyRepr::Source {
+                        params: std::sync::Arc::clone(&func.params),
+                        body_start: pre.body_start,
+                        body_end: pre.body_end,
+                    },
+                ))
+            } else if can_defer_base
+                && func.body.len() >= 3
+                && let Some(candidate_names) =
+                    super::scope::collect_free_identifiers(&func.params, &func.body)
+            {
+                let parent_idx = self.funcs.len() - 1;
+                let mut captures: Vec<LazyCapture> = Vec::new();
+                if !candidate_names.is_empty() {
+                    let mut seen_captures: crate::fxhash::FxHashSet<&str> =
+                        crate::fxhash::FxHashSet::default();
+                    for name in candidate_names {
+                        self.bump_steps(1);
+                        if !seen_captures.insert(name) {
+                            continue;
+                        }
+                        if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
+                            captures.push(b.into_capture(name));
+                        }
+                    }
+                }
+                Some((
+                    captures,
+                    crate::bytecode::LazyBodyRepr::Ast {
+                        params: std::sync::Arc::clone(&func.params),
+                        body: std::sync::Arc::clone(&func.body),
+                    },
+                ))
+            } else {
+                None
+            };
+        if let Some((captures, repr)) = lazy_candidate {
             let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
             let has_rest = func.params.last().is_some_and(|p| p.is_rest);
             let mut proto = crate::bytecode::FunctionProto::default();
@@ -2598,8 +2684,7 @@ impl Compiler {
             proto.source_end = func.source_span.1;
             proto.lazy_body = Some(Box::new(crate::bytecode::LazyFunctionBody {
                 name: func.name.clone(),
-                params: std::sync::Arc::clone(&func.params),
-                body: std::sync::Arc::clone(&func.body),
+                repr,
                 is_arrow: func.is_arrow,
                 is_strict,
                 captures,
@@ -3372,12 +3457,37 @@ impl Compiler {
     /// IDs are zero-based relative to `nested_protos`.
     pub(crate) fn compile_lazy_body(
         lazy: &crate::bytecode::LazyFunctionBody,
+        source: Option<&str>,
     ) -> EcmaResult<(
         crate::bytecode::FunctionProto,
         Vec<crate::bytecode::FunctionProto>,
     )> {
+        let parsed_body: Vec<Stmt>;
+        let (params, body): (&[Param], &[Stmt]) = match &lazy.repr {
+            crate::bytecode::LazyBodyRepr::Ast { params, body } => (params.as_ref(), body.as_ref()),
+            crate::bytecode::LazyBodyRepr::Source {
+                params,
+                body_start,
+                body_end,
+            } => {
+                let src = source.ok_or_else(|| {
+                    EcmaError::SyntaxError("Missing source text for lazy function body".into())
+                })?;
+                let start = *body_start as usize;
+                let end = *body_end as usize;
+                let body_src = src.get(start..end).ok_or_else(|| {
+                    EcmaError::SyntaxError("Invalid source range for lazy function body".into())
+                })?;
+                let mut parser =
+                    crate::parser::Parser::from_lexer(crate::lexer::Lexer::new(body_src));
+                parser.set_strict(lazy.is_strict);
+                parser.set_in_function(true);
+                parsed_body = parser.parse_function_body()?;
+                (params.as_ref(), parsed_body.as_slice())
+            }
+        };
         let mut compiler = Self {
-            funcs: Vec::new(),
+            funcs: Vec::with_capacity(1),
             finished: Vec::new(),
             is_module: false,
             imported_bindings: std::collections::HashMap::new(),
@@ -3402,19 +3512,16 @@ impl Compiler {
                 lazy.is_arrow,
                 lazy.is_strict,
             );
-            state.param_count = lazy.params.iter().filter(|p| !p.is_rest).count() as u16;
-            state.has_rest = lazy.params.last().is_some_and(|p| p.is_rest);
+            state.param_count = params.iter().filter(|p| !p.is_rest).count() as u16;
+            state.has_rest = params.last().is_some_and(|p| p.is_rest);
             if state.has_rest {
-                let param_shadows_arguments = lazy
-                    .params
+                let param_shadows_arguments = params
                     .iter()
                     .any(|p| pattern_binds_name(&p.pattern, "arguments"));
                 let has_eval = !lazy.is_arrow
                     && !param_shadows_arguments
-                    && lazy.body.iter().any(stmt_has_direct_eval);
-                if let Some(rest_name) =
-                    super::scope::rest_forward_name(&lazy.params, &lazy.body, has_eval)
-                {
+                    && body.iter().any(stmt_has_direct_eval);
+                if let Some(rest_name) = super::scope::rest_forward_name(params, body, has_eval) {
                     state.has_rest = false;
                     state.unescaped_arguments = true;
                     state.rest_forward_param = Some(rest_name.to_string());
@@ -3424,7 +3531,7 @@ impl Compiler {
             state.capture_plan = plan;
             state.open_root_context();
             compiler.funcs.push(state);
-            compiler.compile_lazy_pass(lazy)?;
+            compiler.compile_lazy_pass(lazy, params, body)?;
             let compiled_state = compiler
                 .funcs
                 .pop()
@@ -3441,12 +3548,17 @@ impl Compiler {
     }
 
     /// Compiles one pass of a lazily deferred function body into the pushed root frame.
-    fn compile_lazy_pass(&mut self, lazy: &crate::bytecode::LazyFunctionBody) -> EcmaResult<()> {
+    fn compile_lazy_pass(
+        &mut self,
+        lazy: &crate::bytecode::LazyFunctionBody,
+        params: &[Param],
+        body: &[Stmt],
+    ) -> EcmaResult<()> {
         type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         let mut has_param_inits = false;
         if self.cur()?.rest_forward_param.is_none() {
-            for (i, param) in lazy.params.iter().enumerate() {
+            for (i, param) in params.iter().enumerate() {
                 let (reg, destruct, inferred_name) = match &param.pattern {
                     Pattern::Ident(name) => {
                         (self.declare_local(name, false)?, None, Some(name.as_str()))
@@ -3463,31 +3575,25 @@ impl Compiler {
                 param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
             }
         }
-        let param_shadows_arguments = lazy
-            .params
+        let param_shadows_arguments = params
             .iter()
             .any(|p| pattern_binds_name(&p.pattern, "arguments"));
         let has_eval = !lazy.is_arrow
             && !param_shadows_arguments
-            && (lazy.body.iter().any(stmt_has_direct_eval)
-                || lazy.params.iter().any(|p| {
+            && (body.iter().any(stmt_has_direct_eval)
+                || params.iter().any(|p| {
                     pattern_has_direct_eval_mode(&p.pattern, false)
                         || p.default.as_ref().is_some_and(expr_has_direct_eval)
                 }));
         if !lazy.is_arrow
             && !param_shadows_arguments
             && (has_eval
-                || params_mention_ident(&lazy.params, "arguments")
-                || stmts_mention_ident(&lazy.body, "arguments"))
+                || params_mention_ident(params, "arguments")
+                || stmts_mention_ident(body, "arguments"))
         {
             if !has_eval
-                && !params_mention_ident(&lazy.params, "arguments")
-                && !super::scope::arguments_escapes(
-                    &lazy.params,
-                    &lazy.body,
-                    self.cur()?.is_strict,
-                    has_eval,
-                )
+                && !params_mention_ident(params, "arguments")
+                && !super::scope::arguments_escapes(params, body, self.cur()?.is_strict, has_eval)
             {
                 self.cur_mut()?.unescaped_arguments = true;
             } else {
@@ -3496,7 +3602,7 @@ impl Compiler {
                 self.emit_sync_local(args_reg)?;
                 if !lazy.is_strict {
                     let param_regs: Vec<u16> = param_inits.iter().map(|&(r, _, _, _)| r).collect();
-                    self.emit_mapped_arguments_links(&lazy.params, &param_regs, args_reg)?;
+                    self.emit_mapped_arguments_links(params, &param_regs, args_reg)?;
                 }
             }
         }
@@ -3517,11 +3623,25 @@ impl Compiler {
             }
         }
 
-        let desugared_body = desugar_using_stmts(&lazy.body);
-        let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(&lazy.body);
-        if !lazy.is_strict && !self.is_module {
+        let desugared_body = desugar_using_stmts(body);
+        let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(body);
+        if !lazy.is_strict
+            && !self.is_module
+            && body_stmts.iter().any(|s| {
+                !matches!(
+                    s,
+                    Stmt::Return(_)
+                        | Stmt::Expr(_)
+                        | Stmt::VarDecl { .. }
+                        | Stmt::Empty
+                        | Stmt::Throw(_)
+                        | Stmt::Break(_)
+                        | Stmt::Continue(_)
+                )
+            })
+        {
             let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-            for p in lazy.params.iter() {
+            for p in params.iter() {
                 super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
             }
             let (ptrs, names) = super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names);
@@ -3754,6 +3874,7 @@ impl Compiler {
                         is_arrow: false,
                         is_method: false,
                         source_span: class.source_span,
+                        preparsed: None,
                     }
                 } else {
                     FuncDecl {
@@ -3765,6 +3886,7 @@ impl Compiler {
                         is_arrow: false,
                         is_method: false,
                         source_span: class.source_span,
+                        preparsed: None,
                     }
                 }
             });
@@ -3955,6 +4077,7 @@ impl Compiler {
                 is_arrow: false,
                 is_method: false,
                 source_span: (0, 0),
+                preparsed: None,
             };
             self.compile_func_value_with_inits(
                 &init_fn_decl,
@@ -4171,6 +4294,7 @@ impl Compiler {
                     is_arrow: false,
                     is_method: false,
                     source_span: (0, 0),
+                    preparsed: None,
                 };
                 let init_fn_reg = c.alloc_temp()?;
                 c.compile_func_value_with_inits(

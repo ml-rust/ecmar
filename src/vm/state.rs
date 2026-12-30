@@ -3748,25 +3748,35 @@ impl Vm {
         }) else {
             return Ok(());
         };
-        let (mut compiled, mut nested) = match Compiler::compile_lazy_body(&lazy) {
-            Ok(out) => out,
-            Err(err) => {
-                if let Some(slot) = self.protos.get_mut(proto_id as usize) {
-                    slot.lazy_body = Some(lazy);
-                    slot.call_flags |= crate::bytecode::CALL_FLAG_LAZY;
-                }
-                return Err(err);
-            }
-        };
-        if let Some(src_arc) = self
+        let src_arc = self
             .protos
             .get(proto_id as usize)
-            .and_then(|p| p.source_arc.clone())
-        {
+            .and_then(|p| p.source_arc.clone());
+        let (mut compiled, mut nested) =
+            match Compiler::compile_lazy_body(&lazy, src_arc.as_deref()) {
+                Ok(out) => out,
+                Err(err) => {
+                    if let Some(slot) = self.protos.get_mut(proto_id as usize) {
+                        slot.lazy_body = Some(lazy);
+                        slot.call_flags |= crate::bytecode::CALL_FLAG_LAZY;
+                    }
+                    return Err(err);
+                }
+            };
+        let has_nested = !nested.is_empty();
+        if has_nested && let Some(src_arc) = src_arc {
             FunctionProto::attach_source_arc(&mut nested, &src_arc);
         }
-        let remap_nested = self.rebase_and_load_protos_with_map(&mut nested);
-        let const_keys = self.resolve_const_keys(&compiled.constants);
+        let remap_nested = if has_nested {
+            self.rebase_and_load_protos_with_map(&mut nested)
+        } else {
+            ProtoRemap::Base(0)
+        };
+        let const_keys = if compiled.constants.is_empty() {
+            std::sync::Arc::from([])
+        } else {
+            self.resolve_const_keys(&compiled.constants)
+        };
         if !remap_nested.is_identity() {
             for op in std::sync::Arc::make_mut(&mut compiled.code) {
                 if let OpCode::MakeClosure {
@@ -3791,7 +3801,9 @@ impl Vm {
             slot.observes_lexical_this = compiled.observes_lexical_this;
             slot.call_flags = compiled.call_flags;
             slot.lazy_body = None;
-            slot.refresh_child_protos();
+            if has_nested {
+                slot.refresh_child_protos();
+            }
             slot.sync_call_flags();
         }
         self.sync_proto_external_bytes(proto_id as usize);

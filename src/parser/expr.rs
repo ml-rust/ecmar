@@ -575,6 +575,7 @@ impl<'a> Parser<'a> {
                 is_arrow: true,
                 is_method: false,
                 source_span: (src_start, src_end),
+                preparsed: None,
             })))
         })();
         self.restore_ctx(saved);
@@ -1258,7 +1259,10 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_parenthesized(&mut self) -> EcmaResult<Expr> {
         self.advance();
-        let expr = self.with_allow_in(true, |p| p.parse_expr())?;
+        self.paren_depth += 1;
+        let expr = self.with_allow_in(true, |p| p.parse_expr());
+        self.paren_depth -= 1;
+        let expr = expr?;
         self.expect(&TokenKind::RParen)?;
         Ok(expr)
     }
@@ -1671,6 +1675,7 @@ impl<'a> Parser<'a> {
                     is_arrow: false,
                     is_method: true,
                     source_span: (prop_src_start, prop_src_end),
+                    preparsed: None,
                 },
                 is_setter,
             });
@@ -1715,6 +1720,7 @@ impl<'a> Parser<'a> {
                     is_arrow: false,
                     is_method: true,
                     source_span: (prop_src_start, prop_src_end),
+                    preparsed: None,
                 })),
                 computed,
                 is_shorthand: false,

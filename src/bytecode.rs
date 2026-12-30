@@ -1153,15 +1153,34 @@ pub const IDX_FB_TA_I16: u16 = 1 << 9;
 /// Index feedback bit: `Uint16Array` observed at this PC.
 pub const IDX_FB_TA_U16: u16 = 1 << 10;
 
-/// Deferred AST body stored on an uncompiled inner function prototype.
+/// Representation of a deferred inner function body.
+#[derive(Debug, Clone)]
+pub enum LazyBodyRepr {
+    /// Full parsed AST retained for lazy compilation.
+    Ast {
+        /// Formal parameter list.
+        params: Arc<[crate::ast::Param]>,
+        /// Function body statements.
+        body: Arc<[crate::ast::Stmt]>,
+    },
+    /// Verified source byte range to be re-lexed and parsed on first call.
+    Source {
+        /// Formal parameter list.
+        params: Arc<[crate::ast::Param]>,
+        /// Byte offset of the opening `{` in the script source.
+        body_start: u32,
+        /// Byte offset immediately after the closing `}` in the script source.
+        body_end: u32,
+    },
+}
+
+/// Deferred body stored on an uncompiled inner function prototype.
 #[derive(Debug, Clone)]
 pub struct LazyFunctionBody {
     /// Optional function name for debugging/errors.
     pub name: Option<String>,
-    /// Formal parameter list.
-    pub params: Arc<[crate::ast::Param]>,
-    /// Function body statements.
-    pub body: Arc<[crate::ast::Stmt]>,
+    /// Deferred representation of parameters and body.
+    pub repr: LazyBodyRepr,
     /// Whether this function uses lexical `this` (arrow function).
     pub is_arrow: bool,
     /// Whether this function executes in ECMAScript strict mode.

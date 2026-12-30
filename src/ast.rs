@@ -76,6 +76,19 @@ pub struct Param {
     pub is_rest: bool,
 }
 
+/// Syntax- and scope-checked function body deferred as a source byte range without an AST.
+#[derive(Debug, Clone)]
+pub struct PreparsedBody {
+    /// Byte offset of the opening `{` in the script source.
+    pub body_start: u32,
+    /// Byte offset immediately after the closing `}` in the script source.
+    pub body_end: u32,
+    /// Free identifier names referenced inside the body (excluding local `var`/`let`/`const` and params).
+    pub free_idents: Box<[String]>,
+    /// Number of top-level statements inside the body.
+    pub stmt_count: u32,
+}
+
 /// Function or arrow-function body.
 #[derive(Debug, Clone)]
 pub struct FuncDecl {
@@ -95,6 +108,8 @@ pub struct FuncDecl {
     pub is_method: bool,
     /// Byte offset span `(start, end)` in the original source text (`(0, 0)` if synthetic).
     pub source_span: (u32, u32),
+    /// Optional preparsed source range when body AST construction was deferred.
+    pub preparsed: Option<Box<PreparsedBody>>,
 }
 
 /// Kind of method declared inside a `class` body.
