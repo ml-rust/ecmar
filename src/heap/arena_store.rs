@@ -76,8 +76,9 @@ pub(super) fn array_side_cost(len: usize) -> usize {
 }
 
 #[inline]
-pub(super) fn dict_side_cost(len: usize) -> usize {
+pub(super) fn dict_side_cost(len: usize, fast_slots_cap: usize) -> usize {
     len.saturating_mul(VALUE_BYTES)
+        .saturating_add(fast_slots_cap.saturating_mul(super::DictProperties::FAST_SLOT_STRIDE))
 }
 
 #[inline]
@@ -778,7 +779,7 @@ impl SideTables {
             total = total.saturating_add(ITERATOR_SIDE_BYTES);
         }
         for dict in self.dict_props.values() {
-            total = total.saturating_add(dict_side_cost(dict.len()));
+            total = total.saturating_add(dict_side_cost(dict.len(), dict.fast_slots.capacity()));
         }
         for stack in self.with_stacks.values() {
             total = total.saturating_add(stack.charged);
@@ -990,7 +991,7 @@ impl SideTables {
         {
             self.freed_side_bytes = self
                 .freed_side_bytes
-                .saturating_add(dict_side_cost(dict.len()));
+                .saturating_add(dict_side_cost(dict.len(), dict.fast_slots.capacity()));
         }
         if !self.accessors.is_empty() {
             self.accessors.remove(&cell_offset);

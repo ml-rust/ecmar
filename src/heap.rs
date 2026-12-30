@@ -555,16 +555,23 @@ pub const PROTO_DICT_MODE_THRESHOLD: usize = 128;
 /// Entry stored in [`DictProperties::entries`].
 pub type DictEntry = (PropertyKey, JsValue, Option<PropertyDescriptor>);
 
+/// Sentinel `atom_plus1` marking a removed entry in [`DictProperties::fast_slots`].
+///
+/// Distinct from `0` (empty, terminates probe chain) so deletions and
+/// data-to-accessor transitions preserve probe chains for later keys.
+/// Valid atoms inserted into `fast_slots` satisfy `atom.0 < u32::MAX - 1`.
+pub const FAST_SLOT_TOMBSTONE: u32 = u32::MAX;
+
 /// Open-addressed probe slot for inline JIT dictionary string lookups.
 ///
 /// Only own data properties keyed by interned `PropertyKey::String(atom)` with
-/// `atom.0 < u32::MAX` are inserted; accessors, symbols, private names, and
+/// `atom.0 < u32::MAX - 1` are inserted; accessors, symbols, private names, and
 /// non-ordinary cells (`fast_ok == 0`) are excluded so the inline probe returns
 /// only guaranteed own data values.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DictFastSlot {
-    /// `atom.0 + 1`, or `0` for an empty slot.
+    /// `atom.0 + 1`, `0` for an empty slot, or [`FAST_SLOT_TOMBSTONE`].
     pub atom_plus1: u32,
     /// Index into [`DictProperties::entries`].
     pub entry_idx: u32,
@@ -601,6 +608,10 @@ pub struct DictProperties {
     pub index: FxHashMap<PropertyKey, usize>,
     /// Flat open-addressed string-atom probe table for inline JIT `GetIndex`.
     pub fast_slots: Vec<DictFastSlot>,
+    /// Number of live own data string entries currently stored in `fast_slots`.
+    pub fast_live: u32,
+    /// Number of tombstone slots ([`FAST_SLOT_TOMBSTONE`]) currently stored in `fast_slots`.
+    pub fast_tombstones: u32,
 }
 
 impl DictProperties {
@@ -628,12 +639,44 @@ impl DictProperties {
         self.entries_ptr = self.entries.as_ptr() as usize;
     }
 
+    /// Returns `atom.0 + 1` if `(key, desc)` is eligible for `fast_slots`.
+    #[inline]
+    fn fast_atom_plus1(key: PropertyKey, desc: Option<PropertyDescriptor>) -> Option<u32> {
+        if let PropertyKey::String(a) = key
+            && a.0 < u32::MAX - 1
+            && desc.is_none_or(|d| matches!(d.kind, PropertyKind::Data))
+        {
+            Some(a.0 + 1)
+        } else {
+            None
+        }
+    }
+
+    /// Clears `fast_slots` and resets all probe-table metadata.
+    #[inline]
+    fn clear_fast_slots(&mut self) {
+        self.fast_slots.clear();
+        self.fast_ptr = 0;
+        self.fast_mask = 0;
+        self.fast_live = 0;
+        self.fast_tombstones = 0;
+    }
+
+    /// Returns `true` when `fast_slots` is empty or at >= 75% load (live + tombstones).
+    #[inline]
+    fn fast_slots_need_rebuild(&self) -> bool {
+        let cap = self.fast_slots.len();
+        if cap == 0 {
+            return true;
+        }
+        let used = (self.fast_live as usize).saturating_add(self.fast_tombstones as usize);
+        used.saturating_mul(4) >= cap.saturating_mul(3)
+    }
+
     /// Rebuilds the flat probe table for own data string properties.
     pub fn rebuild_fast_slots(&mut self) {
         if self.entries.is_empty() || self.fast_ok == 0 {
-            self.fast_slots.clear();
-            self.fast_ptr = 0;
-            self.fast_mask = 0;
+            self.clear_fast_slots();
             return;
         }
         let cap = self
@@ -644,12 +687,9 @@ impl DictProperties {
             .max(16);
         let mut table = vec![DictFastSlot::default(); cap];
         let mask = (cap - 1) as u32;
+        let mut live = 0u32;
         for (idx, (k, _, desc)) in self.entries.iter().enumerate() {
-            if let PropertyKey::String(a) = *k
-                && a.0 < u32::MAX
-                && desc.is_none_or(|d| matches!(d.kind, PropertyKind::Data))
-            {
-                let atom_p1 = a.0 + 1;
+            if let Some(atom_p1) = Self::fast_atom_plus1(*k, *desc) {
                 let mut slot = atom_p1.wrapping_mul(0x9E37_79B1) & mask;
                 while table.get(slot as usize).is_some_and(|s| s.atom_plus1 != 0) {
                     slot = slot.wrapping_add(1) & mask;
@@ -659,31 +699,93 @@ impl DictProperties {
                         atom_plus1: atom_p1,
                         entry_idx: idx as u32,
                     };
+                    live = live.saturating_add(1);
                 }
             }
         }
         self.fast_slots = table;
         self.fast_ptr = self.fast_slots.as_ptr() as usize;
         self.fast_mask = mask;
+        self.fast_live = live;
+        self.fast_tombstones = 0;
     }
 
-    /// Inserts a single own data string entry into the existing non-full probe table.
+    /// Inserts or updates a single own data string entry in the existing non-full probe table.
+    ///
+    /// Reuses the first [`FAST_SLOT_TOMBSTONE`] along the probe chain while probing past
+    /// tombstones to the first empty slot so duplicate live entries cannot be created.
     #[inline]
     fn insert_fast_slot(&mut self, atom_p1: u32, entry_idx: u32) {
+        let len = self.fast_slots.len();
+        if len == 0 {
+            return;
+        }
         let mask = self.fast_mask;
         let mut slot = atom_p1.wrapping_mul(0x9E37_79B1) & mask;
-        while self
-            .fast_slots
-            .get(slot as usize)
-            .is_some_and(|s| s.atom_plus1 != 0)
-        {
+        let mut first_tombstone: Option<usize> = None;
+        for _ in 0..len {
+            let Some(cell) = self.fast_slots.get_mut(slot as usize) else {
+                return;
+            };
+            if cell.atom_plus1 == atom_p1 {
+                cell.entry_idx = entry_idx;
+                return;
+            }
+            if cell.atom_plus1 == 0 {
+                let target = first_tombstone.unwrap_or(slot as usize);
+                if let Some(dst) = self.fast_slots.get_mut(target) {
+                    if dst.atom_plus1 == FAST_SLOT_TOMBSTONE {
+                        self.fast_tombstones = self.fast_tombstones.saturating_sub(1);
+                    }
+                    *dst = DictFastSlot {
+                        atom_plus1: atom_p1,
+                        entry_idx,
+                    };
+                    self.fast_live = self.fast_live.saturating_add(1);
+                }
+                return;
+            }
+            if cell.atom_plus1 == FAST_SLOT_TOMBSTONE && first_tombstone.is_none() {
+                first_tombstone = Some(slot as usize);
+            }
             slot = slot.wrapping_add(1) & mask;
         }
-        if let Some(cell) = self.fast_slots.get_mut(slot as usize) {
-            *cell = DictFastSlot {
+        if let Some(target) = first_tombstone
+            && let Some(dst) = self.fast_slots.get_mut(target)
+        {
+            self.fast_tombstones = self.fast_tombstones.saturating_sub(1);
+            *dst = DictFastSlot {
                 atom_plus1: atom_p1,
                 entry_idx,
             };
+            self.fast_live = self.fast_live.saturating_add(1);
+        }
+    }
+
+    /// Marks the slot for `atom_p1` as [`FAST_SLOT_TOMBSTONE`] without breaking probe chains.
+    #[inline]
+    fn remove_fast_slot(&mut self, atom_p1: u32) {
+        let len = self.fast_slots.len();
+        if len == 0 {
+            return;
+        }
+        let mask = self.fast_mask;
+        let mut slot = atom_p1.wrapping_mul(0x9E37_79B1) & mask;
+        for _ in 0..len {
+            let Some(cell) = self.fast_slots.get_mut(slot as usize) else {
+                return;
+            };
+            if cell.atom_plus1 == atom_p1 {
+                cell.atom_plus1 = FAST_SLOT_TOMBSTONE;
+                cell.entry_idx = 0;
+                self.fast_live = self.fast_live.saturating_sub(1);
+                self.fast_tombstones = self.fast_tombstones.saturating_add(1);
+                return;
+            }
+            if cell.atom_plus1 == 0 {
+                return;
+            }
+            slot = slot.wrapping_add(1) & mask;
         }
     }
 
@@ -732,15 +834,34 @@ impl DictProperties {
     ) -> (usize, bool) {
         if let Some(&idx) = self.index.get(&key) {
             let mut desc_changed = false;
+            let mut old_fast = None;
+            let mut new_fast = None;
             if let Some(entry) = self.entries.get_mut(idx) {
                 entry.1 = value;
                 if entry.2 != desc {
+                    old_fast = Self::fast_atom_plus1(key, entry.2);
+                    new_fast = Self::fast_atom_plus1(key, desc);
                     entry.2 = desc;
                     desc_changed = true;
                 }
             }
-            if desc_changed {
-                self.rebuild_fast_slots();
+            if desc_changed && self.fast_ok != 0 && !self.fast_slots.is_empty() {
+                match (old_fast, new_fast) {
+                    (Some(old_p1), None) => {
+                        self.remove_fast_slot(old_p1);
+                        if self.fast_slots_need_rebuild() {
+                            self.rebuild_fast_slots();
+                        }
+                    }
+                    (None, Some(new_p1)) => {
+                        if self.fast_slots_need_rebuild() {
+                            self.rebuild_fast_slots();
+                        } else {
+                            self.insert_fast_slot(new_p1, idx as u32);
+                        }
+                    }
+                    _ => {}
+                }
             }
             if desc_changed || self.entries_ptr != self.entries.as_ptr() as usize {
                 self.bump_version();
@@ -752,15 +873,10 @@ impl DictProperties {
         self.entries.push((key, value, desc));
         self.bump_version();
         if self.fast_ok != 0 {
-            if self.fast_slots.is_empty()
-                || self.entries.len().saturating_mul(2) >= self.fast_slots.len()
-            {
+            if self.fast_slots_need_rebuild() {
                 self.rebuild_fast_slots();
-            } else if let PropertyKey::String(a) = key
-                && a.0 < u32::MAX
-                && desc.is_none_or(|d| matches!(d.kind, PropertyKind::Data))
-            {
-                self.insert_fast_slot(a.0 + 1, idx as u32);
+            } else if let Some(atom_p1) = Self::fast_atom_plus1(key, desc) {
+                self.insert_fast_slot(atom_p1, idx as u32);
             }
         }
         (idx, true)
@@ -769,14 +885,33 @@ impl DictProperties {
     /// Removes `key` while preserving insertion order of remaining entries.
     pub fn remove(&mut self, key: PropertyKey) -> Option<(JsValue, Option<PropertyDescriptor>)> {
         let idx = self.index.remove(&key)?;
-        let (_, val, desc) = self.entries.remove(idx);
-        for (k, _, _) in self.entries.iter().skip(idx) {
-            if let Some(slot) = self.index.get_mut(k) {
-                *slot = slot.saturating_sub(1);
+        let is_last = idx + 1 == self.entries.len();
+        let (_, val, desc) = if is_last {
+            self.entries.pop()?
+        } else {
+            let removed = self.entries.remove(idx);
+            for (k, _, _) in self.entries.iter().skip(idx) {
+                if let Some(slot) = self.index.get_mut(k) {
+                    *slot = slot.saturating_sub(1);
+                }
+            }
+            removed
+        };
+        self.bump_version();
+        if self.fast_ok != 0 {
+            if self.entries.is_empty() {
+                self.clear_fast_slots();
+            } else if is_last {
+                if let Some(atom_p1) = Self::fast_atom_plus1(key, desc) {
+                    self.remove_fast_slot(atom_p1);
+                    if self.fast_slots_need_rebuild() {
+                        self.rebuild_fast_slots();
+                    }
+                }
+            } else {
+                self.rebuild_fast_slots();
             }
         }
-        self.bump_version();
-        self.rebuild_fast_slots();
         Some((val, desc))
     }
 
@@ -2462,10 +2597,9 @@ impl HeapObject {
                     }
                 }
             },
-            Self::Object(o) => o
-                .dict
-                .as_ref()
-                .map_or(0, |d| arena_store::dict_side_cost(d.len())),
+            Self::Object(o) => o.dict.as_ref().map_or(0, |d| {
+                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+            }),
             Self::Array(a) => arena_store::array_side_cost(a.len()),
             Self::Function(f) => f
                 .captured_with_stack
@@ -2753,9 +2887,7 @@ impl Heap {
         if fast_ok && dict.fast_ptr == 0 && !dict.entries.is_empty() {
             dict.rebuild_fast_slots();
         } else if !fast_ok && dict.fast_ptr != 0 {
-            dict.fast_slots.clear();
-            dict.fast_ptr = 0;
-            dict.fast_mask = 0;
+            dict.clear_fast_slots();
         }
         let raw = Box::as_ref(dict) as *const DictProperties as u64;
         self.gc.write_raw(cell, arena_store::OBJ_INLINE_OFFSET, raw);
@@ -6467,18 +6599,29 @@ impl Heap {
             return Ok(0);
         }
         if is_dict {
-            self.grow_accounting(VALUE_BYTES)?;
+            let old_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
+                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+            });
+            self.check_budget(VALUE_BYTES)?;
             let dict = self.tables.dict_props.entry(cell).or_default();
             let (idx, _) = dict.insert(key, value, None);
             if self.gc.read(cell, arena_store::OBJ_INLINE_OFFSET) == 0 {
                 self.sync_dict_cell_meta(cell);
+            }
+            let new_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
+                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+            });
+            if new_cost >= old_cost {
+                self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
+            } else {
+                self.shrink_accounting(old_cost - new_cost);
             }
             self.gc.barrier(cell);
             self.note_global_struct_change(cell);
             return Ok(idx as u32);
         }
         if slot_count >= self.dict_threshold(handle) {
-            self.grow_accounting(VALUE_BYTES)?;
+            self.check_budget(VALUE_BYTES)?;
             return Ok(self.insert_into_dict(handle, key, value, None, shapes));
         }
         let (new_shape, slot, _added) =
@@ -6526,6 +6669,8 @@ impl Heap {
             entries: Vec::with_capacity(keys.len()),
             index: FxHashMap::with_capacity_and_hasher(keys.len(), Default::default()),
             fast_slots: Vec::new(),
+            fast_live: 0,
+            fast_tombstones: 0,
         });
         dict.bump_version();
         for (i, (&k, &a)) in keys.iter().zip(attrs.iter()).enumerate() {
@@ -6554,14 +6699,16 @@ impl Heap {
             };
             dict.insert(k, val, desc);
         }
-        let dict_cost = arena_store::dict_side_cost(dict.len());
         self.tables.dict_props.insert(cell, dict);
-        self.side_bytes = self.side_bytes.saturating_add(dict_cost);
         self.tables.accessors.remove(&cell);
         self.gc.set_storage(cell, 0);
         self.gc.write_raw(cell, arena_store::OBJ_SLOT_LEN_OFFSET, 0);
         arena_store::set_cell_flag(&mut self.gc, cell, CellFlags::DICT_MODE, true);
         self.sync_dict_cell_meta(cell);
+        let dict_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
+            arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+        });
+        self.side_bytes = self.side_bytes.saturating_add(dict_cost);
         self.gc.barrier(cell);
         self.note_global_struct_change(cell);
     }
@@ -6580,10 +6727,21 @@ impl Heap {
             return 0;
         }
         self.convert_cell_to_dict(cell, shapes);
+        let old_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
+            arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+        });
         let dict = self.tables.dict_props.entry(cell).or_default();
         let (entry, _) = dict.insert(key, value, desc);
         if self.gc.read(cell, arena_store::OBJ_INLINE_OFFSET) == 0 {
             self.sync_dict_cell_meta(cell);
+        }
+        let new_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
+            arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+        });
+        if new_cost >= old_cost {
+            self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
+        } else {
+            self.shrink_accounting(old_cost - new_cost);
         }
         self.gc.barrier(cell);
         self.note_global_struct_change(cell);
@@ -6816,20 +6974,31 @@ impl Heap {
         };
         let stored_desc = desc.is_non_default().then_some(desc);
         if is_dict {
+            let old_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
+                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+            });
             if existing_slot.is_none() {
-                self.grow_accounting(VALUE_BYTES)?;
+                self.check_budget(VALUE_BYTES)?;
             }
             let dict = self.tables.dict_props.entry(cell).or_default();
             let (idx, _) = dict.insert(key, stored_val, stored_desc);
             if self.gc.read(cell, arena_store::OBJ_INLINE_OFFSET) == 0 {
                 self.sync_dict_cell_meta(cell);
             }
+            let new_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
+                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+            });
+            if new_cost >= old_cost {
+                self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
+            } else {
+                self.shrink_accounting(old_cost - new_cost);
+            }
             self.gc.barrier(cell);
             self.note_global_struct_change(cell);
             return Ok(idx as u32);
         }
         if existing_slot.is_none() && slot_count >= self.dict_threshold(handle) {
-            self.grow_accounting(VALUE_BYTES)?;
+            self.check_budget(VALUE_BYTES)?;
             return Ok(self.insert_into_dict(handle, key, stored_val, stored_desc, shapes));
         }
         let attrs = SlotAttrs::from_descriptor(&desc);
@@ -7135,10 +7304,18 @@ impl Heap {
             {
                 return Ok(false);
             }
+            let old_cost = self.tables.dict_props.get(&cell).map_or(0, |d| {
+                arena_store::dict_side_cost(d.len(), d.fast_slots.capacity())
+            });
             if let Some(dict) = self.tables.dict_props.get_mut(&cell)
                 && dict.remove(key).is_some()
             {
-                self.shrink_accounting(VALUE_BYTES);
+                let new_cost = arena_store::dict_side_cost(dict.len(), dict.fast_slots.capacity());
+                if new_cost >= old_cost {
+                    self.side_bytes = self.side_bytes.saturating_add(new_cost - old_cost);
+                } else {
+                    self.shrink_accounting(old_cost - new_cost);
+                }
                 self.note_global_struct_change(cell);
             }
             return Ok(true);
@@ -8956,5 +9133,170 @@ mod tests {
         assert!(heap.is_iter_watched(live));
         assert!(!heap.is_iter_watched(dead));
         Ok(())
+    }
+
+    #[test]
+    fn dict_fast_slots_probe_matches_index_across_mutations() {
+        use crate::atom::Atom;
+
+        fn probe_fast(dict: &DictProperties, key: PropertyKey) -> Option<usize> {
+            let PropertyKey::String(atom) = key else {
+                return None;
+            };
+            if atom.0 >= u32::MAX - 1 || dict.fast_slots.is_empty() {
+                return None;
+            }
+            let target = atom.0 + 1;
+            let mask = dict.fast_mask;
+            let mut slot = target.wrapping_mul(0x9E37_79B1) & mask;
+            for _ in 0..dict.fast_slots.len() {
+                let entry = dict.fast_slots[slot as usize];
+                if entry.atom_plus1 == target {
+                    return Some(entry.entry_idx as usize);
+                }
+                if entry.atom_plus1 == 0 {
+                    return None;
+                }
+                slot = slot.wrapping_add(1) & mask;
+            }
+            None
+        }
+
+        fn assert_invariants(dict: &DictProperties, universe: &[PropertyKey]) {
+            let mut live_count = 0u32;
+            let mut tomb_count = 0u32;
+            for slot in &dict.fast_slots {
+                if slot.atom_plus1 == FAST_SLOT_TOMBSTONE {
+                    tomb_count += 1;
+                } else if slot.atom_plus1 != 0 {
+                    live_count += 1;
+                }
+            }
+            assert_eq!(dict.fast_live, live_count, "fast_live drift");
+            assert_eq!(dict.fast_tombstones, tomb_count, "fast_tombstones drift");
+            assert_eq!(dict.entries.len(), dict.index.len(), "entries/index len");
+            if dict.entries.is_empty() {
+                assert!(dict.fast_slots.is_empty());
+                assert_eq!(dict.fast_ptr, 0);
+                assert_eq!(dict.fast_mask, 0);
+            } else {
+                assert_eq!(dict.fast_ptr, dict.fast_slots.as_ptr() as usize);
+                assert_eq!(dict.fast_mask as usize, dict.fast_slots.len() - 1);
+            }
+
+            for &key in universe {
+                let expected = dict.index.get(&key).copied().filter(|&idx| {
+                    matches!(key, PropertyKey::String(a) if a.0 < u32::MAX - 1)
+                        && dict.entries[idx]
+                            .2
+                            .is_none_or(|d| matches!(d.kind, PropertyKind::Data))
+                });
+                let got = probe_fast(dict, key);
+                assert_eq!(got, expected, "probe mismatch for {key:?}");
+                if let Some(idx) = expected {
+                    assert_eq!(dict.entries[idx].0, key);
+                }
+            }
+        }
+
+        let mut dict = DictProperties {
+            fast_ok: 1,
+            ..Default::default()
+        };
+        let universe: Vec<PropertyKey> =
+            (0..128u32).map(|i| PropertyKey::String(Atom(i))).collect();
+
+        // Seed 64 entries so incremental updates stay inside a real table.
+        for (i, &key) in universe.iter().take(64).enumerate() {
+            dict.insert(key, JsValue::from_int(i as i32), None);
+        }
+        assert_invariants(&dict, &universe);
+
+        // Data -> nonwritable leaves fast_slots completely untouched.
+        let ptr_before = dict.fast_ptr;
+        let tomb_before = dict.fast_tombstones;
+        let ro_desc = PropertyDescriptor {
+            kind: PropertyKind::Data,
+            attrs: PropertyAttributes {
+                writable: false,
+                enumerable: true,
+                configurable: true,
+            },
+        };
+        dict.insert(universe[10], JsValue::from_int(999), Some(ro_desc));
+        assert_eq!(dict.fast_ptr, ptr_before);
+        assert_eq!(dict.fast_tombstones, tomb_before);
+        assert_invariants(&dict, &universe);
+
+        // Data -> accessor -> data reuses tombstone without rebuilding.
+        let acc_desc = PropertyDescriptor {
+            kind: PropertyKind::Accessor {
+                getter: None,
+                setter: None,
+            },
+            attrs: PropertyAttributes::default(),
+        };
+        let ptr_before = dict.fast_ptr;
+        dict.insert(universe[11], JsValue::undefined(), Some(acc_desc));
+        assert_eq!(dict.fast_ptr, ptr_before);
+        assert_eq!(dict.fast_tombstones, tomb_before + 1);
+        assert_invariants(&dict, &universe);
+        dict.insert(universe[11], JsValue::from_int(111), None);
+        assert_eq!(dict.fast_ptr, ptr_before);
+        assert_eq!(dict.fast_tombstones, tomb_before);
+        assert_invariants(&dict, &universe);
+
+        // Deleting the last entry pops and tombstones without rebuilding.
+        let last_key = dict.entries.last().expect("non-empty").0;
+        let ptr_before = dict.fast_ptr;
+        dict.remove(last_key);
+        assert_eq!(dict.fast_ptr, ptr_before);
+        assert_eq!(dict.fast_tombstones, tomb_before + 1);
+        assert_invariants(&dict, &universe);
+
+        // 5,000 deterministic pseudo-random operations.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u32 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+
+        for step in 0..5_000u32 {
+            let op = next_u32() % 10;
+            let key = universe[(next_u32() as usize) % universe.len()];
+            match op {
+                // Insert or re-add data property.
+                0..=2 => {
+                    dict.insert(key, JsValue::from_int(step as i32), None);
+                }
+                // Delete random key (first, middle, or last).
+                3..=4 if !dict.entries.is_empty() => {
+                    let pick = match next_u32() % 3 {
+                        0 => 0,
+                        1 => dict.entries.len() / 2,
+                        _ => dict.entries.len() - 1,
+                    };
+                    let target = dict.entries[pick].0;
+                    dict.remove(target);
+                }
+                // Data -> accessor (or update accessor).
+                5..=6 => {
+                    dict.insert(key, JsValue::undefined(), Some(acc_desc));
+                }
+                // Accessor -> data or non-writable data.
+                7 => {
+                    dict.insert(key, JsValue::from_int(step as i32), Some(ro_desc));
+                }
+                // Update existing key value/descriptor back to plain data.
+                _ => {
+                    dict.insert(key, JsValue::from_int(-(step as i32)), None);
+                }
+            }
+            if step % 25 == 0 || step == 4_999 {
+                assert_invariants(&dict, &universe);
+            }
+        }
     }
 }
