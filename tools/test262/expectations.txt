@@ -391,8 +391,6 @@ language/arguments-object/10.6-13-a-3.js	sloppy	FAIL
 language/computed-property-names/class/static/method-number-order.js	sloppy	FAIL
 language/computed-property-names/class/static/method-number-order.js	strict	FAIL
 language/destructuring/binding/keyed-destructuring-property-reference-target-evaluation-order-with-bindings.js	sloppy	FAIL
-language/eval-code/direct/arrow-fn-body-cntns-arguments-lex-bind-arrow-func-declare-arguments-assign-incl-def-param-arrow-arguments.js	sloppy	FAIL
-language/eval-code/direct/arrow-fn-body-cntns-arguments-lex-bind-arrow-func-declare-arguments-assign.js	sloppy	FAIL
 language/eval-code/direct/cptn-nrml-empty-var.js	strict	FAIL
 language/expressions/arrow-function/lexical-super-call-from-within-constructor.js	sloppy	FAIL
 language/expressions/arrow-function/lexical-super-call-from-within-constructor.js	strict	FAIL
@@ -766,7 +764,6 @@ staging/sm/destructuring/order.js	strict	FAIL
 staging/sm/eval/exhaustive-global-strictcaller-direct-normalcode.js	strict	FAIL
 staging/sm/eval/exhaustive-global-strictcaller-direct-strictcode.js	strict	FAIL
 staging/sm/eval/exhaustive-global-strictcaller-indirect-strictcode.js	strict	FAIL
-staging/sm/eval/redeclared-arguments-in-param-expression-eval.js	sloppy	FAIL
 staging/sm/expressions/nested-delete-name-in-evalcode.js	sloppy	FAIL
 staging/sm/expressions/object-literal-__proto__.js	sloppy	FAIL
 staging/sm/expressions/object-literal-__proto__.js	strict	FAIL

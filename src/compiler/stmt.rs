@@ -1897,7 +1897,12 @@ impl Compiler {
     ) -> EcmaResult<()> {
         match pattern {
             Pattern::Ident(name) => {
-                if self.lookup_local_in_scope(name).is_none() {
+                if let Some((reg, _)) = self.lookup_local_in_scope(name) {
+                    // Only `let arguments` can find a local here. It takes over that local.
+                    if is_tdz && let Some(local) = self.cur_mut()?.local_for_reg_mut(reg) {
+                        local.lexical = true;
+                    }
+                } else {
                     let reg = self.declare_local(name, is_const)?;
                     if is_tdz {
                         self.set_local_tdz(reg, true);
@@ -2601,19 +2606,7 @@ impl Compiler {
             for p in func.params.iter() {
                 super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut refs);
             }
-            if !func.is_arrow {
-                refs.insert("arguments");
-            }
             refs.into_iter().map(str::to_owned).collect()
-        } else {
-            Vec::new()
-        };
-        let mut eval_lex_names: Vec<String> = if !is_strict && !func.body.is_empty() {
-            let mut lex = std::collections::HashSet::new();
-            for stmt in func.body.iter() {
-                super::scope::collect_stmt_lex_names(stmt, false, &mut lex);
-            }
-            lex.into_iter().map(str::to_owned).collect()
         } else {
             Vec::new()
         };
@@ -2650,8 +2643,6 @@ impl Compiler {
             proto.eval_allow_super_call = eval_allow_super_call;
             proto.eval_allow_new_target = eval_allow_new_target;
             proto.eval_in_class_field_init = eval_in_class_field_init;
-            proto.eval_param_names = eval_param_names;
-            proto.eval_lex_names = eval_lex_names;
             if func.is_arrow && eval_allow_new_target {
                 proto.call_flags |= crate::bytecode::CALL_FLAG_USES_NEW_TARGET;
             }
@@ -2787,8 +2778,6 @@ impl Compiler {
             proto.eval_allow_super_call = eval_allow_super_call;
             proto.eval_allow_new_target = eval_allow_new_target;
             proto.eval_in_class_field_init = eval_in_class_field_init;
-            proto.eval_param_names = eval_param_names;
-            proto.eval_lex_names = eval_lex_names;
             let arrow_uses_new_target = func.is_arrow
                 && (eval_allow_new_target
                     || func.preparsed.as_deref().is_some_and(|p| {
@@ -2840,13 +2829,6 @@ impl Compiler {
                 eval_allow_new_target,
                 eval_in_class_field_init,
             )?;
-            if !is_strict && !body.is_empty() {
-                let mut lex = std::collections::HashSet::new();
-                for stmt in &body {
-                    super::scope::collect_stmt_lex_names(stmt, false, &mut lex);
-                }
-                eval_lex_names = lex.into_iter().map(str::to_owned).collect();
-            }
             reparsed_func = FuncDecl {
                 name: func.name.clone(),
                 params: std::sync::Arc::clone(&func.params),
@@ -2895,7 +2877,6 @@ impl Compiler {
             state.eval_in_class_field_init = eval_in_class_field_init;
             state.is_static_init = func.name.as_deref() == Some("<static_init>");
             state.eval_param_names = eval_param_names.clone();
-            state.eval_lex_names = eval_lex_names.clone();
             state.outer_with_depth = outer_scopes.len() as u32;
             state.object_scopes.clone_from(&outer_scopes);
             state.param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;

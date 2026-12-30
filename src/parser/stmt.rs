@@ -1289,7 +1289,7 @@ impl<'a> Parser<'a> {
         allow_super_call: bool,
         allow_new_target: bool,
         in_class_field_init: bool,
-        param_names: &[String],
+        conflict_names: &[String],
         private_names: &[EvalPrivateName],
     ) -> EcmaResult<Program> {
         let mut parser = Self::from_lexer(Lexer::new(source));
@@ -1299,7 +1299,7 @@ impl<'a> Parser<'a> {
         parser.in_new_target = allow_new_target;
         parser.in_class_field_init = in_class_field_init;
         let program = parser.parse_program_with_initial_strict(false, strict, private_names)?;
-        if !param_names.is_empty() {
+        if !conflict_names.is_empty() {
             let mut var_names = Vec::new();
             for stmt in &program.body {
                 if let Stmt::Function(f) = stmt
@@ -1309,18 +1309,19 @@ impl<'a> Parser<'a> {
                 }
                 collect_var_declared_names(stmt, &mut var_names);
             }
-            if param_names.len() <= 16 {
+            if conflict_names.len() <= 16 {
                 for name in &var_names {
-                    if param_names.iter().any(|p| p == name) {
+                    if conflict_names.contains(name) {
                         return Err(EcmaError::SyntaxError(format!(
                             "Identifier '{name}' has already been declared"
                         )));
                     }
                 }
             } else {
-                let param_set: FxHashSet<&str> = param_names.iter().map(String::as_str).collect();
+                let conflicts: FxHashSet<&str> =
+                    conflict_names.iter().map(String::as_str).collect();
                 for name in &var_names {
-                    if param_set.contains(name.as_str()) {
+                    if conflicts.contains(name.as_str()) {
                         return Err(EcmaError::SyntaxError(format!(
                             "Identifier '{name}' has already been declared"
                         )));

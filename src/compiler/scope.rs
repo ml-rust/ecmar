@@ -301,10 +301,8 @@ pub(super) struct FuncState {
     pub(super) eval_in_class_field_init: bool,
     /// True while compiling a class `<static_init>` body executed synchronously during class definition.
     pub(super) is_static_init: bool,
-    /// Non-simple parameter names declared by this function for direct-eval conflict checks.
+    /// Names bound by the parameters, if the parameter list is not simple.
     pub(super) eval_param_names: Vec<String>,
-    /// Top-level body lexical binding names (`let`/`const`/`class`) for non-strict direct-eval conflict checks.
-    pub(super) eval_lex_names: Vec<String>,
     /// Environment of each direct `eval` call emitted so far, as `(pc, env)`.
     pub(super) eval_envs: Vec<(u32, std::sync::Arc<EvalEnv>)>,
     /// `(scope id, local count, with depth)` where the last entry of `eval_envs` was recorded.
@@ -312,6 +310,9 @@ pub(super) struct FuncState {
     /// Entry frame of sloppy direct `eval`: captured names that `var` and `function`
     /// declarations refer to.
     pub(super) eval_var_names: HashSet<String>,
+    /// Entry frame of sloppy direct `eval`: names that `var` declarations of nested
+    /// evaluated code must not repeat either.
+    eval_conflict_names: Vec<String>,
     /// Pending instance field and private method initializers for derived constructors,
     /// emitted immediately after `super(...)` returns.
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
@@ -396,10 +397,10 @@ impl FuncState {
             eval_in_class_field_init: false,
             is_static_init: false,
             eval_param_names: Vec::new(),
-            eval_lex_names: Vec::new(),
             eval_envs: Vec::new(),
             eval_env_key: None,
             eval_var_names: HashSet::new(),
+            eval_conflict_names: Vec::new(),
             pending_instance_inits: None,
             script_tdz: HashSet::new(),
             script_tdz_flags: HashMap::new(),
@@ -698,8 +699,6 @@ impl FuncState {
         self.ics.shrink_to_fit();
         self.call_ics.shrink_to_fit();
         self.template_sites.shrink_to_fit();
-        self.eval_param_names.shrink_to_fit();
-        self.eval_lex_names.shrink_to_fit();
         let mut proto = FunctionProto::default();
         proto.observes_lexical_this = observes_lexical_this;
         proto.name = self.name;
@@ -720,8 +719,6 @@ impl FuncState {
         proto.eval_allow_super_call = self.eval_allow_super_call;
         proto.eval_allow_new_target = self.eval_allow_new_target;
         proto.eval_in_class_field_init = self.eval_in_class_field_init;
-        proto.eval_param_names = self.eval_param_names;
-        proto.eval_lex_names = self.eval_lex_names;
         proto.eval_envs = self.eval_envs;
         proto.call_flags = code_flags;
         proto.set_ics(self.ics);
@@ -1711,6 +1708,7 @@ impl Compiler {
         state.prebound = env.captures.clone();
         if !state.is_strict {
             state.eval_var_names = env.var_names.iter().cloned().collect();
+            state.eval_conflict_names = env.conflict_names.clone();
         }
         if let Some(slots) = env.derived_this {
             state.uses_derived_this_box = true;
@@ -1818,7 +1816,8 @@ impl Compiler {
                 }
             }
         }
-        let (mut captures, var_names, block_names, complete) = self.capture_visible_bindings()?;
+        let (mut captures, var_names, conflict_names, complete) =
+            self.capture_visible_bindings()?;
         let frame_idx = self.funcs.len() - 1;
         let instance_init = super_ctx
             .as_ref()
@@ -1873,7 +1872,7 @@ impl Compiler {
             && captures.is_empty()
             && derived_this.is_none()
             && scopes.is_empty()
-            && block_names.is_empty()
+            && conflict_names.is_empty()
         {
             return Ok(());
         }
@@ -1885,7 +1884,7 @@ impl Compiler {
             derived_this,
             scopes,
             var_scope: var_scope.map(|level| level as u32),
-            block_names,
+            conflict_names,
         });
         let state = self.cur_mut()?;
         state.eval_envs.push((pc, env));
@@ -1901,17 +1900,35 @@ impl Compiler {
     /// not repeat, and whether no binding was left out.
     fn capture_visible_bindings(&mut self) -> EcmaResult<VisibleBindings> {
         let mut complete = true;
-        let mut block_names: Vec<String> = Vec::new();
+        let mut conflict_names: Vec<String> = Vec::new();
         let mut captures: Vec<LazyCapture> = Vec::new();
         let mut var_names: Vec<String> = Vec::new();
         let mut seen: FxHashSet<String> = FxHashSet::default();
         let mut depth = 0u32;
         let mut steps = 0usize;
         let caller_idx = self.funcs.len() - 1;
+        if let Some(caller) = self.funcs.last() {
+            conflict_names.extend_from_slice(&caller.eval_conflict_names);
+            if caller.in_params {
+                conflict_names.extend_from_slice(&caller.eval_param_names);
+            }
+        }
         for (frame_idx, state) in self.funcs.iter_mut().enumerate().rev() {
             for pos in (0..state.locals.len()).rev() {
                 steps += 1;
                 let local = &state.locals[pos];
+                let is_param = frame_idx == caller_idx
+                    && local.depth == 0
+                    && state.eval_param_names.contains(&local.name);
+                // Variables declared in the parameter list are outside the scope of the
+                // parameters and of `arguments`.
+                if frame_idx == caller_idx
+                    && !(state.is_script && local.depth == 0)
+                    && !is_param
+                    && (local.lexical || (state.in_params && local.name == "arguments"))
+                {
+                    conflict_names.push(local.name.clone());
+                }
                 // Top-level script bindings are globals.
                 if (state.is_script && local.depth == 0)
                     || is_internal_binding(&local.name)
@@ -1920,18 +1937,15 @@ impl Compiler {
                     continue;
                 }
                 if frame_idx == caller_idx && local.depth == 0 {
-                    if local.is_tdz && state.eval_param_names.contains(&local.name) {
+                    if local.is_tdz && is_param {
                         // A parameter that is not initialized yet has no hole in its slot.
                         // Leaving it out makes the evaluated code throw a ReferenceError.
                         complete = false;
                         continue;
                     }
-                    if !local.lexical && !local.is_const {
+                    if !state.in_params && (is_param || !local.lexical) && !local.is_const {
                         var_names.push(local.name.clone());
                     }
-                }
-                if frame_idx == caller_idx && local.depth > 0 && local.lexical {
-                    block_names.push(local.name.clone());
                 }
                 if local.ctx_slot.is_none() {
                     state.discovered_captures.insert(local.decl_id);
@@ -1965,7 +1979,7 @@ impl Compiler {
             }
         }
         self.bump_steps(steps);
-        Ok((captures, var_names, block_names, complete))
+        Ok((captures, var_names, conflict_names, complete))
     }
 
     pub(super) fn resolve_private_name(&self, name: &str) -> String {

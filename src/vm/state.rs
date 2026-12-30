@@ -1957,7 +1957,6 @@ pub(crate) struct DirectEvalCtx {
     pub(crate) allow_super_call: bool,
     pub(crate) allow_new_target: bool,
     pub(crate) in_class_field_init: bool,
-    pub(crate) param_names: Vec<String>,
     /// Bindings visible at the call, if there are any besides globals.
     pub(crate) env: Option<std::sync::Arc<crate::bytecode::EvalEnv>>,
     pub(crate) this_val: JsValue,
@@ -4344,7 +4343,9 @@ impl Vm {
             c.is_some_and(|c| c.allow_super_call),
             c.is_some_and(|c| c.allow_new_target),
             c.is_some_and(|c| c.in_class_field_init),
-            c.map_or(&[], |c| c.param_names.as_slice()),
+            c.and_then(|c| c.env.as_deref())
+                .filter(|_| !strict && !crate::builtins::body_has_use_strict(source))
+                .map_or(&[], |env| env.conflict_names.as_slice()),
             c.and_then(|c| c.env.as_deref())
                 .map_or(&[], |env| env.private_names.as_slice()),
         )?;
