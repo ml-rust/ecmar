@@ -495,6 +495,9 @@ pub struct TransitionIcEntry {
     pub proto: Option<Handle>,
     /// Validity cell protecting `proto`'s chain (`None` when `proto` is `None`).
     pub cell: Option<ValidityCellGuard>,
+    /// True when `proto` is a clean non-dict direct child of `Object.prototype` (e.g. a class
+    /// prototype), enabling shape sharing across repeated class expression evaluations.
+    pub proto_is_obj_proto_child: bool,
 }
 
 impl TransitionIcEntry {

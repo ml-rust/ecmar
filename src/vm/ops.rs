@@ -3860,6 +3860,7 @@ impl Vm {
                                 slot: old_slot_len,
                                 proto: obj_proto,
                                 cell: None,
+                                proto_is_obj_proto_child: false,
                             });
                         ext_delta += d2;
                         if trans_changed {
@@ -4273,12 +4274,13 @@ impl Vm {
                         && !o.shape().has_accessor()
                         && !o.shape().has_readonly()
                 };
+                let obj_proto_is_clean_child = is_clean_obj_proto_child(obj_proto);
                 let skip_dup_transition = cacheable
                     && !bump_proto
                     && still_plain
                     && name != "__proto__"
                     && self.is_virtual_alloc_proto_clean()
-                    && is_clean_obj_proto_child(obj_proto)
+                    && obj_proto_is_clean_child
                     && pre_transition.is_some_and(|(old_shape, old_slot_len)| {
                         new_shape != old_shape
                             && new_slot_len == old_slot_len + 1
@@ -4333,6 +4335,7 @@ impl Vm {
                                 slot: old_slot_len,
                                 proto: obj_proto,
                                 cell: tr_cell,
+                                proto_is_obj_proto_child: obj_proto_is_clean_child,
                             });
                         ext_delta += d2;
                         if trans_changed {

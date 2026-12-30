@@ -11663,11 +11663,18 @@ impl<'a> LowerState<'a> {
                     for tr in transitions.iter() {
                         let want_shape = builder.ins().iconst(types::I32, i64::from(tr.old_shape));
                         let shape_ok = builder.ins().icmp(IntCC::Equal, actual_shape, want_shape);
-                        let proto_ok = self.emit_proto_or_clean_obj_proto_ok(
-                            builder,
-                            actual_proto,
-                            tr.expected_proto_idx,
-                        );
+                        let proto_ok = if !*define_own && tr.expected_proto_idx != 0 {
+                            self.emit_proto_or_clean_obj_proto_ok(
+                                builder,
+                                actual_proto,
+                                tr.expected_proto_idx,
+                            )
+                        } else {
+                            let want_proto = builder
+                                .ins()
+                                .iconst(types::I32, i64::from(tr.expected_proto_idx));
+                            builder.ins().icmp(IntCC::Equal, actual_proto, want_proto)
+                        };
                         let want_len = builder.ins().iconst(types::I32, i64::from(tr.slot));
                         let len_ok = builder.ins().icmp(IntCC::Equal, slot_len, want_len);
                         let mut tr_ok = builder.ins().band(shape_ok, proto_ok);
@@ -11927,11 +11934,18 @@ impl<'a> LowerState<'a> {
                         builder
                             .ins()
                             .load(types::I32, MemFlagsData::trusted(), hdr, 8);
-                    let proto_ok = self.emit_proto_or_clean_obj_proto_ok(
-                        builder,
-                        actual_proto,
-                        *expected_proto_idx,
-                    );
+                    let proto_ok = if !*define_own && *expected_proto_idx != 0 {
+                        self.emit_proto_or_clean_obj_proto_ok(
+                            builder,
+                            actual_proto,
+                            *expected_proto_idx,
+                        )
+                    } else {
+                        let want_proto = builder
+                            .ins()
+                            .iconst(types::I32, i64::from(*expected_proto_idx));
+                        builder.ins().icmp(IntCC::Equal, actual_proto, want_proto)
+                    };
                     let slot_len = builder.ins().load(
                         types::I32,
                         MemFlagsData::trusted(),

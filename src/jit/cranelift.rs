@@ -17169,8 +17169,13 @@ fn emit_set_prop(
         let actual_proto = builder
             .ins()
             .load(types::I32, MemFlagsData::trusted(), hdr_ptr, 8);
-        let proto_ok =
-            emit_proto_or_clean_obj_proto_ok(builder, state, actual_proto, want_proto_idx);
+        let proto_ok = if tr.proto_is_obj_proto_child {
+            emit_proto_or_clean_obj_proto_ok(builder, state, actual_proto, want_proto_idx)
+        } else {
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, actual_proto, i64::from(want_proto_idx))
+        };
         guard_ok = builder.ins().band(guard_ok, is_ext);
         guard_ok = builder.ins().band(guard_ok, len_ok);
         guard_ok = builder.ins().band(guard_ok, proto_ok);
@@ -17363,8 +17368,11 @@ fn emit_set_prop(
                 let proto_v = builder.ins().iconst(types::I32, i64::from(want_proto_idx));
                 let shape_ok = builder.ins().icmp(IntCC::Equal, actual_shape, old_shape_v);
                 let len_ok = builder.ins().icmp(IntCC::Equal, actual_len, slot_v);
-                let proto_ok =
-                    emit_proto_or_clean_obj_proto_ok(builder, state, actual_proto, want_proto_idx);
+                let proto_ok = if tr.proto_is_obj_proto_child {
+                    emit_proto_or_clean_obj_proto_ok(builder, state, actual_proto, want_proto_idx)
+                } else {
+                    builder.ins().icmp(IntCC::Equal, actual_proto, proto_v)
+                };
                 let tr_ok = builder.ins().band(shape_ok, len_ok);
                 let tr_ok = builder.ins().band(tr_ok, proto_ok);
 
