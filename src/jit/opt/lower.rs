@@ -10420,7 +10420,7 @@ impl<'a> LowerState<'a> {
                 builder.switch_to_block(done_blk);
                 self.set_val(id, out_param, Repr::Boxed);
             }
-            Op::ForInSnapShape { obj } => {
+            Op::ForInSnapShape { obj, .. } => {
                 let Some((ov, or)) = self.get_val(*obj) else {
                     return false;
                 };
@@ -10509,7 +10509,7 @@ impl<'a> LowerState<'a> {
                 builder.switch_to_block(done_blk);
                 self.set_val(id, out_param, Repr::Boxed);
             }
-            Op::ForInSnapPacked { obj } => {
+            Op::ForInSnapPacked { obj, .. } => {
                 let Some((ov, or)) = self.get_val(*obj) else {
                     return false;
                 };

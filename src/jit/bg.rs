@@ -157,6 +157,8 @@ pub struct BgCompileResult {
     pub requeued: bool,
     /// Per-compile call-inlining counts and refusal reasons.
     pub inline_stats: crate::jit::cranelift::InlineCompileStats,
+    /// `true` when compilation aborted due to a caught Rust panic.
+    pub panicked: bool,
 }
 
 /// Process-global background Cranelift compilation pool.
@@ -255,6 +257,7 @@ impl BgCompilePool {
                 evicted: true,
                 requeued: evicted_job.requeued,
                 inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+                panicked: false,
             });
             evicted_job.has_completed.store(true, Ordering::Release);
         }
@@ -358,28 +361,60 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
         };
 
         let t0 = Instant::now();
-        let (compiled, embedded_proto_ids, validity_cells) = match compiler.compile_bytes_with_view(
-            main_view,
-            caller_proto_id,
-            entry_pc,
-            &job.extra_boxed,
-            &job.deopted_pcs,
-            &job.index_feedback,
-            &lookup,
-            &job.scalar_repl_guard,
-            job.string_proto_guard.as_ref(),
-            job.object_proto_clean,
-            job.has_fuel_limit,
-            job.optimize,
-            job.allow_opt,
-        ) {
-            Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids, validity_cells)) => (
-                Some((code_bytes, boxed_regs, deopt_sites)),
-                embedded_proto_ids,
-                validity_cells,
-            ),
-            None => (None, Vec::new(), Vec::new()),
-        };
+        let compile_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compiler.compile_bytes_with_view(
+                main_view,
+                caller_proto_id,
+                entry_pc,
+                &job.extra_boxed,
+                &job.deopted_pcs,
+                &job.index_feedback,
+                &lookup,
+                &job.scalar_repl_guard,
+                job.string_proto_guard.as_ref(),
+                job.object_proto_clean,
+                job.has_fuel_limit,
+                job.optimize,
+                job.allow_opt,
+            )
+        }));
+        let (compiled, embedded_proto_ids, validity_cells, fast_code_bytes, inline_stats, panicked) =
+            match compile_res {
+                Ok(Some((
+                    code_bytes,
+                    boxed_regs,
+                    deopt_sites,
+                    embedded_proto_ids,
+                    validity_cells,
+                ))) => (
+                    Some((code_bytes, boxed_regs, deopt_sites)),
+                    embedded_proto_ids,
+                    validity_cells,
+                    compiler.take_last_fast_code_bytes(),
+                    compiler.last_inline_stats(),
+                    false,
+                ),
+                Ok(None) => {
+                    let stats = compiler.last_inline_stats();
+                    let panicked = stats.compile_panicked;
+                    (
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        compiler.take_last_fast_code_bytes(),
+                        stats,
+                        panicked,
+                    )
+                }
+                Err(_) => {
+                    compiler.reset_after_panic();
+                    let stats = crate::jit::cranelift::InlineCompileStats {
+                        compile_panicked: true,
+                        ..crate::jit::cranelift::InlineCompileStats::default()
+                    };
+                    (None, Vec::new(), Vec::new(), None, stats, true)
+                }
+            };
         let compile_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         dirty = true;
 
@@ -402,13 +437,14 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             main_live_proto_ics_base: job.main_live_proto_ics_base,
             callee_live_bases,
             compiled,
-            fast_code_bytes: compiler.take_last_fast_code_bytes(),
+            fast_code_bytes,
             embedded_proto_ids,
             validity_cells,
             compile_ns,
             evicted: false,
             requeued: job.requeued,
-            inline_stats: compiler.last_inline_stats(),
+            inline_stats,
+            panicked,
         };
 
         let mut completed = job.completed_tx.lock().unwrap_or_else(|e| e.into_inner());

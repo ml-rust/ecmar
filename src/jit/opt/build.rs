@@ -2527,7 +2527,6 @@ pub fn build_graph_with_lookup<'a>(
     graph.index_feedback = index_feedback;
     graph.osr_entry = osr_entry;
     graph.pc_dst = code.iter().map(op_dst_reg).collect();
-    let mut for_in_key_snaps: HashMap<ValId, (ValId, ValId, ValId)> = HashMap::new();
     let mut pc_to_block: HashMap<u32, BlockId> =
         HashMap::with_capacity(leaders.len() + usize::from(pc0_has_pred));
     let mut block_ranges: Vec<(u32, u32)> =
@@ -4108,41 +4107,12 @@ pub fn build_graph_with_lookup<'a>(
                     let is_obj_keys = |id: ValId| {
                         find_inst(id).is_some_and(|def| matches!(def.op, Op::ObjectKeys { .. }))
                     };
-                    let for_in_slot = if !is_deopted {
-                        find_inst(key_v).and_then(|i| match i.op {
-                            Op::LoadSeqElement { obj, idx, .. } => for_in_key_snaps
-                                .get(&obj)
-                                .copied()
-                                .filter(|(ko, _, _)| *ko == obj_v)
-                                .map(|(_, s, p)| (idx, s, p)),
-                            Op::GetIndexKeyed { obj, key: idx, .. }
-                            | Op::GetIndexSlow { obj, key: idx, .. } => for_in_key_snaps
-                                .get(&obj)
-                                .copied()
-                                .filter(|(ko, _, _)| *ko == obj_v)
-                                .map(|(_, s, p)| (idx, s, p)),
-                            Op::LoadDenseVecElem { data, idx, .. } => {
-                                find_inst(data).and_then(|def| match def.op {
-                                    Op::LoadDenseVecDataPtr { obj, .. } => for_in_key_snaps
-                                        .get(&obj)
-                                        .copied()
-                                        .filter(|(ko, _, _)| *ko == obj_v)
-                                        .map(|(_, s, p)| (idx, s, p)),
-                                    _ => None,
-                                })
-                            }
-                            _ => None,
-                        })
-                    } else {
-                        None
-                    };
                     let key_has_string_fact = !is_deopted
-                        && (for_in_slot.is_some()
-                            || find_inst(key_v).is_some_and(|i| {
-                                if i.facts.ty == super::ValueType::String {
-                                    return true;
-                                }
-                                match i.op {
+                        && find_inst(key_v).is_some_and(|i| {
+                            if i.facts.ty == super::ValueType::String {
+                                return true;
+                            }
+                            match i.op {
                                 Op::LoadSeqElement { obj, .. }
                                 | Op::GetIndexKeyed { obj, .. }
                                 | Op::GetIndexSlow { obj, .. } => is_obj_keys(obj),
@@ -4156,7 +4126,7 @@ pub fn build_graph_with_lookup<'a>(
                                 }
                                 _ => false,
                             }
-                            }));
+                        });
                     let obj_is_object = !is_deopted
                         && find_inst(obj_v).is_some_and(|i| {
                             i.facts.ty == super::ValueType::Object
@@ -4197,7 +4167,7 @@ pub fn build_graph_with_lookup<'a>(
                                 Op::GetIndexKeyed {
                                     obj: obj_v,
                                     key: key_v,
-                                    for_in_slot,
+                                    for_in_slot: None,
                                     frame,
                                 },
                                 Repr::Boxed,
@@ -4891,7 +4861,10 @@ pub fn build_graph_with_lookup<'a>(
                             &mut graph,
                             bb,
                             pc,
-                            Op::ForInSnapShape { obj: obj_v },
+                            Op::ForInSnapShape {
+                                obj: obj_v,
+                                keys: keys_id,
+                            },
                             Repr::Boxed,
                             Facts::unknown(),
                         );
@@ -4899,13 +4872,15 @@ pub fn build_graph_with_lookup<'a>(
                             &mut graph,
                             bb,
                             pc,
-                            Op::ForInSnapPacked { obj: obj_v },
+                            Op::ForInSnapPacked {
+                                obj: obj_v,
+                                keys: keys_id,
+                            },
                             Repr::Boxed,
                             Facts::unknown(),
                         );
                         set_reg(&mut cur_regs, snap, snap_shape);
                         set_reg(&mut cur_regs, snap + 1, snap_packed);
-                        for_in_key_snaps.insert(keys_id, (obj_v, snap_shape, snap_packed));
                     }
                 }
                 OpCode::ForInHasKey {

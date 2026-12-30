@@ -23,6 +23,16 @@ pub fn compile_baseline_checked(
     compile_baseline_for_proto_checked(proto, u32::MAX, extra_boxed, arena)
 }
 
+thread_local! {
+    static LAST_BASELINE_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns and clears whether the most recent baseline compile on this thread caught a panic.
+#[inline]
+pub fn take_last_baseline_panic() -> bool {
+    LAST_BASELINE_PANIC.with(|c| c.replace(false))
+}
+
 /// Compiles `proto` with the baseline emitter, recording `proto_id` in its prologue
 /// so direct calls can rely on the callee to populate `ctx.proto_id`.
 pub fn compile_baseline_for_proto_checked(
@@ -31,28 +41,39 @@ pub fn compile_baseline_for_proto_checked(
     extra_boxed: &[u16],
     arena: Option<&mut CodeArena>,
 ) -> CompileOutcome<CompiledNativeFn> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        x86_64_impl::compile_baseline_x64(proto, proto_id, extra_boxed, arena, None)
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        let Some(bytes) = super::arm64::compile_baseline_arm64_bytes(proto, proto_id, extra_boxed)
-        else {
-            return CompileOutcome::Unsupported;
-        };
-        let boxed_regs = crate::jit::cranelift::collect_boxed_regs(proto, extra_boxed);
-        CompiledNativeFn::from_bytes_checked(
-            &bytes,
-            usize::from(proto.param_count),
-            boxed_regs,
-            arena,
-        )
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = (proto, proto_id, extra_boxed, arena);
-        CompileOutcome::Unsupported
+    LAST_BASELINE_PANIC.with(|c| c.set(false));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            x86_64_impl::compile_baseline_x64(proto, proto_id, extra_boxed, arena, None)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let Some(bytes) =
+                super::arm64::compile_baseline_arm64_bytes(proto, proto_id, extra_boxed)
+            else {
+                return CompileOutcome::Unsupported;
+            };
+            let boxed_regs = crate::jit::cranelift::collect_boxed_regs(proto, extra_boxed);
+            CompiledNativeFn::from_bytes_checked(
+                &bytes,
+                usize::from(proto.param_count),
+                boxed_regs,
+                arena,
+            )
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = (proto, proto_id, extra_boxed, arena);
+            CompileOutcome::Unsupported
+        }
+    }));
+    match res {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            LAST_BASELINE_PANIC.with(|c| c.set(true));
+            CompileOutcome::Unsupported
+        }
     }
 }
 
@@ -74,14 +95,24 @@ pub fn compile_baseline_osr_checked(
     extra_boxed: &[u16],
     arena: Option<&mut CodeArena>,
 ) -> CompileOutcome<CompiledNativeFn> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        x86_64_impl::compile_baseline_x64(proto, u32::MAX, extra_boxed, arena, Some(entry_pc))
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (proto, entry_pc, extra_boxed, arena);
-        CompileOutcome::Unsupported
+    LAST_BASELINE_PANIC.with(|c| c.set(false));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            x86_64_impl::compile_baseline_x64(proto, u32::MAX, extra_boxed, arena, Some(entry_pc))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (proto, entry_pc, extra_boxed, arena);
+            CompileOutcome::Unsupported
+        }
+    }));
+    match res {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            LAST_BASELINE_PANIC.with(|c| c.set(true));
+            CompileOutcome::Unsupported
+        }
     }
 }
 

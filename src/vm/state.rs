@@ -1244,6 +1244,8 @@ pub struct VmStats {
     pub jit_bg_discard_unsupported: u64,
     /// Number of failed JIT compilation attempts.
     pub jit_compile_failures: u64,
+    /// Number of JIT compilations aborted by a caught Rust panic.
+    pub jit_compile_panics: u64,
     /// Live executable JIT code bytes currently allocated in the VM's code arena.
     pub jit_code_bytes_in_use: usize,
     /// Number of compiles or background enqueues skipped before starting because the code cache had no room.
@@ -11255,6 +11257,7 @@ impl Vm {
                     crate::jit::opt::OptRefusalReason::CodeTooLarge => ("code_len", 0, false),
                     crate::jit::opt::OptRefusalReason::TooManyRegs => ("reg_count", 0, false),
                     crate::jit::opt::OptRefusalReason::LowerFailed => ("lower", 0, false),
+                    crate::jit::opt::OptRefusalReason::VerifyFailed => ("verify", 0, false),
                     crate::jit::opt::OptRefusalReason::GeneralForm {
                         op_name,
                         pc,
@@ -11324,7 +11327,12 @@ impl Vm {
 
     /// Formats the detailed `JITSTATS=1` summary report, if enabled.
     pub fn format_jit_detail_stats(&self) -> Option<String> {
-        self.jit_detail_stats_snapshot().map(|s| s.format_summary())
+        self.jit_detail_stats_snapshot().map(|s| {
+            use std::fmt::Write as _;
+            let mut out = s.format_summary();
+            let _ = writeln!(out, "jit_compile_panics={}", self.stats.jit_compile_panics);
+            out
+        })
     }
 
     #[cfg(feature = "jit")]

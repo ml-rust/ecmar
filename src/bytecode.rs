@@ -1808,7 +1808,11 @@ impl FunctionProto {
             self.hc_named_ics.clone()
         };
         Self {
-            name: None,
+            name: if crate::jit::cranelift::is_test_compile_panic_active() {
+                self.name.clone()
+            } else {
+                None
+            },
             param_count: self.param_count,
             has_rest: self.has_rest,
             reg_count: self.reg_count,

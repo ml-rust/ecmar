@@ -5414,6 +5414,7 @@ impl Vm {
             }
             Some(
                 crate::jit::opt::OptRefusalReason::LowerFailed
+                | crate::jit::opt::OptRefusalReason::VerifyFailed
                 | crate::jit::opt::OptRefusalReason::GeneralForm { .. },
             ) => {
                 self.stats.opt_refused_other = self.stats.opt_refused_other.saturating_add(1);
@@ -5687,6 +5688,145 @@ impl Vm {
                 self.stats.jit_bg_discard_cell_changed += 1;
                 self.stats.jit_bg_discarded += 1;
                 rearm_countdown(&mut self.protos, pid);
+                continue;
+            }
+            if res.panicked {
+                self.stats.jit_compile_panics = self.stats.jit_compile_panics.saturating_add(1);
+                self.stats.jit_compile_failures = self.stats.jit_compile_failures.saturating_add(1);
+                self.stats.jit_bg_discard_unsupported =
+                    self.stats.jit_bg_discard_unsupported.saturating_add(1);
+                self.stats.jit_bg_discarded = self.stats.jit_bg_discarded.saturating_add(1);
+                match res.kind {
+                    crate::jit::bg::BgJobKind::WholeFn { proto_id } => {
+                        let idx = proto_id as usize;
+                        if self.jit_table.len() <= idx {
+                            self.jit_table.resize_with(idx + 1, || None);
+                        }
+                        if let Some(slot) = self.jit_table.get_mut(idx) {
+                            if let Some(entry) = slot.as_mut() {
+                                if res.optimize {
+                                    entry.optimized = true;
+                                    entry.opt_disabled = true;
+                                }
+                                entry.recompile_count = u8::MAX;
+                                if entry.compiled.is_none() {
+                                    entry.disabled = true;
+                                }
+                                entry.compiled_ic_epoch = entry.compiled_ic_epoch.max(res.ic_epoch);
+                            } else {
+                                *slot = Some(JitTableEntry {
+                                    compiled: None,
+                                    tier: if res.optimize {
+                                        JitCodeTier::CraneliftSpeed
+                                    } else {
+                                        JitCodeTier::CraneliftFast
+                                    },
+                                    deopt_count: 0,
+                                    disabled: true,
+                                    compiled_ic_epoch: res.ic_epoch,
+                                    recompile_count: u8::MAX,
+                                    optimized: res.optimize,
+                                    fast_execs: 0,
+                                    bg_pending: false,
+                                    bg_cancel: None,
+                                    eviction_count: 0,
+                                    used: false,
+                                    last_used_epoch: 0,
+                                    evicted_in_cleanup_epoch: None,
+                                    no_room_cleanup_epoch: None,
+                                    baseline_unsupported: false,
+                                    deopted_pcs: crate::fxhash::FxHashSet::default(),
+                                    index_feedback: crate::fxhash::FxHashMap::default(),
+                                    opt_disabled: res.optimize,
+                                    opt_deopt_count: 0,
+                                });
+                            }
+                        }
+                    }
+                    crate::jit::bg::BgJobKind::Osr {
+                        proto_id,
+                        entry_pc,
+                        boxed_key,
+                    } => {
+                        if let Some(boxed) = boxed_key {
+                            let okey = (proto_id, entry_pc, boxed);
+                            if let Some(entry) = self.osr_boxed_cache.get_mut(&okey) {
+                                if res.optimize {
+                                    entry.optimized = true;
+                                    entry.opt_disabled = true;
+                                }
+                                entry.recompile_count = u8::MAX;
+                                if entry.compiled.is_none() {
+                                    entry.disabled = true;
+                                }
+                                entry.compiled_ic_epoch = entry.compiled_ic_epoch.max(res.ic_epoch);
+                            } else if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
+                                < MAX_OSR_CACHE_ENTRIES
+                            {
+                                self.osr_boxed_cache.insert(
+                                    okey,
+                                    OsrCacheEntry {
+                                        compiled: None,
+                                        deopt_count: 0,
+                                        disabled: true,
+                                        compiled_ic_epoch: res.ic_epoch,
+                                        recompile_count: u8::MAX,
+                                        optimized: res.optimize,
+                                        fast_execs: 0,
+                                        bg_pending: false,
+                                        bg_cancel: None,
+                                        eviction_count: 0,
+                                        used: false,
+                                        last_used_epoch: 0,
+                                        evicted_in_cleanup_epoch: None,
+                                        no_room_cleanup_epoch: None,
+                                        opt_disabled: res.optimize,
+                                        opt_deopt_count: 0,
+                                        tier_up_disabled: true,
+                                    },
+                                );
+                            }
+                        } else {
+                            let okey = (proto_id, entry_pc);
+                            if let Some(entry) = self.osr_unboxed_cache.get_mut(&okey) {
+                                if res.optimize {
+                                    entry.optimized = true;
+                                    entry.opt_disabled = true;
+                                }
+                                entry.recompile_count = u8::MAX;
+                                if entry.compiled.is_none() {
+                                    entry.disabled = true;
+                                }
+                                entry.compiled_ic_epoch = entry.compiled_ic_epoch.max(res.ic_epoch);
+                            } else if self.osr_unboxed_cache.len() + self.osr_boxed_cache.len()
+                                < MAX_OSR_CACHE_ENTRIES
+                            {
+                                self.osr_unboxed_cache.insert(
+                                    okey,
+                                    OsrCacheEntry {
+                                        compiled: None,
+                                        deopt_count: 0,
+                                        disabled: true,
+                                        compiled_ic_epoch: res.ic_epoch,
+                                        recompile_count: u8::MAX,
+                                        optimized: res.optimize,
+                                        fast_execs: 0,
+                                        bg_pending: false,
+                                        bg_cancel: None,
+                                        eviction_count: 0,
+                                        used: false,
+                                        last_used_epoch: 0,
+                                        evicted_in_cleanup_epoch: None,
+                                        no_room_cleanup_epoch: None,
+                                        opt_disabled: res.optimize,
+                                        opt_deopt_count: 0,
+                                        tier_up_disabled: true,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if res.validity_cells.iter().any(|g| !g.is_valid())
@@ -6354,7 +6494,12 @@ impl Vm {
                             self.note_jit_no_room();
                             self.mark_osr_boxed_no_room(&key);
                         }
-                        crate::jit::CompileOutcome::Unsupported => {}
+                        crate::jit::CompileOutcome::Unsupported => {
+                            if crate::jit::baseline::compiler::take_last_baseline_panic() {
+                                self.stats.jit_compile_panics =
+                                    self.stats.jit_compile_panics.saturating_add(1);
+                            }
+                        }
                     }
                 }
             }
@@ -6470,6 +6615,10 @@ impl Vm {
                         return OsrOutcome::Skip;
                     }
                     crate::jit::CompileOutcome::Unsupported => {
+                        if crate::jit::baseline::compiler::take_last_baseline_panic() {
+                            self.stats.jit_compile_panics =
+                                self.stats.jit_compile_panics.saturating_add(1);
+                        }
                         if self
                             .osr_boxed_cache
                             .get(&key)
@@ -6574,6 +6723,14 @@ impl Vm {
                                 return OsrOutcome::Skip;
                             }
                             crate::jit::CompileOutcome::Unsupported => {
+                                if self
+                                    .jit_compiler
+                                    .as_ref()
+                                    .is_some_and(|c| c.last_inline_stats().compile_panicked)
+                                {
+                                    self.stats.jit_compile_panics =
+                                        self.stats.jit_compile_panics.saturating_add(1);
+                                }
                                 self.stats.jit_compile_failures += 1;
                                 None
                             }
@@ -6753,6 +6910,14 @@ impl Vm {
                                 self.mark_osr_boxed_no_room(&key);
                             }
                             crate::jit::CompileOutcome::Unsupported => {
+                                if self
+                                    .jit_compiler
+                                    .as_ref()
+                                    .is_some_and(|c| c.last_inline_stats().compile_panicked)
+                                {
+                                    self.stats.jit_compile_panics =
+                                        self.stats.jit_compile_panics.saturating_add(1);
+                                }
                                 self.stats.jit_compile_failures += 1;
                                 if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
                                     entry.optimized = true;
@@ -6878,6 +7043,14 @@ impl Vm {
                                 self.mark_osr_boxed_no_room(&key);
                             }
                             crate::jit::CompileOutcome::Unsupported => {
+                                if self
+                                    .jit_compiler
+                                    .as_ref()
+                                    .is_some_and(|c| c.last_inline_stats().compile_panicked)
+                                {
+                                    self.stats.jit_compile_panics =
+                                        self.stats.jit_compile_panics.saturating_add(1);
+                                }
                                 self.stats.jit_compile_failures += 1;
                                 if let Some(entry) = self.osr_boxed_cache.get_mut(&key) {
                                     entry.compiled_ic_epoch = proto_ic_epoch;
@@ -7002,7 +7175,12 @@ impl Vm {
                             self.note_jit_no_room();
                             self.mark_osr_unboxed_no_room(&key);
                         }
-                        crate::jit::CompileOutcome::Unsupported => {}
+                        crate::jit::CompileOutcome::Unsupported => {
+                            if crate::jit::baseline::compiler::take_last_baseline_panic() {
+                                self.stats.jit_compile_panics =
+                                    self.stats.jit_compile_panics.saturating_add(1);
+                            }
+                        }
                     }
                 }
             }
@@ -7124,6 +7302,10 @@ impl Vm {
                         return OsrOutcome::Skip;
                     }
                     crate::jit::CompileOutcome::Unsupported => {
+                        if crate::jit::baseline::compiler::take_last_baseline_panic() {
+                            self.stats.jit_compile_panics =
+                                self.stats.jit_compile_panics.saturating_add(1);
+                        }
                         if self
                             .osr_unboxed_cache
                             .get(&key)
@@ -7227,6 +7409,14 @@ impl Vm {
                                 return OsrOutcome::Skip;
                             }
                             crate::jit::CompileOutcome::Unsupported => {
+                                if self
+                                    .jit_compiler
+                                    .as_ref()
+                                    .is_some_and(|c| c.last_inline_stats().compile_panicked)
+                                {
+                                    self.stats.jit_compile_panics =
+                                        self.stats.jit_compile_panics.saturating_add(1);
+                                }
                                 self.stats.jit_compile_failures += 1;
                                 None
                             }
@@ -7393,6 +7583,14 @@ impl Vm {
                                 self.mark_osr_unboxed_no_room(&key);
                             }
                             crate::jit::CompileOutcome::Unsupported => {
+                                if self
+                                    .jit_compiler
+                                    .as_ref()
+                                    .is_some_and(|c| c.last_inline_stats().compile_panicked)
+                                {
+                                    self.stats.jit_compile_panics =
+                                        self.stats.jit_compile_panics.saturating_add(1);
+                                }
                                 self.stats.jit_compile_failures += 1;
                                 if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
                                     entry.optimized = true;
@@ -7517,6 +7715,14 @@ impl Vm {
                                 self.mark_osr_unboxed_no_room(&key);
                             }
                             crate::jit::CompileOutcome::Unsupported => {
+                                if self
+                                    .jit_compiler
+                                    .as_ref()
+                                    .is_some_and(|c| c.last_inline_stats().compile_panicked)
+                                {
+                                    self.stats.jit_compile_panics =
+                                        self.stats.jit_compile_panics.saturating_add(1);
+                                }
                                 self.stats.jit_compile_failures += 1;
                                 if let Some(entry) = self.osr_unboxed_cache.get_mut(&key) {
                                     entry.compiled_ic_epoch = proto_ic_epoch;
@@ -8133,6 +8339,9 @@ impl Vm {
                 return;
             }
             crate::jit::CompileOutcome::Unsupported => {
+                if crate::jit::baseline::compiler::take_last_baseline_panic() {
+                    self.stats.jit_compile_panics = self.stats.jit_compile_panics.saturating_add(1);
+                }
                 self.stats.jit_baseline_rejected += 1;
                 if self.jit_table.len() <= idx {
                     self.jit_table.resize_with(idx + 1, || None);
@@ -8503,10 +8712,16 @@ impl Vm {
                     return;
                 }
                 crate::jit::CompileOutcome::Unsupported => {
-                    let refusal = self
+                    let stats = self
                         .jit_compiler
                         .as_ref()
-                        .and_then(|c| c.last_inline_stats().opt_refusal);
+                        .map(|c| c.last_inline_stats())
+                        .unwrap_or_default();
+                    if stats.compile_panicked {
+                        self.stats.jit_compile_panics =
+                            self.stats.jit_compile_panics.saturating_add(1);
+                    }
+                    let refusal = stats.opt_refusal;
                     if optimize {
                         fg_opt_refusal = refusal;
                     }
@@ -8656,6 +8871,7 @@ impl Vm {
             self.stats.jit_cranelift_compile_ns.saturating_add(fg_ns);
         self.stats.jit_fg_cranelift_compiles =
             self.stats.jit_fg_cranelift_compiles.saturating_add(1);
+        let mut fg_panicked = false;
         let compiled = match outcome {
             crate::jit::CompileOutcome::Compiled(c) => {
                 let code_size = c.code_size();
@@ -8682,10 +8898,16 @@ impl Vm {
                 return;
             }
             crate::jit::CompileOutcome::Unsupported => {
-                let refusal = self
+                let stats = self
                     .jit_compiler
                     .as_ref()
-                    .and_then(|c| c.last_inline_stats().opt_refusal);
+                    .map(|c| c.last_inline_stats())
+                    .unwrap_or_default();
+                if stats.compile_panicked {
+                    fg_panicked = true;
+                    self.stats.jit_compile_panics = self.stats.jit_compile_panics.saturating_add(1);
+                }
+                let refusal = stats.opt_refusal;
                 self.record_opt_refusal(refusal);
                 self.record_proto_opt_refusal(proto_id, refusal);
                 self.stats.jit_compile_failures += 1;
@@ -8698,6 +8920,20 @@ impl Vm {
         }
         let last_used_epoch = if compiled_ok { self.code_age_epoch } else { 0 };
         if let Some(slot) = self.jit_table.get_mut(idx) {
+            if !compiled_ok
+                && fg_panicked
+                && let Some(entry) = slot.as_mut()
+                && entry.compiled.is_some()
+            {
+                Self::cancel_entry_bg_job(&mut entry.bg_cancel);
+                if optimize {
+                    entry.optimized = true;
+                    entry.opt_disabled = true;
+                }
+                entry.recompile_count = u8::MAX;
+                entry.compiled_ic_epoch = proto_ic_epoch;
+                return;
+            }
             let (
                 prev_deopt,
                 prev_recompile,
@@ -14056,6 +14292,7 @@ mod jit_deopt_tests {
             requeued: false,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            panicked: false,
         };
         realm
             .vm()
@@ -14658,6 +14895,7 @@ mod code_cache_limit_tests {
             requeued: false,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            panicked: false,
         };
         realm
             .vm()
@@ -15370,6 +15608,7 @@ mod code_cache_limit_tests {
             requeued: false,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            panicked: false,
         };
         vm.bg_completed
             .lock()
@@ -15415,6 +15654,7 @@ mod code_cache_limit_tests {
             requeued: true,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            panicked: false,
         };
         // The requeued job runs on a real worker. Detach its queue so only `res2` is drained.
         vm.bg_completed = std::sync::Arc::default();
@@ -15522,6 +15762,7 @@ mod code_cache_limit_tests {
             requeued: true,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            panicked: false,
         };
         vm.bg_completed = std::sync::Arc::default();
         vm.bg_completed

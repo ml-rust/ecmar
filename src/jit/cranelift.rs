@@ -337,6 +337,28 @@ pub struct InlineCompileStats {
     pub omit_try_ops: bool,
     /// Reason `src/jit/opt::try_build_ir` refused to compile this function, if any.
     pub opt_refusal: Option<crate::jit::opt::OptRefusalReason>,
+    /// `true` when compilation aborted due to a caught Rust panic.
+    pub compile_panicked: bool,
+}
+
+static TEST_COMPILE_PANIC_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static TEST_COMPILE_PANIC_FN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Installs or clears a test-only function name that forces a panic inside
+/// [`JitCompiler::emit_machine_code`].
+#[inline]
+pub(crate) fn is_test_compile_panic_active() -> bool {
+    TEST_COMPILE_PANIC_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[doc(hidden)]
+pub fn set_test_compile_panic_fn(name: Option<&str>) {
+    let mut slot = TEST_COMPILE_PANIC_FN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *slot = name.map(str::to_owned);
+    TEST_COMPILE_PANIC_ACTIVE.store(name.is_some(), std::sync::atomic::Ordering::Release);
 }
 
 /// Native machine code compiled from an eligible [`FunctionProto`].
@@ -732,6 +754,14 @@ impl JitCompiler {
     pub fn take_last_fast_code_bytes(&mut self) -> Option<Vec<u8>> {
         self.last_fast_code_bytes.take()
     }
+
+    /// Rebuilds Cranelift scratch contexts after a caught panic so the compiler
+    /// can safely compile subsequent functions.
+    pub fn reset_after_panic(&mut self) {
+        self.ctx = Context::new();
+        self.fb_ctx = FunctionBuilderContext::new();
+        self.last_fast_code_bytes = None;
+    }
     #[allow(clippy::too_many_arguments)]
     fn compile_opt_fast_call<'a>(
         proto: &FunctionProto,
@@ -1093,8 +1123,8 @@ impl JitCompiler {
             None => None,
         };
         let boxed_regs = collect_boxed_regs(main.proto, extra_boxed);
-        let (code_bytes, deopt_sites, embedded_proto_ids, validity_cells) = self
-            .emit_machine_code(
+        let emit_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.emit_machine_code(
                 main,
                 caller_proto_id,
                 osr_entry,
@@ -1108,7 +1138,20 @@ impl JitCompiler {
                 has_fuel_limit,
                 optimize,
                 allow_opt,
-            )?;
+            )
+        }));
+        let (code_bytes, deopt_sites, embedded_proto_ids, validity_cells) = match emit_res {
+            Ok(Some(res)) => res,
+            Ok(None) => return None,
+            Err(_) => {
+                self.reset_after_panic();
+                self.last_inline_stats = InlineCompileStats {
+                    compile_panicked: true,
+                    ..InlineCompileStats::default()
+                };
+                return None;
+            }
+        };
         Some((
             code_bytes,
             boxed_regs,
@@ -1140,6 +1183,21 @@ impl JitCompiler {
         Vec<u32>,
         Vec<crate::vm::ValidityCellGuard>,
     )> {
+        if TEST_COMPILE_PANIC_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+            let panic_match = TEST_COMPILE_PANIC_FN
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                .zip(main.proto.name.as_deref())
+                .is_some_and(|(target, fn_name)| target == fn_name);
+            if panic_match {
+                let fn_name = main.proto.name.as_deref().unwrap_or("<anon>");
+                #[allow(clippy::panic)]
+                {
+                    panic!("ecmar test injected compile panic for {fn_name}");
+                }
+            }
+        }
         self.ctx.clear();
         self.last_inline_stats = InlineCompileStats::default();
         self.last_fast_code_bytes = None;

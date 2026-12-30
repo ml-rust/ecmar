@@ -600,6 +600,13 @@ impl Realm {
         self.vm.stats()
     }
 
+    /// Installs or clears a test-only function name that forces a panic inside Cranelift compilation.
+    #[doc(hidden)]
+    #[cfg(feature = "jit")]
+    pub fn set_test_compile_panic_fn(name: Option<&str>) {
+        crate::jit::cranelift::set_test_compile_panic_fn(name);
+    }
+
     /// Returns up to `limit` largest Cranelift-compiled functions, sorted descending by code size.
     #[inline]
     pub fn largest_optimized_fns(&self, limit: usize) -> Vec<OptFnCodeSize> {

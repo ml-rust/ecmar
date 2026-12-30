@@ -1239,12 +1239,16 @@ pub enum Op {
     ForInSnapShape {
         /// Target object value.
         obj: ValId,
+        /// Associated `Op::ObjectKeys` result value.
+        keys: ValId,
     },
     /// Captures the `for..in` `(proto_idx << 28) | for_in_proto_ver` snapshot as an f64 bit pattern,
     /// or `TAG_UNDEFINED`.
     ForInSnapPacked {
         /// Target object value.
         obj: ValId,
+        /// Associated `Op::ObjectKeys` result value.
+        keys: ValId,
     },
     /// Returns `true` if `key` still exists on `obj` during `for..in` enumeration.
     ForInHasKey {
@@ -1908,8 +1912,10 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
             f(*key);
             f(*obj);
         }
-        Op::ObjectKeys { obj, .. } | Op::ForInSnapShape { obj } | Op::ForInSnapPacked { obj } => {
-            f(*obj)
+        Op::ObjectKeys { obj, .. } => f(*obj),
+        Op::ForInSnapShape { obj, keys } | Op::ForInSnapPacked { obj, keys } => {
+            f(*obj);
+            f(*keys);
         }
         Op::ForInHasKey { obj, key, snap, .. } => {
             f(*obj);
@@ -2148,8 +2154,10 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
             *key = f(*key);
             *obj = f(*obj);
         }
-        Op::ObjectKeys { obj, .. } | Op::ForInSnapShape { obj } | Op::ForInSnapPacked { obj } => {
-            *obj = f(*obj)
+        Op::ObjectKeys { obj, .. } => *obj = f(*obj),
+        Op::ForInSnapShape { obj, keys } | Op::ForInSnapPacked { obj, keys } => {
+            *obj = f(*obj);
+            *keys = f(*keys);
         }
         Op::ForInHasKey { obj, key, snap, .. } => {
             *obj = f(*obj);
@@ -3117,9 +3125,11 @@ impl LoopInfo {
 /// simplified by GVN/BCE, so `for (var k in o) ... o[k]` reads inline slots directly
 /// while `o` keeps its loop-entry shape.
 fn attach_for_in_slots(graph: &mut OptGraph) {
-    let mut obj_keys_src: crate::fxhash::FxHashMap<ValId, ValId> =
+    let mut snap_shape_by_keys: crate::fxhash::FxHashMap<ValId, ValId> =
         crate::fxhash::FxHashMap::default();
-    let mut snap_by_obj: crate::fxhash::FxHashMap<ValId, (ValId, ValId)> =
+    let mut snap_packed_by_keys: crate::fxhash::FxHashMap<ValId, ValId> =
+        crate::fxhash::FxHashMap::default();
+    let mut raw_obj_keys_src: crate::fxhash::FxHashMap<ValId, ValId> =
         crate::fxhash::FxHashMap::default();
     let mut dense_data_obj: crate::fxhash::FxHashMap<ValId, ValId> =
         crate::fxhash::FxHashMap::default();
@@ -3130,14 +3140,13 @@ fn attach_for_in_slots(graph: &mut OptGraph) {
         for inst in &bb.insts {
             match inst.op {
                 Op::ObjectKeys { obj, .. } => {
-                    obj_keys_src.insert(inst.id, obj);
+                    raw_obj_keys_src.insert(inst.id, obj);
                 }
-                Op::ForInHasKey {
-                    obj,
-                    snap: Some((s, p)),
-                    ..
-                } => {
-                    snap_by_obj.entry(obj).or_insert((s, p));
+                Op::ForInSnapShape { keys, .. } => {
+                    snap_shape_by_keys.insert(keys, inst.id);
+                }
+                Op::ForInSnapPacked { keys, .. } => {
+                    snap_packed_by_keys.insert(keys, inst.id);
                 }
                 Op::LoadDenseVecDataPtr { obj, .. } => {
                     dense_data_obj.insert(inst.id, obj);
@@ -3146,7 +3155,19 @@ fn attach_for_in_slots(graph: &mut OptGraph) {
             }
         }
     }
-    if obj_keys_src.is_empty() || snap_by_obj.is_empty() {
+    if snap_shape_by_keys.is_empty() || snap_packed_by_keys.is_empty() {
+        return;
+    }
+    // Only record ObjectKeys that have BOTH a ForInSnapShape and a ForInSnapPacked,
+    // so user Object.keys(o) (or an ObjectKeys without snap) can never match.
+    let mut obj_keys_src: crate::fxhash::FxHashMap<ValId, ValId> =
+        crate::fxhash::FxHashMap::default();
+    for (keys_id, obj) in raw_obj_keys_src {
+        if snap_shape_by_keys.contains_key(&keys_id) && snap_packed_by_keys.contains_key(&keys_id) {
+            obj_keys_src.insert(keys_id, obj);
+        }
+    }
+    if obj_keys_src.is_empty() {
         return;
     }
     for bb in &graph.blocks {
@@ -3173,8 +3194,35 @@ fn attach_for_in_slots(graph: &mut OptGraph) {
     if key_src.is_empty() {
         return;
     }
-    for bb in &mut graph.blocks {
-        for inst in &mut bb.insts {
+
+    let dom = DomTree::compute(graph);
+    let mut def_loc: Vec<Option<(BlockId, usize)>> = vec![None; graph.next_val as usize];
+    for &bb_id in &dom.rpo {
+        let bb = &graph.blocks[bb_id.idx()];
+        for phi in &bb.phis {
+            if let Some(slot) = def_loc.get_mut(phi.id.0 as usize) {
+                *slot = Some((bb_id, 0));
+            }
+        }
+        for (i, inst) in bb.insts.iter().enumerate() {
+            if let Some(slot) = def_loc.get_mut(inst.id.0 as usize) {
+                *slot = Some((bb_id, 1 + i));
+            }
+        }
+    }
+    let strictly_dominates = |val: ValId, use_bb: BlockId, use_pos: usize| -> bool {
+        match def_loc.get(val.0 as usize).copied().flatten() {
+            Some((dbb, dpos)) => {
+                (dbb == use_bb && dpos < use_pos) || (dbb != use_bb && dom.dominates(dbb, use_bb))
+            }
+            None => false,
+        }
+    };
+
+    for &use_bb in &dom.rpo {
+        let bb = &mut graph.blocks[use_bb.idx()];
+        for (inst_idx, inst) in bb.insts.iter_mut().enumerate() {
+            let use_pos = 1 + inst_idx;
             if let Op::GetIndexKeyed {
                 obj,
                 key,
@@ -3184,7 +3232,11 @@ fn attach_for_in_slots(graph: &mut OptGraph) {
                 && for_in_slot.is_none()
                 && let Some(&(keys_v, idx_v)) = key_src.get(&key)
                 && obj_keys_src.get(&keys_v).copied() == Some(obj)
-                && let Some(&(s, p)) = snap_by_obj.get(&obj)
+                && let Some(&s) = snap_shape_by_keys.get(&keys_v)
+                && let Some(&p) = snap_packed_by_keys.get(&keys_v)
+                && strictly_dominates(idx_v, use_bb, use_pos)
+                && strictly_dominates(s, use_bb, use_pos)
+                && strictly_dominates(p, use_bb, use_pos)
             {
                 *for_in_slot = Some((idx_v, s, p));
             }
@@ -3211,6 +3263,8 @@ pub enum OptRefusalReason {
     TooManyRegs,
     /// Lowering to Cranelift IR failed.
     LowerFailed,
+    /// Post-optimization SSA graph verification failed.
+    VerifyFailed,
     /// Post-optimization graph still contains slow runtime-call fallback ops.
     GeneralForm {
         /// Short name of the first general-form op (or bytecode opcode name for `BytecodeOp`).
@@ -3475,11 +3529,10 @@ pub fn try_build_ir<'a>(
         "OptGraph SSA verify failed (after build)"
     );
     optimize(&mut graph);
-    debug_assert_eq!(
-        graph.verify(),
-        Ok(()),
-        "OptGraph SSA verify failed (after optimize)"
-    );
+    if let Err(err) = graph.verify() {
+        debug_assert!(false, "OptGraph SSA verify failed (after optimize): {err}");
+        return Err(OptRefusalReason::VerifyFailed);
+    }
     if graph.needs_virtual_deopt_materialization {
         return Err(OptRefusalReason::GeneralForm {
             op_name: "VirtualObject",

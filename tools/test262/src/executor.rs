@@ -262,22 +262,31 @@ fn execute_in_realm(
         StrictMode::Sloppy | StrictMode::Strict => realm.eval_with_phase(&prepared),
     };
 
-    if let Some(neg) = &fm.negative {
-        return evaluate_negative(neg, fm.is_async(), outcome, &mut realm);
+    let result = if let Some(neg) = &fm.negative {
+        evaluate_negative(neg, fm.is_async(), outcome, &mut realm)
+    } else {
+        match outcome {
+            Ok(_) => {
+                if let Err(err) = realm.drain_microtasks() {
+                    classify_error(&err)
+                } else if fm.is_async() {
+                    check_async_done(&mut realm, rel_path)
+                } else {
+                    (CaseStatus::Pass, None)
+                }
+            }
+            Err((_phase, err)) => classify_error(&err),
+        }
+    };
+
+    if opts.jit && realm.stats().jit_compile_panics > 0 {
+        return (
+            CaseStatus::Fail,
+            Some("JIT compile panic count > 0".to_string()),
+        );
     }
 
-    match outcome {
-        Ok(_) => {
-            if let Err(err) = realm.drain_microtasks() {
-                return classify_error(&err);
-            }
-            if fm.is_async() {
-                return check_async_done(&mut realm, rel_path);
-            }
-            (CaseStatus::Pass, None)
-        }
-        Err((_phase, err)) => classify_error(&err),
-    }
+    result
 }
 
 fn evaluate_negative(
