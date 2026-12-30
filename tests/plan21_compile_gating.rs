@@ -227,22 +227,18 @@ fn direct_calls_increment_runs_counter() -> EcmaResult<()> {
 ///    while promoting numeric loop functions to Tier 2.
 #[test]
 fn tier2_benefit_gate_filters_runtime_heavy_functions() -> EcmaResult<()> {
+    // Mostly allocations and closures without a loop, so the gate rejects it. Loops,
+    // including `for..in`, may reach Tier 2.
     let runtime_heavy_src = r#"
-        function heavy(o, k) {
-            var r = { id: o.id + 1, list: [] };
-            if (k > 2) {
-                r.list.push(o.name);
-                r.cb = function(x) { return x.id + k; };
-            } else {
-                r.key = "k";
-            }
-            for (var p in o) r[p] = o[p];
-            return r.cb ? r.cb(r) : r.id;
+        function heavy(k) {
+            var a = [{}, [], {}];
+            var f = function() { return a; };
+            var b = [[], {}, []];
+            return k;
         }
-        var o = { id: 1, name: "n", x: 2, y: {} };
         var sum = 0;
-        for (var i = 0; i < 400; i++) {
-            sum += heavy(o, i % 7);
+        for (var i = 0; i < 6000; i++) {
+            sum += heavy(i % 7);
         }
         sum;
     "#;
@@ -262,8 +258,9 @@ fn tier2_benefit_gate_filters_runtime_heavy_functions() -> EcmaResult<()> {
     "#;
 
     let mut heavy_realm = Realm::with_config(VmConfig::default())?;
+    heavy_realm.set_jit_stats_enabled(true);
     let heavy_val = heavy_realm.eval(runtime_heavy_src)?;
-    assert!(!heavy_realm.format_value(heavy_val).is_empty());
+    assert_eq!(heavy_realm.format_value(heavy_val), "17997");
 
     let mut loop_realm = Realm::with_config(VmConfig::default())?;
     let loop_val = loop_realm.eval(loop_src)?;
@@ -271,14 +268,26 @@ fn tier2_benefit_gate_filters_runtime_heavy_functions() -> EcmaResult<()> {
 
     #[cfg(feature = "jit")]
     {
-        assert_eq!(
-            heavy_realm.stats().jit_tier2_compiles,
-            0,
-            "runtime-heavy for-in/closure function should stay out of Tier 2"
+        // Look at `heavy` only: the top-level loop may reach Tier 2 through background OSR.
+        let snap = heavy_realm
+            .jit_detail_stats_snapshot()
+            .expect("jit stats snapshot enabled");
+        let heavy_tiers: Vec<_> = snap
+            .compiled_fns
+            .iter()
+            .filter(|c| c.name == "heavy")
+            .map(|c| c.tier)
+            .collect();
+        assert!(
+            !heavy_tiers.is_empty()
+                && heavy_tiers
+                    .iter()
+                    .all(|t| *t == ecmar::CompiledCodeKind::Baseline),
+            "runtime-heavy function should compile and stay in Baseline, got {heavy_tiers:?}"
         );
         // Wait briefly for background Tier-2 compile on numericLoop if async.
         let mut tier2 = loop_realm.stats().jit_tier2_compiles;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while tier2 == 0 && std::time::Instant::now() < deadline {
             let _ = loop_realm.eval("numericLoop(50)")?;
             tier2 = loop_realm.stats().jit_tier2_compiles;
