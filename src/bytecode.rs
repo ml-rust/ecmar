@@ -2229,6 +2229,8 @@ impl FunctionProto {
         self.source_arc = None;
         self.source_start = 0;
         self.source_end = 0;
+        self.pc_offsets = Box::new([]);
+        self.script_origin = None;
         self.child_protos = Box::new([]);
         self.const_str_bits = Vec::new();
     }

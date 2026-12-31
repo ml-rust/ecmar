@@ -842,18 +842,11 @@ impl FuncState {
         } else {
             std::mem::take(&mut self.pc_offsets).into_boxed_slice()
         };
-        #[inline]
-        fn maybe_shrink<T>(v: &mut Vec<T>) {
-            let cap = v.capacity();
-            if cap > 32 && cap > v.len().saturating_mul(2) {
-                v.shrink_to_fit();
-            }
-        }
-        maybe_shrink(&mut code);
-        maybe_shrink(&mut constants);
-        maybe_shrink(&mut ics);
-        maybe_shrink(&mut call_ics);
-        maybe_shrink(&mut template_sites);
+        code.shrink_to_fit();
+        constants.shrink_to_fit();
+        ics.shrink_to_fit();
+        call_ics.shrink_to_fit();
+        template_sites.shrink_to_fit();
         let mut proto = FunctionProto::default();
         proto.observes_lexical_this = observes_lexical_this;
         proto.name = self.name.take();

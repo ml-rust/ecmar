@@ -1008,7 +1008,10 @@ impl<'a> Parser<'a> {
                 self.parse_assign_expr()?;
             }
             self.syntax_expr_kind = SE_OTHER;
-            return Ok(Expr::Null);
+            return Ok(Expr::Yield {
+                arg: None,
+                delegate,
+            });
         }
         let arg = if has_arg {
             Some(Box::new(self.parse_assign_expr()?))
@@ -1057,7 +1060,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let arg = self.parse_unary()?;
                 if syntax_only {
-                    Ok(Expr::Null)
+                    Ok(Expr::Await(Box::new(Expr::Null)))
                 } else {
                     Ok(Expr::Await(Box::new(arg)))
                 }
