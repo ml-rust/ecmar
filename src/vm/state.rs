@@ -3948,10 +3948,14 @@ impl Vm {
     /// Returns a `void 0;` expression statement used to clear the completion
     /// value of an injected `"use strict";` directive without referencing globals.
     pub(crate) fn void_zero_stmt() -> crate::ast::Stmt {
-        crate::ast::Stmt::Expr(crate::ast::Expr::Unary {
-            op: crate::ast::UnaryOp::Void,
-            arg: Box::new(crate::ast::Expr::Number(0.0)),
-        })
+        crate::ast::Stmt::Expr(
+            crate::ast::Expr::Unary {
+                op: crate::ast::UnaryOp::Void,
+                arg: Box::new(crate::ast::Expr::Number(0.0)),
+                offset: u32::MAX,
+            },
+            u32::MAX,
+        )
     }
 
     /// Collects simple `var` identifier declarations in `stmts` for strict-eval
@@ -4132,7 +4136,7 @@ impl Vm {
         }
         let mut split = 0usize;
         while split < program.body.len()
-            && matches!(&program.body[split], Stmt::Expr(Expr::String(_)))
+            && matches!(&program.body[split], Stmt::Expr(Expr::String(_), _))
         {
             split += 1;
         }
@@ -4171,6 +4175,7 @@ impl Vm {
                     kind: VarKind::Let,
                     pattern: Pattern::Ident(name),
                     init: None,
+                    init_offset: u32::MAX,
                 });
             }
             hoisted.extend(block_body);
@@ -4291,7 +4296,7 @@ impl Vm {
             while split < program.body.len()
                 && matches!(
                     &program.body[split],
-                    crate::ast::Stmt::Expr(crate::ast::Expr::String(_))
+                    crate::ast::Stmt::Expr(crate::ast::Expr::String(_), _)
                 )
             {
                 split += 1;
@@ -4387,7 +4392,7 @@ impl Vm {
             while split < program.body.len()
                 && matches!(
                     &program.body[split],
-                    crate::ast::Stmt::Expr(crate::ast::Expr::String(_))
+                    crate::ast::Stmt::Expr(crate::ast::Expr::String(_), _)
                 )
             {
                 split += 1;
@@ -5259,7 +5264,7 @@ impl Vm {
         use crate::ast::{Expr, Stmt};
         for stmt in stmts {
             match stmt {
-                Stmt::Expr(Expr::String(s)) => {
+                Stmt::Expr(Expr::String(s), _) => {
                     if s == "use strict" {
                         return true;
                     }

@@ -170,13 +170,19 @@ impl Compiler {
                 }
             }
             Expr::Class(class) => self.compile_class_value(class, dst),
-            Expr::Unary { op, arg } => self.compile_unary(*op, arg, dst),
+            Expr::Unary { op, arg, offset } => self.compile_unary(*op, arg, *offset, dst),
             Expr::Update {
                 target,
                 increment,
                 prefix,
-            } => self.compile_update(target, *increment, *prefix, dst),
-            Expr::Binary { op, left, right } => self.compile_binary(*op, left, right, dst),
+                offset,
+            } => self.compile_update(target, *increment, *prefix, *offset, dst),
+            Expr::Binary {
+                op,
+                left,
+                right,
+                offset,
+            } => self.compile_binary(*op, left, right, *offset, dst),
             Expr::HasPrivate { name, object } => {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
@@ -202,7 +208,12 @@ impl Compiler {
                 self.cur_mut()?.patch_jump(j_end, end);
                 Ok(())
             }
-            Expr::Assign { op, target, value } => self.compile_assign(*op, target, value, dst),
+            Expr::Assign {
+                op,
+                target,
+                value,
+                offset,
+            } => self.compile_assign(*op, target, value, *offset, dst),
             Expr::OptionalChain(inner) => self.compile_optional_chain(inner, dst),
             Expr::Member {
                 object,
@@ -227,9 +238,10 @@ impl Compiler {
                 args,
                 offset,
             } => self.compile_new(callee, args, *offset, dst),
-            Expr::Await(inner) => {
+            Expr::Await { arg: inner, offset } => {
                 let tmp = self.alloc_temp()?;
                 self.compile_expr(inner, tmp)?;
+                self.cur_mut()?.record_offset(*offset);
                 self.cur_mut()?.emit(OpCode::Await { dst, src: tmp });
                 Ok(())
             }
@@ -679,7 +691,16 @@ impl Compiler {
     }
 
     fn compile_array(&mut self, elems: &[ArrayElem], dst: u16) -> EcmaResult<()> {
-        let has_spread = elems.iter().any(|e| matches!(e, ArrayElem::Spread(_)));
+        self.compile_array_named(elems, dst, None)
+    }
+
+    pub(super) fn compile_array_named(
+        &mut self,
+        elems: &[ArrayElem],
+        dst: u16,
+        array_var_name: Option<&str>,
+    ) -> EcmaResult<()> {
+        let has_spread = elems.iter().any(|e| matches!(e, ArrayElem::Spread(..)));
         let has_hole = elems.iter().any(|e| matches!(e, ArrayElem::Hole));
         if !has_spread && !has_hole {
             let start = self.cur()?.next_reg;
@@ -687,6 +708,13 @@ impl Compiler {
                 let r = self.alloc_temp()?;
                 if let ArrayElem::Value(expr) = elem {
                     self.compile_expr(expr, r)?;
+                    if let Some(var_name) = array_var_name
+                        && matches!(expr, Expr::Function(f) if f.name.is_none())
+                        && let Some(proto) = self.finished.last_mut()
+                        && proto.display_name.is_none()
+                    {
+                        proto.display_name = Some(format!("Array.{var_name}"));
+                    }
                 }
             }
             self.cur_mut()?.emit(OpCode::NewArray {
@@ -749,9 +777,10 @@ impl Compiler {
                     self.cur_mut()?
                         .emit(OpCode::ArrayPush { arr: dst, val: tmp });
                 }
-                ArrayElem::Spread(expr) => {
+                ArrayElem::Spread(expr, offset) => {
                     let tmp = self.alloc_temp()?;
                     self.compile_expr(expr, tmp)?;
+                    self.cur_mut()?.record_offset(*offset);
                     self.cur_mut()?
                         .emit(OpCode::ArraySpread { arr: dst, src: tmp });
                 }
@@ -1083,7 +1112,13 @@ impl Compiler {
         })
     }
 
-    fn compile_unary(&mut self, op: UnaryOp, arg: &Expr, dst: u16) -> EcmaResult<()> {
+    fn compile_unary(
+        &mut self,
+        op: UnaryOp,
+        arg: &Expr,
+        unary_offset: u32,
+        dst: u16,
+    ) -> EcmaResult<()> {
         if op == UnaryOp::Typeof
             && let Expr::Ident(name) = arg
         {
@@ -1155,9 +1190,13 @@ impl Compiler {
                     return Ok(());
                 }
                 Expr::Member {
-                    object, property, ..
+                    object,
+                    property,
+                    offset,
+                    ..
                 } => {
                     if matches!(object.as_ref(), Expr::Super) {
+                        self.cur_mut()?.record_offset(*offset);
                         self.emit_throw_ref_error("Unsupported reference to 'super'")?;
                         return Ok(());
                     }
@@ -1169,6 +1208,12 @@ impl Compiler {
                         dst: key_reg,
                         idx: key_idx,
                     });
+                    let rec_off = if unary_offset != u32::MAX {
+                        unary_offset
+                    } else {
+                        *offset
+                    };
+                    self.cur_mut()?.record_offset(rec_off);
                     self.cur_mut()?.emit(OpCode::DeleteProp {
                         dst,
                         obj: obj_reg,
@@ -1176,10 +1221,16 @@ impl Compiler {
                     });
                     return Ok(());
                 }
-                Expr::Index { object, index, .. } => {
+                Expr::Index {
+                    object,
+                    index,
+                    offset,
+                    ..
+                } => {
                     if matches!(object.as_ref(), Expr::Super) {
                         let key_reg = self.alloc_temp()?;
                         self.compile_expr(index, key_reg)?;
+                        self.cur_mut()?.record_offset(*offset);
                         self.emit_throw_ref_error("Unsupported reference to 'super'")?;
                         return Ok(());
                     }
@@ -1187,6 +1238,12 @@ impl Compiler {
                     self.compile_expr(object, obj_reg)?;
                     let key_reg = self.alloc_temp()?;
                     self.compile_expr(index, key_reg)?;
+                    let rec_off = if unary_offset != u32::MAX {
+                        unary_offset
+                    } else {
+                        *offset
+                    };
+                    self.cur_mut()?.record_offset(rec_off);
                     self.cur_mut()?.emit(OpCode::DeleteProp {
                         dst,
                         obj: obj_reg,
@@ -1282,6 +1339,7 @@ impl Compiler {
         target: &Expr,
         increment: bool,
         prefix: bool,
+        update_offset: u32,
         dst: u16,
     ) -> EcmaResult<()> {
         let saved_regs = self.cur()?.next_reg;
@@ -1289,17 +1347,28 @@ impl Compiler {
         let res = match target {
             Expr::Call { .. } => self.emit_call_assign_target(target),
             Expr::Member {
-                object, property, ..
+                object,
+                property,
+                offset,
+                ..
             } => {
+                let rec_off = if update_offset != u32::MAX {
+                    update_offset
+                } else {
+                    *offset
+                };
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
                 if property.starts_with('#') {
+                    self.cur_mut()?.record_offset(rec_off);
                     self.emit_get_private(old, obj_reg, property)?;
                     let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
+                    self.cur_mut()?.record_offset(rec_off);
                     self.emit_set_private(obj_reg, property, updated)?;
                 } else {
                     let name_idx = self.cur_mut()?.add_string_const(property)?;
                     let get_ic = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.record_offset(rec_off);
                     self.cur_mut()?.emit(OpCode::GetPropIc {
                         dst: old,
                         obj: obj_reg,
@@ -1308,6 +1377,7 @@ impl Compiler {
                     });
                     let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
                     let set_ic = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.record_offset(rec_off);
                     self.cur_mut()?.emit(OpCode::SetPropIc {
                         obj: obj_reg,
                         name_idx,
@@ -1383,7 +1453,14 @@ impl Compiler {
         res
     }
 
-    fn compile_binary(&mut self, op: BinOp, left: &Expr, right: &Expr, dst: u16) -> EcmaResult<()> {
+    fn compile_binary(
+        &mut self,
+        op: BinOp,
+        left: &Expr,
+        right: &Expr,
+        bin_offset: u32,
+        dst: u16,
+    ) -> EcmaResult<()> {
         match op {
             BinOp::And => {
                 self.compile_expr(left, dst)?;
@@ -1431,6 +1508,7 @@ impl Compiler {
                 op: BinOp::Add,
                 left: l,
                 right: r,
+                ..
             } = cur
             {
                 parts.push(r.as_ref());
@@ -1470,6 +1548,7 @@ impl Compiler {
                         for (slot, part) in parts.iter().enumerate() {
                             this.compile_expr(part, base + slot as u16)?;
                         }
+                        this.cur_mut()?.record_offset(bin_offset);
                         this.cur_mut()?.emit(OpCode::ConcatN {
                             dst,
                             base,
@@ -1487,6 +1566,7 @@ impl Compiler {
         let b = self.alloc_temp()?;
         self.compile_expr(left, a)?;
         self.compile_expr(right, b)?;
+        self.cur_mut()?.record_offset(bin_offset);
         self.cur_mut()?.emit(Self::binary_opcode(op, dst, a, b));
         self.cur_mut()?.restore_regs(saved_regs);
         Ok(())
@@ -1520,7 +1600,13 @@ impl Compiler {
         }
     }
 
-    fn compile_simple_assign(&mut self, target: &Expr, value: &Expr, dst: u16) -> EcmaResult<()> {
+    fn compile_simple_assign(
+        &mut self,
+        target: &Expr,
+        value: &Expr,
+        assign_offset: u32,
+        dst: u16,
+    ) -> EcmaResult<()> {
         // ECMA-262 13.15.2: evaluate LeftHandSideExpression reference (object / key)
         // before evaluating AssignmentExpression (RHS).
         match target {
@@ -1536,10 +1622,12 @@ impl Compiler {
                         cond: hit_reg,
                         target: 0,
                     });
+                    self.cur_mut()?.record_offset(assign_offset);
                     self.emit_with_set(obj_reg, name_idx, dst, name)?;
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                     let miss_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_miss, miss_pc);
+                    self.cur_mut()?.record_offset(assign_offset);
                     self.emit_assign_ident_lexical(name, dst)?;
                     let end_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_end, end_pc);
@@ -1547,11 +1635,20 @@ impl Compiler {
                     return Ok(());
                 }
                 self.compile_expr_named(value, dst, name)?;
+                self.cur_mut()?.record_offset(assign_offset);
                 self.emit_assign_ident(name, dst)
             }
             Expr::Member {
-                object, property, ..
+                object,
+                property,
+                offset,
+                ..
             } => {
+                let rec_off = if assign_offset != u32::MAX {
+                    assign_offset
+                } else {
+                    *offset
+                };
                 let saved_regs = self.cur()?.next_reg;
                 if matches!(object.as_ref(), Expr::Super)
                     && let Some(super_ctx) = self.cur()?.super_ctx.clone()
@@ -1567,6 +1664,7 @@ impl Compiler {
                         idx: name_idx,
                     });
                     self.compile_expr(value, dst)?;
+                    self.cur_mut()?.record_offset(rec_off);
                     self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                     self.cur_mut()?.restore_regs(saved_regs);
                     return Ok(());
@@ -1574,11 +1672,34 @@ impl Compiler {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
                 self.compile_expr(value, dst)?;
+                if !property.starts_with('#')
+                    && matches!(value, Expr::Function(f) if f.name.is_none())
+                    && let Some(proto) = self.finished.last_mut()
+                    && proto.display_name.is_none()
+                {
+                    let disp = match object.as_ref() {
+                        Expr::Ident(base) => Some(format!("{base}.{property}")),
+                        Expr::Member {
+                            object: base,
+                            property: p,
+                            ..
+                        } if p == "prototype" => match base.as_ref() {
+                            Expr::Ident(ctor) => Some(format!("{ctor}.{property}")),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(d) = disp {
+                        proto.display_name = Some(d);
+                    }
+                }
                 if property.starts_with('#') {
+                    self.cur_mut()?.record_offset(rec_off);
                     self.emit_set_private(obj_reg, property, dst)?;
                 } else {
                     let name_idx = self.cur_mut()?.add_string_const(property)?;
                     let ic_idx = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.record_offset(rec_off);
                     self.cur_mut()?.emit(OpCode::SetPropIc {
                         obj: obj_reg,
                         name_idx,
@@ -1589,7 +1710,17 @@ impl Compiler {
                 self.cur_mut()?.restore_regs(saved_regs);
                 Ok(())
             }
-            Expr::Index { object, index, .. } => {
+            Expr::Index {
+                object,
+                index,
+                offset,
+                ..
+            } => {
+                let rec_off = if assign_offset != u32::MAX {
+                    assign_offset
+                } else {
+                    *offset
+                };
                 let saved_regs = self.cur()?.next_reg;
                 if matches!(object.as_ref(), Expr::Super)
                     && let Some(super_ctx) = self.cur()?.super_ctx.clone()
@@ -1613,12 +1744,14 @@ impl Compiler {
                             dst: dummy,
                             val: false,
                         });
+                        self.cur_mut()?.record_offset(rec_off);
                         self.cur_mut()?.emit(OpCode::PrepareIndexKey {
                             obj: dummy,
                             key: key_reg,
                         });
                     }
                     self.compile_expr(value, dst)?;
+                    self.cur_mut()?.record_offset(rec_off);
                     self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                     self.cur_mut()?.restore_regs(saved_regs);
                     return Ok(());
@@ -1628,6 +1761,7 @@ impl Compiler {
                 self.compile_expr(object, obj_reg)?;
                 self.compile_expr(index, key_reg)?;
                 self.compile_expr(value, dst)?;
+                self.cur_mut()?.record_offset(rec_off);
                 self.cur_mut()?.emit(OpCode::SetIndex {
                     obj: obj_reg,
                     key: key_reg,
@@ -1693,7 +1827,7 @@ impl Compiler {
         let mut has_rest = false;
         for elem in elems {
             match elem {
-                ArrayElem::Spread(target) => {
+                ArrayElem::Spread(target, _) => {
                     has_rest = true;
                     let pre_member = match target {
                         Expr::Member {
@@ -1827,6 +1961,7 @@ impl Compiler {
                             op: AssignOp::Assign,
                             target,
                             value: default,
+                            ..
                         } => (target.as_ref(), Some(default.as_ref())),
                         other => (other, None),
                     };
@@ -2188,6 +2323,7 @@ impl Compiler {
                         op: AssignOp::Assign,
                         target,
                         value: default,
+                        ..
                     } = value
                     {
                         let inferred = if let Expr::Ident(name) = target.as_ref() {
@@ -2335,10 +2471,11 @@ impl Compiler {
         op: AssignOp,
         target: &Expr,
         value: &Expr,
+        assign_offset: u32,
         dst: u16,
     ) -> EcmaResult<()> {
         if op == AssignOp::Assign {
-            return self.compile_simple_assign(target, value, dst);
+            return self.compile_simple_assign(target, value, assign_offset, dst);
         }
 
         let is_logical = matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish);
@@ -2400,7 +2537,10 @@ impl Compiler {
                 return Ok(());
             }
             Expr::Member {
-                object, property, ..
+                object,
+                property,
+                offset,
+                ..
             } => {
                 let saved_regs = self.cur()?.next_reg;
                 if matches!(object.as_ref(), Expr::Super)
@@ -2417,20 +2557,24 @@ impl Compiler {
                         idx: name_idx,
                     });
                     if is_logical {
+                        self.cur_mut()?.record_offset(*offset);
                         self.emit_super_get_from_base(base_reg, key_reg, this_reg, dst)?;
                         if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
                             self.compile_expr(value, dst)?;
+                            self.cur_mut()?.record_offset(*offset);
                             self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                             let end = self.cur()?.code.len() as u32;
                             self.cur_mut()?.patch_jump(j_skip, end);
                         }
                     } else {
                         let old = self.alloc_temp()?;
+                        self.cur_mut()?.record_offset(*offset);
                         self.emit_super_get_from_base(base_reg, key_reg, this_reg, old)?;
                         let rhs = self.alloc_temp()?;
                         self.compile_expr(value, rhs)?;
                         let inst = Self::compound_assign_op(op, dst, old, rhs);
                         self.cur_mut()?.emit(inst);
+                        self.cur_mut()?.record_offset(*offset);
                         self.emit_super_set(base_reg, key_reg, this_reg, dst)?;
                     }
                     self.cur_mut()?.restore_regs(saved_regs);
@@ -2441,10 +2585,12 @@ impl Compiler {
                 let is_private = property.starts_with('#');
                 if is_logical {
                     if is_private {
+                        self.cur_mut()?.record_offset(*offset);
                         self.emit_get_private(dst, obj_reg, property)?;
                     } else {
                         let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
+                        self.cur_mut()?.record_offset(*offset);
                         self.cur_mut()?.emit(OpCode::GetPropIc {
                             dst,
                             obj: obj_reg,
@@ -2455,10 +2601,12 @@ impl Compiler {
                     if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
                         self.compile_expr(value, dst)?;
                         if is_private {
+                            self.cur_mut()?.record_offset(*offset);
                             self.emit_set_private(obj_reg, property, dst)?;
                         } else {
                             let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
+                            self.cur_mut()?.record_offset(*offset);
                             self.cur_mut()?.emit(OpCode::SetPropIc {
                                 obj: obj_reg,
                                 name_idx,
@@ -2470,12 +2618,19 @@ impl Compiler {
                         self.cur_mut()?.patch_jump(j_skip, end);
                     }
                 } else {
+                    let rec_off = if assign_offset != u32::MAX {
+                        assign_offset
+                    } else {
+                        *offset
+                    };
                     let old = self.alloc_temp()?;
                     if is_private {
+                        self.cur_mut()?.record_offset(rec_off);
                         self.emit_get_private(old, obj_reg, property)?;
                     } else {
                         let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
+                        self.cur_mut()?.record_offset(rec_off);
                         self.cur_mut()?.emit(OpCode::GetPropIc {
                             dst: old,
                             obj: obj_reg,
@@ -2488,10 +2643,12 @@ impl Compiler {
                     let inst = Self::compound_assign_op(op, dst, old, rhs);
                     self.cur_mut()?.emit(inst);
                     if is_private {
+                        self.cur_mut()?.record_offset(rec_off);
                         self.emit_set_private(obj_reg, property, dst)?;
                     } else {
                         let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
+                        self.cur_mut()?.record_offset(rec_off);
                         self.cur_mut()?.emit(OpCode::SetPropIc {
                             obj: obj_reg,
                             name_idx,
@@ -2862,15 +3019,20 @@ impl Compiler {
         match target {
             Expr::Ident(name) => self.emit_assign_ident(name, val_reg),
             Expr::Member {
-                object, property, ..
+                object,
+                property,
+                offset,
+                ..
             } => {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
                 if property.starts_with('#') {
+                    self.cur_mut()?.record_offset(*offset);
                     return self.emit_set_private(obj_reg, property, val_reg);
                 }
                 let name_idx = self.cur_mut()?.add_string_const(property)?;
                 let ic_idx = self.cur_mut()?.add_ic()?;
+                self.cur_mut()?.record_offset(*offset);
                 self.cur_mut()?.emit(OpCode::SetPropIc {
                     obj: obj_reg,
                     name_idx,
@@ -2879,11 +3041,17 @@ impl Compiler {
                 });
                 Ok(())
             }
-            Expr::Index { object, index, .. } => {
+            Expr::Index {
+                object,
+                index,
+                offset,
+                ..
+            } => {
                 let obj_reg = self.alloc_temp()?;
                 let key_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
                 self.compile_expr(index, key_reg)?;
+                self.cur_mut()?.record_offset(*offset);
                 self.cur_mut()?.emit(OpCode::SetIndex {
                     obj: obj_reg,
                     key: key_reg,
@@ -3064,7 +3232,12 @@ impl Compiler {
         res
     }
 
-    fn compile_call_args_array(&mut self, args: &[CallArg], dst: u16) -> EcmaResult<()> {
+    fn compile_call_args_array(
+        &mut self,
+        args: &[CallArg],
+        dst: u16,
+        offset: u32,
+    ) -> EcmaResult<()> {
         self.cur_mut()?.emit(OpCode::NewArray {
             dst,
             start: 0,
@@ -3080,6 +3253,7 @@ impl Compiler {
                 }
                 CallArg::Spread(expr) => {
                     self.compile_expr(expr, tmp)?;
+                    self.cur_mut()?.record_offset(offset);
                     self.cur_mut()?
                         .emit(OpCode::ArraySpread { arr: dst, src: tmp });
                 }
@@ -3138,6 +3312,7 @@ impl Compiler {
                 CallArg::Value(Expr::Unary {
                     op: crate::ast::UnaryOp::Neg | crate::ast::UnaryOp::Pos,
                     arg,
+                    ..
                 }) => matches!(arg.as_ref(), Expr::Number(_)),
                 _ => false,
             })
@@ -3217,7 +3392,7 @@ impl Compiler {
                     (op, op)
                 } else if has_spread {
                     let args_arr = self.alloc_temp()?;
-                    self.compile_call_args_array(args, args_arr)?;
+                    self.compile_call_args_array(args, args_arr, offset)?;
                     (
                         OpCode::CallMethodSpread {
                             dst,
@@ -3301,8 +3476,9 @@ impl Compiler {
                             // argument list directly without invoking @@iterator.
                             self.emit_read_ident(name, args_arr)?;
                         } else {
-                            self.compile_call_args_array(args, args_arr)?;
+                            self.compile_call_args_array(args, args_arr, offset)?;
                         }
+                        self.cur_mut()?.record_offset(offset);
                         self.cur_mut()?.emit(OpCode::SuperCallSpread {
                             dst,
                             this_reg,
@@ -3317,6 +3493,7 @@ impl Compiler {
                                 self.compile_expr(expr, r)?;
                             }
                         }
+                        self.cur_mut()?.record_offset(offset);
                         self.cur_mut()?.emit(OpCode::SuperCall {
                             dst,
                             this_reg,
@@ -3337,10 +3514,13 @@ impl Compiler {
                     return Ok(());
                 }
                 let fn_reg = self.alloc_temp()?;
+                if matches!(callee, Expr::Ident(_)) {
+                    self.cur_mut()?.record_offset(offset);
+                }
                 self.compile_expr(callee, fn_reg)?;
                 if has_spread {
                     let args_arr = self.alloc_temp()?;
-                    self.compile_call_args_array(args, args_arr)?;
+                    self.compile_call_args_array(args, args_arr, offset)?;
                     self.cur_mut()?.record_offset(offset);
                     self.cur_mut()?.emit(OpCode::CallSpread {
                         dst,
@@ -3387,7 +3567,7 @@ impl Compiler {
                     };
                     if has_spread {
                         let args_arr = self.alloc_temp()?;
-                        self.compile_call_args_array(args, args_arr)?;
+                        self.compile_call_args_array(args, args_arr, offset)?;
                         self.cur_mut()?.record_offset(offset);
                         self.cur_mut()?.emit(OpCode::CallSpread {
                             dst,
@@ -3453,7 +3633,7 @@ impl Compiler {
                     });
                 } else if has_spread {
                     let args_arr = self.alloc_temp()?;
-                    self.compile_call_args_array(args, args_arr)?;
+                    self.compile_call_args_array(args, args_arr, offset)?;
                     self.cur_mut()?.emit(OpCode::CallMethodSpread {
                         dst,
                         this_reg,
@@ -3532,7 +3712,7 @@ impl Compiler {
                     });
                 } else if has_spread {
                     let args_arr = self.alloc_temp()?;
-                    self.compile_call_args_array(args, args_arr)?;
+                    self.compile_call_args_array(args, args_arr, offset)?;
                     self.cur_mut()?.emit(OpCode::CallMethodSpread {
                         dst,
                         this_reg: obj_reg,
@@ -3659,7 +3839,7 @@ impl Compiler {
                     });
                 } else if has_spread {
                     let args_arr = self.alloc_temp()?;
-                    self.compile_call_args_array(args, args_arr)?;
+                    self.compile_call_args_array(args, args_arr, offset)?;
                     self.cur_mut()?.emit(OpCode::CallMethodSpread {
                         dst,
                         this_reg,
@@ -3802,6 +3982,9 @@ impl Compiler {
                     if self.cur()?.rest_forward_param.as_deref() == Some(r.as_str())
             );
         let fn_reg = self.alloc_temp()?;
+        if matches!(callee, Expr::Ident(_)) {
+            self.cur_mut()?.record_offset(offset);
+        }
         self.compile_expr(callee, fn_reg)?;
         let j_null = if optional {
             Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
@@ -3825,7 +4008,7 @@ impl Compiler {
             });
         } else if has_spread {
             let args_arr = self.alloc_temp()?;
-            self.compile_call_args_array(args, args_arr)?;
+            self.compile_call_args_array(args, args_arr, offset)?;
             let op = if is_direct_eval {
                 OpCode::DirectCallSpread {
                     dst,
@@ -3898,7 +4081,7 @@ impl Compiler {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         if has_spread {
             let args_arr = self.alloc_temp()?;
-            self.compile_call_args_array(args, args_arr)?;
+            self.compile_call_args_array(args, args_arr, 0)?;
             self.cur_mut()?.emit(OpCode::CallMethodSpread {
                 dst,
                 this_reg,
@@ -3936,7 +4119,7 @@ impl Compiler {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         if has_spread {
             let args_arr = self.alloc_temp()?;
-            self.compile_call_args_array(args, args_arr)?;
+            self.compile_call_args_array(args, args_arr, 0)?;
             self.cur_mut()?.emit(OpCode::CallSpread {
                 dst,
                 callee,
@@ -4264,7 +4447,12 @@ impl Compiler {
             }
         } else if let Expr::Ident(name) = base
             && let Some(max_depth) = self.with_check_depth(name)
-            && let Some(Expr::Call { args, optional, .. }) = links.first()
+            && let Some(Expr::Call {
+                args,
+                optional,
+                offset,
+                ..
+            }) = links.first()
         {
             let link_regs = self.cur()?.next_reg;
             let hit_reg = self.alloc_temp()?;
@@ -4300,7 +4488,7 @@ impl Compiler {
                 let base = self.cur()?.next_reg;
                 let (call, eval_call) = if has_spread {
                     let args_arr = self.alloc_temp()?;
-                    self.compile_call_args_array(args, args_arr)?;
+                    self.compile_call_args_array(args, args_arr, *offset)?;
                     (
                         OpCode::CallMethodSpread {
                             dst: cur_reg,
@@ -4510,7 +4698,7 @@ impl Compiler {
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         if has_spread {
             let args_arr = self.alloc_temp()?;
-            self.compile_call_args_array(args, args_arr)?;
+            self.compile_call_args_array(args, args_arr, offset)?;
             self.cur_mut()?.record_offset(offset);
             self.cur_mut()?.emit(OpCode::NewSpread {
                 dst,

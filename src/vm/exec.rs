@@ -232,14 +232,21 @@ impl Vm {
             (!new_target.is_undefined()).then_some(new_target),
         );
         let root_mark = self.save_roots();
-        self.native_frames.push(crate::vm::NativeFrameEntry {
-            frame_depth: self.frames.len(),
-            callee_handle,
-            this_val,
-            is_ctor: !new_target.is_undefined(),
-        });
+        if !direct_eval {
+            self.native_frames.push(crate::vm::NativeFrameEntry {
+                frame_depth: self.frames.len(),
+                callee_handle,
+                this_val,
+                is_ctor: !new_target.is_undefined(),
+            });
+        }
         let r = f(self, this_val, args);
-        self.native_frames.pop();
+        if let Err(err) = &r {
+            self.record_error_frames_if_needed(err);
+        }
+        if !direct_eval {
+            self.native_frames.pop();
+        }
         self.restore_roots(root_mark);
         self.active_new_target = prev_nt;
         self.direct_eval_call = false;
@@ -300,6 +307,9 @@ impl Vm {
                             is_ctor: false,
                         });
                         let r = f(self, this_val, args);
+                        if let Err(err) = &r {
+                            self.record_error_frames_if_needed(err);
+                        }
                         self.native_frames.pop();
                         self.restore_roots(root_mark);
                         return r;
@@ -349,6 +359,9 @@ impl Vm {
                 is_ctor: true,
             });
             let r = ctor(self, this_val, args);
+            if let Err(err) = &r {
+                self.record_error_frames_if_needed(err);
+            }
             self.native_frames.pop();
             self.restore_roots(root_mark);
             self.active_new_target = prev_nt;
@@ -491,6 +504,9 @@ impl Vm {
                     is_ctor: !new_target.is_undefined(),
                 });
                 let r = f(self, this_val, args);
+                if let Err(err) = &r {
+                    self.record_error_frames_if_needed(err);
+                }
                 self.native_frames.pop();
                 self.restore_roots(root_mark);
                 r
@@ -546,6 +562,9 @@ impl Vm {
                     is_ctor: true,
                 });
                 let r = ctor(self, this_val, args);
+                if let Err(err) = &r {
+                    self.record_error_frames_if_needed(err);
+                }
                 self.native_frames.pop();
                 self.restore_roots(root_mark);
                 r
@@ -1370,7 +1389,8 @@ impl Vm {
         let (mut layout, mut call_flags) = self
             .call_layout(proto_id)
             .ok_or_else(|| EcmaError::TypeError("Missing function prototype".into()))?;
-        if (call_flags & crate::bytecode::CALL_FLAG_LAZY) != 0 {
+        let was_lazy = (call_flags & crate::bytecode::CALL_FLAG_LAZY) != 0;
+        if was_lazy {
             self.materialize_lazy_proto(proto_id)?;
             let Some(refreshed) = self.call_layout(proto_id) else {
                 return Err(EcmaError::TypeError("Missing function prototype".into()));
@@ -1393,8 +1413,18 @@ impl Vm {
             }
             return Err(err);
         }
-        let effective_this =
-            self.call_this_value(bound_this.unwrap_or(this_val), is_derived_ctor, call_flags);
+        let effective_this_raw = if was_lazy
+            && bound_this.is_some()
+            && self
+                .protos
+                .get(proto_id as usize)
+                .is_some_and(|p| p.is_arrow && !p.observes_lexical_this)
+        {
+            this_val
+        } else {
+            bound_this.unwrap_or(this_val)
+        };
+        let effective_this = self.call_this_value(effective_this_raw, is_derived_ctor, call_flags);
         #[cfg(feature = "jit")]
         self.poll_bg_compilations();
         #[cfg(feature = "jit")]
@@ -6665,7 +6695,75 @@ pub(crate) fn f64_to_i32(x: f64) -> i32 {
     }
 }
 
-/// Extracts the callee expression source text starting at `offset` (cold error path only).
+/// Walks backwards from `dot_end` (index immediately after a `.` or `?.`) to
+/// find the start byte index of the receiver expression for error messages.
+fn scan_member_receiver_start(bytes: &[u8], dot_pos: usize) -> usize {
+    let mut i = dot_pos;
+    // Skip optional chaining `?` before `.`.
+    if i > 0 && bytes[i - 1] == b'?' {
+        i -= 1;
+    }
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    while i > 0 {
+        let b = bytes[i - 1];
+        match b {
+            b')' => {
+                paren += 1;
+                i -= 1;
+            }
+            b'(' => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+                i -= 1;
+            }
+            b']' => {
+                bracket += 1;
+                i -= 1;
+            }
+            b'[' => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+                i -= 1;
+            }
+            b'}' => {
+                brace += 1;
+                i -= 1;
+            }
+            b'{' => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+                i -= 1;
+            }
+            _ if paren > 0 || bracket > 0 || brace > 0 => {
+                i -= 1;
+            }
+            b'.' | b'?' => {
+                i -= 1;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' => {
+                i -= 1;
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Extracts the callee expression source text at `offset` (cold error path only).
+/// When `offset` points at the property name of a member call (e.g. `zz` in
+/// `({}).zz()`), walks backwards across the preceding `.`/`?.` to include the
+/// receiver expression.
 fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
     let tail = src.get(offset..)?;
     let bytes = tail.as_bytes();
@@ -6673,7 +6771,7 @@ fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
     while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
         i += 1;
     }
-    let start = i;
+    let start_in_tail = i;
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
@@ -6694,7 +6792,7 @@ fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
         match b {
             b'\'' | b'"' | b'`' => quote = Some(b),
             b'(' => {
-                if paren == 0 && bracket == 0 && brace == 0 && i > start {
+                if paren == 0 && bracket == 0 && brace == 0 && i > start_in_tail {
                     break;
                 }
                 paren += 1;
@@ -6725,7 +6823,21 @@ fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
         }
         i += 1;
     }
-    let raw = tail.get(start..i)?.trim();
+    let end = offset + i;
+    let abs_start = offset + start_in_tail;
+    let raw_start = if let Some(prefix) = src.get(..abs_start) {
+        let trimmed = prefix.trim_end();
+        if let Some(dot_pos) = trimmed.len().checked_sub(1)
+            && trimmed.as_bytes().get(dot_pos) == Some(&b'.')
+        {
+            scan_member_receiver_start(trimmed.as_bytes(), dot_pos)
+        } else {
+            abs_start
+        }
+    } else {
+        abs_start
+    };
+    let raw = src.get(raw_start..end)?.trim();
     if raw.is_empty() {
         return None;
     }

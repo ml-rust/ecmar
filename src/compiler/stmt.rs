@@ -182,7 +182,7 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
                         default: None,
                         is_rest: false,
                     }),
-                    ArrayElem::Spread(inner) => pat_elems.push(ArrayPatElem {
+                    ArrayElem::Spread(inner, _) => pat_elems.push(ArrayPatElem {
                         pattern: Some(expr_to_assign_pattern(inner)?),
                         default: None,
                         is_rest: true,
@@ -192,6 +192,7 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
                             op: AssignOp::Assign,
                             target,
                             value,
+                            ..
                         } = inner
                         {
                             pat_elems.push(ArrayPatElem {
@@ -228,6 +229,7 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
                             op: AssignOp::Assign,
                             target,
                             value: default,
+                            ..
                         } = value
                         {
                             pat_props.push(ObjectPatProp::Key {
@@ -235,6 +237,7 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
                                 computed: *computed,
                                 pattern: expr_to_assign_pattern(target)?,
                                 default: Some(default.as_ref().clone()),
+                                offset: u32::MAX,
                             });
                         } else {
                             pat_props.push(ObjectPatProp::Key {
@@ -242,6 +245,7 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
                                 computed: *computed,
                                 pattern: expr_to_assign_pattern(value)?,
                                 default: None,
+                                offset: u32::MAX,
                             });
                         }
                     }
@@ -292,6 +296,7 @@ fn pattern_has_super(pat: &Pattern) -> bool {
                 computed,
                 pattern,
                 default,
+                ..
             } => {
                 (*computed && expr_has_super(key))
                     || pattern_has_super(pattern)
@@ -317,8 +322,8 @@ fn stmt_has_super(stmt: &Stmt) -> bool {
         Stmt::Function(_) => false,
         Stmt::Class(c) => class_header_has_super(c),
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_super(e),
-        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_super),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_has_super(e),
+        Stmt::Return(opt, _) => opt.as_ref().is_some_and(expr_has_super),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_super),
         Stmt::VarDecl { pattern, init, .. } => {
             pattern_has_super(pattern) || init.as_deref().is_some_and(expr_has_super)
@@ -404,7 +409,9 @@ fn node_has_super(expr: &Expr) -> bool {
         | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => expr_has_super(x),
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
+                expr_has_super(x)
+            }
             crate::ast::ArrayElem::Hole => false,
         }),
         Expr::Object(props) => props.iter().any(|p| match p {
@@ -442,7 +449,7 @@ fn node_has_super(expr: &Expr) -> bool {
             CallArg::Value(x) | CallArg::Spread(x) => expr_has_super(x),
         }),
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_super),
-        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_super(e),
+        Expr::Await { arg: e, .. } | Expr::DynamicImport { spec: e, .. } => expr_has_super(e),
     }
 }
 
@@ -517,6 +524,7 @@ fn pattern_has_direct_eval_mode(pat: &Pattern, include_non_arrow: bool) -> bool 
                 computed,
                 pattern,
                 default,
+                ..
             } => {
                 (*computed && expr_has_direct_eval_mode(key, include_non_arrow))
                     || pattern_has_direct_eval_mode(pattern, include_non_arrow)
@@ -534,8 +542,8 @@ fn stmt_has_direct_eval_mode(stmt: &Stmt, include_non_arrow: bool) -> bool {
         Stmt::Function(f) => include_non_arrow && func_has_direct_eval_mode(f, include_non_arrow),
         Stmt::Class(c) => class_has_direct_eval_mode(c, include_non_arrow),
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_direct_eval_mode(e, include_non_arrow),
-        Stmt::Return(opt) => opt
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_has_direct_eval_mode(e, include_non_arrow),
+        Stmt::Return(opt, _) => opt
             .as_ref()
             .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow)),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss
@@ -673,7 +681,7 @@ fn node_has_direct_eval_mode(expr: &Expr, include_non_arrow: bool) -> bool {
         | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
                 expr_has_direct_eval_mode(x, include_non_arrow)
             }
             crate::ast::ArrayElem::Hole => false,
@@ -728,7 +736,7 @@ fn node_has_direct_eval_mode(expr: &Expr, include_non_arrow: bool) -> bool {
         Expr::Yield { arg, .. } => arg
             .as_deref()
             .is_some_and(|e| expr_has_direct_eval_mode(e, include_non_arrow)),
-        Expr::Await(e) => expr_has_direct_eval_mode(e, include_non_arrow),
+        Expr::Await { arg: e, .. } => expr_has_direct_eval_mode(e, include_non_arrow),
         Expr::DynamicImport { spec, options, .. } => {
             expr_has_direct_eval_mode(spec, include_non_arrow)
                 || options
@@ -758,6 +766,7 @@ fn pattern_has_outer_new_target(pat: &Pattern) -> bool {
                 computed,
                 pattern,
                 default,
+                ..
             } => {
                 (*computed && expr_has_outer_new_target(key))
                     || pattern_has_outer_new_target(pattern)
@@ -794,8 +803,8 @@ fn stmt_has_outer_new_target(stmt: &Stmt) -> bool {
         | Stmt::Import(_)
         | Stmt::Export(_) => false,
         Stmt::Class(c) => class_header_has_outer_new_target(c),
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_outer_new_target(e),
-        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_outer_new_target),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_has_outer_new_target(e),
+        Stmt::Return(opt, _) => opt.as_ref().is_some_and(expr_has_outer_new_target),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => ss.iter().any(stmt_has_outer_new_target),
         Stmt::VarDecl { pattern, init, .. } => {
             pattern_has_outer_new_target(pattern)
@@ -884,7 +893,7 @@ fn node_has_outer_new_target(expr: &Expr) -> bool {
         | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
                 expr_has_outer_new_target(x)
             }
             crate::ast::ArrayElem::Hole => false,
@@ -925,7 +934,9 @@ fn node_has_outer_new_target(expr: &Expr) -> bool {
             CallArg::Value(x) | CallArg::Spread(x) => expr_has_outer_new_target(x),
         }),
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_has_outer_new_target),
-        Expr::Await(e) | Expr::DynamicImport { spec: e, .. } => expr_has_outer_new_target(e),
+        Expr::Await { arg: e, .. } | Expr::DynamicImport { spec: e, .. } => {
+            expr_has_outer_new_target(e)
+        }
     }
 }
 
@@ -973,6 +984,7 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
             kind,
             pattern,
             init,
+            ..
         } if matches!(kind, VarKind::Using | VarKind::AwaitUsing) => {
             let init_expr = init
                 .as_deref()
@@ -981,11 +993,15 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
             let is_await = *kind == VarKind::AwaitUsing;
             let mark_awaited = if is_await {
                 await_flag.map(|flag| {
-                    Stmt::Expr(Expr::Assign {
-                        op: AssignOp::Assign,
-                        target: Box::new(Expr::Ident(flag.into())),
-                        value: Box::new(Expr::Bool(true)),
-                    })
+                    Stmt::Expr(
+                        Expr::Assign {
+                            op: AssignOp::Assign,
+                            target: Box::new(Expr::Ident(flag.into())),
+                            value: Box::new(Expr::Bool(true)),
+                            offset: u32::MAX,
+                        },
+                        u32::MAX,
+                    )
                 })
             } else {
                 None
@@ -998,18 +1014,22 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
                         kind: VarKind::Const,
                         pattern: Pattern::Ident(name.clone()),
                         init: Some(Box::new(init_expr)),
+                        init_offset: u32::MAX,
                     },
-                    Stmt::Expr(Expr::Call {
-                        callee: Link::new(Expr::Member {
-                            object: Link::new(Expr::Ident(stack_name.into())),
-                            property: "use".into(),
+                    Stmt::Expr(
+                        Expr::Call {
+                            callee: Link::new(Expr::Member {
+                                object: Link::new(Expr::Ident(stack_name.into())),
+                                property: "use".into(),
+                                optional: false,
+                                offset: u32::MAX,
+                            }),
+                            args: vec![CallArg::Value(Expr::Ident(name.clone()))],
                             optional: false,
                             offset: u32::MAX,
-                        }),
-                        args: vec![CallArg::Value(Expr::Ident(name.clone()))],
-                        optional: false,
-                        offset: u32::MAX,
-                    }),
+                        },
+                        u32::MAX,
+                    ),
                 ];
                 if let Some(mark) = mark_awaited {
                     stmts.push(mark);
@@ -1030,6 +1050,7 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
                         optional: false,
                         offset: u32::MAX,
                     })),
+                    init_offset: u32::MAX,
                 };
                 if let Some(mark) = mark_awaited {
                     Stmt::VarDeclList(vec![decl, mark])
@@ -1075,6 +1096,7 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
             args: Vec::new(),
             offset: u32::MAX,
         })),
+        init_offset: u32::MAX,
     };
     let rewritten: Vec<Stmt> = stmts
         .iter()
@@ -1101,14 +1123,21 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
             kind: VarKind::Let,
             pattern: Pattern::Ident(flag_name.clone()),
             init: Some(Box::new(Expr::Bool(false))),
+            init_offset: u32::MAX,
         });
         Stmt::If {
             cond: Expr::Ident(flag_name),
-            then_branch: Box::new(Stmt::Expr(Expr::Await(Box::new(dispose_call.clone())))),
-            else_branch: Some(Box::new(Stmt::Expr(dispose_call))),
+            then_branch: Box::new(Stmt::Expr(
+                Expr::Await {
+                    arg: Box::new(dispose_call.clone()),
+                    offset: u32::MAX,
+                },
+                u32::MAX,
+            )),
+            else_branch: Some(Box::new(Stmt::Expr(dispose_call, u32::MAX))),
         }
     } else {
-        Stmt::Expr(dispose_call)
+        Stmt::Expr(dispose_call, u32::MAX)
     };
     let try_stmt = Stmt::Try(Box::new(TryStmt {
         block: vec![Stmt::Block(rewritten)],
@@ -1199,7 +1228,7 @@ impl Compiler {
     pub(super) fn compile_stmt(&mut self, stmt: &Stmt) -> EcmaResult<()> {
         match stmt {
             Stmt::Empty => Ok(()),
-            Stmt::Expr(expr) => self.with_saved_regs(|c| {
+            Stmt::Expr(expr, stmt_offset) => self.with_saved_regs(|c| {
                 let tmp = c.alloc_temp()?;
                 // An expression statement's completion value is discarded, so postfix
                 // `x++`/`x--` is observably identical to prefix `++x`/`--x`.
@@ -1207,10 +1236,14 @@ impl Compiler {
                     target,
                     increment,
                     prefix: false,
+                    offset,
                 } = expr
                 {
-                    c.compile_update(target, *increment, true, tmp)
+                    c.compile_update(target, *increment, true, *offset, tmp)
                 } else {
+                    if *stmt_offset != u32::MAX && matches!(expr, Expr::Ident(_)) {
+                        c.cur_mut()?.record_offset(*stmt_offset);
+                    }
                     c.compile_expr(expr, tmp)
                 }
             }),
@@ -1241,12 +1274,16 @@ impl Compiler {
                 kind,
                 pattern,
                 init,
-            } => self.compile_var_decl(*kind, pattern, init.as_deref()),
+                init_offset,
+            } => self.compile_var_decl(*kind, pattern, init.as_deref(), *init_offset),
             Stmt::Function(func) => self.compile_func_stmt(func),
             Stmt::Class(class) => self.compile_class_stmt(class),
-            Stmt::Return(expr) => self.with_saved_regs(|c| {
+            Stmt::Return(expr, kw_offset) => self.with_saved_regs(|c| {
                 let reg = c.alloc_temp()?;
                 if let Some(e) = expr {
+                    if *kw_offset != u32::MAX && matches!(e, Expr::Ident(_)) {
+                        c.cur_mut()?.record_offset(*kw_offset);
+                    }
                     c.compile_expr(e, reg)?;
                     // `return expr` in an async generator awaits before unwinding.
                     let cur = c.cur()?;
@@ -1340,9 +1377,15 @@ impl Compiler {
             Stmt::For(f) => {
                 self.compile_for(f.init.as_ref(), f.cond.as_ref(), f.update.as_ref(), &f.body)
             }
-            Stmt::ForOf(fo) => {
-                self.compile_for_of(fo.kind, &fo.pattern, &fo.iterable, &fo.body, fo.is_await)
-            }
+            Stmt::ForOf(fo) => self.compile_for_of(
+                fo.kind,
+                &fo.pattern,
+                &fo.iterable,
+                &fo.body,
+                fo.is_await,
+                fo.iterable_offset,
+                fo.binding_offset,
+            ),
             Stmt::ForIn(fi) => self.compile_for_in(fi.kind, &fi.pattern, &fi.object, &fi.body),
             Stmt::Try(try_stmt) => self.compile_try(try_stmt),
             Stmt::With { object, body } => self.compile_with(object, body),
@@ -2001,6 +2044,7 @@ impl Compiler {
                 let class_name = (!has_static_name).then_some(inferred_name);
                 self.compile_class_value_named(class, dst, class_name)
             }
+            Expr::Array(elems) => self.compile_array_named(elems, dst, Some(inferred_name)),
             _ => self.compile_expr(expr, dst),
         }
     }
@@ -2010,6 +2054,7 @@ impl Compiler {
         kind: VarKind,
         pattern: &Pattern,
         init: Option<&crate::ast::Expr>,
+        init_offset: u32,
     ) -> EcmaResult<()> {
         if let Pattern::Ident(name) = pattern {
             let frame_idx = self.funcs.len().saturating_sub(1);
@@ -2196,6 +2241,9 @@ impl Compiler {
         let flip_script = is_lexical && self.cur()?.is_script && self.cur()?.scope_depth > 0;
         if flip_script {
             self.cur_mut()?.is_script = false;
+        }
+        if init_offset != u32::MAX {
+            self.cur_mut()?.record_offset(init_offset);
         }
         let bind_res = self.emit_bind_pattern(pattern, val_reg, Some(kind));
         if flip_script {
@@ -2424,15 +2472,22 @@ impl Compiler {
     /// constructor body itself, but in an arrow function, a parameter or a direct `eval`.
     pub(super) fn emit_call_instance_init(&mut self, home: &str) -> EcmaResult<()> {
         let name = instance_init_name(home);
-        let Some(b) = self.resolve_outer_binding(self.funcs.len() - 1, &name) else {
+        self.emit_call_instance_init_by_name(&name, u32::MAX)
+    }
+
+    fn emit_call_instance_init_by_name(&mut self, name: &str, offset: u32) -> EcmaResult<()> {
+        let Some(b) = self.resolve_outer_binding(self.funcs.len() - 1, name) else {
             return Ok(());
         };
         self.with_saved_regs(|c| {
             let callee = c.alloc_temp()?;
-            c.emit_load_ctx_ref(b, callee, &name)?;
+            c.emit_load_ctx_ref(b, callee, name)?;
             let this_reg = c.alloc_temp()?;
             c.emit_load_this(this_reg)?;
             let call_ic_idx = c.cur_mut()?.alloc_call_ic();
+            if offset != u32::MAX {
+                c.cur_mut()?.record_offset(offset);
+            }
             c.cur_mut()?.emit(OpCode::CallMethod {
                 dst: callee,
                 this_reg,
@@ -2488,7 +2543,7 @@ impl Compiler {
             // evaluating instance field initializers (which may call `this.#method()`).
             for pm in private_methods {
                 let mreg = c.alloc_temp()?;
-                if let [Stmt::Expr(Expr::Ident(binding))] = &*pm.func.body
+                if let [Stmt::Expr(Expr::Ident(binding), _)] = &*pm.func.body
                     && binding.starts_with("\0pm_bind_")
                 {
                     c.emit_read_ident(binding, mreg)?;
@@ -2522,7 +2577,10 @@ impl Compiler {
                         let field_fn = FuncDecl {
                             name: Some("<field_init>".into()),
                             params: std::sync::Arc::from([]),
-                            body: std::sync::Arc::from([Stmt::Return(Some(init.clone()))]),
+                            body: std::sync::Arc::from([Stmt::Return(
+                                Some(init.clone()),
+                                u32::MAX,
+                            )]),
                             is_async: false,
                             is_generator: false,
                             is_arrow: false,
@@ -2685,6 +2743,7 @@ impl Compiler {
         };
 
         let is_simple_empty = func.preparsed.is_none()
+            && self.pending_ctor_field_init.is_none()
             && func.body.is_empty()
             && !func.is_async
             && !func.is_generator
@@ -3293,6 +3352,9 @@ impl Compiler {
                 }
             }
         } else {
+            if let Some((init_name, init_offset)) = self.pending_ctor_field_init.take() {
+                self.emit_call_instance_init_by_name(&init_name, init_offset)?;
+            }
             if !fields.is_empty() || !private_methods.is_empty() {
                 let fields_vec = fields.to_vec();
                 let pm_vec: Vec<ClassMethod> =
@@ -3739,6 +3801,7 @@ impl Compiler {
                         precompiled: None,
                         source: None,
                         work_steps: std::cell::Cell::new(0),
+                        pending_ctor_field_init: None,
                     },
                     FuncState::new(None, false, false, false, lazy.is_arrow, lazy.is_strict),
                 )
@@ -3754,6 +3817,7 @@ impl Compiler {
         compiler.precompiled = None;
         compiler.source = source.cloned();
         compiler.work_steps.set(0);
+        compiler.pending_ctor_field_init = None;
 
         let has_param_exprs = params_have_exprs(params);
         let param_count = params.iter().filter(|p| !p.is_rest).count() as u16;
@@ -3974,8 +4038,8 @@ impl Compiler {
             && body_stmts.iter().any(|s| {
                 !matches!(
                     s,
-                    Stmt::Return(_)
-                        | Stmt::Expr(_)
+                    Stmt::Return(..)
+                        | Stmt::Expr(..)
                         | Stmt::VarDecl { .. }
                         | Stmt::Empty
                         | Stmt::Throw(_)
@@ -4218,12 +4282,17 @@ impl Compiler {
                             default: None,
                             is_rest: true,
                         }]),
-                        body: std::sync::Arc::from([Stmt::Expr(Expr::Call {
-                            callee: Link::new(Expr::Super),
-                            args: vec![CallArg::Spread(Expr::Ident("__ecmar_super_args".into()))],
-                            optional: false,
-                            offset: u32::MAX,
-                        })]),
+                        body: std::sync::Arc::from([Stmt::Expr(
+                            Expr::Call {
+                                callee: Link::new(Expr::Super),
+                                args: vec![CallArg::Spread(Expr::Ident(
+                                    "__ecmar_super_args".into(),
+                                ))],
+                                optional: false,
+                                offset: class.source_span.0,
+                            },
+                            u32::MAX,
+                        )]),
                         is_async: false,
                         is_generator: false,
                         is_arrow: false,
@@ -4386,7 +4455,7 @@ impl Compiler {
             self.compile_func_value_with_super(&pm.func, pm_reg, inst_super_ctx.clone())?;
             self.emit_sync_local(pm_reg)?;
             let mut stub = pm.clone();
-            stub.func.body = std::sync::Arc::from([Stmt::Expr(Expr::Ident(pm_name))]);
+            stub.func.body = std::sync::Arc::from([Stmt::Expr(Expr::Ident(pm_name), u32::MAX)]);
             hoisted_inst_pm.push(stub);
         }
         let inst_private_methods: Vec<&ClassMethod> = hoisted_inst_pm.iter().collect();
@@ -4400,17 +4469,43 @@ impl Compiler {
             }
             instance_init_reg = Some(self.declare_local(&instance_init_name(home), true)?);
         }
-        self.compile_func_value_with_inits(
+        // For base classes with instance fields, compile field initializers into a
+        // dedicated `<instance_members_initializer>` helper so stack traces match V8.
+        let use_field_init_fn = super_binding.is_none() && !inst_fields.is_empty();
+        let field_init_name = if use_field_init_fn {
+            if !pushed_super_scope {
+                self.push_scope()?;
+                pushed_super_scope = true;
+            }
+            let nm = format!("\0inst_init_base_{}", self.finished.len());
+            instance_init_reg = Some(self.declare_local(&nm, true)?);
+            Some(nm)
+        } else {
+            None
+        };
+        let ctor_fields: &[ClassField] = if use_field_init_fn { &[] } else { &inst_fields };
+        let ctor_pm: &[&ClassMethod] = if use_field_init_fn {
+            &[]
+        } else {
+            &inst_private_methods
+        };
+        let saved_field_init = self.pending_ctor_field_init.take();
+        if let Some(nm) = &field_init_name {
+            self.pending_ctor_field_init = Some((nm.clone(), class.source_span.0));
+        }
+        let ctor_res = self.compile_func_value_with_inits(
             &ctor_decl,
             dst,
-            &inst_fields,
-            &inst_private_methods,
+            ctor_fields,
+            ctor_pm,
             &[],
             &[],
             None,
             inst_super_ctx.clone(),
             super_binding.is_some(),
-        )?;
+        );
+        self.pending_ctor_field_init = saved_field_init;
+        ctor_res?;
         if let Some(proto) = self.finished.last_mut() {
             proto.is_class_ctor = true;
             proto.call_flags |= crate::bytecode::CALL_FLAG_CLASS_CTOR;
@@ -4422,9 +4517,11 @@ impl Compiler {
             }
         }
         // Most constructors initialize the members inline and never read this function.
-        if let Some(reg) = instance_init_reg.filter(|&reg| self.is_local_captured(reg)) {
+        if let Some(reg) =
+            instance_init_reg.filter(|&reg| use_field_init_fn || self.is_local_captured(reg))
+        {
             let init_fn_decl = FuncDecl {
-                name: Some("<instance_init>".into()),
+                name: Some("<instance_members_initializer>".into()),
                 params: std::sync::Arc::from([]),
                 body: std::sync::Arc::from([]),
                 is_async: false,
@@ -4879,6 +4976,7 @@ impl Compiler {
                     kind: *k,
                     pattern: pat.clone(),
                     init: init_expr.clone().map(Box::new),
+                    init_offset: u32::MAX,
                 });
             }
             block_stmts.push(Stmt::For(Box::new(crate::ast::ForStmt {
@@ -4897,7 +4995,7 @@ impl Compiler {
         match init {
             Some(ForInit::Vars(kind, decls)) => {
                 for (pattern, init_expr) in decls {
-                    self.compile_var_decl(*kind, pattern, init_expr.as_ref())?;
+                    self.compile_var_decl(*kind, pattern, init_expr.as_ref(), u32::MAX)?;
                 }
             }
             Some(ForInit::Expr(e)) => {
@@ -4959,9 +5057,10 @@ impl Compiler {
                     target,
                     increment,
                     prefix: false,
+                    offset,
                 } = u
                 {
-                    c.compile_update(target, *increment, true, tmp)
+                    c.compile_update(target, *increment, true, *offset, tmp)
                 } else {
                     c.compile_expr(u, tmp)
                 }
@@ -4985,6 +5084,7 @@ impl Compiler {
         self.pop_scope()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_for_of(
         &mut self,
         kind: Option<VarKind>,
@@ -4992,10 +5092,22 @@ impl Compiler {
         iterable: &crate::ast::Expr,
         body: &Stmt,
         is_await: bool,
+        iterable_offset: u32,
+        binding_offset: u32,
     ) -> EcmaResult<()> {
-        self.compile_for_of_with_result(kind, pattern, iterable, body, is_await, None)
+        self.compile_for_of_with_result(
+            kind,
+            pattern,
+            iterable,
+            body,
+            is_await,
+            iterable_offset,
+            binding_offset,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn compile_for_of_with_result(
         &mut self,
         kind: Option<VarKind>,
@@ -5003,17 +5115,23 @@ impl Compiler {
         iterable: &crate::ast::Expr,
         body: &Stmt,
         is_await: bool,
+        iterable_offset: u32,
+        binding_offset: u32,
         result_reg: Option<u16>,
     ) -> EcmaResult<()> {
         if let (Some(VarKind::Const), Pattern::Ident(tmp_name), Stmt::Block(stmts)) =
             (kind, pattern, body)
             && tmp_name == "\0for_lhs"
             && stmts.len() == 2
-            && let Stmt::Expr(Expr::Assign {
-                op: AssignOp::Assign,
-                target,
-                value,
-            }) = &stmts[0]
+            && let Stmt::Expr(
+                Expr::Assign {
+                    op: AssignOp::Assign,
+                    target,
+                    value,
+                    ..
+                },
+                _,
+            ) = &stmts[0]
             && matches!(value.as_ref(), Expr::Ident(v) if v == "\0for_lhs")
             && let Some(assign_pat) = expr_to_assign_pattern(target)
         {
@@ -5023,6 +5141,8 @@ impl Compiler {
                 iterable,
                 &stmts[1],
                 is_await,
+                iterable_offset,
+                binding_offset,
                 result_reg,
             );
         }
@@ -5035,6 +5155,7 @@ impl Compiler {
                     kind: k,
                     pattern: Pattern::Ident(name.clone()),
                     init: Some(Box::new(Expr::Ident(tmp_name.clone()))),
+                    init_offset: u32::MAX,
                 },
                 body.clone(),
             ]);
@@ -5047,6 +5168,8 @@ impl Compiler {
                 iterable,
                 &desugared_body,
                 is_await,
+                iterable_offset,
+                binding_offset,
                 result_reg,
             );
             res?;
@@ -5109,6 +5232,7 @@ impl Compiler {
             self.set_local_tdz(r, false);
         }
         let iter_reg = self.cur_mut()?.alloc_pinned_reg()?;
+        self.cur_mut()?.record_offset(iterable_offset);
         self.cur_mut()?.emit(OpCode::GetIterator {
             dst: iter_reg,
             src: src_reg,
@@ -5152,6 +5276,7 @@ impl Compiler {
             scope_depth,
         });
 
+        self.cur_mut()?.record_offset(binding_offset);
         self.cur_mut()?.emit(OpCode::IteratorNext {
             dst: step_reg,
             iter: iter_reg,

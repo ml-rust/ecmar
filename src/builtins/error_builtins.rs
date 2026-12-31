@@ -466,6 +466,13 @@ pub(crate) fn append_awaited_frame(vm: &mut Vm, reason: JsValue, frame_idx: usiz
         && let ErrorStack::Lazy { frames } = &mut brand.stack
         && frames.len() < limit
     {
+        if frames.as_slice().iter().any(|f| {
+            (f.flags & STACK_FRAME_NATIVE) == 0
+                && f.proto_id == rec.proto_id
+                && f.pc.abs_diff(rec.pc) <= 8
+        }) {
+            return;
+        }
         frames.push(rec);
     }
 }
@@ -586,6 +593,17 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                 .as_handle()
                 .and_then(|h| vm.fn_eval_origins.get(&h).copied())
         };
+        let need_callee_name = vm.protos.get(frame.proto_id as usize).is_some_and(|p| {
+            p.name
+                .as_deref()
+                .is_none_or(|s| s.is_empty() || s == "<anonymous>")
+                && p.display_name.as_deref().is_none_or(str::is_empty)
+        });
+        let js_callee = if need_callee_name {
+            frame.callee
+        } else {
+            JsValue::undefined()
+        };
         frames.push(StackFrameRecord {
             proto_id: frame.proto_id,
             pc: u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(0),
@@ -593,7 +611,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
             flags: frame.flags,
             eval_caller,
             this_val: sanitize_receiver(vm, frame.this_val),
-            native_callee: JsValue::undefined(),
+            native_callee: js_callee,
         });
     }
     Some(frames)
@@ -792,7 +810,34 @@ fn format_call_site_string(vm: &Vm, rec: &StackFrameRecord) -> String {
     } else {
         format!("<anonymous>:{line}:{col}")
     };
-    let raw_name = proto.and_then(|p| p.name.as_deref());
+    let static_name = proto
+        .and_then(|p| p.name.as_deref())
+        .filter(|s| !s.is_empty());
+    let display_name = proto
+        .and_then(|p| p.display_name.as_deref())
+        .filter(|s| !s.is_empty());
+    let runtime_name: Option<String> =
+        if static_name.is_none_or(|s| s == "<anonymous>") && display_name.is_none() {
+            rec.native_callee.as_handle().and_then(|h| {
+                let bag = if h.kind() == HeapKind::Function {
+                    vm.heap.func(h)?.props()?
+                } else {
+                    h
+                };
+                let v = vm.heap.get_own_property(bag, "name", &vm.shapes)?;
+                vm.heap
+                    .as_str(v)
+                    .map(|s| s.into_owned())
+                    .filter(|s| !s.is_empty())
+            })
+        } else {
+            None
+        };
+    let raw_name = static_name
+        .filter(|s| *s != "<anonymous>")
+        .or(display_name)
+        .or(runtime_name.as_deref())
+        .or(static_name);
     let is_top = matches!(raw_name, Some("<script>") | Some("<module>"));
     let is_eval_anon = eval_origin.is_some()
         && matches!(
@@ -811,10 +856,18 @@ fn format_call_site_string(vm: &Vm, rec: &StackFrameRecord) -> String {
         let cname = raw_name.filter(|s| !s.is_empty()).unwrap_or("<anonymous>");
         format!("new {cname} ({loc})")
     } else if let Some(name) = raw_name.filter(|s| !s.is_empty() && *s != "<anonymous>") {
-        if name.starts_with("get ") || name.starts_with("set ") {
+        if name.starts_with("get ")
+            || name.starts_with("set ")
+            || name.starts_with('#')
+            || name.starts_with('[')
+            || name.starts_with('<')
+            || name.contains('.')
+        {
             format!("{async_prefix}{name} ({loc})")
         } else if let Some(tn) = resolve_type_name(vm, rec.this_val) {
             format!("{async_prefix}{tn}.{name} ({loc})")
+        } else if is_object_value(rec.this_val).is_some_and(|h| h.kind() == HeapKind::Object) {
+            format!("{async_prefix}Object.{name} ({loc})")
         } else {
             format!("{async_prefix}{name} ({loc})")
         }

@@ -359,6 +359,7 @@ impl<'a> Parser<'a> {
             let lhs_end_byte = self.current_byte_pos();
             self.check_lhs_rest_trailing_comma(lhs_start_byte, lhs_end_byte)?;
         }
+        let op_offset = self.peek_byte_pos();
         self.advance();
         let mut value = Box::new(self.parse_assign_expr()?);
         if lhs_start_is_lparen && matches!(&left, Expr::Ident(_)) {
@@ -373,7 +374,17 @@ impl<'a> Parser<'a> {
             }
         }
         let target = Box::new(left);
-        Ok(Expr::Assign { op, target, value })
+        let assign_offset = if op == AssignOp::Assign {
+            op_offset
+        } else {
+            u32::try_from(lhs_start_byte).unwrap_or(u32::MAX)
+        };
+        Ok(Expr::Assign {
+            op,
+            target,
+            value,
+            offset: assign_offset,
+        })
     }
 
     /// Reject trailing commas immediately after rest elements (`[...x,]`, `{...x,}`)
@@ -557,14 +568,14 @@ impl<'a> Parser<'a> {
             Expr::Array(elems) => {
                 let len = elems.len();
                 for (i, elem) in elems.iter().enumerate() {
-                    if let ArrayElem::Spread(_) = elem
+                    if let ArrayElem::Spread(..) = elem
                         && i + 1 != len
                     {
                         return Err(EcmaError::SyntaxError(
                             "Rest element must be last element".into(),
                         ));
                     }
-                    if let ArrayElem::Value(e) | ArrayElem::Spread(e) = elem {
+                    if let ArrayElem::Value(e) | ArrayElem::Spread(e, _) = elem {
                         self.validate_assign_target_inner(e, true)?;
                     }
                 }
@@ -749,7 +760,7 @@ impl<'a> Parser<'a> {
                 if self.is_syntax_only() {
                     Vec::new()
                 } else {
-                    vec![Stmt::Return(Some(expr))]
+                    vec![Stmt::Return(Some(expr), u32::MAX)]
                 }
             };
             Self::check_use_strict_params(&params, &body)?;
@@ -934,6 +945,7 @@ impl<'a> Parser<'a> {
                     "Unary operator used immediately before exponentiation expression".into(),
                 ));
             }
+            let op_offset = self.peek_byte_pos();
             let right = if op == BinOp::Nullish {
                 if saw_logical {
                     return Err(EcmaError::SyntaxError(
@@ -971,6 +983,7 @@ impl<'a> Parser<'a> {
                     op,
                     left: Link::new(left),
                     right: Box::new(right),
+                    offset: op_offset,
                 };
             }
         }
@@ -1057,15 +1070,23 @@ impl<'a> Parser<'a> {
                         "'await' expression is not allowed in formal parameters".into(),
                     ));
                 }
+                let kw_offset = self.peek_byte_pos();
                 self.advance();
                 let arg = self.parse_unary()?;
                 if syntax_only {
-                    Ok(Expr::Await(Box::new(Expr::Null)))
+                    Ok(Expr::Await {
+                        arg: Box::new(Expr::Null),
+                        offset: kw_offset,
+                    })
                 } else {
-                    Ok(Expr::Await(Box::new(arg)))
+                    Ok(Expr::Await {
+                        arg: Box::new(arg),
+                        offset: kw_offset,
+                    })
                 }
             }
             TokenKind::PlusPlus => {
+                let op_offset = self.peek_byte_pos();
                 self.advance();
                 let target = self.parse_unary()?;
                 self.validate_assign_target(&target)?;
@@ -1076,10 +1097,12 @@ impl<'a> Parser<'a> {
                         target: Box::new(target),
                         increment: true,
                         prefix: true,
+                        offset: op_offset,
                     })
                 }
             }
             TokenKind::MinusMinus => {
+                let op_offset = self.peek_byte_pos();
                 self.advance();
                 let target = self.parse_unary()?;
                 self.validate_assign_target(&target)?;
@@ -1090,10 +1113,12 @@ impl<'a> Parser<'a> {
                         target: Box::new(target),
                         increment: false,
                         prefix: true,
+                        offset: op_offset,
                     })
                 }
             }
             TokenKind::Minus => {
+                let op_offset = self.peek_byte_pos();
                 self.advance();
                 let arg = self.parse_unary()?;
                 if syntax_only {
@@ -1102,10 +1127,12 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Unary {
                         op: UnaryOp::Neg,
                         arg: Box::new(arg),
+                        offset: op_offset,
                     })
                 }
             }
             TokenKind::Plus => {
+                let op_offset = self.peek_byte_pos();
                 self.advance();
                 let arg = self.parse_unary()?;
                 if syntax_only {
@@ -1114,10 +1141,12 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Unary {
                         op: UnaryOp::Pos,
                         arg: Box::new(arg),
+                        offset: op_offset,
                     })
                 }
             }
             TokenKind::Bang => {
+                let op_offset = self.peek_byte_pos();
                 self.advance();
                 let arg = self.parse_unary()?;
                 if syntax_only {
@@ -1126,10 +1155,12 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Unary {
                         op: UnaryOp::Not,
                         arg: Box::new(arg),
+                        offset: op_offset,
                     })
                 }
             }
             TokenKind::Tilde => {
+                let op_offset = self.peek_byte_pos();
                 self.advance();
                 let arg = self.parse_unary()?;
                 if syntax_only {
@@ -1138,10 +1169,12 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Unary {
                         op: UnaryOp::BitNot,
                         arg: Box::new(arg),
+                        offset: op_offset,
                     })
                 }
             }
             TokenKind::Typeof => {
+                let op_offset = self.peek_byte_pos();
                 self.advance();
                 let arg = self.parse_unary()?;
                 if syntax_only {
@@ -1150,10 +1183,12 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Unary {
                         op: UnaryOp::Typeof,
                         arg: Box::new(arg),
+                        offset: op_offset,
                     })
                 }
             }
             TokenKind::Void => {
+                let op_offset = self.peek_byte_pos();
                 self.advance();
                 let arg = self.parse_unary()?;
                 if syntax_only {
@@ -1162,10 +1197,12 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Unary {
                         op: UnaryOp::Void,
                         arg: Box::new(arg),
+                        offset: op_offset,
                     })
                 }
             }
             TokenKind::Delete => {
+                let op_offset = self.peek_byte_pos();
                 self.advance();
                 let arg = self.parse_unary()?;
                 let (is_ident, is_private_member) = if syntax_only {
@@ -1207,6 +1244,7 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Unary {
                         op: UnaryOp::Delete,
                         arg: Box::new(arg),
+                        offset: op_offset,
                     })
                 }
             }
@@ -1215,17 +1253,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self) -> EcmaResult<Expr> {
+        let expr_start = self.peek_byte_pos();
         let expr = self.parse_left_hand_expr()?;
         if !self.has_newline_before_current()
             && matches!(self.peek(), TokenKind::PlusPlus | TokenKind::MinusMinus)
         {
-            return self.finish_postfix(expr);
+            return self.finish_postfix(expr, expr_start);
         }
         Ok(expr)
     }
 
     #[inline(never)]
-    fn finish_postfix(&mut self, mut expr: Expr) -> EcmaResult<Expr> {
+    fn finish_postfix(&mut self, mut expr: Expr, expr_start: u32) -> EcmaResult<Expr> {
         if !self.has_newline_before_current() {
             if self.eat(&TokenKind::PlusPlus) {
                 self.validate_assign_target(&expr)?;
@@ -1237,6 +1276,7 @@ impl<'a> Parser<'a> {
                         target: Box::new(expr),
                         increment: true,
                         prefix: false,
+                        offset: expr_start,
                     }
                 };
             } else if self.eat(&TokenKind::MinusMinus) {
@@ -1249,6 +1289,7 @@ impl<'a> Parser<'a> {
                         target: Box::new(expr),
                         increment: false,
                         prefix: false,
+                        offset: expr_start,
                     }
                 };
             }
@@ -1345,6 +1386,7 @@ impl<'a> Parser<'a> {
                         self.syntax_expr_kind = SE_OTHER;
                         expr = Expr::Null;
                     } else {
+                        let tick_pos = self.peek_byte_pos();
                         let (cooked, raw) = match self.lexer.get_template(idx) {
                             Some(chunk) => (
                                 chunk.cooked.as_deref().map(str::to_owned),
@@ -1359,7 +1401,7 @@ impl<'a> Parser<'a> {
                             callee: Link::new(expr),
                             args,
                             optional: false,
-                            offset: expr_start,
+                            offset: tick_pos,
                         };
                     }
                 }
@@ -1374,6 +1416,7 @@ impl<'a> Parser<'a> {
                         self.syntax_expr_kind = SE_OTHER;
                         expr = Expr::Null;
                     } else {
+                        let tick_pos = self.peek_byte_pos();
                         let (cooked, raw) = match self.lexer.get_template(idx) {
                             Some(chunk) => (
                                 chunk.cooked.as_deref().map(str::to_owned),
@@ -1387,7 +1430,7 @@ impl<'a> Parser<'a> {
                             callee: Link::new(expr),
                             args,
                             optional: false,
-                            offset: expr_start,
+                            offset: tick_pos,
                         };
                     }
                 }
@@ -1488,6 +1531,7 @@ impl<'a> Parser<'a> {
                     {
                         self.record_syntax_flag(PREPARSE_FLAG_HAS_DIRECT_EVAL);
                     }
+                    let lparen_pos = self.peek_byte_pos();
                     let is_super_call = !is_optional && self.syntax_expr_kind == SE_SUPER;
                     let args = self.parse_arg_list()?;
                     if self.is_syntax_only() {
@@ -1499,11 +1543,18 @@ impl<'a> Parser<'a> {
                             SE_CALL
                         };
                     } else {
+                        let call_offset = match &expr {
+                            Expr::Member {
+                                property, offset, ..
+                            } if !property.starts_with('#') && *offset != u32::MAX => *offset,
+                            Expr::Ident(_) | Expr::Super => expr_start,
+                            _ => lparen_pos,
+                        };
                         expr = Expr::Call {
                             callee: Link::new(expr),
                             args,
                             optional: false,
-                            offset: expr_start,
+                            offset: call_offset,
                         };
                     }
                 }
@@ -1526,15 +1577,21 @@ impl<'a> Parser<'a> {
                             };
                         }
                     } else if matches!(self.peek(), TokenKind::LParen) {
+                        let lparen_pos = self.peek_byte_pos();
                         let args = self.parse_arg_list()?;
                         if self.is_syntax_only() {
                             self.syntax_expr_kind = SE_OPTIONAL;
                         } else {
+                            let call_offset = match &expr {
+                                Expr::Member { offset, .. } if *offset != u32::MAX => *offset,
+                                Expr::Ident(_) | Expr::Super => expr_start,
+                                _ => lparen_pos,
+                            };
                             expr = Expr::Call {
                                 callee: Link::new(expr),
                                 args,
                                 optional: true,
-                                offset: expr_start,
+                                offset: call_offset,
                             };
                         }
                     } else if self.is_syntax_only() {
@@ -2318,13 +2375,14 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 let is_spread = p.eat(&TokenKind::Ellipsis);
+                let val_offset = p.peek_byte_pos();
                 let val = p.parse_assign_expr()?;
                 if syntax_only && my_pat_err.is_none() {
                     my_pat_err = p.syntax_pattern_elem_err();
                 }
                 if !syntax_only {
                     elems.push(if is_spread {
-                        ArrayElem::Spread(val)
+                        ArrayElem::Spread(val, val_offset)
                     } else {
                         ArrayElem::Value(val)
                     });
@@ -2661,6 +2719,7 @@ impl<'a> Parser<'a> {
                     op: AssignOp::Assign,
                     target: Box::new(Expr::Ident(name)),
                     value: Box::new(default),
+                    offset: u32::MAX,
                 },
                 computed: false,
                 is_shorthand: true,

@@ -69,6 +69,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if self.eat(&TokenKind::LBracket) {
+                let key_offset = self.peek_byte_pos();
                 let key = self.parse_assign_expr()?;
                 self.expect(&TokenKind::RBracket)?;
                 self.expect(&TokenKind::Colon)?;
@@ -83,8 +84,10 @@ impl<'a> Parser<'a> {
                     computed: true,
                     pattern,
                     default,
+                    offset: key_offset,
                 });
             } else {
+                let key_offset = self.peek_byte_pos();
                 let name = self.expect_property_name()?;
                 let (pattern, default) = if self.eat(&TokenKind::Colon) {
                     let pat = self.parse_pattern()?;
@@ -107,6 +110,7 @@ impl<'a> Parser<'a> {
                     computed: false,
                     pattern,
                     default,
+                    offset: key_offset,
                 });
             }
             if !self.eat(&TokenKind::Comma) {

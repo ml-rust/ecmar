@@ -3440,35 +3440,32 @@ impl Vm {
     /// Returns `true` when `gen_h` is a synchronous generator with no own properties and
     /// `Generator.prototype.next` is still a non-accessor builtin data property.
     pub(crate) fn is_sync_generator_intrinsic_next(&self, gen_h: Handle) -> bool {
+        self.sync_generator_intrinsic_next_handle(gen_h).is_some()
+    }
+
+    /// Returns the intrinsic `Generator.prototype.next` handle when `gen_h` is a synchronous
+    /// generator with no own properties and `Generator.prototype.next` is still a non-accessor
+    /// builtin data property.
+    pub(crate) fn sync_generator_intrinsic_next_handle(&self, gen_h: Handle) -> Option<Handle> {
         if self.array_props_len > 0 && self.array_props.contains_key(&gen_h) {
-            return false;
+            return None;
         }
         let is_sync = self.heap.generator(gen_h).is_some_and(|g| !g.is_async);
         if !is_sync {
-            return false;
+            return None;
         }
-        let Some(gen_proto) = self.cur_realm.generator_proto else {
-            return false;
-        };
-        let Some(o) = self.heap.obj(gen_proto) else {
-            return false;
-        };
+        let gen_proto = self.cur_realm.generator_proto?;
+        let o = self.heap.obj(gen_proto)?;
         if o.is_dict() {
-            return false;
+            return None;
         }
-        let Some(slot) = self.shapes.lookup_key(o.shape(), self.wk.next) else {
-            return false;
-        };
+        let slot = self.shapes.lookup_key(o.shape(), self.wk.next)?;
         if self.shapes.slot_attrs(o.shape(), slot).is_accessor() {
-            return false;
+            return None;
         }
-        let Some(next_val) = self.heap.get_object_slot(gen_proto, slot) else {
-            return false;
-        };
-        let Some(nh) = next_val.as_handle() else {
-            return false;
-        };
-        matches!(
+        let next_val = self.heap.get_object_slot(gen_proto, slot)?;
+        let nh = next_val.as_handle()?;
+        let is_intrinsic = matches!(
             self.heap.native_fn(nh),
             Some(id)
                 if matches!(
@@ -3479,7 +3476,8 @@ impl Vm {
                             crate::builtins::gen_next as crate::vm::BuiltinFn,
                         )
                 )
-        )
+        );
+        is_intrinsic.then_some(nh)
     }
 
     fn resume_generator_step(
@@ -4333,41 +4331,63 @@ impl Vm {
             return Err(EcmaError::TypeError("Invalid iterator".into()));
         };
         if ih.kind() == HeapKind::Generator {
-            let is_sync_intrinsic = self.is_sync_generator_intrinsic_next(ih);
+            let intrinsic_next = self.sync_generator_intrinsic_next_handle(ih);
             let send = input.unwrap_or_else(JsValue::undefined);
-            if is_sync_intrinsic && unboxed {
-                let (value, done) = self.resume_generator_raw(ih, send, None)?;
-                return Ok(IterStep::Pair(value, done));
-            }
-            // An async generator goes through its `next` method, which queues requests.
-            if !is_sync_intrinsic {
-                let root_mark = self.save_roots();
-                self.push_root(iter_v);
-                if let Some(v) = input {
-                    self.push_root(v);
-                }
-                let next_fn = match self.get_prop_ic(iter_v, "next", u32::MAX, 0) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        self.restore_roots(root_mark);
-                        return Err(e);
+            if let Some(next_handle) = intrinsic_next {
+                if unboxed {
+                    self.native_frames.push(crate::vm::NativeFrameEntry {
+                        frame_depth: self.frames.len(),
+                        callee_handle: next_handle,
+                        this_val: iter_v,
+                        is_ctor: false,
+                    });
+                    let res = self.resume_generator_raw(ih, send, None);
+                    if let Err(err) = &res {
+                        self.record_error_frames_if_needed(err);
                     }
-                };
-                if !Self::is_callable_value(next_fn) {
-                    self.restore_roots(root_mark);
-                    return Err(EcmaError::TypeError(
-                        "Iterator next is not a function".into(),
-                    ));
+                    self.native_frames.pop();
+                    let (value, done) = res?;
+                    return Ok(IterStep::Pair(value, done));
                 }
-                self.push_root(next_fn);
-                let res = match input {
-                    Some(v) => self.call_value(next_fn, iter_v, &[v]),
-                    None => self.call_value(next_fn, iter_v, &[]),
-                };
-                self.restore_roots(root_mark);
+                self.native_frames.push(crate::vm::NativeFrameEntry {
+                    frame_depth: self.frames.len(),
+                    callee_handle: next_handle,
+                    this_val: iter_v,
+                    is_ctor: false,
+                });
+                let res = self.resume_generator(ih, send, None);
+                if let Err(err) = &res {
+                    self.record_error_frames_if_needed(err);
+                }
+                self.native_frames.pop();
                 return res.map(IterStep::Object);
             }
-            return self.resume_generator(ih, send, None).map(IterStep::Object);
+            // An async generator goes through its `next` method, which queues requests.
+            let root_mark = self.save_roots();
+            self.push_root(iter_v);
+            if let Some(v) = input {
+                self.push_root(v);
+            }
+            let next_fn = match self.get_prop_ic(iter_v, "next", u32::MAX, 0) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.restore_roots(root_mark);
+                    return Err(e);
+                }
+            };
+            if !Self::is_callable_value(next_fn) {
+                self.restore_roots(root_mark);
+                return Err(EcmaError::TypeError(
+                    "Iterator next is not a function".into(),
+                ));
+            }
+            self.push_root(next_fn);
+            let res = match input {
+                Some(v) => self.call_value(next_fn, iter_v, &[v]),
+                None => self.call_value(next_fn, iter_v, &[]),
+            };
+            self.restore_roots(root_mark);
+            return res.map(IterStep::Object);
         }
         if ih.kind() == HeapKind::Iterator {
             self.sync_fast_array_iter(ih);

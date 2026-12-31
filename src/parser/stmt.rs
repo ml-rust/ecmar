@@ -1371,7 +1371,7 @@ impl<'a> Parser<'a> {
     pub(super) fn body_has_use_strict(stmts: &[Stmt]) -> bool {
         for stmt in stmts {
             match stmt {
-                Stmt::Expr(Expr::String(s)) => {
+                Stmt::Expr(Expr::String(s), _) => {
                     if s == "use strict" {
                         return true;
                     }
@@ -1645,12 +1645,12 @@ impl<'a> Parser<'a> {
             return;
         }
         match stmt {
-            Stmt::Expr(Expr::String(s)) if s == "use strict" => {
+            Stmt::Expr(Expr::String(s), _) if s == "use strict" => {
                 if is_string_tok && !has_escape {
                     self.is_strict = true;
                     for idx in escaped_directive_indices.drain(..) {
                         if let Some(slot) = stmts.get_mut(idx) {
-                            *slot = Stmt::Expr(Expr::String(String::new()));
+                            *slot = Stmt::Expr(Expr::String(String::new()), u32::MAX);
                         }
                     }
                 } else {
@@ -1660,10 +1660,10 @@ impl<'a> Parser<'a> {
                         *in_directive_prologue = false;
                     }
                     let inner = std::mem::take(s);
-                    *stmt = Stmt::Expr(Expr::Sequence(vec![Expr::String(inner)]));
+                    *stmt = Stmt::Expr(Expr::Sequence(vec![Expr::String(inner)]), u32::MAX);
                 }
             }
-            Stmt::Expr(Expr::String(_)) => {}
+            Stmt::Expr(Expr::String(_), _) => {}
             _ => *in_directive_prologue = false,
         }
     }
@@ -2174,9 +2174,10 @@ impl<'a> Parser<'a> {
                     "Lexical declaration cannot appear in a single-statement context".into(),
                 ));
             }
+            let start = self.peek_byte_pos();
             let expr = self.parse_expr()?;
             self.eat_semi()?;
-            return Ok(Stmt::Expr(expr));
+            return Ok(Stmt::Expr(expr, start));
         } else if matches!(self.peek(), TokenKind::Const) {
             return Err(EcmaError::SyntaxError(
                 "Lexical declaration cannot appear in a single-statement context".into(),
@@ -2406,9 +2407,10 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Empty)
             }
             _ => {
+                let start = self.peek_byte_pos();
                 let expr = self.parse_expr()?;
                 self.eat_semi()?;
-                Ok(Stmt::Expr(expr))
+                Ok(Stmt::Expr(expr, start))
             }
         }
     }
@@ -2525,8 +2527,9 @@ impl<'a> Parser<'a> {
                 }
             }
             self.validate_pattern_bindings(&pattern)?;
-            let init = if self.eat(&TokenKind::Eq) {
-                Some(self.parse_assign_expr()?)
+            let (init, init_offset) = if self.eat(&TokenKind::Eq) {
+                let off = self.peek_byte_pos();
+                (Some(self.parse_assign_expr()?), off)
             } else if kind == VarKind::Const {
                 return Err(EcmaError::SyntaxError(
                     "Missing initializer in const declaration".into(),
@@ -2536,7 +2539,7 @@ impl<'a> Parser<'a> {
                     "Missing initializer in using declaration".into(),
                 ));
             } else {
-                None
+                (None, u32::MAX)
             };
             if self.is_syntax_only() {
                 let mut bound = Vec::new();
@@ -2553,6 +2556,7 @@ impl<'a> Parser<'a> {
                     kind,
                     pattern,
                     init: init.map(Box::new),
+                    init_offset,
                 });
             }
             if !self.eat(&TokenKind::Comma) {
@@ -3236,6 +3240,7 @@ impl<'a> Parser<'a> {
         if !self.in_function {
             return Err(EcmaError::SyntaxError("Illegal return statement".into()));
         }
+        let kw_pos = self.peek_byte_pos();
         self.advance();
         if matches!(
             self.peek(),
@@ -3243,11 +3248,11 @@ impl<'a> Parser<'a> {
         ) || self.has_newline_before_current()
         {
             self.eat_semi()?;
-            return Ok(Stmt::Return(None));
+            return Ok(Stmt::Return(None, kw_pos));
         }
         let expr = self.parse_expr()?;
         self.eat_semi()?;
-        Ok(Stmt::Return(Some(expr)))
+        Ok(Stmt::Return(Some(expr), kw_pos))
     }
 
     fn parse_throw(&mut self) -> EcmaResult<Stmt> {
@@ -3372,6 +3377,7 @@ impl<'a> Parser<'a> {
         };
         if let Some(var_kind) = kind {
             self.advance();
+            let binding_offset = self.peek_byte_pos();
             let pattern = self.parse_pattern()?;
             if matches!(var_kind, VarKind::Let | VarKind::Const) {
                 let mut bound = Vec::new();
@@ -3427,6 +3433,7 @@ impl<'a> Parser<'a> {
                     }
                     return Ok(Stmt::Empty);
                 }
+                let iterable_offset = self.peek_byte_pos();
                 let iterable = self.parse_assign_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
@@ -3437,6 +3444,8 @@ impl<'a> Parser<'a> {
                     iterable,
                     body,
                     is_await,
+                    iterable_offset,
+                    binding_offset,
                 })));
             }
             if self.eat(&TokenKind::In) {
@@ -3587,11 +3596,13 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::IdentEsc(_))
             && matches!(self.peek_at(1), TokenKind::Of | TokenKind::In)
         {
+            let binding_offset = self.peek_byte_pos();
             let name = self.expect_ident()?;
             if self.is_syntax_only() {
                 self.record_syntax_ident(&name);
             }
             if self.eat(&TokenKind::Of) {
+                let iterable_offset = self.peek_byte_pos();
                 let iterable = self.parse_assign_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
@@ -3601,6 +3612,8 @@ impl<'a> Parser<'a> {
                     iterable,
                     body,
                     is_await,
+                    iterable_offset,
+                    binding_offset,
                 })));
             }
             self.expect(&TokenKind::In)?;
@@ -3678,20 +3691,28 @@ impl<'a> Parser<'a> {
                 iterable,
                 body: Box::new(body),
                 is_await,
+                iterable_offset: u32::MAX,
+                binding_offset: u32::MAX,
             }));
         }
         let tmp = "\0for_lhs".to_string();
-        let assign = Stmt::Expr(Expr::Assign {
-            op: AssignOp::Assign,
-            target: Box::new(lhs),
-            value: Box::new(Expr::Ident(tmp.clone())),
-        });
+        let assign = Stmt::Expr(
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target: Box::new(lhs),
+                value: Box::new(Expr::Ident(tmp.clone())),
+                offset: u32::MAX,
+            },
+            u32::MAX,
+        );
         Stmt::ForOf(Box::new(ForOfStmt {
             kind: Some(VarKind::Const),
             pattern: Pattern::Ident(tmp),
             iterable,
             body: Box::new(Stmt::Block(vec![assign, body])),
             is_await,
+            iterable_offset: u32::MAX,
+            binding_offset: u32::MAX,
         }))
     }
 
@@ -3705,11 +3726,15 @@ impl<'a> Parser<'a> {
             }));
         }
         let tmp = "\0for_lhs".to_string();
-        let assign = Stmt::Expr(Expr::Assign {
-            op: AssignOp::Assign,
-            target: Box::new(lhs),
-            value: Box::new(Expr::Ident(tmp.clone())),
-        });
+        let assign = Stmt::Expr(
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target: Box::new(lhs),
+                value: Box::new(Expr::Ident(tmp.clone())),
+                offset: u32::MAX,
+            },
+            u32::MAX,
+        );
         Stmt::ForIn(Box::new(ForInStmt {
             kind: Some(VarKind::Const),
             pattern: Pattern::Ident(tmp),
@@ -3859,6 +3884,7 @@ impl<'a> Parser<'a> {
                             kind: VarKind::Let,
                             pattern: pat,
                             init: Some(Box::new(Expr::Ident(temp_name.clone()))),
+                            init_offset: u32::MAX,
                         },
                         Stmt::Block(body),
                     ];
@@ -4786,6 +4812,7 @@ fn pat_contains(pat: &Pattern, check: InitCheck) -> bool {
                 computed,
                 pattern,
                 default,
+                ..
             } => {
                 (*computed && expr_contains(key, check))
                     || pat_contains(pattern, check)
@@ -4810,7 +4837,7 @@ fn node_contains(expr: &Expr, check: InitCheck) -> bool {
     match expr {
         Expr::Ident(name) => matches!(check, InitCheck::Arguments) && name == "arguments",
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            ArrayElem::Value(v) | ArrayElem::Spread(v) => expr_contains(v, check),
+            ArrayElem::Value(v) | ArrayElem::Spread(v, _) => expr_contains(v, check),
             ArrayElem::Hole => false,
         }),
         Expr::Object(props) => props.iter().any(|prop| match prop {
@@ -4836,7 +4863,9 @@ fn node_contains(expr: &Expr, check: InitCheck) -> bool {
             }
         }
         Expr::Class(c) => class_contains(c, check),
-        Expr::Await(arg) => matches!(check, InitCheck::AwaitExpr) || expr_contains(arg, check),
+        Expr::Await { arg, .. } => {
+            matches!(check, InitCheck::AwaitExpr) || expr_contains(arg, check)
+        }
         Expr::Unary { arg, .. }
         | Expr::Update { target: arg, .. }
         | Expr::DynamicImport { spec: arg, .. } => expr_contains(arg, check),
@@ -4888,8 +4917,8 @@ fn class_contains(c: &ClassDecl, check: InitCheck) -> bool {
 
 fn stmt_contains(stmt: &Stmt, check: InitCheck) -> bool {
     match stmt {
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_contains(e, check),
-        Stmt::Return(e) => e.as_ref().is_some_and(|e| expr_contains(e, check)),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_contains(e, check),
+        Stmt::Return(e, _) => e.as_ref().is_some_and(|e| expr_contains(e, check)),
         Stmt::Block(stmts) | Stmt::VarDeclList(stmts) => {
             stmts.iter().any(|s| stmt_contains(s, check))
         }
@@ -4979,8 +5008,8 @@ fn validate_private_names_stmt<'a>(
 ) -> EcmaResult<()> {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => Ok(()),
-        Stmt::Expr(e) | Stmt::Throw(e) => validate_private_names_expr(e, scopes),
-        Stmt::Return(e) => {
+        Stmt::Expr(e, _) | Stmt::Throw(e) => validate_private_names_expr(e, scopes),
+        Stmt::Return(e, _) => {
             if let Some(expr) = e {
                 validate_private_names_expr(expr, scopes)?;
             }
@@ -5163,6 +5192,7 @@ fn validate_private_names_pat<'a>(
                     computed,
                     pattern,
                     default,
+                    ..
                 } = prop
                 {
                     if *computed {
@@ -5210,7 +5240,7 @@ fn validate_private_names_node<'a>(
         | Expr::ImportMeta => Ok(()),
         Expr::Array(elems) => {
             for elem in elems {
-                if let ArrayElem::Value(e) | ArrayElem::Spread(e) = elem {
+                if let ArrayElem::Value(e) | ArrayElem::Spread(e, _) = elem {
                     validate_private_names_expr(e, scopes)?;
                 }
             }
@@ -5262,7 +5292,7 @@ fn validate_private_names_node<'a>(
         Expr::Class(c) => validate_private_names_class(c, scopes),
         Expr::Unary { arg, .. }
         | Expr::Update { target: arg, .. }
-        | Expr::Await(arg)
+        | Expr::Await { arg, .. }
         | Expr::DynamicImport { spec: arg, .. } => validate_private_names_expr(arg, scopes),
         Expr::Yield { arg, .. } => {
             if let Some(a) = arg {

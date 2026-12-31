@@ -218,7 +218,9 @@ run();
     assert_eq!(lines[0], "Error: async-boom");
     assert_eq!(lines[1], "    at step (async.js:3:9)");
     assert!(
-        lines.iter().any(|l| l.starts_with("    at async run (async.js:")),
+        lines
+            .iter()
+            .any(|l| l.starts_with("    at async run (async.js:")),
         "expected awaited async caller frame:\n{out}"
     );
 }
@@ -262,7 +264,11 @@ console.log(res[0]);
         "cb frame missing:\n{out}"
     );
     assert!(
-        out.contains("    at cb.js:4:13"),
+        out.contains("    at Array.map (<anonymous>)"),
+        "Array.map frame missing:\n{out}"
+    );
+    assert!(
+        out.contains("    at cb.js:4:17"),
         "top frame missing:\n{out}"
     );
 }

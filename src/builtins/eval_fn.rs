@@ -9,6 +9,14 @@ use crate::vm::{DirectEvalCtx, NativeCallable, Vm};
 /// Installs global `eval` and `Function` onto `vm`.
 pub(crate) fn install(vm: &mut Vm) -> EcmaResult<()> {
     let eval_fn = vm.alloc_builtin(global_eval)?;
+    if let Some(fh) = eval_fn.as_handle() {
+        let bag = vm.resolve_prop_target(fh)?;
+        let meta_desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+        let name_val = vm.heap.alloc_string("eval")?;
+        let _ = vm
+            .heap
+            .define_property(bag, "name", name_val, meta_desc, &mut vm.shapes)?;
+    }
     vm.cur_realm.globals.insert("eval".into(), eval_fn);
 
     let func_ctor = if let Some(fn_proto) = vm.cur_realm.function_proto {

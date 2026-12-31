@@ -921,6 +921,9 @@ pub struct Compiler {
     pub(super) source: Option<std::sync::Arc<str>>,
     /// Deterministic compilation work-step counter for scaling tests.
     pub(super) work_steps: Cell<usize>,
+    /// Temporary `(local_name, class_offset)` while compiling a base class constructor
+    /// whose instance fields live in `<instance_members_initializer>`.
+    pub(super) pending_ctor_field_init: Option<(String, u32)>,
 }
 
 /// Builds the capture-hint cache key for a function AST node.
@@ -1054,6 +1057,7 @@ impl Compiler {
             precompiled: None,
             source,
             work_steps: Cell::new(0),
+            pending_ctor_field_init: None,
         };
         let mut plan = CapturePlan::default();
         for _ in 0..MAX_CAPTURE_PASSES {
@@ -1243,8 +1247,11 @@ impl Compiler {
                 compiler.compile_script_stmt(stmt, result_reg)?;
             } else if !compiler.cur()?.is_async
                 && i + 1 == len
-                && let Stmt::Expr(expr) = stmt
+                && let Stmt::Expr(expr, offset) = stmt
             {
+                if *offset != u32::MAX && matches!(expr, Expr::Ident(_)) {
+                    compiler.cur_mut()?.record_offset(*offset);
+                }
                 compiler.compile_expr(expr, result_reg)?;
             } else {
                 compiler.compile_stmt(stmt)?;
@@ -1260,7 +1267,12 @@ impl Compiler {
 
     pub(super) fn compile_script_stmt(&mut self, stmt: &Stmt, result_reg: u16) -> EcmaResult<()> {
         match stmt {
-            Stmt::Expr(expr) => self.compile_expr(expr, result_reg),
+            Stmt::Expr(expr, offset) => {
+                if *offset != u32::MAX && matches!(expr, Expr::Ident(_)) {
+                    self.cur_mut()?.record_offset(*offset);
+                }
+                self.compile_expr(expr, result_reg)
+            }
             Stmt::If {
                 cond,
                 then_branch,
@@ -1296,6 +1308,8 @@ impl Compiler {
                 &fo.iterable,
                 &fo.body,
                 fo.is_await,
+                fo.iterable_offset,
+                fo.binding_offset,
                 Some(result_reg),
             ),
             Stmt::ForIn(fi) => self.compile_for_in_with_result(
@@ -3045,7 +3059,7 @@ impl Compiler {
 pub(super) fn has_use_strict_directive(stmts: &[Stmt]) -> bool {
     for stmt in stmts {
         match stmt {
-            Stmt::Expr(Expr::String(s)) => {
+            Stmt::Expr(Expr::String(s), _) => {
                 if s == "use strict" {
                     return true;
                 }
@@ -3068,8 +3082,8 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
         Stmt::Function(_) | Stmt::Class(_) => false,
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_await(e),
-        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_await),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_has_await(e),
+        Stmt::Return(opt, _) => opt.as_ref().is_some_and(expr_has_await),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => has_top_level_await(ss),
         Stmt::VarDecl { init, .. } => init.as_deref().is_some_and(expr_has_await),
         Stmt::Labeled { body, .. } => stmt_has_await(body),
@@ -3127,7 +3141,7 @@ fn expr_has_await(expr: &Expr) -> bool {
 /// Checks one node of a chain, without its chain child.
 fn node_has_await(expr: &Expr) -> bool {
     match expr {
-        Expr::Await(_) => true,
+        Expr::Await { .. } => true,
         Expr::Function(_) | Expr::Class(_) => false,
         Expr::Number(_)
         | Expr::BigInt(_)
@@ -3142,7 +3156,9 @@ fn node_has_await(expr: &Expr) -> bool {
         | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => expr_has_await(x),
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
+                expr_has_await(x)
+            }
             crate::ast::ArrayElem::Hole => false,
         }),
         Expr::Object(props) => props.iter().any(|p| match p {
@@ -3259,9 +3275,9 @@ fn stmt_binds_name(stmt: &Stmt, name: &str) -> bool {
         | Stmt::Break(_)
         | Stmt::Continue(_)
         | Stmt::Import(_)
-        | Stmt::Expr(_)
+        | Stmt::Expr(..)
         | Stmt::Throw(_)
-        | Stmt::Return(_) => false,
+        | Stmt::Return(..) => false,
         Stmt::VarDecl { pattern, .. } => pattern_binds_name(pattern, name),
         Stmt::VarDeclList(ss) | Stmt::Block(ss) => stmts_bind_name(ss, name),
         Stmt::Function(f) => f.name.as_deref() == Some(name),
@@ -3341,6 +3357,7 @@ fn pattern_mutates_any(pattern: &Pattern, names: &HashSet<&str>) -> bool {
                 computed,
                 pattern,
                 default,
+                ..
             } => {
                 (*computed && expr_mutates_any(key, names))
                     || pattern_mutates_any(pattern, names)
@@ -3382,13 +3399,14 @@ fn var_binds_any(kind: Option<VarKind>, pattern: &Pattern, names: &HashSet<&str>
 fn stmt_mutates_any(stmt: &Stmt, names: &HashSet<&str>) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_mutates_any(e, names),
-        Stmt::Return(opt) => opt.as_ref().is_some_and(|e| expr_mutates_any(e, names)),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_mutates_any(e, names),
+        Stmt::Return(opt, _) => opt.as_ref().is_some_and(|e| expr_mutates_any(e, names)),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_mutate_any(ss, names),
         Stmt::VarDecl {
             kind,
             pattern,
             init,
+            ..
         } => {
             pattern_mutates_any(pattern, names)
                 || init.as_deref().is_some_and(|e| {
@@ -3480,7 +3498,7 @@ fn target_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
     match expr {
         Expr::Ident(n) => names.contains(n.as_str()),
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
                 target_mutates_any(x, names)
             }
             crate::ast::ArrayElem::Hole => false,
@@ -3529,7 +3547,7 @@ fn expr_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
         }
         Expr::Class(c) => class_mutates_any(c, names),
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
                 expr_mutates_any(x, names)
             }
             crate::ast::ArrayElem::Hole => false,
@@ -3583,7 +3601,7 @@ fn expr_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
                 })
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(|e| expr_mutates_any(e, names)),
-        Expr::Await(e) => expr_mutates_any(e, names),
+        Expr::Await { arg: e, .. } => expr_mutates_any(e, names),
         Expr::DynamicImport { spec, options, .. } => {
             expr_mutates_any(spec, names)
                 || options
@@ -3610,6 +3628,7 @@ fn pattern_escapes_arguments(pattern: &Pattern) -> bool {
                 computed,
                 pattern,
                 default,
+                ..
             } => {
                 (*computed && expr_escapes_arguments(key))
                     || pattern_escapes_arguments(pattern)
@@ -3634,8 +3653,8 @@ fn stmt_escapes_arguments(stmt: &Stmt) -> bool {
                     .iter()
                     .any(|f| f.computed_key.as_ref().is_some_and(expr_escapes_arguments))
         }
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_escapes_arguments(e),
-        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_escapes_arguments),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_escapes_arguments(e),
+        Stmt::Return(opt, _) => opt.as_ref().is_some_and(expr_escapes_arguments),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_escape_arguments(ss),
         Stmt::VarDecl { pattern, init, .. } => {
             pattern_escapes_arguments(pattern)
@@ -3748,7 +3767,7 @@ pub(super) fn match_slice_call_arguments<'a>(
         crate::ast::CallArg::Value(
             Expr::Number(_) | Expr::String(_) | Expr::Bool(_) | Expr::Null,
         ) => true,
-        crate::ast::CallArg::Value(Expr::Unary { op, arg }) => {
+        crate::ast::CallArg::Value(Expr::Unary { op, arg, .. }) => {
             matches!(op, crate::ast::UnaryOp::Neg | crate::ast::UnaryOp::Pos)
                 && matches!(arg.as_ref(), Expr::Number(_))
         }
@@ -3806,11 +3825,11 @@ fn stmt_has_with(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::With { .. } => true,
         Stmt::Empty
-        | Stmt::Expr(_)
+        | Stmt::Expr(..)
         | Stmt::VarDecl { .. }
         | Stmt::Function(_)
         | Stmt::Class(_)
-        | Stmt::Return(_)
+        | Stmt::Return(..)
         | Stmt::Throw(_)
         | Stmt::Break(_)
         | Stmt::Continue(_)
@@ -3861,8 +3880,8 @@ fn stmt_escapes_rest_forward(stmt: &Stmt, name: &str) -> bool {
             expr_mentions_ident_mode(object, name, true)
                 || stmt_mentions_ident_mode(body, name, true)
         }
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_escapes_rest_forward(e, name),
-        Stmt::Return(opt) => opt
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_escapes_rest_forward(e, name),
+        Stmt::Return(opt, _) => opt
             .as_ref()
             .is_some_and(|e| expr_escapes_rest_forward(e, name)),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_escape_rest_forward(ss, name),
@@ -4043,6 +4062,7 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
         Expr::Unary {
             op: crate::ast::UnaryOp::Delete,
             arg,
+            ..
         } => target_escapes_arguments(arg),
         // Inner arrow functions capture enclosing `arguments`.
         Expr::Function(f) => {
@@ -4064,7 +4084,7 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
                     .any(|f| f.computed_key.as_ref().is_some_and(expr_escapes_arguments))
         }
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
                 expr_escapes_arguments(x)
             }
             crate::ast::ArrayElem::Hole => false,
@@ -4108,7 +4128,7 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
                 })
         }
         Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_escapes_arguments),
-        Expr::Await(e) => expr_escapes_arguments(e),
+        Expr::Await { arg: e, .. } => expr_escapes_arguments(e),
         Expr::DynamicImport { spec, options, .. } => {
             expr_escapes_arguments(spec) || options.as_deref().is_some_and(expr_escapes_arguments)
         }
@@ -4175,6 +4195,7 @@ fn pattern_mentions_ident_mode(
                 computed,
                 pattern,
                 default,
+                ..
             } => {
                 (*computed && expr_mentions_ident_mode(key, name, include_non_arrow))
                     || default
@@ -4232,8 +4253,8 @@ fn stmt_mentions_ident_mode(stmt: &Stmt, name: &str, include_non_arrow: bool) ->
                     }))
         }
         Stmt::Class(c) => class_mentions_ident_mode(c, name, include_non_arrow),
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_mentions_ident_mode(e, name, include_non_arrow),
-        Stmt::Return(opt) => opt
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_mentions_ident_mode(e, name, include_non_arrow),
+        Stmt::Return(opt, _) => opt
             .as_ref()
             .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow)),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => {
@@ -4360,7 +4381,7 @@ fn node_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) ->
         | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
                 expr_mentions_ident_mode(x, name, include_non_arrow)
             }
             crate::ast::ArrayElem::Hole => false,
@@ -4426,7 +4447,7 @@ fn node_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) ->
         Expr::Yield { arg, .. } => arg
             .as_deref()
             .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow)),
-        Expr::Await(e) => expr_mentions_ident_mode(e, name, include_non_arrow),
+        Expr::Await { arg: e, .. } => expr_mentions_ident_mode(e, name, include_non_arrow),
         Expr::DynamicImport {
             spec: e, options, ..
         } => {
@@ -4614,9 +4635,9 @@ fn bind_hoisted_vars_in_stmt<'a>(
         Stmt::Function(_)
         | Stmt::VarDecl { .. }
         | Stmt::Empty
-        | Stmt::Expr(_)
+        | Stmt::Expr(..)
         | Stmt::Class(_)
-        | Stmt::Return(_)
+        | Stmt::Return(..)
         | Stmt::Throw(_)
         | Stmt::Break(_)
         | Stmt::Continue(_)
@@ -4702,8 +4723,8 @@ fn collect_stmt_free_idents<'a>(
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => true,
         Stmt::With { .. } | Stmt::Class(_) | Stmt::Import(_) | Stmt::Export(_) => false,
         Stmt::Function(f) => collect_func_free_idents(f, bound, seen, out),
-        Stmt::Expr(e) | Stmt::Throw(e) => collect_expr_free_idents(e, bound, seen, out),
-        Stmt::Return(opt) => opt
+        Stmt::Expr(e, _) | Stmt::Throw(e) => collect_expr_free_idents(e, bound, seen, out),
+        Stmt::Return(opt, _) => opt
             .as_ref()
             .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out)),
         Stmt::Block(ss) => collect_scoped_stmts_free_idents(ss, None, bound, seen, out),
@@ -4920,7 +4941,7 @@ fn collect_node_free_idents<'a>(
         | Expr::ImportMeta => true,
         Expr::Function(f) => collect_func_free_idents(f, bound, seen, out),
         Expr::Array(elems) => elems.iter().all(|e| match e {
-            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x) => {
+            crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
                 collect_expr_free_idents(x, bound, seen, out)
             }
             crate::ast::ArrayElem::Hole => true,
@@ -4980,7 +5001,7 @@ fn collect_node_free_idents<'a>(
         Expr::Yield { arg, .. } => arg
             .as_deref()
             .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out)),
-        Expr::Await(e) => collect_expr_free_idents(e, bound, seen, out),
+        Expr::Await { arg: e, .. } => collect_expr_free_idents(e, bound, seen, out),
     }
 }
 
@@ -5006,6 +5027,7 @@ fn collect_pattern_free_idents<'a>(
                 computed,
                 pattern,
                 default,
+                ..
             } => {
                 (!*computed || collect_expr_free_idents(key, bound, seen, out))
                     && collect_pattern_free_idents(pattern, bound, seen, out)

@@ -60,6 +60,8 @@ pub enum ObjectPatProp {
         pattern: Pattern,
         /// Optional default value expression.
         default: Option<Expr>,
+        /// Byte offset of the property key in source (`u32::MAX` if synthetic).
+        offset: u32,
     },
     /// Rest property `...others` capturing remaining enumerable own keys.
     Rest(String),
@@ -264,6 +266,10 @@ pub struct ForOfStmt {
     pub body: Box<Stmt>,
     /// Whether this is a `for await..of` loop.
     pub is_await: bool,
+    /// Byte offset of the iterable expression in source (`u32::MAX` if synthetic).
+    pub iterable_offset: u32,
+    /// Byte offset of the binding pattern start in source (`u32::MAX` if synthetic).
+    pub binding_offset: u32,
 }
 
 /// `for (k in object) body` statement.
@@ -293,8 +299,8 @@ pub enum ForInit {
 pub enum Stmt {
     /// Empty statement `;`.
     Empty,
-    /// Expression statement.
-    Expr(Expr),
+    /// Expression statement with start byte offset (`u32::MAX` if synthetic).
+    Expr(Expr, u32),
     /// Block statement `{ ... }`.
     Block(Vec<Stmt>),
     /// Comma-separated variable declaration list in the enclosing scope (no block scope).
@@ -307,13 +313,15 @@ pub enum Stmt {
         pattern: Pattern,
         /// Optional initializer expression.
         init: Option<Box<Expr>>,
+        /// Byte offset of the initializer expression (`u32::MAX` if absent or synthetic).
+        init_offset: u32,
     },
     /// Function declaration.
     Function(Box<FuncDecl>),
     /// Class declaration.
     Class(Box<ClassDecl>),
-    /// `return expr?`
-    Return(Option<Expr>),
+    /// `return expr?` with keyword start byte offset (`u32::MAX` if synthetic).
+    Return(Option<Expr>, u32),
     /// `throw expr`
     Throw(Expr),
     /// `break label?`
@@ -582,8 +590,8 @@ pub enum ObjectProp {
 pub enum ArrayElem {
     /// Regular element expression.
     Value(Expr),
-    /// Spread element `...expr`.
-    Spread(Expr),
+    /// Spread element `...expr` with byte offset of the operand expression.
+    Spread(Expr, u32),
     /// Elided sparse hole (e.g. `[, 1]`).
     Hole,
 }
@@ -774,10 +782,13 @@ impl Expr {
                 args: args.clone(),
                 offset: *offset,
             },
-            Self::Binary { op, right, .. } => Self::Binary {
+            Self::Binary {
+                op, right, offset, ..
+            } => Self::Binary {
                 op: *op,
                 left: child,
                 right: right.clone(),
+                offset: *offset,
             },
             other => other.clone(),
         }
@@ -854,6 +865,8 @@ pub enum Expr {
         op: UnaryOp,
         /// Operand expression.
         arg: Box<Expr>,
+        /// Byte offset of the operator token in source (`u32::MAX` if synthetic).
+        offset: u32,
     },
     /// Prefix/postfix increment or decrement.
     Update {
@@ -863,6 +876,8 @@ pub enum Expr {
         increment: bool,
         /// `true` for prefix (`++x`), `false` for postfix (`x++`).
         prefix: bool,
+        /// Byte offset of the operator or target start in source (`u32::MAX` if synthetic).
+        offset: u32,
     },
     /// Binary expression.
     Binary {
@@ -872,6 +887,8 @@ pub enum Expr {
         left: Link,
         /// Right-hand side.
         right: Box<Expr>,
+        /// Byte offset of the operator token in source (`u32::MAX` if synthetic).
+        offset: u32,
     },
     /// Private brand check `#name in object`.
     HasPrivate {
@@ -897,6 +914,8 @@ pub enum Expr {
         target: Box<Expr>,
         /// Value expression.
         value: Box<Expr>,
+        /// Byte offset of `=` (simple assign) or target start (compound assign) (`u32::MAX` if synthetic).
+        offset: u32,
     },
     /// Optional chain wrapper (`a?.b.c()`, `delete a?.b.c`).
     ///
@@ -945,7 +964,12 @@ pub enum Expr {
         offset: u32,
     },
     /// `await expr`.
-    Await(Box<Expr>),
+    Await {
+        /// Awaited operand expression.
+        arg: Box<Expr>,
+        /// Byte offset of the `await` keyword in source (`u32::MAX` if synthetic).
+        offset: u32,
+    },
     /// `yield expr` or `yield* expr`.
     Yield {
         /// Optional yielded expression.

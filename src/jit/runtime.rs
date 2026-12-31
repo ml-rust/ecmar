@@ -6812,8 +6812,22 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
                     }
                     Ok(SINGLE_OP_BAILOUT)
                 }
-                Ok(false) => Err(err),
-                Err(handler_err) => Err(handler_err),
+                Ok(false) => {
+                    // SAFETY: `ctx` remains valid; record throwing PC so `handle_jit_error`
+                    // does not overwrite the captured frame PC with 0.
+                    unsafe {
+                        (*ctx).resume_pc = pc;
+                    }
+                    Err(err)
+                }
+                Err(handler_err) => {
+                    // SAFETY: `ctx` remains valid; record throwing PC so `handle_jit_error`
+                    // does not overwrite the captured frame PC with 0.
+                    unsafe {
+                        (*ctx).resume_pc = pc;
+                    }
+                    Err(handler_err)
+                }
             },
         }
     })

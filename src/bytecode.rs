@@ -1487,6 +1487,8 @@ impl ScriptOrigin {
 pub struct FunctionProto {
     /// Optional function name for debugging/errors.
     pub name: Option<String>,
+    /// Optional stack-trace-only inferred display name (e.g., `q.k`, `K.zed`, `a`).
+    pub display_name: Option<String>,
     /// Number of named formal parameters (excluding rest).
     pub param_count: u16,
     /// Whether the final parameter is a `...rest` parameter.
@@ -1594,6 +1596,7 @@ impl Default for FunctionProto {
     fn default() -> Self {
         Self {
             name: None,
+            display_name: None,
             param_count: 0,
             has_rest: false,
             reg_count: 0,
@@ -2003,6 +2006,7 @@ impl FunctionProto {
             } else {
                 None
             },
+            display_name: self.display_name.clone(),
             param_count: self.param_count,
             has_rest: self.has_rest,
             reg_count: self.reg_count,

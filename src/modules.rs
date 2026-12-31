@@ -4178,8 +4178,8 @@ fn stmt_has_await(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
         Stmt::Function(_) | Stmt::Class(_) => false,
-        Stmt::Expr(e) | Stmt::Throw(e) => expr_has_await(e),
-        Stmt::Return(opt) => opt.as_ref().is_some_and(expr_has_await),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_has_await(e),
+        Stmt::Return(opt, _) => opt.as_ref().is_some_and(expr_has_await),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => has_top_level_await(ss),
         Stmt::VarDecl { init, .. } => init.as_deref().is_some_and(expr_has_await),
         Stmt::Labeled { body, .. } => stmt_has_await(body),
@@ -4237,7 +4237,7 @@ fn expr_has_await(expr: &crate::ast::Expr) -> bool {
 fn node_has_await(expr: &crate::ast::Expr) -> bool {
     use crate::ast::{ArrayElem, CallArg, Expr, ObjectProp};
     match expr {
-        Expr::Await(_) => true,
+        Expr::Await { .. } => true,
         Expr::Function(_) | Expr::Class(_) => false,
         Expr::Number(_)
         | Expr::BigInt(_)
@@ -4252,7 +4252,7 @@ fn node_has_await(expr: &crate::ast::Expr) -> bool {
         | Expr::TemplateObject(_)
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
-            ArrayElem::Value(x) | ArrayElem::Spread(x) => expr_has_await(x),
+            ArrayElem::Value(x) | ArrayElem::Spread(x, _) => expr_has_await(x),
             ArrayElem::Hole => false,
         }),
         Expr::Object(props) => props.iter().any(|p| match p {

@@ -352,6 +352,9 @@ impl Compiler {
         let j_ok = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
         let err_pc = self.cur()?.code.len() as u32;
         self.cur_mut()?.patch_jump(j_nullish, err_pc);
+        if let Some(ObjectPatProp::Key { offset, .. }) = props.first() {
+            self.cur_mut()?.record_offset(*offset);
+        }
         let msg_idx = self
             .cur_mut()?
             .add_string_const("Cannot destructure null or undefined")?;
@@ -381,7 +384,9 @@ impl Compiler {
                     computed,
                     pattern,
                     default,
+                    offset,
                 } => {
+                    self.cur_mut()?.record_offset(*offset);
                     let val_reg = match val_scratch {
                         Some(r) => r,
                         None => {
