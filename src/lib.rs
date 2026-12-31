@@ -66,6 +66,7 @@ pub mod value;
 pub mod vm;
 
 pub use atom::{Atom, AtomTable, PropertyKey};
+pub use bytecode::ScriptOrigin;
 pub use error::{EcmaError, EcmaResult, EvalPhase};
 pub use heap::{
     DEFAULT_MAX_HEAP_BYTES, Heap, HeapObject, JsObject, NativeFnId, RetainEdge, RetainEdgeKind,

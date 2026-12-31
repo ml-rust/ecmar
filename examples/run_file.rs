@@ -1,12 +1,13 @@
 //! Run one trusted JavaScript file, print its console messages and its last value.
-use ecmar::{JsValue, PropertyAttributes, Realm, VmConfig};
+use ecmar::{JsValue, PropertyAttributes, Realm, ScriptOrigin, VmConfig};
 use std::{env, error::Error, fs};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = env::args_os()
         .nth(1)
         .ok_or("usage: cargo run --example run_file -- path/to/script.js")?;
-    let source = fs::read_to_string(path)?;
+    let path_str = path.to_string_lossy().into_owned();
+    let source = fs::read_to_string(&path)?;
     let mut cfg = VmConfig::default();
     if env::var_os("SYNC").is_some() {
         cfg.sync_jit = true;
@@ -67,7 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map(|value| realm.format_value(value))
     } else {
         realm
-            .eval_shared(std::sync::Arc::from(source))
+            .eval_shared_with_origin(std::sync::Arc::from(source), ScriptOrigin::new(path_str))
             .map(|value| realm.format_value(value))
     };
     let outcome = result.and_then(|value| {

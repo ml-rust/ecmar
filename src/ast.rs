@@ -737,27 +737,42 @@ impl Expr {
         match self {
             Self::OptionalChain(_) => Self::OptionalChain(child),
             Self::Member {
-                property, optional, ..
+                property,
+                optional,
+                offset,
+                ..
             } => Self::Member {
                 object: child,
                 property: property.clone(),
                 optional: *optional,
+                offset: *offset,
             },
             Self::Index {
-                index, optional, ..
+                index,
+                optional,
+                offset,
+                ..
             } => Self::Index {
                 object: child,
                 index: index.clone(),
                 optional: *optional,
+                offset: *offset,
             },
-            Self::Call { args, optional, .. } => Self::Call {
+            Self::Call {
+                args,
+                optional,
+                offset,
+                ..
+            } => Self::Call {
                 callee: child,
                 args: args.clone(),
                 optional: *optional,
+                offset: *offset,
             },
-            Self::New { args, .. } => Self::New {
+            Self::New { args, offset, .. } => Self::New {
                 callee: child,
                 args: args.clone(),
+                offset: *offset,
             },
             Self::Binary { op, right, .. } => Self::Binary {
                 op: *op,
@@ -895,6 +910,8 @@ pub enum Expr {
         property: String,
         /// Whether this uses optional chaining (`?.`).
         optional: bool,
+        /// Byte offset in the original source text (`u32::MAX` if synthetic).
+        offset: u32,
     },
     /// Computed property access `obj[key]` (or `obj?.[key]`).
     Index {
@@ -904,6 +921,8 @@ pub enum Expr {
         index: Box<Expr>,
         /// Whether this uses optional chaining (`?.`).
         optional: bool,
+        /// Byte offset in the original source text (`u32::MAX` if synthetic).
+        offset: u32,
     },
     /// Function or method call `callee(args...)`.
     Call {
@@ -913,6 +932,8 @@ pub enum Expr {
         args: Vec<CallArg>,
         /// Whether this uses optional chaining (`?.()`).
         optional: bool,
+        /// Byte offset in the original source text (`u32::MAX` if synthetic).
+        offset: u32,
     },
     /// Constructor invocation `new callee(args...)`.
     New {
@@ -920,6 +941,8 @@ pub enum Expr {
         callee: Link,
         /// Constructor arguments.
         args: Vec<CallArg>,
+        /// Byte offset in the original source text (`u32::MAX` if synthetic).
+        offset: u32,
     },
     /// `await expr`.
     Await(Box<Expr>),

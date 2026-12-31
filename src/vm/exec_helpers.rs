@@ -10016,6 +10016,9 @@ impl Vm {
             None
         };
         let mut frame = Frame::new(proto_id, 0, reg_count as usize, this_val);
+        if !new_target.is_undefined() {
+            frame.flags |= crate::vm::FRAME_CONSTRUCT;
+        }
         if is_derived_ctor {
             frame.flags |= FRAME_DERIVED_CTOR;
         }
@@ -11336,6 +11339,7 @@ impl Vm {
             context_bits,
             fast_status: 0,
             deopt_site_id: u32::MAX,
+            active_compiled: std::ptr::null(),
             pending_error: None,
             baseline_osr_budget: u64::MAX,
             arena_base,

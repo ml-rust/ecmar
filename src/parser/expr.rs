@@ -601,6 +601,7 @@ impl<'a> Parser<'a> {
                 optional: false,
                 callee,
                 args,
+                ..
             } if !in_pattern
                 && !self.is_strict
                 && !matches!(callee.as_ref(), Expr::Super)
@@ -1165,6 +1166,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_new_expr(&mut self) -> EcmaResult<Expr> {
+        let new_pos = self.peek_byte_pos();
         if self.eat(&TokenKind::New) {
             if self.eat(&TokenKind::Dot) {
                 let prop = self.expect_ident()?;
@@ -1203,6 +1205,7 @@ impl<'a> Parser<'a> {
             Ok(Expr::New {
                 callee: Link::new(callee),
                 args,
+                offset: new_pos,
             })
         } else {
             self.parse_member_base()
@@ -1210,6 +1213,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_left_hand_expr(&mut self) -> EcmaResult<Expr> {
+        let expr_start = self.peek_byte_pos();
         let expr = if matches!(self.peek(), TokenKind::New) {
             self.parse_new_expr()?
         } else {
@@ -1224,14 +1228,14 @@ impl<'a> Parser<'a> {
                 | TokenKind::TemplateNoSub(_)
                 | TokenKind::TemplateHead(_)
         ) {
-            return self.parse_suffixes(expr);
+            return self.parse_suffixes(expr, expr_start);
         }
         Ok(expr)
     }
 
     /// Parses a chain of suffixes in a loop: it does not count toward the depth limit.
     #[inline(never)]
-    fn parse_suffixes(&mut self, mut expr: Expr) -> EcmaResult<Expr> {
+    fn parse_suffixes(&mut self, mut expr: Expr, expr_start: u32) -> EcmaResult<Expr> {
         let mut is_optional = false;
         loop {
             match *self.peek() {
@@ -1256,6 +1260,7 @@ impl<'a> Parser<'a> {
                         callee: Link::new(expr),
                         args,
                         optional: false,
+                        offset: expr_start,
                     };
                 }
                 TokenKind::TemplateHead(idx) => {
@@ -1278,10 +1283,12 @@ impl<'a> Parser<'a> {
                         callee: Link::new(expr),
                         args,
                         optional: false,
+                        offset: expr_start,
                     };
                 }
                 TokenKind::Dot => {
                     self.advance();
+                    let prop_pos = self.peek_byte_pos();
                     let is_super = matches!(expr, Expr::Super)
                         || (self.is_syntax_only() && self.syntax_expr_kind == SE_SUPER);
                     let is_private_prop;
@@ -1327,10 +1334,12 @@ impl<'a> Parser<'a> {
                             object: Link::new(expr),
                             property,
                             optional: false,
+                            offset: prop_pos,
                         };
                     }
                 }
                 TokenKind::LBracket => {
+                    let bracket_pos = self.peek_byte_pos();
                     self.advance();
                     let index = self.with_allow_in(true, |p| p.parse_expr())?;
                     self.expect(&TokenKind::RBracket)?;
@@ -1341,6 +1350,7 @@ impl<'a> Parser<'a> {
                             object: Link::new(expr),
                             index: Box::new(index),
                             optional: false,
+                            offset: bracket_pos,
                         };
                     }
                 }
@@ -1366,11 +1376,13 @@ impl<'a> Parser<'a> {
                             callee: Link::new(expr),
                             args,
                             optional: false,
+                            offset: expr_start,
                         };
                     }
                 }
                 TokenKind::QuestionDot => {
                     is_optional = true;
+                    let qdot_pos = self.peek_byte_pos();
                     self.advance();
                     if matches!(self.peek(), TokenKind::LBracket) {
                         self.advance();
@@ -1383,6 +1395,7 @@ impl<'a> Parser<'a> {
                                 object: Link::new(expr),
                                 index: Box::new(index),
                                 optional: true,
+                                offset: qdot_pos,
                             };
                         }
                     } else if matches!(self.peek(), TokenKind::LParen) {
@@ -1394,9 +1407,11 @@ impl<'a> Parser<'a> {
                                 callee: Link::new(expr),
                                 args,
                                 optional: true,
+                                offset: expr_start,
                             };
                         }
                     } else {
+                        let prop_pos = self.peek_byte_pos();
                         let is_private_prop;
                         let property = match self.peek() {
                             TokenKind::PrivateIdent(s) => {
@@ -1429,6 +1444,7 @@ impl<'a> Parser<'a> {
                                 object: Link::new(expr),
                                 property,
                                 optional: true,
+                                offset: prop_pos,
                             };
                         }
                     }
@@ -1457,6 +1473,7 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 TokenKind::Dot => {
                     self.advance();
+                    let prop_pos = self.peek_byte_pos();
                     let is_super = matches!(expr, Expr::Super)
                         || (self.is_syntax_only() && self.syntax_expr_kind == SE_SUPER);
                     let is_private_prop;
@@ -1501,10 +1518,12 @@ impl<'a> Parser<'a> {
                             object: Link::new(expr),
                             property,
                             optional: false,
+                            offset: prop_pos,
                         };
                     }
                 }
                 TokenKind::LBracket => {
+                    let bracket_pos = self.peek_byte_pos();
                     self.advance();
                     let index = self.with_allow_in(true, |p| p.parse_expr())?;
                     self.expect(&TokenKind::RBracket)?;
@@ -1515,6 +1534,7 @@ impl<'a> Parser<'a> {
                             object: Link::new(expr),
                             index: Box::new(index),
                             optional: false,
+                            offset: bracket_pos,
                         };
                     }
                 }

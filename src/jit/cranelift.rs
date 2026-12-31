@@ -13644,6 +13644,27 @@ fn emit_direct_call_sequence_ext(
         .iconst(state.ptr_ty, std::mem::size_of::<JitFrame>() as i64);
     let jf_off = builder.ins().imul(old_jf_len, jf_stride);
     let jf_entry = builder.ins().iadd(jf_ptr, jf_off);
+    // Update caller's `Frame::ip = pc + 1` so stack traces report the exact call site.
+    let has_caller = builder.ins().icmp_imm_s(IntCC::NotEqual, old_jf_len, 0);
+    let set_caller_ip_blk = builder.create_block();
+    let after_caller_ip_blk = builder.create_block();
+    builder
+        .ins()
+        .brif(has_caller, set_caller_ip_blk, &[], after_caller_ip_blk, &[]);
+    builder.switch_to_block(set_caller_ip_blk);
+    let caller_entry = builder.ins().isub(jf_entry, jf_stride);
+    let caller_ip_v = builder
+        .ins()
+        .iconst(state.ptr_ty, i64::from(pc.saturating_add(1)));
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        caller_ip_v,
+        caller_entry,
+        offset_of!(JitFrame, ip) as i32,
+    );
+    builder.ins().jump(after_caller_ip_blk, &[]);
+    builder.switch_to_block(after_caller_ip_blk);
+
     let target_proto_v32 = if let Some(target_proto_id) = expected_proto_id {
         builder.ins().iconst(types::I32, i64::from(target_proto_id))
     } else {
@@ -13658,7 +13679,14 @@ fn emit_direct_call_sequence_ext(
     let flags_bits = if is_derived_construct {
         i64::from(
             crate::vm::FRAME_JIT
+                | crate::vm::FRAME_CONSTRUCT
                 | crate::vm::FRAME_DERIVED_CTOR
+                | crate::vm::FRAME_NEW_TARGET_IS_CALLEE,
+        )
+    } else if is_construct {
+        i64::from(
+            crate::vm::FRAME_JIT
+                | crate::vm::FRAME_CONSTRUCT
                 | crate::vm::FRAME_NEW_TARGET_IS_CALLEE,
         )
     } else {
@@ -25461,6 +25489,7 @@ mod tests {
             vm: &mut vm,
             frame_idx,
             proto_id,
+            active_compiled: std::ptr::null(),
             realm_index: 0,
             has_error: 0,
             reg_base,
@@ -25950,6 +25979,7 @@ mod tests {
             vm,
             frame_idx,
             proto_id,
+            active_compiled: std::ptr::null(),
             realm_index: 0,
             has_error: 0,
             reg_base,

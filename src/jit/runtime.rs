@@ -202,6 +202,8 @@ pub struct JitContext {
     pub fast_status: i32,
     /// Index into `CompiledNativeFn::deopt_sites` on inlined error/bailout (`u32::MAX` when none).
     pub deopt_site_id: u32,
+    /// Pointer to the active `CompiledNativeFn` while inside `exec_compiled_raw` (null otherwise).
+    pub active_compiled: *const crate::jit::CompiledNativeFn,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
     /// Synthetic iteration budget for Baseline OSR tier-up (`u64::MAX` = unlimited).
@@ -309,6 +311,8 @@ pub struct SavedJitEntry {
     pub fast_status: i32,
     /// Index into `CompiledNativeFn::deopt_sites` on inlined error/bailout (`u32::MAX` when none).
     pub deopt_site_id: u32,
+    /// Pointer to the active `CompiledNativeFn` saved across nested JIT entry.
+    pub active_compiled: *const crate::jit::CompiledNativeFn,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
     /// Synthetic iteration budget for Baseline OSR tier-up (`u64::MAX` = unlimited).
@@ -402,6 +406,7 @@ impl JitContext {
             context_bits: 0,
             fast_status: 0,
             deopt_site_id: u32::MAX,
+            active_compiled: std::ptr::null(),
             pending_error: None,
             baseline_osr_budget: u64::MAX,
             arena_base,
@@ -438,6 +443,7 @@ impl JitContext {
             context_bits: self.context_bits,
             fast_status: self.fast_status,
             deopt_site_id: self.deopt_site_id,
+            active_compiled: self.active_compiled,
             pending_error: self.pending_error.take(),
             baseline_osr_budget: self.baseline_osr_budget,
         }
@@ -462,8 +468,20 @@ impl JitContext {
         self.context_bits = saved.context_bits;
         self.fast_status = saved.fast_status;
         self.deopt_site_id = saved.deopt_site_id;
+        self.active_compiled = saved.active_compiled;
         self.pending_error = saved.pending_error;
         self.baseline_osr_budget = saved.baseline_osr_budget;
+    }
+
+    /// Returns the active [`crate::jit::DeoptSite`] while inside compiled code, if any.
+    #[inline]
+    pub(crate) fn active_deopt_site(&self) -> Option<&crate::jit::DeoptSite> {
+        if self.deopt_site_id == u32::MAX || self.active_compiled.is_null() {
+            return None;
+        }
+        // SAFETY: `active_compiled` is retained in `Vm::jit_retired_code` while `jit_ctx_depth > 0`.
+        let sites = unsafe { (*self.active_compiled).deopt_sites() };
+        sites.get(self.deopt_site_id as usize)
     }
 }
 
@@ -6807,7 +6825,18 @@ pub(crate) fn exec_compiled_raw(
 ) -> (crate::jit::JitOutcome, u32, u32, Option<Vec<u32>>) {
     // SAFETY: Caller guarantees `compiled_ptr` stays alive via `Vm::jit_retired_code`
     // while `Vm::jit_ctx_depth > 0` across `execute_raw` and the deopt lookup below.
+    let prev_compiled = if ctx.is_null() {
+        std::ptr::null()
+    } else {
+        unsafe { std::mem::replace(&mut (*ctx).active_compiled, compiled_ptr) }
+    };
     let outcome = unsafe { (*compiled_ptr).execute_raw(ctx) };
+    if !ctx.is_null() {
+        // SAFETY: `ctx` remains valid after `execute_raw` returns.
+        unsafe {
+            (*ctx).active_compiled = prev_compiled;
+        }
+    }
     let (effective_pc, check_pc, inlined_protos) = match outcome {
         crate::jit::JitOutcome::Error { resume_pc }
         | crate::jit::JitOutcome::Bailout { resume_pc } => {

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use crate::builtins::install_builtins;
+pub use crate::bytecode::ScriptOrigin;
 use crate::error::{EcmaError, EcmaResult, EvalPhase};
 use crate::modules::ModuleLoader;
 use crate::property::{HostCollection, HostData, PropertyAttributes};
@@ -66,6 +67,20 @@ impl Realm {
     /// without copying.
     pub fn eval_shared(&mut self, source: Arc<str>) -> EcmaResult<JsValue> {
         self.vm.eval_source_shared(source)
+    }
+
+    /// Runs a script with an explicit [`ScriptOrigin`] for stack trace locations.
+    pub fn eval_with_origin(&mut self, source: &str, origin: ScriptOrigin) -> EcmaResult<JsValue> {
+        self.vm.eval_with_origin(source, origin)
+    }
+
+    /// Runs a shared script source with an explicit [`ScriptOrigin`] for stack trace locations.
+    pub fn eval_shared_with_origin(
+        &mut self,
+        source: Arc<str>,
+        origin: ScriptOrigin,
+    ) -> EcmaResult<JsValue> {
+        self.vm.eval_shared_with_origin(source, origin)
     }
 
     /// Turns GC stress mode on or off (runs a full GC at every collecting allocation).
@@ -135,6 +150,26 @@ impl Realm {
     /// Evaluates a shared `source` inside realm `id` without copying it into the script cache.
     pub fn eval_in_realm_shared(&mut self, id: RealmId, source: Arc<str>) -> EcmaResult<JsValue> {
         self.vm.eval_in_realm_shared(id, source)
+    }
+
+    /// Evaluates `source` inside realm `id` with an explicit [`ScriptOrigin`].
+    pub fn eval_in_realm_with_origin(
+        &mut self,
+        id: RealmId,
+        source: &str,
+        origin: ScriptOrigin,
+    ) -> EcmaResult<JsValue> {
+        self.vm.eval_in_realm_with_origin(id, source, origin)
+    }
+
+    /// Evaluates a shared `source` inside realm `id` with an explicit [`ScriptOrigin`].
+    pub fn eval_in_realm_shared_with_origin(
+        &mut self,
+        id: RealmId,
+        source: Arc<str>,
+        origin: ScriptOrigin,
+    ) -> EcmaResult<JsValue> {
+        self.vm.eval_in_realm_shared_with_origin(id, source, origin)
     }
 
     /// Evaluates `source` inside realm `id`, reporting the [`EvalPhase`] on failure.

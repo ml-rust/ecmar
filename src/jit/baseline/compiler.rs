@@ -700,6 +700,22 @@ mod x86_64_impl {
     ) -> usize {
         let pos = a.pos();
         a.sub_ri64(Reg::Rsp, 8);
+        // Update caller's `Frame::ip = pc + 1` for accurate stack traces (`rbp` = `pc`).
+        // Uses only scratch registers `rax`, `r10`, `r11` so helper args stay intact.
+        a.mov_rm(Reg::R11, CTX, OFF_FRAME_STACK);
+        a.mov_rm(Reg::Rax, Reg::R11, OFF_FS_LEN);
+        a.test_rr(Reg::Rax, Reg::Rax);
+        let j_no_frame = a.jcc_rel32(Cond::E);
+        a.sub_ri64(Reg::Rax, 1);
+        a.mov_ri32(Reg::R10, SIZE_JIT_FRAME);
+        emit_imul_rr64(a, Reg::Rax, Reg::R10);
+        a.mov_rm(Reg::R11, Reg::R11, OFF_FS_PTR);
+        a.add_rr(Reg::R11, Reg::Rax);
+        a.mov_rr(Reg::Rax, Reg::Rbp);
+        a.add_ri64(Reg::Rax, 1);
+        a.mov_mr(Reg::R11, OFF_JF_IP, Reg::Rax);
+        let has_frame_pos = a.pos();
+        a.patch_rel32(j_no_frame, has_frame_pos);
         a.mov_mr(CTX, OFF_FUEL, FUEL);
         a.mov_rr(Reg::Rdi, CTX);
         a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
@@ -961,6 +977,20 @@ mod x86_64_impl {
         a.mov_ri32(Reg::Rax, u32::MAX);
         a.mov_mr32(Reg::R11, OFF_JF_EXTRAS, Reg::Rax);
         a.mov_mr32(Reg::R11, OFF_JF_CONTEXT, Reg::R9);
+
+        // Update caller's `Frame::ip = pc + 1` for accurate stack traces (`[rsp + 88]` = `pc`).
+        a.mov_rm(Reg::Rax, Reg::Rsp, 0);
+        a.test_rr(Reg::Rax, Reg::Rax);
+        let j_no_caller = a.jcc_rel32(Cond::E);
+        a.mov_rm(Reg::R11, Reg::Rsp, 112);
+        a.mov_rm(Reg::R11, Reg::R11, OFF_FS_PTR);
+        a.mov_rm(Reg::Rax, Reg::Rsp, 80);
+        a.add_rr(Reg::R11, Reg::Rax);
+        a.mov_rm(Reg::Rax, Reg::Rsp, 88);
+        a.add_ri64(Reg::Rax, 1);
+        a.mov_mr(Reg::R11, OFF_JF_IP - (SIZE_JIT_FRAME as i32), Reg::Rax);
+        let no_caller_pos = a.pos();
+        a.patch_rel32(j_no_caller, no_caller_pos);
 
         // Bump `frame_stack.len` and `*reg_top_ptr` and `target.runs`.
         a.mov_rm(Reg::R11, Reg::Rsp, 112);
@@ -3484,6 +3514,21 @@ mod x86_64_impl {
                 self.a.cmp_rr(Reg::Rax, Reg::Rcx);
                 miss.push(self.a.jcc_rel32(Cond::Ne));
 
+                // Update caller's `Frame::ip = pc + 1` so native calls (e.g. `Error.captureStackTrace`)
+                // observe the exact call-site PC.
+                self.a.mov_rm(Reg::R11, CTX, OFF_FRAME_STACK);
+                self.a.mov_rm(Reg::Rax, Reg::R11, OFF_FS_LEN);
+                self.a.test_rr(Reg::Rax, Reg::Rax);
+                let j_no_frame = self.a.jcc_rel32(Cond::E);
+                self.a.sub_ri64(Reg::Rax, 1);
+                self.a.mov_ri32(Reg::R10, SIZE_JIT_FRAME);
+                emit_imul_rr64(&mut self.a, Reg::Rax, Reg::R10);
+                self.a.mov_rm(Reg::R11, Reg::R11, OFF_FS_PTR);
+                self.a.add_rr(Reg::R11, Reg::Rax);
+                self.a.mov_ri32(Reg::Rax, pc.saturating_add(1));
+                self.a.mov_mr(Reg::R11, OFF_JF_IP, Reg::Rax);
+                let has_frame_pos = self.a.pos();
+                self.a.patch_rel32(j_no_frame, has_frame_pos);
                 self.a.mov_mr(CTX, OFF_FUEL, FUEL);
                 if let Some(tr) = this_reg {
                     self.a.mov_rm(Reg::Rdx, REGS, reg_off(tr));

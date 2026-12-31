@@ -1322,6 +1322,64 @@ const CALL_FLAG_CODE_MASK: u32 = CALL_FLAG_USES_NEW_TARGET
     | CALL_FLAG_NON_CONSTRUCTOR
     | CALL_FLAG_UNESCAPED_ARGS;
 
+/// Source URL and 1-based starting line/column for a script or module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptOrigin {
+    /// Script URL or filename (empty for anonymous scripts).
+    pub url: std::sync::Arc<str>,
+    /// 1-based starting line number in the host document (default `1`).
+    pub start_line: u32,
+    /// 1-based starting UTF-16 column number on the first line (default `1`).
+    pub start_column: u32,
+    /// Optional V8-style eval origin header, e.g. `"eval at foo (app.js:10:5)"`.
+    pub(crate) eval_origin: Option<std::sync::Arc<str>>,
+}
+
+impl Default for ScriptOrigin {
+    fn default() -> Self {
+        Self {
+            url: std::sync::Arc::from(""),
+            start_line: 1,
+            start_column: 1,
+            eval_origin: None,
+        }
+    }
+}
+
+impl ScriptOrigin {
+    /// Creates a [`ScriptOrigin`] for `url` starting at line `1`, column `1`.
+    pub fn new(url: impl Into<std::sync::Arc<str>>) -> Self {
+        Self {
+            url: url.into(),
+            start_line: 1,
+            start_column: 1,
+            eval_origin: None,
+        }
+    }
+
+    /// Sets the 1-based starting line and UTF-16 column, clamping `0` to `1`.
+    pub fn with_start(mut self, start_line: u32, start_column: u32) -> Self {
+        self.start_line = start_line.max(1);
+        self.start_column = start_column.max(1);
+        self
+    }
+
+    /// Creates an eval origin pointing to `<anonymous>` with an optional caller header.
+    pub(crate) fn for_eval(eval_origin: Option<std::sync::Arc<str>>) -> Self {
+        Self {
+            url: std::sync::Arc::from("<anonymous>"),
+            start_line: 1,
+            start_column: 1,
+            eval_origin,
+        }
+    }
+
+    /// Returns the optional V8-style eval origin header, if this script came from `eval` or `Function`.
+    pub fn eval_origin(&self) -> Option<&str> {
+        self.eval_origin.as_deref()
+    }
+}
+
 /// Compiled bytecode prototype for a script or function.
 #[derive(Debug, Clone)]
 pub struct FunctionProto {
@@ -1414,6 +1472,10 @@ pub struct FunctionProto {
     pub source_start: u32,
     /// End byte offset (exclusive) in `source_arc` for `Function.prototype.toString`.
     pub source_end: u32,
+    /// Source origin (URL and 1-based starting line/column) for stack traces.
+    pub script_origin: Option<std::sync::Arc<ScriptOrigin>>,
+    /// Sorted `(pc, byte_offset)` pairs into `source_arc` (or `source_text`).
+    pub pc_offsets: Box<[(u32, u32)]>,
     /// Cached child `proto_id`s referenced by `OpCode::MakeClosure` in `code`.
     pub child_protos: Box<[u32]>,
     /// Pre-allocated NaN-boxed `JsValue` bits for `Constant::String` entries, parallel to `constants`.
@@ -1471,6 +1533,8 @@ impl Default for FunctionProto {
             source_arc: None,
             source_start: 0,
             source_end: 0,
+            script_origin: None,
+            pc_offsets: Box::new([]),
             child_protos: Box::new([]),
             const_str_bits: Vec::new(),
         }
@@ -1714,6 +1778,7 @@ impl FunctionProto {
             + self.construct_ics.capacity() * std::mem::size_of::<(u32, crate::ic::ConstructIc)>()
             + self.bound_call_ics.capacity() * std::mem::size_of::<(u16, crate::ic::BoundCallIc)>()
             + self.hc_named_ics.capacity() * std::mem::size_of::<(u16, crate::ic::HcNamedIc)>()
+            + self.pc_offsets.len() * std::mem::size_of::<(u32, u32)>()
     }
 
     /// Returns the cached bound-call metadata for `call_ic_idx`, if present.
@@ -1874,9 +1939,11 @@ impl FunctionProto {
             eval_in_class_field_init: self.eval_in_class_field_init,
             eval_envs: Vec::new(),
             source_text: self.source_text.clone(),
-            source_arc: None,
+            source_arc: self.source_arc.clone(),
             source_start: 0,
             source_end: 0,
+            script_origin: self.script_origin.clone(),
+            pc_offsets: self.pc_offsets.clone(),
             child_protos: Box::new([]),
             const_str_bits: self.const_str_bits.clone(),
         }
@@ -2389,10 +2456,65 @@ impl FunctionProto {
         )
     }
 
-    /// Attaches a shared script source `Arc` to every prototype with a recorded source span.
+    /// Returns the source byte offset associated with bytecode index `pc`, if recorded.
+    #[inline]
+    pub fn byte_offset_for_pc(&self, pc: u32) -> Option<u32> {
+        let idx = self.pc_offsets.partition_point(|&(p, _)| p <= pc);
+        idx.checked_sub(1).map(|i| self.pc_offsets[i].1)
+    }
+
+    /// Resolves bytecode index `pc` to a 1-based `(line, utf16_col)` position in the script source.
+    ///
+    /// Computes line/column lazily from `source_arc` (or `source_text`), `pc_offsets`, and
+    /// `script_origin`'s starting line/column. Handles `\r\n`, `\n`, `\r`, `\u{2028}`, and
+    /// `\u{2029}` as line terminators, counting columns in UTF-16 code units.
+    pub fn resolve_line_col(&self, pc: u32) -> Option<(u32, u32)> {
+        let offset = self.byte_offset_for_pc(pc)? as usize;
+        let src = self.source_arc.as_deref().or(self.source_text.as_deref())?;
+        let end = offset.min(src.len());
+        let (start_line, start_col) = self
+            .script_origin
+            .as_deref()
+            .map_or((1, 1), |o| (o.start_line.max(1), o.start_column.max(1)));
+        let mut line = start_line;
+        let mut col = start_col;
+        let mut iter = src[..end].char_indices().peekable();
+        while let Some((_, ch)) = iter.next() {
+            match ch {
+                '\r' => {
+                    if let Some(&(_, '\n')) = iter.peek() {
+                        iter.next();
+                    }
+                    line = line.saturating_add(1);
+                    col = 1;
+                }
+                '\n' | '\u{2028}' | '\u{2029}' => {
+                    line = line.saturating_add(1);
+                    col = 1;
+                }
+                _ => {
+                    col = col.saturating_add(ch.len_utf16() as u32);
+                }
+            }
+        }
+        Some((line, col))
+    }
+
+    /// Attaches a shared [`ScriptOrigin`] to every prototype that does not already have one.
+    pub fn attach_origin(protos: &mut [Self], origin: &std::sync::Arc<ScriptOrigin>) {
+        for proto in protos {
+            if proto.script_origin.is_none() {
+                proto.script_origin = Some(std::sync::Arc::clone(origin));
+            }
+        }
+    }
+
+    /// Attaches a shared script source `Arc` to every prototype with a recorded source span
+    /// or recorded PC byte offsets.
     pub fn attach_source_arc(protos: &mut [Self], source: &std::sync::Arc<str>) {
         for proto in protos {
             let needs_source = proto.source_end > proto.source_start
+                || !proto.pc_offsets.is_empty()
                 || proto
                     .lazy_body
                     .as_deref()

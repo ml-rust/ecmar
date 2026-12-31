@@ -642,6 +642,7 @@ fn node_has_direct_eval_mode(expr: &Expr, include_non_arrow: bool) -> bool {
             callee,
             args,
             optional,
+            ..
         } => {
             (!optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval"))
                 || args.iter().any(|a| match a {
@@ -1003,9 +1004,11 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
                             object: Link::new(Expr::Ident(stack_name.into())),
                             property: "use".into(),
                             optional: false,
+                            offset: u32::MAX,
                         }),
                         args: vec![CallArg::Value(Expr::Ident(name.clone()))],
                         optional: false,
+                        offset: u32::MAX,
                     }),
                 ];
                 if let Some(mark) = mark_awaited {
@@ -1021,9 +1024,11 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
                             object: Link::new(Expr::Ident(stack_name.into())),
                             property: "use".into(),
                             optional: false,
+                            offset: u32::MAX,
                         }),
                         args: vec![CallArg::Value(init_expr)],
                         optional: false,
+                        offset: u32::MAX,
                     })),
                 };
                 if let Some(mark) = mark_awaited {
@@ -1068,6 +1073,7 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
         init: Some(Box::new(Expr::New {
             callee: Link::new(Expr::Ident(ctor_name.into())),
             args: Vec::new(),
+            offset: u32::MAX,
         })),
     };
     let rewritten: Vec<Stmt> = stmts
@@ -1083,9 +1089,11 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
                 "dispose".into()
             },
             optional: false,
+            offset: u32::MAX,
         }),
         args: Vec::new(),
         optional: false,
+        offset: u32::MAX,
     };
     let mut out = vec![stack_decl];
     let finally_stmt = if let Some(flag_name) = await_flag {
@@ -4108,6 +4116,7 @@ impl Compiler {
                             callee: Link::new(Expr::Super),
                             args: vec![CallArg::Spread(Expr::Ident("__ecmar_super_args".into()))],
                             optional: false,
+                            offset: u32::MAX,
                         })]),
                         is_async: false,
                         is_generator: false,

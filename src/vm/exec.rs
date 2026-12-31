@@ -1534,6 +1534,9 @@ impl Vm {
             None
         };
         let mut flags = 0;
+        if !effective_new_target.is_undefined() {
+            flags |= crate::vm::FRAME_CONSTRUCT;
+        }
         if is_derived_ctor {
             flags |= FRAME_DERIVED_CTOR;
         }

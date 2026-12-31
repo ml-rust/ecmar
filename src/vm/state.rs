@@ -3754,10 +3754,11 @@ impl Vm {
         }) else {
             return Ok(());
         };
-        let src_arc = self
+        let (src_arc, origin_arc) = self
             .protos
             .get(proto_id as usize)
-            .and_then(|p| p.source_arc.clone());
+            .map(|p| (p.source_arc.clone(), p.script_origin.clone()))
+            .unwrap_or((None, None));
         let (mut compiled, mut nested) =
             match Compiler::compile_lazy_body(&lazy, src_arc.as_deref()) {
                 Ok(out) => out,
@@ -3770,8 +3771,13 @@ impl Vm {
                 }
             };
         let has_nested = !nested.is_empty();
-        if has_nested && let Some(src_arc) = src_arc {
-            FunctionProto::attach_source_arc(&mut nested, &src_arc);
+        if has_nested {
+            if let Some(src_arc) = src_arc {
+                FunctionProto::attach_source_arc(&mut nested, &src_arc);
+            }
+            if let Some(origin_arc) = origin_arc {
+                FunctionProto::attach_origin(&mut nested, &origin_arc);
+            }
         }
         let remap_nested = if has_nested {
             self.rebase_and_load_protos_with_map(&mut nested)
@@ -3803,6 +3809,7 @@ impl Vm {
             slot.live_proto_ics = compiled.live_proto_ics;
             slot.call_ics = compiled.call_ics;
             slot.template_sites = compiled.template_sites;
+            slot.pc_offsets = compiled.pc_offsets;
             slot.has_loop = compiled.has_loop;
             slot.observes_lexical_this = compiled.observes_lexical_this;
             slot.call_flags = compiled.call_flags;
@@ -3827,6 +3834,63 @@ impl Vm {
     pub fn eval_source_shared(&mut self, source: Arc<str>) -> EcmaResult<JsValue> {
         self.eval_source_shared_with_phase(source)
             .map_err(|(_, e)| e)
+    }
+
+    /// Parses, compiles, and evaluates a script with an explicit [`crate::bytecode::ScriptOrigin`].
+    pub fn eval_with_origin(
+        &mut self,
+        source: &str,
+        origin: crate::bytecode::ScriptOrigin,
+    ) -> EcmaResult<JsValue> {
+        self.eval_source_with_kind_and_phase_inner(
+            source,
+            None,
+            ScriptCacheKind::Script,
+            Some(origin),
+        )
+        .map_err(|(_, e)| e)
+    }
+
+    /// Parses, compiles, and evaluates a shared script source with an explicit
+    /// [`crate::bytecode::ScriptOrigin`].
+    pub fn eval_shared_with_origin(
+        &mut self,
+        source: Arc<str>,
+        origin: crate::bytecode::ScriptOrigin,
+    ) -> EcmaResult<JsValue> {
+        self.eval_source_with_kind_and_phase_inner(
+            &source,
+            Some(&source),
+            ScriptCacheKind::Script,
+            Some(origin),
+        )
+        .map_err(|(_, e)| e)
+    }
+
+    /// Formats a V8-style eval origin header for the current top call frame,
+    /// e.g. `"eval at foo (app.js:10:5)"` or `"eval at <anonymous> (app.js:1:1)"`.
+    pub(crate) fn format_caller_eval_origin(&self) -> Option<Arc<str>> {
+        let frame = self.frames.last()?;
+        let proto = self.protos.get(frame.proto_id as usize)?;
+        let caller_name = proto.name.as_deref().unwrap_or("<anonymous>");
+        let pc = u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(0);
+        let url = proto
+            .script_origin
+            .as_deref()
+            .map(|o| o.url.as_ref())
+            .filter(|u| !u.is_empty())
+            .unwrap_or("<anonymous>");
+        let loc = match proto.resolve_line_col(pc) {
+            Some((line, col)) => format!("{url}:{line}:{col}"),
+            None => url.to_string(),
+        };
+        let header =
+            if let Some(parent) = proto.script_origin.as_deref().and_then(|o| o.eval_origin()) {
+                format!("eval at {caller_name} ({loc}), {parent}")
+            } else {
+                format!("eval at {caller_name} ({loc})")
+            };
+        Some(Arc::from(header))
     }
 
     /// Returns `true` when an `eval` script has top-level `let`/`const`/`class`
@@ -4213,6 +4277,10 @@ impl Vm {
         )
         .map_err(|e| (EvalPhase::Parse, e))?;
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
+        let eval_origin = std::sync::Arc::new(crate::bytecode::ScriptOrigin::for_eval(
+            self.format_caller_eval_origin(),
+        ));
+        FunctionProto::attach_origin(&mut new_protos, &eval_origin);
         let count = new_protos.len();
         let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
         let entry_pid = remap.map(entry_id);
@@ -4305,6 +4373,10 @@ impl Vm {
         let (mut new_protos, entry_id) =
             Compiler::compile_direct_eval(&program, caller, Some(std::sync::Arc::clone(&src_arc)))?;
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
+        let eval_origin = std::sync::Arc::new(crate::bytecode::ScriptOrigin::for_eval(
+            self.format_caller_eval_origin(),
+        ));
+        FunctionProto::attach_origin(&mut new_protos, &eval_origin);
         let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
         if !program.is_module && !is_strict_eval {
             let mut decls = Self::extract_script_decl_meta(&program, false);
@@ -4349,13 +4421,15 @@ impl Vm {
         }
     }
 
-    /// Evaluates a script source string using the specified [`ScriptCacheKind`].
-    pub(crate) fn eval_source_with_kind(
+    /// Evaluates a script source string using the specified [`ScriptCacheKind`] and
+    /// [`crate::bytecode::ScriptOrigin`].
+    pub(crate) fn eval_source_with_kind_and_origin(
         &mut self,
         source: &str,
         kind: ScriptCacheKind,
+        origin: crate::bytecode::ScriptOrigin,
     ) -> EcmaResult<JsValue> {
-        self.eval_source_with_kind_and_phase(source, kind)
+        self.eval_source_with_kind_and_phase_inner(source, None, kind, Some(origin))
             .map_err(|(_, e)| e)
     }
 
@@ -4366,7 +4440,7 @@ impl Vm {
         source: &str,
         kind: ScriptCacheKind,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
-        self.eval_source_with_kind_and_phase_inner(source, None, kind)
+        self.eval_source_with_kind_and_phase_inner(source, None, kind, None)
     }
 
     fn eval_source_with_kind_and_phase_inner(
@@ -4374,9 +4448,10 @@ impl Vm {
         source: &str,
         shared_source: Option<&Arc<str>>,
         kind: ScriptCacheKind,
+        origin: Option<crate::bytecode::ScriptOrigin>,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         let prev_stack_limit = self.enter_native_stack_guard();
-        let res = self.eval_source_with_kind_and_phase_body(source, shared_source, kind);
+        let res = self.eval_source_with_kind_and_phase_body(source, shared_source, kind, origin);
         self.restore_native_stack_guard(prev_stack_limit);
         res
     }
@@ -4386,6 +4461,7 @@ impl Vm {
         source: &str,
         shared_source: Option<&Arc<str>>,
         kind: ScriptCacheKind,
+        origin: Option<crate::bytecode::ScriptOrigin>,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
         if let Err(err) = self.check_stop_signal() {
@@ -4395,18 +4471,25 @@ impl Vm {
         if let Some((entry_pid, decls, _proto_ids)) =
             self.script_cache.get_and_touch(kind, false, source)
         {
-            self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
-            if !decls.is_module {
-                self.predeclare_script_decls(&decls, true)
-                    .map_err(|e| (EvalPhase::Runtime, e))?;
+            let origin_matches = self
+                .protos
+                .get(entry_pid as usize)
+                .and_then(|p| p.script_origin.as_deref())
+                == origin.as_ref();
+            if origin_matches {
+                self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
+                if !decls.is_module {
+                    self.predeclare_script_decls(&decls, true)
+                        .map_err(|e| (EvalPhase::Runtime, e))?;
+                }
+                let res = self
+                    .run_script(entry_pid, source.as_bytes().contains(&b'`'))
+                    .map_err(|e| (EvalPhase::Runtime, e));
+                if matches!(res, Err((_, EcmaError::Timeout))) {
+                    self.acknowledge_stop();
+                }
+                return res;
             }
-            let res = self
-                .run_script(entry_pid, source.as_bytes().contains(&b'`'))
-                .map_err(|e| (EvalPhase::Runtime, e));
-            if matches!(res, Err((_, EcmaError::Timeout))) {
-                self.acknowledge_stop();
-            }
-            return res;
         }
         self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
         let program = Parser::parse_source(source).map_err(|e| (EvalPhase::Parse, e))?;
@@ -4417,12 +4500,16 @@ impl Vm {
             Compiler::compile_with_source(&program, std::sync::Arc::clone(&src_arc))
                 .map_err(|e| (EvalPhase::Parse, e))?;
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
+        if let Some(origin) = origin.as_ref() {
+            let origin_arc = std::sync::Arc::new(origin.clone());
+            FunctionProto::attach_origin(&mut new_protos, &origin_arc);
+        }
         let count = new_protos.len();
         let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
         let entry_pid = remap.map(entry_id);
         let proto_ids = remap.into_proto_ids(count);
         let decls = Self::extract_script_decl_meta(&program, false);
-        if self.script_cache_cap() > 0 {
+        if self.script_cache_cap() > 0 && origin.is_none() {
             if let Some(shared) = shared_source {
                 self.script_cache.insert_shared(
                     kind,
@@ -4469,7 +4556,12 @@ impl Vm {
         &mut self,
         source: Arc<str>,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
-        self.eval_source_with_kind_and_phase_inner(&source, Some(&source), ScriptCacheKind::Script)
+        self.eval_source_with_kind_and_phase_inner(
+            &source,
+            Some(&source),
+            ScriptCacheKind::Script,
+            None,
+        )
     }
 
     /// Returns the identifier of the currently active realm.
@@ -4951,6 +5043,27 @@ impl Vm {
     /// Evaluates a shared `source` inside realm `id` without copying it into the script cache.
     pub fn eval_in_realm_shared(&mut self, id: RealmId, source: Arc<str>) -> EcmaResult<JsValue> {
         self.with_realm(id, |vm| vm.eval_source_shared(source))
+    }
+
+    /// Evaluates `source` inside realm `id` with an explicit [`crate::bytecode::ScriptOrigin`].
+    pub fn eval_in_realm_with_origin(
+        &mut self,
+        id: RealmId,
+        source: &str,
+        origin: crate::bytecode::ScriptOrigin,
+    ) -> EcmaResult<JsValue> {
+        self.with_realm(id, |vm| vm.eval_with_origin(source, origin))
+    }
+
+    /// Evaluates a shared `source` inside realm `id` with an explicit
+    /// [`crate::bytecode::ScriptOrigin`].
+    pub fn eval_in_realm_shared_with_origin(
+        &mut self,
+        id: RealmId,
+        source: Arc<str>,
+        origin: crate::bytecode::ScriptOrigin,
+    ) -> EcmaResult<JsValue> {
+        self.with_realm(id, |vm| vm.eval_shared_with_origin(source, origin))
     }
 
     /// Evaluates `source` inside realm `id`, reporting the [`EvalPhase`] on failure.

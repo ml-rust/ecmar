@@ -249,6 +249,10 @@ pub(super) struct FuncState {
     pub(super) ics: Vec<IcSlot>,
     pub(super) call_ics: Vec<crate::ic::CallIc>,
     pub(super) template_sites: Vec<TemplateSite>,
+    /// Current source byte offset being compiled (`u32::MAX` if unknown/synthetic).
+    pub(super) cur_byte_offset: u32,
+    /// Sorted `(pc, byte_offset)` pairs mapping bytecode positions to source byte offsets.
+    pub(super) pc_offsets: Vec<(u32, u32)>,
     pub(super) locals: Vec<Local>,
     /// Latest local index in `locals` for each register, or `u32::MAX` if none.
     reg_to_local: Vec<u32>,
@@ -364,6 +368,8 @@ impl FuncState {
             ics: Vec::new(),
             call_ics: Vec::new(),
             template_sites: Vec::new(),
+            cur_byte_offset: u32::MAX,
+            pc_offsets: Vec::new(),
             locals: Vec::new(),
             reg_to_local: Vec::new(),
             prebound: Vec::new(),
@@ -682,6 +688,26 @@ impl FuncState {
         }
     }
 
+    /// Records `offset` (source byte offset) at the current bytecode PC.
+    #[inline]
+    pub(super) fn record_offset(&mut self, offset: u32) {
+        if offset == u32::MAX {
+            return;
+        }
+        self.cur_byte_offset = offset;
+        let pc = self.code.len() as u32;
+        if let Some(last) = self.pc_offsets.last_mut() {
+            if last.0 == pc {
+                last.1 = offset;
+                return;
+            }
+            if last.1 == offset {
+                return;
+            }
+        }
+        self.pc_offsets.push((pc, offset));
+    }
+
     pub(super) fn finish(mut self, finished: &[FunctionProto]) -> FunctionProto {
         let open_scopes = self.scopes.clone();
         for scope in &open_scopes {
@@ -714,6 +740,7 @@ impl FuncState {
         self.ics.shrink_to_fit();
         self.call_ics.shrink_to_fit();
         self.template_sites.shrink_to_fit();
+        self.pc_offsets.shrink_to_fit();
         let mut proto = FunctionProto::default();
         proto.observes_lexical_this = observes_lexical_this;
         proto.name = self.name;
@@ -729,6 +756,7 @@ impl FuncState {
         proto.constants = std::sync::Arc::new(self.constants);
         proto.call_ics = self.call_ics;
         proto.template_sites = self.template_sites;
+        proto.pc_offsets = self.pc_offsets.into_boxed_slice();
         proto.has_loop = has_loop;
         proto.eval_allow_super_property = self.eval_allow_super_property;
         proto.eval_allow_super_call = self.eval_allow_super_call;
@@ -3436,7 +3464,7 @@ fn expr_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
         Expr::Index { object, index, .. } => {
             expr_mutates_any(object, names) || expr_mutates_any(index, names)
         }
-        Expr::Call { callee, args, .. } | Expr::New { callee, args } => {
+        Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
             expr_mutates_any(callee, names)
                 || args.iter().any(|a| match a {
                     crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
@@ -3580,6 +3608,7 @@ pub(super) fn match_slice_call_arguments<'a>(
         object: slice_expr,
         property: call_prop,
         optional: false,
+        ..
     } = callee
     else {
         return None;
@@ -3591,6 +3620,7 @@ pub(super) fn match_slice_call_arguments<'a>(
         object: arr_expr,
         property: slice_prop,
         optional: false,
+        ..
     } = slice_expr.as_ref()
     else {
         return None;
@@ -3808,6 +3838,7 @@ fn expr_escapes_rest_forward(expr: &Expr, name: &str) -> bool {
             callee,
             args,
             optional: false,
+            ..
         } if args.len() == 1
             && matches!(&args[0], crate::ast::CallArg::Spread(Expr::Ident(r)) if r == name)
             && !matches!(callee.as_ref(), Expr::Super)
@@ -3839,12 +3870,14 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
             object,
             property,
             optional: false,
+            ..
         } if is_arguments_ident(object) && property == "length" => false,
         // Allowed form (b): read-only `arguments[idx]`.
         Expr::Index {
             object,
             index,
             optional: false,
+            ..
         } if is_arguments_ident(object) => expr_escapes_arguments(index),
         // Calling a computed property of `arguments` (e.g. `arguments[Symbol.iterator]()`)
         // passes `arguments` as `this`, so it escapes.
@@ -3853,6 +3886,7 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
             callee,
             args,
             optional,
+            ..
         } => {
             if matches!(
                 callee.as_ref(),
@@ -3867,6 +3901,7 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
                         object,
                         property,
                         optional: false,
+                        ..
                     },
                     crate::ast::CallArg::Value(this_arg),
                     crate::ast::CallArg::Value(second_arg),
@@ -3954,7 +3989,7 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
         Expr::Index { object, index, .. } => {
             expr_escapes_arguments(object) || expr_escapes_arguments(index)
         }
-        Expr::New { callee, args } => {
+        Expr::New { callee, args, .. } => {
             expr_escapes_arguments(callee)
                 || args.iter().any(|a| match a {
                     crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {

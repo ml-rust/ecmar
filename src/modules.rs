@@ -1276,7 +1276,7 @@ impl Vm {
             );
             return None;
         }
-        let meta = match self.get_or_cache_module_meta_shared(&source, key.1.as_deref()) {
+        let meta = match self.get_or_cache_module_meta_shared(&source, &key.0, key.1.as_deref()) {
             Ok(meta) => meta,
             Err((_, err)) => {
                 let js_val = self
@@ -1677,12 +1677,13 @@ impl Vm {
     fn get_or_cache_module_meta_shared(
         &mut self,
         source: &Arc<str>,
+        url: &str,
         import_type: Option<&str>,
     ) -> Result<Arc<ModuleStaticMeta>, (EvalPhase, EcmaError)> {
         if let Some(meta) = self.script_cache.get_module_meta(source, import_type) {
             return Ok(meta);
         }
-        let (_, meta, _) = self.compile_and_cache_module(source, Some(source), import_type)?;
+        let (_, meta, _) = self.compile_and_cache_module(source, Some(source), url, import_type)?;
         Ok(meta)
     }
 
@@ -1690,6 +1691,7 @@ impl Vm {
         &mut self,
         source: &str,
         shared_source: Option<&Arc<str>>,
+        url: &str,
         import_type: Option<&str>,
     ) -> CompiledModuleResult {
         self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
@@ -1706,6 +1708,10 @@ impl Vm {
         )
         .map_err(|e| (EvalPhase::Parse, e))?;
         crate::bytecode::FunctionProto::attach_source_arc(&mut protos, &src_arc);
+        crate::bytecode::FunctionProto::attach_origin(
+            &mut protos,
+            &Arc::new(crate::bytecode::ScriptOrigin::new(url)),
+        );
         let count = protos.len();
         let remap = self.rebase_and_load_protos_with_map(&mut protos);
         let entry_pid = remap.map(entry_id);
@@ -1738,6 +1744,7 @@ impl Vm {
         &mut self,
         source: &str,
         shared_source: Option<&Arc<str>>,
+        url: &str,
         import_type: Option<&str>,
     ) -> Result<(u32, Arc<ModuleStaticMeta>), (EvalPhase, EcmaError)> {
         if let Some((entry_pid, meta, _proto_ids)) =
@@ -1747,7 +1754,7 @@ impl Vm {
             return Ok((entry_pid, meta));
         }
         let (entry_pid, meta, _) =
-            self.compile_and_cache_module(source, shared_source, import_type)?;
+            self.compile_and_cache_module(source, shared_source, url, import_type)?;
         Ok((entry_pid, meta))
     }
 
@@ -1797,7 +1804,7 @@ impl Vm {
                 self.request_module_source_sync(&cur_resolved, None)?
             };
             let meta = self
-                .get_or_cache_module_meta_shared(&source, None)
+                .get_or_cache_module_meta_shared(&source, &cur_resolved, None)
                 .map_err(|(_, e)| e)?;
             if meta.has_top_level_await {
                 out.push((cur_resolved, source));
@@ -2179,7 +2186,7 @@ impl Vm {
                 .insert(cache_key.clone(), meta);
         } else {
             let meta = self
-                .get_or_cache_module_meta_shared(source, import_type)
+                .get_or_cache_module_meta_shared(source, resolved, import_type)
                 .map_err(|(_, e)| (EvalPhase::Resolution, e))?;
             self.register_module_meta(resolved, &cache_key, &meta);
         }
@@ -2836,6 +2843,7 @@ impl Vm {
                     .get_or_compile_module_cached_inner(
                         source,
                         owned_source.as_ref(),
+                        &resolved,
                         import_type.as_deref(),
                     )
                     .map_err(|(phase, e)| {

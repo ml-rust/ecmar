@@ -24,6 +24,8 @@ pub(crate) const FRAME_GENERATOR: u16 = 1 << 2;
 pub const FRAME_JIT: u16 = 1 << 3;
 /// Frame flag: `new.target` equals `callee` when `FrameExtras::new_target` is unset.
 pub const FRAME_NEW_TARGET_IS_CALLEE: u16 = 1 << 4;
+/// Frame flag: frame invoked via `[[Construct]]` (`new` / `super()` / `Reflect.construct`).
+pub(crate) const FRAME_CONSTRUCT: u16 = 1 << 5;
 
 /// One activation record on the flat call stack.
 ///

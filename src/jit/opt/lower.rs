@@ -2566,6 +2566,50 @@ impl<'a> LowerState<'a> {
         }
     }
 
+    /// When lowering inside an inlined frame, records a [`DeoptSite`] and stores its index
+    /// in `ctx.deopt_site_id` so stack trace capture observes the full inline frame chain.
+    fn emit_push_inline_site(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        frame: u32,
+    ) -> Option<Value> {
+        if !self
+            .graph
+            .frames
+            .get(frame as usize)
+            .is_some_and(|fs| fs.caller.is_some())
+        {
+            return None;
+        }
+        let (site_idx, _resume_pc) = self.record_deopt_site(frame, DeoptKind::Other);
+        let prev = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, deopt_site_id) as i32,
+        );
+        let site_v = builder.ins().iconst(types::I32, i64::from(site_idx));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            site_v,
+            self.ctx_ptr,
+            offset_of!(JitContext, deopt_site_id) as i32,
+        );
+        Some(prev)
+    }
+
+    /// Restores `ctx.deopt_site_id` saved by [`Self::emit_push_inline_site`].
+    fn emit_pop_inline_site(&self, builder: &mut FunctionBuilder<'_>, saved: Option<Value>) {
+        if let Some(prev) = saved {
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                prev,
+                self.ctx_ptr,
+                offset_of!(JitContext, deopt_site_id) as i32,
+            );
+        }
+    }
+
     /// Builds a [`DeoptSite`] walking `frame_idx`'s caller chain (outermost → innermost).
     fn record_deopt_site(&mut self, frame_idx: u32, kind: DeoptKind) -> (u32, u32) {
         let mut frames = Vec::new();
@@ -3577,11 +3621,13 @@ impl<'a> LowerState<'a> {
             offset_of!(JitHelpers, exec_single_op) as i32,
         );
         let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+        let saved_site = self.emit_push_inline_site(builder, frame);
         let call =
             builder
                 .ins()
                 .call_indirect(self.exec_single_op_sig, fn_ptr, &[self.ctx_ptr, pc_v]);
         let status = builder.inst_results(call)[0];
+        self.emit_pop_inline_site(builder, saved_site);
         if self.has_fuel_limit {
             self.reload_fuel(builder);
         }
@@ -3717,12 +3763,14 @@ impl<'a> LowerState<'a> {
         let ic_bits = call_ic_idx.unwrap_or(u32::MAX);
         let slow_ic = builder.ins().iconst(types::I32, i64::from(ic_bits));
         let old_pid = self.emit_fast_call_save_proto_id(builder);
+        let saved_site = self.emit_push_inline_site(builder, frame);
         let slow_call = builder.ins().call_indirect(
             self.call_sig,
             call_fn,
             &[self.ctx_ptr, callee_v, this_v, args_ptr, slow_argc, slow_ic],
         );
         let slow_ret = builder.inst_results(slow_call)[0];
+        self.emit_pop_inline_site(builder, saved_site);
         self.emit_fast_call_restore_proto_id(builder, old_pid);
         self.emit_check_helper_error_to(builder, frame, done_blk, &[BlockArg::Value(slow_ret)]);
     }
@@ -3735,6 +3783,7 @@ impl<'a> LowerState<'a> {
         this_v: Value,
         arg_vals: &[Value],
         call_ic_idx: Option<u32>,
+        frame: u32,
         done_blk: Block,
         err_blk: Block,
     ) {
@@ -3766,12 +3815,14 @@ impl<'a> LowerState<'a> {
         let ic_bits = call_ic_idx.unwrap_or(u32::MAX);
         let slow_ic = builder.ins().iconst(types::I32, i64::from(ic_bits));
         let old_pid = self.emit_fast_call_save_proto_id(builder);
+        let saved_site = self.emit_push_inline_site(builder, frame);
         let slow_call = builder.ins().call_indirect(
             self.call_sig,
             call_fn,
             &[self.ctx_ptr, callee_v, this_v, args_ptr, slow_argc, slow_ic],
         );
         let slow_ret = builder.inst_results(slow_call)[0];
+        self.emit_pop_inline_site(builder, saved_site);
         self.emit_fast_call_restore_proto_id(builder, old_pid);
         self.reload_fuel(builder);
         let has_err = builder.ins().load(
@@ -6036,6 +6087,7 @@ impl<'a> LowerState<'a> {
             this_v,
             &arg_vals,
             call_ic_idx,
+            frame,
             done_blk,
             shared_call_err_blk,
         );
