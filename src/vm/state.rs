@@ -3909,12 +3909,13 @@ impl Vm {
     }
 
     /// Returns `true` when an `eval` script has top-level `let`/`const`/`class`
-    /// declarations (and no top-level `function` declarations) so wrapping the
-    /// body in a block isolates them in a fresh lexical environment without
-    /// leaking into `vm.cur_realm.globals` or breaking hoisted `var` bindings.
+    /// declarations so wrapping the body in a block isolates them in a fresh
+    /// lexical environment (allowing top-level functions in the same `eval` to
+    /// capture them) without leaking into `vm.cur_realm.globals` or breaking
+    /// hoisted `var` bindings.
     fn eval_needs_lexical_wrapper(stmts: &[crate::ast::Stmt]) -> bool {
         use crate::ast::{Stmt, VarKind};
-        let has_lex = stmts.iter().any(|s| match s {
+        stmts.iter().any(|s| match s {
             Stmt::VarDecl {
                 kind: VarKind::Let | VarKind::Const,
                 ..
@@ -3922,9 +3923,7 @@ impl Vm {
             | Stmt::Class(_) => true,
             Stmt::VarDeclList(decls) => Self::eval_needs_lexical_wrapper(decls),
             _ => false,
-        });
-        let has_top_fn = stmts.iter().any(|s| matches!(s, Stmt::Function(_)));
-        has_lex && !has_top_fn
+        })
     }
 
     /// Strips a leading ECMAScript `#!` hashbang comment line, if present.
@@ -7000,9 +6999,9 @@ impl Vm {
             && let Some(cell) = table.cells.get_mut(slot as usize)
         {
             if cell.is_const != 0 && cell.initialized != 0 {
-                return Err(EcmaError::TypeError(format!(
-                    "Assignment to constant variable '{name}'"
-                )));
+                return Err(EcmaError::TypeError(
+                    "Assignment to constant variable.".into(),
+                ));
             }
             cell.value_bits = val.to_bits();
             cell.initialized = 1;
@@ -7011,9 +7010,9 @@ impl Vm {
         self.ensure_lazy_global(name)?;
         if self.cur_realm.global_consts.contains(name) && self.cur_realm.globals.contains_key(name)
         {
-            return Err(EcmaError::TypeError(format!(
-                "Assignment to constant variable '{name}'"
-            )));
+            return Err(EcmaError::TypeError(
+                "Assignment to constant variable.".into(),
+            ));
         }
 
         // Fast path (§3.2): plain writable global binding in `self.cur_realm.globals`.

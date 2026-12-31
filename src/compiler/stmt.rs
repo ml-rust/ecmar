@@ -3282,6 +3282,8 @@ impl Compiler {
                 } else {
                     if let Some(block) = extra_stmts.get(block_idx) {
                         self.push_scope()?;
+                        self.predeclare_bindings(block)?;
+                        self.preinit_block_functions(block)?;
                         for s in block {
                             self.compile_stmt(s)?;
                         }
@@ -3304,6 +3306,8 @@ impl Compiler {
 
             for block in extra_stmts {
                 self.push_scope()?;
+                self.predeclare_bindings(block)?;
+                self.preinit_block_functions(block)?;
                 for s in block {
                     self.compile_stmt(s)?;
                 }
