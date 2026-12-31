@@ -4056,9 +4056,6 @@ fn op_is_general_form(
                             | OpCode::New { .. }
                             | OpCode::NewRegExp { .. }
                             | OpCode::ConcatN { .. }
-                            | OpCode::PushContext { .. }
-                            | OpCode::PopContext
-                            | OpCode::MakeClosure { .. }
                     )
                 )
         }
