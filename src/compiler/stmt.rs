@@ -2788,7 +2788,8 @@ impl Compiler {
             return Ok(());
         }
 
-        let can_defer_base = !func.is_async
+        let can_defer_base = self.pending_ctor_field_init.is_none()
+            && !func.is_async
             && !func.is_generator
             && !self.is_module
             && fields.is_empty()
