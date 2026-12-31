@@ -12,17 +12,23 @@ use ecmar::{Realm, VmConfig, VmStats};
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Interpreter,
+    Hot4096,
+    Hot50Sync,
+    Hot8Sync,
+    NoBaseHot50Sync,
+    Base1,
     DefaultAsync,
     SyncTier2,
-    SyncOptOnly,
 }
 
 impl Mode {
-    const ALL_PART_A: [Self; 4] = [
+    const ALL_REPRO: [Self; 6] = [
         Self::Interpreter,
-        Self::DefaultAsync,
-        Self::SyncTier2,
-        Self::SyncOptOnly,
+        Self::Hot4096,
+        Self::Hot50Sync,
+        Self::Hot8Sync,
+        Self::NoBaseHot50Sync,
+        Self::Base1,
     ];
 
     const ALL_PART_C: [Self; 3] = [Self::Interpreter, Self::SyncTier2, Self::DefaultAsync];
@@ -30,22 +36,39 @@ impl Mode {
     fn config(self) -> VmConfig {
         match self {
             Self::Interpreter => VmConfig::default(),
-            Self::DefaultAsync => VmConfig {
-                hot_threshold: 8,
+            Self::Hot4096 => VmConfig {
+                hot_threshold: 4096,
                 sync_jit: false,
                 ..VmConfig::default()
             },
-            Self::SyncTier2 => VmConfig {
+            Self::Hot50Sync => VmConfig {
+                hot_threshold: 50,
+                sync_jit: true,
+                sync_tier2_budget_ns_per_sec: u64::MAX,
+                ..VmConfig::default()
+            },
+            Self::Hot8Sync | Self::SyncTier2 => VmConfig {
                 hot_threshold: 8,
                 sync_jit: true,
                 sync_tier2_budget_ns_per_sec: u64::MAX,
                 ..VmConfig::default()
             },
-            Self::SyncOptOnly => VmConfig {
+            Self::NoBaseHot50Sync => VmConfig {
                 baseline_threshold: u32::MAX,
-                hot_threshold: 8,
+                hot_threshold: 50,
                 sync_jit: true,
                 sync_tier2_budget_ns_per_sec: u64::MAX,
+                ..VmConfig::default()
+            },
+            Self::Base1 => VmConfig {
+                baseline_threshold: 1,
+                hot_threshold: u32::MAX,
+                sync_jit: true,
+                ..VmConfig::default()
+            },
+            Self::DefaultAsync => VmConfig {
+                hot_threshold: 8,
+                sync_jit: false,
                 ..VmConfig::default()
             },
         }
@@ -92,85 +115,32 @@ fn assert_modes_match_interpreter(name: &str, source: &str, modes: &[Mode]) {
 }
 
 // ============================================================================
-// Part A: Inlined repro tests from .agents/prep/46-repro/
+// Part A: Repro fixtures from tests/fixtures/for_in_repro/
 // ============================================================================
 
-const REPRO_SWITCH_JS: &str = r#"
-function sw(o, f) { var r = ''; switch (f) { case 0: for (var k in o) r += o[k]; break; case 1: for (var q in o) r += k + o[q]; break; } return r; }
-var t = 0; for (var i = 0; i < 4000; i++) t += sw({ a: 1, b: 2 }, i & 1).length; console.log(t);
-"#;
+const REPRO_ABORT_JS: &str = include_str!("fixtures/for_in_repro/abort.js");
+const REPRO_SWITCH_JS: &str = include_str!("fixtures/for_in_repro/switch.js");
+const REPRO_BRANCH_JS: &str = include_str!("fixtures/for_in_repro/branch.js");
+const REPRO_FOR_IN_VALUES_JS: &str = include_str!("fixtures/for_in_repro/for-in-values.js");
+const REPRO_SHAPE_CHANGES_JS: &str = include_str!("fixtures/for_in_repro/shape-changes.js");
+const REPRO_DICTIONARY_DELETES_JS: &str =
+    include_str!("fixtures/for_in_repro/dictionary-deletes.js");
+const REPRO_GLOBAL_FORWARDING_JS: &str = include_str!("fixtures/for_in_repro/global-forwarding.js");
+const REPRO_FOR_IN_KEYS_JS: &str = include_str!("fixtures/for_in_repro/for-in-keys.js");
 
-const REPRO_BRANCH_JS: &str = r#"
-function branch(o, f) {
-  var r = 0;
-  if (f) { for (var k in o) r += o[k]; } else { for (var q in o) r -= o[q]; }
-  for (var z in o) r += o[z];
-  return r;
+#[test]
+fn repro_abort() {
+    assert_modes_match_interpreter("repro_abort", REPRO_ABORT_JS, &Mode::ALL_REPRO);
 }
-var t = 0;
-for (var i = 0; i < 4000; i++) t += branch({ a: 1, b: 2 }, i & 1);
-console.log(t);
-"#;
-
-const REPRO_ABORT_JS: &str = r#"
-for (var j = 0; j < 6; j++) {
-  var f = new Function('o', 'f', 'var r="",k="";switch(f){case 0:for(var k in o)r+=o[k]+' + j + ';break;case 1:for(var q in o)r+=k+o[q];break}return r');
-  var t = 0;
-  for (var i = 0; i < 4000; i++) t += f({ a: 1, b: 2 }, i & 1).length;
-  console.log(j, t);
-}
-"#;
-
-const REPRO_FOR_IN_VALUES_JS: &str = r#"
-function sorted(o){var n=0;for(var k in o)n+=o[k];var ks=Object.keys(o);ks.reverse();var s='';for(var i=0;i<ks.length;i++)s+=ks[i]+o[ks[i]];return n+s}
-function assign(o){var n=0;for(var k in o)n+=o[k];var ks=Object.keys(o);ks[0]='b';ks[1]='a';return n+':'+o[ks[0]]+o[ks[1]]}
-function back(o){var r='';for(var k in o)r+=o[k];delete o.b;o.c=7;for(var q in o){if(q==='c'){delete o.c;o.b=9;r+='|'+o[q]}else r+='|'+o[q]}return r}
-function branch(o,f){var r='';if(f){for(var k in o)r+=o[k]}else{for(var q in o)r+=o[q]+'-'}for(var z in o)r+=o[z]+'+';return r}
-function nested(o){var r='';for(var k in o)for(var q in o)r+=o[k]+o[q];return r}
-function twice(o,p){var r='';for(var k in o){var x=o[k];o[k]=x+1;r+=o[k];o[k]=x;if(k in p)r+=p[k]}return r}
-function del(o){var r='';for(var k in o){r+=k+o[k];delete o.b}return r}
-function add(o){var r='';for(var k in o){r+=k+o[k];o.zz=5}return r}
-function swap(o,p){var r='';for(var k in o){r+=o[k];o=p;r+=o[k]}return r}
-function prev(o){var r='',l;for(var k in o){if(l)r+=o[l]+',';l=k;r+=o[k]}return r+o[l]+o[k]}
-function mutk(o){var r='';for(var k in o){k=k+'';r+=o[k];k='a';r+=o[k]}return r}
-function acc(){var o={a:1};Object.defineProperty(o,'h',{value:5,enumerable:false});o.b=2;Object.defineProperty(o,'g',{get(){return 'G'+this.b},enumerable:true});o.c=3;return o}
-function sym(){var o={a:1};o[Symbol.iterator]=9;o.b=2;return o}
-function num(){var o={b:1,a:2};o[5]=5;o[1]=11;o.z=3;return o}
-function big(){var o={};for(var i=0;i<14;i++)o['p'+i]=i;return o}
-class P{#x=1;a=1;b=2;get(){return this.#x}}
-function all(o){var r='';for(var k in o)r+=k+o[k];return r}
-var par=Object.create({inh:4,a:0});par.a=1;par.b=2;
-var out=[];
-for(var t=0;t<400;t++){var l=[sorted({a:1,b:2,c:3}),assign({a:1,b:2}),back({a:1,b:2}),branch({a:1,b:2},t&1),nested({a:1,b:2}),twice({a:1,b:2},{a:5}),del({a:1,b:2,c:3}),add({a:1,b:2}),swap({a:1,b:2},{b:3,a:4}),prev({a:1,b:2,c:3}),mutk({a:1,b:2}),all(acc()),all(sym()),all(num()),all(big()),all(new P),all(par),all([4,5]),all('xy'),all({}),nested(acc())].join(' ');if(t&1)l=l;if(out[out.length-1]!==l&&out[out.length-2]!==l)out.push(l)}
-console.log(out.join('\n'));
-Object.prototype.EX=1;console.log(all({a:1}),nested({a:1}));delete Object.prototype.EX;console.log(all({a:1}),all(par));
-Object.defineProperty(Object.prototype,'a',{value:1,enumerable:false,writable:true,configurable:true});console.log(all({a:1,b:2}),del({a:1,b:2,c:3}));delete Object.prototype.a;
-"#;
-
-const REPRO_SHAPE_CHANGES_JS: &str = r#"
-function v1(o){var r='';for(var k in o)r+=o[k];delete o.b;o.c=7;for(var q in o){if(q==='c'){delete o.c;o.b=9}r+='|'+o[q]}return r}
-function v2(o,n){var r='';for(var j=0;j<n;j++){for(var k in o){if(j==1&&k==='c'){delete o.c;o.b=9}r+=o[k]+','}if(j==0){delete o.b;o.c=7}}return r}
-function mk(x){var o={};o.a=1;if(x){o.b=2}else{o.c=7}return o}
-function v3(o,p){var r='';for(var k in o){r+=o[k]}for(var q in o){if(q==='c'){delete o.c;o.b=9}r+=o[q]+','}return r}
-function v4(o){var r='';for(var k in o)r+=o[k];o.c=3;o.d=4;for(var q in o){if(q==='c'){delete o.d;delete o.c}r+=o[q]+','}return r}
-function v5(o){var r='';o.c=3;for(var k in o)r+=o[k];delete o.c;o.d=5;for(var q in o){if(q==='d'){delete o.d;o.c=8}r+=o[q]+','}return r}
-var S={};for(var t=0;t<600;t++){S['1 '+v1({a:1,b:2})]=1;S['1m '+v1(mk(1))]=1;S['2 '+v2({a:1,b:2},2)]=1;S['2m '+v2(mk(1),2)]=1;S['3 '+v3(mk(t&1))]=1;S['4 '+v4(mk(1))]=1;S['5 '+v5(mk(1))]=1}
-console.log(Object.keys(S).join('\n'))
-"#;
 
 #[test]
 fn repro_switch() {
-    assert_modes_match_interpreter("repro_switch", REPRO_SWITCH_JS, &Mode::ALL_PART_A);
+    assert_modes_match_interpreter("repro_switch", REPRO_SWITCH_JS, &Mode::ALL_REPRO);
 }
 
 #[test]
 fn repro_branch() {
-    assert_modes_match_interpreter("repro_branch", REPRO_BRANCH_JS, &Mode::ALL_PART_A);
-}
-
-#[test]
-fn repro_abort() {
-    assert_modes_match_interpreter("repro_abort", REPRO_ABORT_JS, &Mode::ALL_PART_A);
+    assert_modes_match_interpreter("repro_branch", REPRO_BRANCH_JS, &Mode::ALL_REPRO);
 }
 
 #[test]
@@ -178,7 +148,7 @@ fn repro_for_in_values() {
     assert_modes_match_interpreter(
         "repro_for_in_values",
         REPRO_FOR_IN_VALUES_JS,
-        &Mode::ALL_PART_A,
+        &Mode::ALL_REPRO,
     );
 }
 
@@ -187,8 +157,31 @@ fn repro_shape_changes() {
     assert_modes_match_interpreter(
         "repro_shape_changes",
         REPRO_SHAPE_CHANGES_JS,
-        &Mode::ALL_PART_A,
+        &Mode::ALL_REPRO,
     );
+}
+
+#[test]
+fn repro_dictionary_deletes() {
+    assert_modes_match_interpreter(
+        "repro_dictionary_deletes",
+        REPRO_DICTIONARY_DELETES_JS,
+        &Mode::ALL_REPRO,
+    );
+}
+
+#[test]
+fn repro_global_forwarding() {
+    assert_modes_match_interpreter(
+        "repro_global_forwarding",
+        REPRO_GLOBAL_FORWARDING_JS,
+        &Mode::ALL_REPRO,
+    );
+}
+
+#[test]
+fn repro_for_in_keys() {
+    assert_modes_match_interpreter("repro_for_in_keys", REPRO_FOR_IN_KEYS_JS, &Mode::ALL_REPRO);
 }
 
 // ============================================================================

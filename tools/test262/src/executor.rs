@@ -382,7 +382,7 @@ fn execute_in_realm(
 
     if opts.jit && realm.stats().jit_compile_panics > 0 {
         return (
-            CaseStatus::Fail,
+            CaseStatus::Crash,
             Some("JIT compile panic count > 0".to_string()),
         );
     }

@@ -1016,6 +1016,8 @@ fn lower_to_cranelift_inner(
         verified_cells: crate::fxhash::FxHashSet::default(),
         pure_for_in_by_bb: HashMap::new(),
         pure_for_in_dead_keys: crate::fxhash::FxHashSet::default(),
+        already_lowered_bbs: HashSet::new(),
+        extra_exit_params: HashMap::new(),
         cur_bb: graph.entry,
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
@@ -1090,6 +1092,9 @@ fn lower_to_cranelift_inner(
 
     // Lower every block in RPO so all dominating definitions precede uses.
     for &bb_id in &dom.rpo {
+        if state.already_lowered_bbs.contains(&bb_id) {
+            continue;
+        }
         state.known_obj_hdr.clear();
         state.verified_cells.clear();
         state.cur_bb = bb_id;
@@ -1135,7 +1140,7 @@ fn lower_to_cranelift_inner(
                 if lp.preheader == bb_id {
                     if target == lp.header
                         && !specialized_jump
-                        && state.can_specialize_pure_for_in(lp)
+                        && let Some(exit_plan) = state.plan_pure_for_in_specialization(lp, &dom)
                         && let Some((pass_blk, fail_blk, hdr)) =
                             state.emit_pure_for_in_guard_check(builder, lp)
                     {
@@ -1146,6 +1151,7 @@ fn lower_to_cranelift_inner(
                             pass_blk,
                             fail_blk,
                             hdr,
+                            exit_plan,
                             &dom.rpo,
                             &has_non_branch_use,
                         )?;
@@ -1232,6 +1238,8 @@ struct LowerState<'a> {
     verified_cells: crate::fxhash::FxHashSet<(usize, u32)>,
     pure_for_in_by_bb: HashMap<BlockId, (ValId, ValId, ValId, Option<Variable>, Value)>,
     pure_for_in_dead_keys: crate::fxhash::FxHashSet<ValId>,
+    already_lowered_bbs: HashSet<BlockId>,
+    extra_exit_params: HashMap<BlockId, Vec<(ValId, Repr)>>,
     cur_bb: BlockId,
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
@@ -3756,11 +3764,17 @@ impl<'a> LowerState<'a> {
             .brif(is_err, err_blk, &[], done_blk, &[BlockArg::Value(slow_ret)]);
     }
 
-    /// Returns true if `lp` can emit a branch-free specialized fast loop copy reached from
-    /// `pass_blk`, with `fail_blk` branching to the unspecialized fallback loop.
-    fn can_specialize_pure_for_in(&self, lp: &super::PureForInLoop) -> bool {
+    /// Plans a branch-free specialized copy of `lp.body`, returning an optional dedicated exit
+    /// block and the deterministic list of escaping `(ValId, Repr)` values that must be threaded
+    /// through extra Cranelift exit block parameters.
+    #[allow(clippy::type_complexity)]
+    fn plan_pure_for_in_specialization(
+        &self,
+        lp: &super::PureForInLoop,
+        dom: &DomTree,
+    ) -> Option<(Option<BlockId>, Vec<(ValId, Repr)>)> {
         if lp.body.is_empty() {
-            return false;
+            return None;
         }
         let body_set: HashSet<BlockId> = lp.body.iter().copied().collect();
         // Skip nested pure `for..in` loops.
@@ -3768,7 +3782,7 @@ impl<'a> LowerState<'a> {
             if other.header != lp.header
                 && (body_set.contains(&other.header) || body_set.contains(&other.preheader))
             {
-                return false;
+                return None;
             }
         }
         // Only `lp.header` may have predecessors outside `lp.body`, and its only outside
@@ -3776,62 +3790,107 @@ impl<'a> LowerState<'a> {
         for &bb in &lp.body {
             for &pred in &self.graph.blocks[bb.idx()].preds {
                 if !body_set.contains(&pred) && (bb != lp.header || pred != lp.preheader) {
-                    return false;
+                    return None;
                 }
             }
         }
-        // Disallow values defined inside `lp.body` from being directly referenced outside `lp.body`
-        // (phi arguments in exit blocks are handled automatically via Cranelift block params).
-        let mut body_defs: HashSet<ValId> = HashSet::new();
+        let mut body_defs: HashMap<ValId, (BlockId, Repr)> = HashMap::new();
         for &bb in &lp.body {
             for phi in &self.graph.blocks[bb.idx()].phis {
-                body_defs.insert(phi.id);
+                body_defs.insert(phi.id, (bb, phi.repr));
             }
             for inst in &self.graph.blocks[bb.idx()].insts {
-                body_defs.insert(inst.id);
+                body_defs.insert(inst.id, (bb, inst.repr));
             }
         }
+        let mut escaping: Vec<(ValId, Repr)> = Vec::new();
+        let mut escaping_seen: HashSet<ValId> = HashSet::new();
+        let mut record = |v: ValId| {
+            if let Some(&(_, repr)) = body_defs.get(&v)
+                && escaping_seen.insert(v)
+            {
+                escaping.push((v, repr));
+            }
+        };
+        let record_frame = |frame_idx: u32, record: &mut dyn FnMut(ValId)| {
+            let mut cur = self.graph.frames.get(frame_idx as usize);
+            while let Some(fs) = cur {
+                for &(_, v) in &fs.live_regs {
+                    record(v);
+                }
+                cur = fs.caller.as_deref();
+            }
+        };
         for bb in &self.graph.blocks {
             if body_set.contains(&bb.id) {
                 continue;
             }
-            for inst in &bb.insts {
-                let mut leaks = false;
-                super::visit_op_operands(&inst.op, |v| {
-                    if body_defs.contains(&v) {
-                        leaks = true;
+            for phi in &bb.phis {
+                for &(pred, v) in &phi.args {
+                    if !body_set.contains(&pred) {
+                        record(v);
                     }
-                });
-                if leaks {
-                    return false;
                 }
-                if let Some(frame_idx) = super::op_frame(&inst.op)
-                    && self.frame_uses_any(frame_idx, &body_defs)
-                {
-                    return false;
+            }
+            for inst in &bb.insts {
+                super::visit_op_operands(&inst.op, |v| {
+                    record(v);
+                });
+                if let Some(frame_idx) = super::op_frame(&inst.op) {
+                    record_frame(frame_idx, &mut record);
                 }
             }
             match bb.term {
-                Terminator::Branch { cond, .. } if body_defs.contains(&cond) => return false,
-                Terminator::Return(v) if body_defs.contains(&v) => return false,
-                Terminator::Deopt { frame } if self.frame_uses_any(frame, &body_defs) => {
-                    return false;
+                Terminator::Branch { cond, .. } => record(cond),
+                Terminator::Return(v) => record(v),
+                Terminator::Deopt { frame } => record_frame(frame, &mut record),
+                _ => {}
+            }
+        }
+        if escaping.is_empty() {
+            return Some((None, Vec::new()));
+        }
+        let mut exit_bbs: Vec<BlockId> = Vec::new();
+        for &bb in &lp.body {
+            match self.graph.blocks[bb.idx()].term {
+                Terminator::Jump(dst) => {
+                    if !body_set.contains(&dst) && !exit_bbs.contains(&dst) {
+                        exit_bbs.push(dst);
+                    }
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if !body_set.contains(&then_bb) && !exit_bbs.contains(&then_bb) {
+                        exit_bbs.push(then_bb);
+                    }
+                    if !body_set.contains(&else_bb) && !exit_bbs.contains(&else_bb) {
+                        exit_bbs.push(else_bb);
+                    }
                 }
                 _ => {}
             }
         }
-        true
-    }
-
-    fn frame_uses_any(&self, frame_idx: u32, vals: &HashSet<ValId>) -> bool {
-        let mut cur = self.graph.frames.get(frame_idx as usize);
-        while let Some(fs) = cur {
-            if fs.live_regs.iter().any(|&(_, v)| vals.contains(&v)) {
-                return true;
-            }
-            cur = fs.caller.as_deref();
+        if exit_bbs.len() != 1 {
+            return None;
         }
-        false
+        let exit_bb = exit_bbs[0];
+        if !self.graph.blocks[exit_bb.idx()]
+            .preds
+            .iter()
+            .all(|pred| body_set.contains(pred))
+        {
+            return None;
+        }
+        for &(v, _) in &escaping {
+            let &(def_bb, _) = body_defs.get(&v)?;
+            for &pred in &self.graph.blocks[exit_bb.idx()].preds {
+                if !dom.dominates(def_bb, pred) {
+                    return None;
+                }
+            }
+        }
+        Some((Some(exit_bb), escaping))
     }
 
     /// Emits the pure `for..in` preheader guard and returns `(pass_blk, fail_blk, hdr)`.
@@ -4020,59 +4079,14 @@ impl<'a> LowerState<'a> {
         }
     }
 
-    /// Lowers a branch-free specialized copy of `lp.body` entered from `pass_blk`,
-    /// while `fail_blk` jumps to the unspecialized fallback loop.
-    #[allow(clippy::too_many_arguments)]
-    fn emit_specialized_pure_for_in_loop(
+    fn lower_specialized_loop_body(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
-        lp: &super::PureForInLoop,
-        preheader: BlockId,
-        pass_blk: cranelift_codegen::ir::Block,
-        fail_blk: cranelift_codegen::ir::Block,
-        hdr: Value,
+        body_set: &HashSet<BlockId>,
         rpo: &[BlockId],
         has_non_branch_use: &[bool],
+        mark_lowered: bool,
     ) -> Option<()> {
-        let body_set: HashSet<BlockId> = lp.body.iter().copied().collect();
-        let saved_cl_blocks: Vec<(BlockId, cranelift_codegen::ir::Block)> = lp
-            .body
-            .iter()
-            .map(|&bb| (bb, self.cl_blocks[bb.idx()]))
-            .collect();
-        let saved_vals = self.values.clone();
-        let saved_pure_by_bb = self.pure_for_in_by_bb.clone();
-        let saved_dead_keys = self.pure_for_in_dead_keys.clone();
-        let saved_cur_bb = self.cur_bb;
-        let saved_known_hdr = self.known_obj_hdr.clone();
-        let saved_verified = self.verified_cells.clone();
-
-        let mut fast_phi_vals: Vec<(ValId, Value, Repr)> = Vec::new();
-        for &bb in &lp.body {
-            let fast_blk = builder.create_block();
-            for phi in &self.graph.blocks[bb.idx()].phis {
-                let ty = repr_to_cl_type(phi.repr);
-                let param = builder.append_block_param(fast_blk, ty);
-                fast_phi_vals.push((phi.id, param, phi.repr));
-            }
-            self.cl_blocks[bb.idx()] = fast_blk;
-        }
-        for (vid, param, repr) in fast_phi_vals {
-            self.set_val(vid, param, repr);
-        }
-
-        // Enter the fast loop copy from `pass_blk`.
-        builder.switch_to_block(pass_blk);
-        self.emit_jump_edge(builder, preheader, lp.header)?;
-
-        for &bb in &lp.body {
-            self.pure_for_in_by_bb
-                .insert(bb, (lp.obj, lp.snap_shape, lp.snap_packed, None, hdr));
-        }
-        for &dead_id in &lp.dead_key_loads {
-            self.pure_for_in_dead_keys.insert(dead_id);
-        }
-
         for &bb_id in rpo {
             if !body_set.contains(&bb_id) {
                 continue;
@@ -4115,7 +4129,83 @@ impl<'a> LowerState<'a> {
                 }
             }
             self.lower_terminator(builder, bb_id, term, fused_cmp.as_ref())?;
+            if mark_lowered {
+                self.already_lowered_bbs.insert(bb_id);
+            }
         }
+        Some(())
+    }
+
+    /// Lowers a branch-free specialized copy of `lp.body` entered from `pass_blk`,
+    /// and immediately lowers the unspecialized fallback copy entered from `fail_blk`,
+    /// adding exit block parameters for any values escaping `lp.body`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_specialized_pure_for_in_loop(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        lp: &super::PureForInLoop,
+        preheader: BlockId,
+        pass_blk: cranelift_codegen::ir::Block,
+        fail_blk: cranelift_codegen::ir::Block,
+        hdr: Value,
+        exit_plan: (Option<BlockId>, Vec<(ValId, Repr)>),
+        rpo: &[BlockId],
+        has_non_branch_use: &[bool],
+    ) -> Option<()> {
+        let body_set: HashSet<BlockId> = lp.body.iter().copied().collect();
+        let saved_cl_blocks: Vec<(BlockId, cranelift_codegen::ir::Block)> = lp
+            .body
+            .iter()
+            .map(|&bb| (bb, self.cl_blocks[bb.idx()]))
+            .collect();
+        let saved_vals = self.values.clone();
+        let saved_pure_by_bb = self.pure_for_in_by_bb.clone();
+        let saved_dead_keys = self.pure_for_in_dead_keys.clone();
+        let saved_cur_bb = self.cur_bb;
+        let saved_known_hdr = self.known_obj_hdr.clone();
+        let saved_verified = self.verified_cells.clone();
+
+        let (exit_bb_opt, escaping) = exit_plan;
+        let mut exit_param_vals: Vec<(ValId, Value, Repr)> = Vec::new();
+        if let Some(exit_bb) = exit_bb_opt
+            && !escaping.is_empty()
+        {
+            let exit_cl = self.cl_blocks[exit_bb.idx()];
+            exit_param_vals.reserve(escaping.len());
+            for &(v, repr) in &escaping {
+                let p = builder.append_block_param(exit_cl, repr_to_cl_type(repr));
+                exit_param_vals.push((v, p, repr));
+            }
+            self.extra_exit_params.insert(exit_bb, escaping);
+        }
+
+        let mut fast_phi_vals: Vec<(ValId, Value, Repr)> = Vec::new();
+        for &bb in &lp.body {
+            let fast_blk = builder.create_block();
+            for phi in &self.graph.blocks[bb.idx()].phis {
+                let ty = repr_to_cl_type(phi.repr);
+                let param = builder.append_block_param(fast_blk, ty);
+                fast_phi_vals.push((phi.id, param, phi.repr));
+            }
+            self.cl_blocks[bb.idx()] = fast_blk;
+        }
+        for (vid, param, repr) in fast_phi_vals {
+            self.set_val(vid, param, repr);
+        }
+
+        // Enter the fast loop copy from `pass_blk`.
+        builder.switch_to_block(pass_blk);
+        self.emit_jump_edge(builder, preheader, lp.header)?;
+
+        for &bb in &lp.body {
+            self.pure_for_in_by_bb
+                .insert(bb, (lp.obj, lp.snap_shape, lp.snap_packed, None, hdr));
+        }
+        for &dead_id in &lp.dead_key_loads {
+            self.pure_for_in_dead_keys.insert(dead_id);
+        }
+
+        self.lower_specialized_loop_body(builder, &body_set, rpo, has_non_branch_use, false)?;
 
         // Restore state for the unspecialized fallback loop.
         for (bb, old_blk) in saved_cl_blocks {
@@ -4128,9 +4218,18 @@ impl<'a> LowerState<'a> {
         self.known_obj_hdr = saved_known_hdr;
         self.verified_cells = saved_verified;
 
-        // Branch `fail_blk` to the unspecialized fallback loop header.
+        // Branch `fail_blk` to the unspecialized fallback loop header and lower it now.
         builder.switch_to_block(fail_blk);
         self.emit_jump_edge(builder, preheader, lp.header)?;
+
+        self.lower_specialized_loop_body(builder, &body_set, rpo, has_non_branch_use, true)?;
+
+        if let Some(exit_bb) = exit_bb_opt {
+            self.extra_exit_params.remove(&exit_bb);
+            for (v, p, repr) in exit_param_vals {
+                self.set_val(v, p, repr);
+            }
+        }
         Some(())
     }
 
@@ -14655,7 +14754,8 @@ impl<'a> LowerState<'a> {
         dst_bb: BlockId,
     ) -> Option<Vec<BlockArg>> {
         let phis = &self.graph.blocks[dst_bb.idx()].phis;
-        let mut args = Vec::with_capacity(phis.len());
+        let extra = self.extra_exit_params.get(&dst_bb);
+        let mut args = Vec::with_capacity(phis.len() + extra.map_or(0, Vec::len));
         for phi in phis {
             let vid = phi
                 .args
@@ -14664,6 +14764,13 @@ impl<'a> LowerState<'a> {
             let (val, repr) = self.get_val(vid)?;
             let converted = self.convert_repr(builder, val, repr, phi.repr);
             args.push(BlockArg::Value(converted));
+        }
+        if let Some(extra) = extra {
+            for &(val_id, repr) in extra {
+                let (raw, cur_repr) = self.get_val(val_id)?;
+                let cv = self.convert_repr(builder, raw, cur_repr, repr);
+                args.push(BlockArg::Value(cv));
+            }
         }
         Some(args)
     }
@@ -14789,8 +14896,10 @@ impl<'a> LowerState<'a> {
                 };
                 let then_is_back = self.backedges.contains(&(bb_id, then_bb));
                 let else_is_back = self.backedges.contains(&(bb_id, else_bb));
-                let then_has_phis = !self.graph.blocks[then_bb.idx()].phis.is_empty();
-                let else_has_phis = !self.graph.blocks[else_bb.idx()].phis.is_empty();
+                let then_has_phis = !self.graph.blocks[then_bb.idx()].phis.is_empty()
+                    || self.extra_exit_params.contains_key(&then_bb);
+                let else_has_phis = !self.graph.blocks[else_bb.idx()].phis.is_empty()
+                    || self.extra_exit_params.contains_key(&else_bb);
 
                 if !then_is_back && !else_is_back && !then_has_phis && !else_has_phis {
                     builder.ins().brif(
