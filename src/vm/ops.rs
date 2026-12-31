@@ -821,7 +821,7 @@ impl Vm {
         }
         #[cfg(feature = "jit")]
         let prev_reentry = self.set_jit_reentry_caller("get_prop_getter");
-        let res = self.call_value(getter, receiver, &[]);
+        let res = self.call_compiled_direct(getter, receiver, &[]);
         #[cfg(feature = "jit")]
         self.restore_jit_reentry_caller(prev_reentry);
         Some(res)
@@ -2702,7 +2702,7 @@ impl Vm {
                     }
                     #[cfg(feature = "jit")]
                     let prev_reentry = self.set_jit_reentry_caller("get_prop_getter");
-                    let res = self.call_value(g, receiver, &[]);
+                    let res = self.call_compiled_direct(g, receiver, &[]);
                     #[cfg(feature = "jit")]
                     self.restore_jit_reentry_caller(prev_reentry);
                     res
@@ -3145,7 +3145,7 @@ impl Vm {
                         self.stats.jit_exit_getter_public += 1;
                         self.jit_prop_exit_kind = 0;
                     }
-                    return self.call_value(g, receiver, &[]);
+                    return self.call_compiled_direct(g, receiver, &[]);
                 }
                 OwnPropLookup::Accessor { getter: None, .. } => return Ok(JsValue::undefined()),
                 OwnPropLookup::VirtualName => {
@@ -6762,7 +6762,7 @@ impl Vm {
                                     PropertyKind::Data => val,
                                     PropertyKind::Accessor {
                                         getter: Some(g), ..
-                                    } => vm.call_value(g, src, &[])?,
+                                    } => vm.call_compiled_direct(g, src, &[])?,
                                     PropertyKind::Accessor { getter: None, .. } => {
                                         JsValue::undefined()
                                     }
@@ -6859,7 +6859,7 @@ impl Vm {
                         PropertyKind::Data => val,
                         PropertyKind::Accessor {
                             getter: Some(g), ..
-                        } => match self.call_value(g, src, &[]) {
+                        } => match self.call_compiled_direct(g, src, &[]) {
                             Ok(v) => v,
                             Err(e) => {
                                 if let Some(m) = root_mark {
@@ -7719,7 +7719,7 @@ impl Vm {
             if let Some((val_opt, slot_opt, getter_opt)) = own_found {
                 if let Some(getter) = getter_opt {
                     return if let Some(g) = getter {
-                        self.call_value(g, obj, &[]).map(Some)
+                        self.call_compiled_direct(g, obj, &[]).map(Some)
                     } else {
                         Ok(Some(JsValue::undefined()))
                     };
@@ -7782,7 +7782,7 @@ impl Vm {
             if let Some((val_opt, slot_opt, getter_opt)) = own_found {
                 if let Some(getter) = getter_opt {
                     return if let Some(g) = getter {
-                        self.call_value(g, obj, &[])
+                        self.call_compiled_direct(g, obj, &[])
                     } else {
                         Ok(JsValue::undefined())
                     };

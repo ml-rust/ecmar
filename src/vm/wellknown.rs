@@ -24,7 +24,7 @@ pub(crate) struct WellKnown {
     pub(crate) symbol_iterator: Option<PropertyKey>,
     /// `%Symbol.species%`. `None` until `Symbol` is installed.
     pub(crate) symbol_species: Option<PropertyKey>,
-    get: PropertyKey,
+    pub(crate) get: PropertyKey,
     set: PropertyKey,
     has: PropertyKey,
     delete_property: PropertyKey,

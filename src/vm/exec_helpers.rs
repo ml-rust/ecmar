@@ -10528,6 +10528,505 @@ impl Vm {
         Some(result)
     }
 
+    /// Calls a compiled JS function directly from Rust without pushing an interpreter
+    /// `Frame` or allocating/copying an argument `Vec`.
+    ///
+    /// Falls back cleanly to [`Self::call_value`] on any eligibility miss or bailout.
+    #[cfg(not(feature = "jit"))]
+    #[inline]
+    pub(crate) fn call_compiled_direct(
+        &mut self,
+        callee: JsValue,
+        this_val: JsValue,
+        args: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        self.call_value(callee, this_val, args)
+    }
+
+    /// Calls a compiled JS function directly from Rust without pushing an interpreter
+    /// `Frame` or allocating/copying an argument `Vec`.
+    ///
+    /// Falls back cleanly to [`Self::call_value`] on any eligibility miss or bailout.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn call_compiled_direct(
+        &mut self,
+        callee: JsValue,
+        this_val: JsValue,
+        args: &[JsValue],
+    ) -> EcmaResult<JsValue> {
+        const DISALLOWED_CALL_FLAGS: u32 = crate::bytecode::CALL_FLAG_LAZY
+            | crate::bytecode::CALL_FLAG_CLASS_CTOR
+            | crate::bytecode::CALL_FLAG_HAS_ARGUMENTS
+            | crate::bytecode::CALL_FLAG_UNESCAPED_ARGS
+            | crate::bytecode::CALL_FLAG_HAS_REST;
+        const TAG_EMPTY: u64 = 0xfffe_0000_0000_0000_u64;
+
+        if self.fuel == 0
+            || self.frames.len() >= self.max_call_depth
+            || self.check_native_stack().is_err()
+        {
+            return self.call_value(callee, this_val, args);
+        }
+        let Some(handle) = callee
+            .as_handle()
+            .filter(|h| h.kind() == HeapKind::Function)
+        else {
+            return self.call_value(callee, this_val, args);
+        };
+        let (proto_id, bound_this, has_bound_nt, is_async, is_generator, has_with, fn_context) =
+            match self.heap.func(handle) {
+                Some(f) => (
+                    f.proto_id(),
+                    f.bound_this(),
+                    f.bound_new_target().is_some(),
+                    f.is_async(),
+                    f.is_generator(),
+                    f.captured_with_stack().is_some(),
+                    f.context(),
+                ),
+                None => return self.call_value(callee, this_val, args),
+            };
+        if is_async || is_generator || has_with || has_bound_nt {
+            return self.call_value(callee, this_val, args);
+        }
+        if self.heap.fn_realm(handle) != self.current_realm {
+            return self.call_value(callee, this_val, args);
+        }
+        let Some(proto) = self.protos.get(proto_id as usize) else {
+            return self.call_value(callee, this_val, args);
+        };
+        if (proto.call_flags & DISALLOWED_CALL_FLAGS) != 0 {
+            return self.call_value(callee, this_val, args);
+        }
+        let cur_ic_epoch = proto.ic_epoch;
+        let is_strict = proto.is_strict || proto.is_arrow;
+
+        let Some(target) = self.jit_direct_targets.get(proto_id as usize) else {
+            return self.call_value(callee, this_val, args);
+        };
+        if target.fn_ptr.is_null()
+            || (target.has_rest
+                & (crate::jit::runtime::DT_FLAG_HAS_REST
+                    | crate::jit::runtime::DT_FLAG_UNESCAPED_ARGS))
+                != 0
+        {
+            return self.call_value(callee, this_val, args);
+        }
+        let fast_fn_ptr = target.fast_fn_ptr;
+        let reg_count = target.reg_count as usize;
+        let param_count = target.param_count as usize;
+        let skip_local_init = (target.has_rest & crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT) != 0;
+        let global_ics_ptr = target.global_ics_ptr;
+        let global_ics_len = target.global_ics_len;
+
+        let (entry_tier, should_tier_up) = {
+            let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) else {
+                return self.call_value(callee, this_val, args);
+            };
+            if entry.disabled || (entry.compiled_ic_epoch != cur_ic_epoch && !entry.bg_pending) {
+                return self.call_value(callee, this_val, args);
+            }
+            if entry.compiled.is_none() {
+                return self.call_value(callee, this_val, args);
+            }
+            let tier_up = if entry.tier == JitCodeTier::Baseline && !entry.bg_pending {
+                entry.fast_execs = entry.fast_execs.saturating_add(1);
+                (entry.fast_execs & 63) == 0
+            } else {
+                false
+            };
+            entry.used = true;
+            entry.last_used_epoch = self.code_age_epoch;
+            (entry.tier, tier_up)
+        };
+        if should_tier_up {
+            return self.call_value(callee, this_val, args);
+        }
+
+        let effective_this = {
+            let t = bound_this.unwrap_or(this_val);
+            if is_strict {
+                t
+            } else if t.is_nullish() {
+                self.cur_realm.global_this
+            } else if let Some(h) = t.as_handle() {
+                if matches!(
+                    h.kind(),
+                    HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
+                ) {
+                    return self.call_value(callee, this_val, args);
+                }
+                t
+            } else {
+                return self.call_value(callee, this_val, args);
+            }
+        };
+
+        if self.ensure_jit_ctx_initialized().is_none() {
+            return self.call_value(callee, this_val, args);
+        }
+
+        let this_bits = effective_this.to_bits();
+
+        // Refresh cached VM/heap buffer pointers only when invalidated.
+        let vm_ptr_addr = std::ptr::from_ref(self) as usize;
+        let realm_index = self.current_realm.index();
+        let gc_runs = self.heap.gc_runs();
+        let global_epoch = self.heap.global_value_epoch;
+        let scalar_repl_ver = self.cur_realm.scalar_repl_cell.version();
+        let max_call_depth = self.max_call_depth;
+        let need_vm_init = self.jit_cache_vm_ptr != vm_ptr_addr
+            || self.jit_cache_realm_index != realm_index
+            || self.jit_cache_gc_runs != gc_runs
+            || self.jit_cache_global_epoch != global_epoch
+            || self.jit_cache_scalar_repl_ver != u64::from(scalar_repl_ver);
+        let need_frame_stack =
+            self.jit_cache_vm_ptr != vm_ptr_addr || self.jit_cache_max_call_depth != max_call_depth;
+        let direct_targets_ptr = self.jit_direct_targets.as_ptr();
+        let direct_targets_len = self.jit_direct_targets.len();
+        let need_direct_targets = self.jit_cache_direct_targets_ptr != direct_targets_ptr as usize
+            || self.jit_cache_direct_targets_len != direct_targets_len;
+        let reg_stack_cap = self.reg_stack.len();
+        let need_reg_stack = self.jit_cache_reg_stack_cap != reg_stack_cap;
+
+        // Sub-path 1: register-passing `fast_fn_ptr(ctx, this, a0, a1, a2, a3) -> u64`.
+        if !fast_fn_ptr.is_null() && args.len() <= 4 && fn_context.is_none() {
+            let undef_bits = JsValue::undefined().to_bits();
+            let a0 = args.first().map_or(undef_bits, |v| v.to_bits());
+            let a1 = args.get(1).map_or(undef_bits, |v| v.to_bits());
+            let a2 = args.get(2).map_or(undef_bits, |v| v.to_bits());
+            let a3 = args.get(3).map_or(undef_bits, |v| v.to_bits());
+
+            if need_vm_init || need_frame_stack || need_direct_targets || need_reg_stack {
+                let mut has_saved = false;
+                let _ = self.begin_jit_entry(
+                    &mut has_saved,
+                    usize::MAX,
+                    proto_id,
+                    0,
+                    0,
+                    this_bits,
+                    0,
+                    0,
+                    u64::MAX,
+                );
+                let _ = self.end_jit_entry(has_saved);
+            }
+
+            let was_nested = self.jit_ctx_depth > 0;
+            let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
+            let inline_slots_ptr = self.heap.inline_slots_raw();
+            let slot_gen_ptr = self.heap.slot_gen_raw();
+            let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+            let cur_fuel = self.fuel;
+            let cur_native_limit = self.native_stack_limit;
+
+            let (ctx_ptr, saved) = if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                let saved = if was_nested {
+                    let saved_err = if ctx.has_error != 0 {
+                        ctx.pending_error.take()
+                    } else {
+                        None
+                    };
+                    Some((
+                        ctx.proto_id,
+                        ctx.reg_base,
+                        ctx.regs_ptr,
+                        ctx.reg_count,
+                        ctx.this_bits,
+                        ctx.context_bits,
+                        ctx.global_ics_ptr,
+                        ctx.global_ics_len,
+                        ctx.cur_argc,
+                        ctx.has_error,
+                        saved_err,
+                        ctx.deopt_site_id,
+                        ctx.fast_call_depth,
+                    ))
+                } else {
+                    None
+                };
+                if ctx.fast_meta_ptr != fast_meta_ptr {
+                    ctx.fast_meta_ptr = fast_meta_ptr;
+                }
+                if ctx.fast_meta_len != fast_meta_len {
+                    ctx.fast_meta_len = fast_meta_len;
+                }
+                if ctx.inline_slots_ptr != inline_slots_ptr {
+                    ctx.inline_slots_ptr = inline_slots_ptr;
+                }
+                if ctx.slot_gen_ptr != slot_gen_ptr {
+                    ctx.slot_gen_ptr = slot_gen_ptr;
+                }
+                if ctx.reg_stack_base_ptr != reg_stack_base_ptr {
+                    ctx.reg_stack_base_ptr = reg_stack_base_ptr;
+                    ctx.reg_stack_cap = reg_stack_cap;
+                }
+                ctx.proto_id = proto_id;
+                ctx.this_bits = this_bits;
+                ctx.global_ics_ptr = global_ics_ptr;
+                ctx.global_ics_len = global_ics_len;
+                ctx.cur_argc = args.len() as u32;
+                ctx.fuel = cur_fuel;
+                ctx.has_error = 0;
+                ctx.deopt_site_id = u32::MAX;
+                ctx.native_stack_limit = cur_native_limit;
+                (std::ptr::from_mut(ctx), saved)
+            } else {
+                return self.call_value(callee, this_val, args);
+            };
+
+            self.jit_ctx_depth += 1;
+            let stack_anchor = 0u64;
+            let prev_stack_top = self.jit_stack_top;
+            if prev_stack_top == 0 {
+                self.jit_stack_top = (&raw const stack_anchor) as usize;
+            }
+            #[allow(unsafe_code)]
+            let res_bits = unsafe {
+                let f: extern "C" fn(*mut crate::jit::JitContext, u64, u64, u64, u64, u64) -> u64 =
+                    std::mem::transmute(fast_fn_ptr);
+                f(ctx_ptr, this_bits, a0, a1, a2, a3)
+            };
+            self.jit_stack_top = prev_stack_top;
+            self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
+            let at_outermost = self.jit_ctx_depth == 0;
+
+            let (out_fuel, out_ic_hits, out_has_error, out_pending_error) =
+                if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                    let err_flag = ctx.has_error;
+                    let pending_err = if res_bits == TAG_EMPTY && err_flag != 0 {
+                        ctx.pending_error.take()
+                    } else {
+                        None
+                    };
+                    let vals = (ctx.fuel, ctx.ic_hits, err_flag, pending_err);
+                    ctx.ic_hits = 0;
+                    if let Some((
+                        s_proto_id,
+                        s_reg_base,
+                        s_regs_ptr,
+                        s_reg_count,
+                        s_this_bits,
+                        s_context_bits,
+                        s_global_ics_ptr,
+                        s_global_ics_len,
+                        s_cur_argc,
+                        s_has_error,
+                        s_pending_error,
+                        s_deopt_site_id,
+                        s_fast_call_depth,
+                    )) = saved
+                    {
+                        ctx.proto_id = s_proto_id;
+                        ctx.reg_base = s_reg_base;
+                        ctx.regs_ptr = s_regs_ptr;
+                        ctx.reg_count = s_reg_count;
+                        ctx.this_bits = s_this_bits;
+                        ctx.context_bits = s_context_bits;
+                        ctx.global_ics_ptr = s_global_ics_ptr;
+                        ctx.global_ics_len = s_global_ics_len;
+                        ctx.cur_argc = s_cur_argc;
+                        ctx.has_error = s_has_error;
+                        if s_has_error != 0 || s_pending_error.is_some() {
+                            ctx.pending_error = s_pending_error;
+                        }
+                        ctx.deopt_site_id = s_deopt_site_id;
+                        ctx.fast_call_depth = s_fast_call_depth;
+                    }
+                    vals
+                } else {
+                    (self.fuel, 0, 0, None)
+                };
+            self.fuel = out_fuel;
+            self.stats.ic_hits += out_ic_hits;
+            self.stats.native_jit_executions += 1;
+
+            if was_nested {
+                let (fm_ptr, fm_len) = self.heap.fast_meta_raw();
+                let is_ptr = self.heap.inline_slots_raw();
+                let sg_ptr = self.heap.slot_gen_raw();
+                let rs_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
+                let rs_cap = self.reg_stack.len();
+                let dt_ptr = self.jit_direct_targets.as_ptr();
+                let dt_len = self.jit_direct_targets.len();
+                if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                    if ctx.fast_meta_ptr != fm_ptr {
+                        ctx.fast_meta_ptr = fm_ptr;
+                    }
+                    if ctx.fast_meta_len != fm_len {
+                        ctx.fast_meta_len = fm_len;
+                    }
+                    if ctx.inline_slots_ptr != is_ptr {
+                        ctx.inline_slots_ptr = is_ptr;
+                    }
+                    if ctx.slot_gen_ptr != sg_ptr {
+                        ctx.slot_gen_ptr = sg_ptr;
+                    }
+                    if ctx.reg_stack_base_ptr != rs_ptr || ctx.reg_stack_cap != rs_cap {
+                        let s_base = ctx.reg_base;
+                        ctx.reg_stack_base_ptr = rs_ptr;
+                        ctx.reg_stack_cap = rs_cap;
+                        ctx.regs_ptr = rs_ptr.wrapping_add(s_base);
+                    }
+                    if ctx.direct_targets_ptr != dt_ptr || ctx.direct_targets_len != dt_len {
+                        ctx.direct_targets_ptr = dt_ptr;
+                        ctx.direct_targets_len = dt_len;
+                    }
+                }
+            } else if at_outermost {
+                if !self.jit_retired_code.is_empty() {
+                    self.clear_retired_jit_if_idle();
+                }
+                if self
+                    .cur_realm
+                    .fast_array_iters
+                    .iter()
+                    .any(|e| e.iter_bits != 0)
+                {
+                    self.sync_and_clear_fast_array_iters();
+                }
+            }
+
+            if res_bits != TAG_EMPTY {
+                return Ok(JsValue::from_bits(res_bits));
+            }
+            if out_has_error != 0 {
+                return Err(out_pending_error
+                    .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into())));
+            }
+            return self.call_value(callee, this_val, args);
+        }
+
+        // Sub-path 2: general `fn_ptr` direct `reg_stack` entry (no `Frame` push or arg `Vec`).
+        let (compiled_ptr, omit_try_ops, used_opt) = {
+            let Some(compiled) = self
+                .jit_table
+                .get(proto_id as usize)
+                .and_then(Option::as_ref)
+                .and_then(|e| e.compiled.as_ref())
+            else {
+                return self.call_value(callee, this_val, args);
+            };
+            (
+                std::sync::Arc::as_ptr(compiled),
+                compiled.omit_try_ops(),
+                compiled.used_opt(),
+            )
+        };
+        let base = self.reg_top;
+        let new_top = base.saturating_add(reg_count);
+        if new_top > crate::vm::state::MAX_REG_STACK {
+            return self.call_value(callee, this_val, args);
+        }
+        if new_top > self.reg_stack.len() {
+            self.reg_stack.resize(new_top, JsValue::undefined());
+        }
+        let copy_len = args.len().min(param_count);
+        if let Some(regs) = self.reg_stack.get_mut(base..new_top) {
+            if copy_len > 0 {
+                regs[..copy_len].copy_from_slice(&args[..copy_len]);
+            }
+            let init_end = if skip_local_init {
+                param_count.min(reg_count)
+            } else {
+                reg_count
+            };
+            if copy_len < init_end {
+                regs[copy_len..init_end].fill(JsValue::undefined());
+            }
+        }
+        self.reg_top = new_top;
+
+        let context_bits = fn_context.map_or(0, |h| JsValue::from_handle(h).to_bits());
+        // Push the `FRAME_JIT` record before entering `fn_ptr` so helpers that call
+        // `active_frame` (e.g. `jit_exec_single_op` from Baseline `EqEq` on distinct
+        // string handles, `jit_context_op`, etc.) operate on the callee's frame and
+        // registers instead of the caller's.
+        let frame_idx = self.frames.len();
+        let mut frame = Frame::new(proto_id, base, reg_count, effective_this);
+        frame.flags = crate::vm::FRAME_JIT;
+        frame.callee = callee;
+        frame.argc = args.len().min(u16::MAX as usize) as u16;
+        frame.set_context(fn_context);
+        self.push_raw_frame(frame);
+
+        let mut has_saved = false;
+        let ctx_ptr = self.begin_jit_entry(
+            &mut has_saved,
+            frame_idx,
+            proto_id,
+            base,
+            reg_count,
+            this_bits,
+            context_bits,
+            0,
+            u64::MAX,
+        );
+        if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+            ctx.cur_argc = args.len() as u32;
+            ctx.global_ics_ptr = global_ics_ptr;
+            ctx.global_ics_len = global_ics_len;
+        }
+        let stack_anchor = 0u64;
+        let prev_stack_top = self.jit_stack_top;
+        if prev_stack_top == 0 {
+            self.jit_stack_top = (&raw const stack_anchor) as usize;
+        }
+        let (outcome, effective_pc, check_pc, inlined_protos) =
+            crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
+        self.jit_stack_top = prev_stack_top;
+        let (_, _, _, ctx_baseline_osr_budget, ctx_pending_error) = self.end_jit_entry(has_saved);
+        if entry_tier == JitCodeTier::Baseline && ctx_baseline_osr_budget < u64::MAX {
+            self.record_baseline_backedge_and_maybe_promote(proto_id, ctx_baseline_osr_budget);
+        }
+
+        if let crate::jit::JitOutcome::Value(bits) = outcome {
+            let _ = self.pop_frame();
+            return Ok(JsValue::from_bits(bits));
+        }
+
+        let result = match outcome {
+            crate::jit::JitOutcome::Value(bits) => Ok(JsValue::from_bits(bits)),
+            crate::jit::JitOutcome::FuelExhausted { .. } => {
+                if omit_try_ops {
+                    self.sync_omitted_try_stack(frame_idx, proto_id, effective_pc);
+                }
+                if self.is_stop_requested() {
+                    Err(EcmaError::Timeout)
+                } else {
+                    Err(EcmaError::FuelExhausted)
+                }
+            }
+            crate::jit::JitOutcome::Error { resume_pc: _ } => {
+                if omit_try_ops {
+                    let throw_pc = if used_opt {
+                        effective_pc
+                    } else {
+                        effective_pc.saturating_sub(1)
+                    };
+                    self.sync_omitted_try_stack(frame_idx, proto_id, throw_pc);
+                }
+                self.handle_jit_error(
+                    frame_idx,
+                    effective_pc,
+                    effective_this,
+                    inlined_protos,
+                    ctx_pending_error,
+                )
+            }
+            crate::jit::JitOutcome::Bailout { resume_pc: _ } => {
+                if omit_try_ops {
+                    self.sync_omitted_try_stack(frame_idx, proto_id, effective_pc);
+                }
+                self.handle_jit_deopt(frame_idx, proto_id, entry_tier, effective_pc, check_pc)
+            }
+        };
+        let _ = self.pop_frame();
+        result
+    }
+
     #[cfg(feature = "jit")]
     pub(crate) fn prepare_fast_cmp(
         &mut self,

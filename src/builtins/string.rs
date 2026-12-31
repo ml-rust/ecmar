@@ -2188,7 +2188,7 @@ fn call_str_cb(
     if let Some(fast) = fast_cb.as_deref_mut() {
         return vm.call_fast_callback(fast, cb, args);
     }
-    vm.call_value(cb, JsValue::undefined(), args)
+    vm.call_compiled_direct(cb, JsValue::undefined(), args)
 }
 
 pub(crate) fn str_replace_plain(
@@ -2282,20 +2282,7 @@ pub(crate) fn str_replace_plain(
         };
         let call_args = [m_val, JsValue::from_int(char_idx), this];
         let res = vm.with_temp_roots(&[this, rep_arg, m_val], |vm| {
-            #[cfg(feature = "jit")]
-            let mut fast_cb = vm.prepare_fast_callback(rep_arg, JsValue::undefined(), 3, 4);
-            let out = call_str_cb(
-                vm,
-                rep_arg,
-                #[cfg(feature = "jit")]
-                &mut fast_cb,
-                &call_args,
-            );
-            #[cfg(feature = "jit")]
-            if let Some(fast) = fast_cb {
-                vm.finish_fast_callback(fast);
-            }
-            out
+            vm.call_compiled_direct(rep_arg, JsValue::undefined(), &call_args)
         })?;
         if res == m_val {
             return Ok(this);
@@ -2535,20 +2522,7 @@ fn str_replace_plain_utf16(
         };
         let call_args = [m_val, JsValue::from_int(pos as i32), this];
         let res = vm.with_temp_roots(&[this, rep_arg, m_val], |vm| {
-            #[cfg(feature = "jit")]
-            let mut fast_cb = vm.prepare_fast_callback(rep_arg, JsValue::undefined(), 3, 4);
-            let out = call_str_cb(
-                vm,
-                rep_arg,
-                #[cfg(feature = "jit")]
-                &mut fast_cb,
-                &call_args,
-            );
-            #[cfg(feature = "jit")]
-            if let Some(fast) = fast_cb {
-                vm.finish_fast_callback(fast);
-            }
-            out
+            vm.call_compiled_direct(rep_arg, JsValue::undefined(), &call_args)
         })?;
         if res == m_val {
             return Ok(this);

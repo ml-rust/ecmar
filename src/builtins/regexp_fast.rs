@@ -3035,6 +3035,19 @@ fn alloc_ascii_substring_fast(
     {
         return vm.get_or_alloc_ascii_char(byte);
     }
+    if len <= 16
+        && let Some(bytes) = vm
+            .heap
+            .string_as_flat_str(sh)
+            .and_then(|s| s.as_bytes().get(start..end))
+    {
+        let mut buf = [0u8; 16];
+        buf[..len].copy_from_slice(bytes);
+        return vm
+            .heap
+            .alloc_inline_ascii(&buf[..len])
+            .map(JsValue::from_handle);
+    }
     vm.heap
         .alloc_sliced_string(sh, start, end)
         .map(JsValue::from_handle)
@@ -3051,7 +3064,7 @@ fn call_replace_cb(
     if let Some(fast) = fast_cb.as_deref_mut() {
         return vm.call_fast_callback(fast, cb, args);
     }
-    vm.call_value(cb, JsValue::undefined(), args)
+    vm.call_compiled_direct(cb, JsValue::undefined(), args)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3074,13 +3087,14 @@ fn replace_with_function(
     let max_len = vm.heap.max_heap_bytes();
     let (_, ascii) = text_and_ascii(vm, s_val)?;
     let arg_count = stride + 2 + usize::from(names.is_some());
-    #[cfg(feature = "jit")]
-    let estimated_calls = match_count.max(4);
     let simple_match = stride == 1 && names.is_none();
     vm.with_temp_roots(&[s_val, function], |vm| {
         #[cfg(feature = "jit")]
-        let mut fast_cb =
-            vm.prepare_fast_callback(function, JsValue::undefined(), arg_count, estimated_calls);
+        let mut fast_cb = if match_count >= 16 {
+            vm.prepare_fast_callback(function, JsValue::undefined(), arg_count, match_count)
+        } else {
+            None
+        };
         let res = (|| -> EcmaResult<JsValue> {
             if let Some(enc) = encoded {
                 let subject_u16 = js_string_to_utf16_vec(vm, s_val)?;
@@ -3208,7 +3222,14 @@ fn replace_with_function(
                 None
             };
             let s_total_len = text(vm, s_val)?.len();
-            let mut out = String::with_capacity(s_total_len);
+            let mut use_stack_out = ascii && s_total_len <= 64;
+            let mut stack_out = [0u8; 64];
+            let mut stack_len = 0usize;
+            let mut out = if use_stack_out {
+                String::new()
+            } else {
+                String::with_capacity(s_total_len)
+            };
             let mut out_u16: Option<Vec<u16>> = None;
             let mut copied = 0;
             // Byte offset and its UTF-16 offset, advanced match by match.
@@ -3344,9 +3365,35 @@ fn replace_with_function(
                         && let Some(sh) = s_val.as_handle()
                         && let Some(s) = vm.heap.string_as_flat_str(sh)
                     {
-                        push(&mut out, &s[copied..start], max_len)?;
-                        push(&mut out, rep, max_len)?;
+                        if use_stack_out {
+                            let pre = &s.as_bytes()[copied..start];
+                            let rep_b = rep.as_bytes();
+                            let need = stack_len + pre.len() + rep_b.len();
+                            if rep_b.is_ascii() && need <= stack_out.len() {
+                                stack_out[stack_len..stack_len + pre.len()].copy_from_slice(pre);
+                                stack_len += pre.len();
+                                stack_out[stack_len..stack_len + rep_b.len()]
+                                    .copy_from_slice(rep_b);
+                                stack_len += rep_b.len();
+                            } else {
+                                use_stack_out = false;
+                                if let Ok(prev) = std::str::from_utf8(&stack_out[..stack_len]) {
+                                    push(&mut out, prev, max_len)?;
+                                }
+                                push(&mut out, &s[copied..start], max_len)?;
+                                push(&mut out, rep, max_len)?;
+                            }
+                        } else {
+                            push(&mut out, &s[copied..start], max_len)?;
+                            push(&mut out, rep, max_len)?;
+                        }
                     } else {
+                        if use_stack_out {
+                            use_stack_out = false;
+                            if let Ok(prev) = std::str::from_utf8(&stack_out[..stack_len]) {
+                                push(&mut out, prev, max_len)?;
+                            }
+                        }
                         let has_lone = js_string_has_lone_surrogate(vm, result_val);
                         if has_lone && out_u16.is_none() {
                             out_u16 = Some(out.encode_utf16().collect());
@@ -3364,6 +3411,29 @@ fn replace_with_function(
                         }
                     }
                     copied = end;
+                }
+            }
+            if use_stack_out {
+                let fits = {
+                    let tail_str = text(vm, s_val)?;
+                    let tail = tail_str.as_bytes();
+                    let rem = &tail[copied..];
+                    if stack_len + rem.len() <= stack_out.len() {
+                        stack_out[stack_len..stack_len + rem.len()].copy_from_slice(rem);
+                        stack_len += rem.len();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if fits {
+                    return vm
+                        .heap
+                        .alloc_inline_ascii(&stack_out[..stack_len])
+                        .map(JsValue::from_handle);
+                }
+                if let Ok(prev) = std::str::from_utf8(&stack_out[..stack_len]) {
+                    push(&mut out, prev, max_len)?;
                 }
             }
             if let Some(mut buf) = out_u16 {

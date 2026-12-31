@@ -2534,7 +2534,7 @@ fn call_arr_cb(
     if let Some(fast) = fast_cb.as_deref_mut() {
         return vm.call_fast_callback(fast, cb, args);
     }
-    vm.call_value(cb, this_arg, args)
+    vm.call_compiled_direct(cb, this_arg, args)
 }
 
 fn arr_map(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -4933,7 +4933,7 @@ fn call_sort_cmp(
     if let Some(fast) = fast_cmp.as_deref_mut() {
         return vm.call_fast_cmp(fast, cmp_fn, a, b);
     }
-    vm.call_value(cmp_fn, JsValue::undefined(), &[a, b])
+    vm.call_compiled_direct(cmp_fn, JsValue::undefined(), &[a, b])
 }
 
 fn merge_sort_with_cmp(

@@ -254,11 +254,12 @@ fn key_buf(vm: &Vm, key: JsValue) -> KeyBuf<'_> {
     KeyBuf::Cow(std::borrow::Cow::Owned(vm.format_value(key)))
 }
 
-/// Looks up a trap function on a proxy's handler object.
+/// Looks up a trap function on a proxy's handler object using a pre-resolved [`PropertyKey`].
 #[inline]
-pub(crate) fn get_proxy_trap(
+fn get_proxy_trap_key(
     vm: &mut Vm,
     handler: JsValue,
+    key: PropertyKey,
     trap_name: &str,
 ) -> EcmaResult<Option<JsValue>> {
     let Some(h) = handler.as_handle() else {
@@ -267,7 +268,6 @@ pub(crate) fn get_proxy_trap(
     if h.kind() == HeapKind::Object
         && let Some(o) = vm.heap.obj(h)
         && !o.is_dict()
-        && let Some(key) = vm.wk.trap(trap_name)
         && let Some(slot) = vm.shapes.lookup_key(o.shape(), key)
         && vm.shapes.slot_attrs(o.shape(), slot) == crate::shape::SlotAttrs::DEFAULT
     {
@@ -284,6 +284,19 @@ pub(crate) fn get_proxy_trap(
             )));
         }
         return Ok(Some(trap));
+    }
+    get_proxy_trap_slow(vm, handler, trap_name)
+}
+
+/// Looks up a trap function on a proxy's handler object.
+#[inline]
+pub(crate) fn get_proxy_trap(
+    vm: &mut Vm,
+    handler: JsValue,
+    trap_name: &str,
+) -> EcmaResult<Option<JsValue>> {
+    if let Some(key) = vm.wk.trap(trap_name) {
+        return get_proxy_trap_key(vm, handler, key, trap_name);
     }
     get_proxy_trap_slow(vm, handler, trap_name)
 }
@@ -579,10 +592,11 @@ pub(crate) fn proxy_get(
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         vm.push_root(target);
         vm.push_root(handler);
-        if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
+        let get_key = vm.wk.get;
+        if let Some(trap) = get_proxy_trap_key(vm, handler, get_key, "get")? {
             vm.push_root(trap);
             let args = [target, key, receiver];
-            let result = vm.call_value(trap, handler, &args)?;
+            let result = vm.call_compiled_direct(trap, handler, &args)?;
             if !has_only_configurable_properties(vm, target) {
                 vm.push_root(result);
                 check_get_invariants(vm, target, key, result)?;
@@ -625,10 +639,11 @@ pub(crate) fn proxy_get_with_handle(
         let (target, handler) = proxy_parts(vm, proxy_h)?;
         vm.push_root(target);
         vm.push_root(handler);
-        if let Some(trap) = get_proxy_trap(vm, handler, "get")? {
+        let get_key = vm.wk.get;
+        if let Some(trap) = get_proxy_trap_key(vm, handler, get_key, "get")? {
             vm.push_root(trap);
             let args = [target, key, receiver];
-            let result = vm.call_value(trap, handler, &args)?;
+            let result = vm.call_compiled_direct(trap, handler, &args)?;
             if !has_only_configurable_properties(vm, target) {
                 vm.push_root(result);
                 check_get_invariants(vm, target, key, result)?;
@@ -663,7 +678,7 @@ pub(crate) fn proxy_set(
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
             vm.push_root(trap);
-            let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
+            let out = vm.call_compiled_direct(trap, handler, &[target, key, value, receiver])?;
             let result = vm.is_truthy(out);
             if result {
                 check_set_invariants(vm, target, key, value)?;
@@ -699,7 +714,7 @@ pub(crate) fn proxy_set_with_handle(
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "set")? {
             vm.push_root(trap);
-            let out = vm.call_value(trap, handler, &[target, key, value, receiver])?;
+            let out = vm.call_compiled_direct(trap, handler, &[target, key, value, receiver])?;
             let result = vm.is_truthy(out);
             if result {
                 check_set_invariants(vm, target, key, value)?;
@@ -854,7 +869,7 @@ pub(crate) fn proxy_has(vm: &mut Vm, proxy_h: Handle, key: JsValue) -> EcmaResul
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "has")? {
             vm.push_root(trap);
-            let out = vm.call_value(trap, handler, &[target, key])?;
+            let out = vm.call_compiled_direct(trap, handler, &[target, key])?;
             let result = vm.is_truthy(out);
             if !result {
                 let key_str = vm.copy_primitive_property_key_small(key);
@@ -903,7 +918,7 @@ pub(crate) fn proxy_delete_property(
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "deleteProperty")? {
             vm.push_root(trap);
-            let out = vm.call_value(trap, handler, &[target, key])?;
+            let out = vm.call_compiled_direct(trap, handler, &[target, key])?;
             let result = vm.is_truthy(out);
             if result {
                 let key_str = vm.to_property_key(key).into_owned();
@@ -950,7 +965,7 @@ pub(crate) fn proxy_apply(
             vm.push_root(trap);
             let arr = vm.heap.alloc_array(args.to_vec())?;
             vm.push_root(JsValue::from_handle(arr));
-            return vm.call_value(
+            return vm.call_compiled_direct(
                 trap,
                 handler,
                 &[target, this_arg, JsValue::from_handle(arr)],
@@ -984,7 +999,7 @@ pub(crate) fn proxy_construct(
             vm.push_root(trap);
             let arr = vm.heap.alloc_array(args.to_vec())?;
             vm.push_root(JsValue::from_handle(arr));
-            let out = vm.call_value(
+            let out = vm.call_compiled_direct(
                 trap,
                 handler,
                 &[target, JsValue::from_handle(arr), new_target],
@@ -1178,7 +1193,7 @@ pub(crate) fn proxy_own_keys(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<Vec<Str
             };
         };
         vm.push_root(trap);
-        let trap_result_array = vm.call_value(trap, handler, &[target])?;
+        let trap_result_array = vm.call_compiled_direct(trap, handler, &[target])?;
         vm.push_root(trap_result_array);
         if !is_object_like(trap_result_array) {
             return Err(EcmaError::TypeError(
@@ -1411,7 +1426,7 @@ pub(crate) fn proxy_get_own_descriptor(
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "getOwnPropertyDescriptor")? {
             vm.push_root(trap);
-            let out = vm.call_value(trap, handler, &[target, key])?;
+            let out = vm.call_compiled_direct(trap, handler, &[target, key])?;
             vm.push_root(out);
             if !out.is_undefined() && !is_object_like(out) {
                 return Err(EcmaError::TypeError(
@@ -1520,7 +1535,7 @@ pub(crate) fn proxy_define_property(
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "defineProperty")? {
             vm.push_root(trap);
-            let out = vm.call_value(trap, handler, &[target, key, desc])?;
+            let out = vm.call_compiled_direct(trap, handler, &[target, key, desc])?;
             let result = vm.is_truthy(out);
             if result {
                 let key_str = vm.to_property_key(key).into_owned();
@@ -1585,7 +1600,7 @@ pub(crate) fn proxy_get_prototype_of(vm: &mut Vm, proxy_h: Handle) -> EcmaResult
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "getPrototypeOf")? {
             vm.push_root(trap);
-            let handler_proto = vm.call_value(trap, handler, &[target])?;
+            let handler_proto = vm.call_compiled_direct(trap, handler, &[target])?;
             vm.push_root(handler_proto);
             if !handler_proto.is_null() && !is_object_like(handler_proto) {
                 return Err(EcmaError::TypeError(
@@ -1620,7 +1635,7 @@ pub(crate) fn proxy_set_prototype_of(
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "setPrototypeOf")? {
             vm.push_root(trap);
-            let out = vm.call_value(trap, handler, &[target, proto])?;
+            let out = vm.call_compiled_direct(trap, handler, &[target, proto])?;
             let result = vm.is_truthy(out);
             if !result {
                 return Ok(false);
@@ -1649,7 +1664,7 @@ pub(crate) fn proxy_is_extensible(vm: &mut Vm, proxy_h: Handle) -> EcmaResult<bo
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "isExtensible")? {
             vm.push_root(trap);
-            let out = vm.call_value(trap, handler, &[target])?;
+            let out = vm.call_compiled_direct(trap, handler, &[target])?;
             let result = vm.is_truthy(out);
             let target_ext = crate::builtins::is_extensible_value(vm, target)?;
             if result != target_ext {
@@ -1672,7 +1687,7 @@ pub(crate) fn proxy_prevent_extensions(vm: &mut Vm, proxy_h: Handle) -> EcmaResu
         vm.push_root(handler);
         if let Some(trap) = get_proxy_trap(vm, handler, "preventExtensions")? {
             vm.push_root(trap);
-            let out = vm.call_value(trap, handler, &[target])?;
+            let out = vm.call_compiled_direct(trap, handler, &[target])?;
             let result = vm.is_truthy(out);
             if result && crate::builtins::is_extensible_value(vm, target)? {
                 return Err(EcmaError::TypeError(
