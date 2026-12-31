@@ -66,8 +66,8 @@ fn skip_expr_until(
             TokenKind::LParen
             | TokenKind::LBracket
             | TokenKind::LBrace
-            | TokenKind::TemplateHead { .. }
-            | TokenKind::TemplateMiddle { .. } => {
+            | TokenKind::TemplateHead(_)
+            | TokenKind::TemplateMiddle(_) => {
                 let m = matching_delim[*i];
                 if m != u32::MAX && (m as usize) < end {
                     *i = m as usize + 1;
@@ -175,8 +175,8 @@ fn scan_pattern_tokens(
                         TokenKind::Dot
                             | TokenKind::LBracket
                             | TokenKind::LParen
-                            | TokenKind::TemplateNoSub { .. }
-                            | TokenKind::TemplateHead { .. }
+                            | TokenKind::TemplateNoSub(_)
+                            | TokenKind::TemplateHead(_)
                     );
                 if is_member_or_call_base {
                     *i = j;
@@ -196,8 +196,8 @@ fn scan_pattern_tokens(
                         TokenKind::LParen
                         | TokenKind::LBracket
                         | TokenKind::LBrace
-                        | TokenKind::TemplateHead { .. }
-                        | TokenKind::TemplateMiddle { .. } => {
+                        | TokenKind::TemplateHead(_)
+                        | TokenKind::TemplateMiddle(_) => {
                             let m = matching_delim[k];
                             if m != u32::MAX && (m as usize) < j {
                                 k = m as usize + 1;
@@ -407,7 +407,7 @@ impl<'a> Parser<'a> {
                 tpl_braces.pop();
                 match lex.rescan_template_tail(tok.byte_pos, tok.span, tok.flags) {
                     Ok(rescanned) => {
-                        if matches!(rescanned.kind, TokenKind::TemplateMiddle { .. }) {
+                        if matches!(rescanned.kind, TokenKind::TemplateMiddle(_)) {
                             tpl_braces.push(brace_depth);
                         }
                         tok = rescanned;
@@ -418,7 +418,7 @@ impl<'a> Parser<'a> {
                 brace_depth += 1;
             } else if matches!(tok.kind, TokenKind::RBrace) {
                 brace_depth = brace_depth.saturating_sub(1);
-            } else if matches!(tok.kind, TokenKind::TemplateHead { .. }) {
+            } else if matches!(tok.kind, TokenKind::TemplateHead(_)) {
                 tpl_braces.push(brace_depth);
             }
             regex_allowed = super::stmt::lookahead_token_allows_regex(&tok.kind);
@@ -435,7 +435,7 @@ impl<'a> Parser<'a> {
                 TokenKind::LParen => stack.push((i, 0)),
                 TokenKind::LBracket => stack.push((i, 1)),
                 TokenKind::LBrace => stack.push((i, 2)),
-                TokenKind::TemplateHead { .. } => stack.push((i, 3)),
+                TokenKind::TemplateHead(_) => stack.push((i, 3)),
                 TokenKind::RParen => {
                     if let Some(&(open, 0)) = stack.last() {
                         stack.pop();
@@ -457,7 +457,7 @@ impl<'a> Parser<'a> {
                         matching_delim[i] = open as u32;
                     }
                 }
-                TokenKind::TemplateMiddle { .. } => {
+                TokenKind::TemplateMiddle(_) => {
                     if let Some(&(open, 3)) = stack.last() {
                         stack.pop();
                         matching_delim[open] = i as u32;
@@ -465,7 +465,7 @@ impl<'a> Parser<'a> {
                         stack.push((i, 3));
                     }
                 }
-                TokenKind::TemplateTail { .. } => {
+                TokenKind::TemplateTail(_) => {
                     if let Some(&(open, 3)) = stack.last() {
                         stack.pop();
                         matching_delim[open] = i as u32;
@@ -618,7 +618,7 @@ impl<'a> Parser<'a> {
     fn try_parse_arrow(&mut self) -> EcmaResult<Option<Expr>> {
         let (is_async, is_single_ident, _is_paren_arrow) =
             if matches!(self.peek(), TokenKind::Async) && !self.has_newline_before_at(1) {
-                if Parser::is_contextual_ident(self.peek_at(1))
+                if Parser::is_contextual_ident(&self.peek_at(1))
                     && matches!(self.peek_at(2), TokenKind::Arrow)
                     && !self.has_newline_before_at(2)
                 {
@@ -846,8 +846,10 @@ impl<'a> Parser<'a> {
         let left = if min_bp <= 14
             && self.allow_in
             && matches!(self.peek_at(1), TokenKind::In)
-            && matches!(self.peek(), TokenKind::PrivateIdent(_))
-        {
+            && matches!(
+                self.peek(),
+                TokenKind::PrivateIdent(_) | TokenKind::PrivateIdentEsc(_)
+            ) {
             self.parse_has_private()?
         } else {
             self.parse_unary()?
@@ -872,10 +874,13 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_has_private(&mut self) -> EcmaResult<Expr> {
-        let TokenKind::PrivateIdent(name) = self.advance() else {
-            return Err(EcmaError::SyntaxError("Expected private name".into()));
+        let name = match *self.advance() {
+            TokenKind::PrivateIdent(s) => s.to_owned(),
+            TokenKind::PrivateIdentEsc(idx) => self.lexer.get_str(idx).to_owned(),
+            _ => {
+                return Err(EcmaError::SyntaxError("Expected private name".into()));
+            }
         };
-        let name = name.as_ref().to_owned();
         self.record_syntax_private_ref(&name)?;
         self.advance();
         let object = Box::new(self.parse_binary(15)?);
@@ -961,8 +966,8 @@ impl<'a> Parser<'a> {
                     | TokenKind::RBracket
                     | TokenKind::Comma
                     | TokenKind::Colon
-                    | TokenKind::TemplateMiddle { .. }
-                    | TokenKind::TemplateTail { .. }
+                    | TokenKind::TemplateMiddle(_)
+                    | TokenKind::TemplateTail(_)
                     | TokenKind::Eof
             ) {
             if delegate {
@@ -1216,8 +1221,8 @@ impl<'a> Parser<'a> {
                 | TokenKind::LBracket
                 | TokenKind::LParen
                 | TokenKind::QuestionDot
-                | TokenKind::TemplateNoSub { .. }
-                | TokenKind::TemplateHead { .. }
+                | TokenKind::TemplateNoSub(_)
+                | TokenKind::TemplateHead(_)
         ) {
             return self.parse_suffixes(expr);
         }
@@ -1229,15 +1234,20 @@ impl<'a> Parser<'a> {
     fn parse_suffixes(&mut self, mut expr: Expr) -> EcmaResult<Expr> {
         let mut is_optional = false;
         loop {
-            match self.peek() {
-                TokenKind::TemplateNoSub { cooked, raw } => {
+            match *self.peek() {
+                TokenKind::TemplateNoSub(idx) => {
                     if is_optional {
                         return Err(EcmaError::SyntaxError(
                             "Invalid tagged template on optional chain".into(),
                         ));
                     }
-                    let cooked = cooked.as_deref().map(str::to_owned);
-                    let raw = raw.as_ref().to_owned();
+                    let (cooked, raw) = match self.lexer.get_template(idx) {
+                        Some(chunk) => (
+                            chunk.cooked.as_deref().map(str::to_owned),
+                            chunk.raw.as_ref().to_owned(),
+                        ),
+                        None => (None, String::new()),
+                    };
                     self.advance();
                     let args =
                         Self::build_tagged_template_args(vec![cooked], vec![raw], Vec::new());
@@ -1248,14 +1258,19 @@ impl<'a> Parser<'a> {
                         optional: false,
                     };
                 }
-                TokenKind::TemplateHead { cooked, raw } => {
+                TokenKind::TemplateHead(idx) => {
                     if is_optional {
                         return Err(EcmaError::SyntaxError(
                             "Invalid tagged template on optional chain".into(),
                         ));
                     }
-                    let cooked = cooked.as_deref().map(str::to_owned);
-                    let raw = raw.as_ref().to_owned();
+                    let (cooked, raw) = match self.lexer.get_template(idx) {
+                        Some(chunk) => (
+                            chunk.cooked.as_deref().map(str::to_owned),
+                            chunk.raw.as_ref().to_owned(),
+                        ),
+                        None => (None, String::new()),
+                    };
                     let (parts, raw_parts, exprs) = self.parse_template_parts(cooked, raw)?;
                     let args = Self::build_tagged_template_args(parts, raw_parts, exprs);
                     self.syntax_expr_kind = SE_OTHER;
@@ -1278,7 +1293,19 @@ impl<'a> Parser<'a> {
                                 ));
                             }
                             is_private_prop = true;
-                            let s = s.as_ref().to_owned();
+                            let s = (*s).to_owned();
+                            self.record_syntax_private_ref(&s)?;
+                            self.advance();
+                            s
+                        }
+                        TokenKind::PrivateIdentEsc(idx) => {
+                            if is_super {
+                                return Err(EcmaError::SyntaxError(
+                                    "Private fields cannot be accessed on super".into(),
+                                ));
+                            }
+                            is_private_prop = true;
+                            let s = self.lexer.get_str(*idx).to_owned();
                             self.record_syntax_private_ref(&s)?;
                             self.advance();
                             s
@@ -1374,7 +1401,14 @@ impl<'a> Parser<'a> {
                         let property = match self.peek() {
                             TokenKind::PrivateIdent(s) => {
                                 is_private_prop = true;
-                                let s = s.as_ref().to_owned();
+                                let s = (*s).to_owned();
+                                self.record_syntax_private_ref(&s)?;
+                                self.advance();
+                                s
+                            }
+                            TokenKind::PrivateIdentEsc(idx) => {
+                                is_private_prop = true;
+                                let s = self.lexer.get_str(*idx).to_owned();
                                 self.record_syntax_private_ref(&s)?;
                                 self.advance();
                                 s
@@ -1434,7 +1468,19 @@ impl<'a> Parser<'a> {
                                 ));
                             }
                             is_private_prop = true;
-                            let s = s.as_ref().to_owned();
+                            let s = (*s).to_owned();
+                            self.record_syntax_private_ref(&s)?;
+                            self.advance();
+                            s
+                        }
+                        TokenKind::PrivateIdentEsc(idx) => {
+                            if is_super {
+                                return Err(EcmaError::SyntaxError(
+                                    "Private fields cannot be accessed on super".into(),
+                                ));
+                            }
+                            is_private_prop = true;
+                            let s = self.lexer.get_str(*idx).to_owned();
                             self.record_syntax_private_ref(&s)?;
                             self.advance();
                             s
@@ -1506,7 +1552,10 @@ impl<'a> Parser<'a> {
     pub(super) fn expect_ident_name(&mut self) -> EcmaResult<String> {
         if matches!(
             self.peek(),
-            TokenKind::String(_) | TokenKind::Number(_) | TokenKind::BigInt(_)
+            TokenKind::String(_)
+                | TokenKind::StringEsc(_)
+                | TokenKind::Number(_)
+                | TokenKind::BigInt(_)
         ) {
             return Err(EcmaError::SyntaxError(format!(
                 "Expected identifier name, got {:?}",
@@ -1517,11 +1566,16 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn expect_property_name(&mut self) -> EcmaResult<String> {
-        match self.advance() {
-            TokenKind::Ident(s) => Ok(s.as_ref().to_owned()),
-            TokenKind::String(s) => Ok(s.as_ref().to_owned()),
-            TokenKind::Number(n) => Ok(format_js_number_key(*n)),
-            TokenKind::BigInt(n) => Ok(n.to_string()),
+        match *self.advance() {
+            TokenKind::Ident(s) => Ok(s.to_owned()),
+            TokenKind::IdentEsc(idx) => Ok(self.lexer.get_str(idx).to_owned()),
+            TokenKind::String(s) => Ok(s.to_owned()),
+            TokenKind::StringEsc(idx) => Ok(self.lexer.get_str(idx).to_owned()),
+            TokenKind::Number(n) => Ok(format_js_number_key(n)),
+            TokenKind::BigInt(idx) => Ok(self
+                .lexer
+                .get_bigint(idx)
+                .map_or_else(|| "0".to_owned(), ToString::to_string)),
             TokenKind::True => Ok("true".into()),
             TokenKind::False => Ok("false".into()),
             TokenKind::Null => Ok("null".into()),
@@ -1600,9 +1654,8 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), TokenKind::Slash | TokenKind::SlashEq) {
             self.rescan_regex_at_current()?;
         }
-        match self.peek() {
+        match *self.peek() {
             TokenKind::Number(n) => {
-                let n = *n;
                 self.advance();
                 self.syntax_expr_kind = SE_OTHER;
                 if self.is_syntax_only() {
@@ -1611,13 +1664,16 @@ impl<'a> Parser<'a> {
                     Ok(Expr::Number(n))
                 }
             }
-            TokenKind::BigInt(n) => {
+            TokenKind::BigInt(idx) => {
                 if syntax_only {
                     self.advance();
                     self.syntax_expr_kind = SE_OTHER;
                     return Ok(Expr::Null);
                 }
-                let n = n.clone();
+                let n =
+                    self.lexer.get_bigint(idx).cloned().ok_or_else(|| {
+                        EcmaError::SyntaxError("Missing BigInt pool entry".into())
+                    })?;
                 self.advance();
                 Ok(Expr::BigInt(Box::new(n)))
             }
@@ -1627,43 +1683,61 @@ impl<'a> Parser<'a> {
                     self.syntax_expr_kind = SE_OTHER;
                     return Ok(Expr::Null);
                 }
-                let s = s.as_ref().to_owned();
+                let s = s.to_owned();
                 self.advance();
                 Ok(Expr::String(s))
             }
-            TokenKind::RegExp { pattern, flags } => {
+            TokenKind::StringEsc(idx) => {
                 if syntax_only {
                     self.advance();
                     self.syntax_expr_kind = SE_OTHER;
                     return Ok(Expr::Null);
                 }
-                let (pattern, flags) = ((*pattern).to_owned(), (*flags).to_owned());
+                let s = self.lexer.get_str(idx).to_owned();
+                self.advance();
+                Ok(Expr::String(s))
+            }
+            TokenKind::RegExp {
+                start,
+                pat_len,
+                flags_len,
+            } => {
+                if syntax_only {
+                    self.advance();
+                    self.syntax_expr_kind = SE_OTHER;
+                    return Ok(Expr::Null);
+                }
+                let (pattern, flags) = self.lexer.regexp_parts(start, pat_len, flags_len);
+                let (pattern, flags) = (pattern.to_owned(), flags.to_owned());
                 self.advance();
                 Ok(Expr::RegExp(Box::new(crate::ast::RegExpLit {
                     pattern,
                     flags,
                 })))
             }
-            TokenKind::TemplateNoSub { cooked, .. } => {
-                if cooked.is_none() {
+            TokenKind::TemplateNoSub(idx) => {
+                let chunk = self.lexer.get_template(idx);
+                let cooked = chunk.and_then(|c| c.cooked.as_deref());
+                let Some(cooked) = cooked else {
                     return Err(EcmaError::SyntaxError(
                         "Invalid escape sequence in template literal".into(),
                     ));
-                }
+                };
                 if syntax_only {
                     self.advance();
                     self.syntax_expr_kind = SE_OTHER;
                     return Ok(Expr::Null);
                 }
-                let cooked = cooked.as_deref().map(str::to_owned).unwrap_or_default();
+                let cooked = cooked.to_owned();
                 self.advance();
                 Ok(Expr::Template(Box::new(crate::ast::TemplateLit {
                     parts: vec![cooked],
                     exprs: Vec::new(),
                 })))
             }
-            TokenKind::TemplateHead { cooked, raw } => {
-                if cooked.is_none() {
+            TokenKind::TemplateHead(idx) => {
+                let chunk = self.lexer.get_template(idx);
+                if chunk.is_none_or(|c| c.cooked.is_none()) {
                     return Err(EcmaError::SyntaxError(
                         "Invalid escape sequence in template literal".into(),
                     ));
@@ -1671,12 +1745,12 @@ impl<'a> Parser<'a> {
                 let cooked_owned = if syntax_only {
                     None
                 } else {
-                    cooked.as_deref().map(str::to_owned)
+                    chunk.and_then(|c| c.cooked.as_deref().map(str::to_owned))
                 };
                 let raw = if syntax_only {
                     String::new()
                 } else {
-                    raw.as_ref().to_owned()
+                    chunk.map_or_else(String::new, |c| c.raw.as_ref().to_owned())
                 };
                 let (raw_cooked, _, exprs) = self.parse_template_parts(cooked_owned, raw)?;
                 if self.is_syntax_only() {
@@ -1786,30 +1860,47 @@ impl<'a> Parser<'a> {
                     )))
                 }
             }
-            TokenKind::Ident(_) if syntax_only => {
+            TokenKind::Ident(s) if syntax_only => {
                 self.advance();
-                let kind = if let TokenKind::Ident(s) = &self.last_tok.kind {
-                    let name = s.as_ref();
-                    let kind = if name == "eval" {
-                        SE_IDENT_EVAL
-                    } else if name == "arguments" {
-                        SE_IDENT_ARGS
-                    } else {
-                        SE_IDENT
-                    };
-                    self.validate_ident_ref(name)?;
-                    if let Some(scope) = self.syntax_scopes.last_mut() {
-                        scope.record_ident(name);
-                    }
-                    kind
+                let kind = if s == "eval" {
+                    SE_IDENT_EVAL
+                } else if s == "arguments" {
+                    SE_IDENT_ARGS
                 } else {
                     SE_IDENT
                 };
+                self.validate_ident_ref(s)?;
+                if let Some(scope) = self.syntax_scopes.last_mut() {
+                    scope.record_ident_cow(std::borrow::Cow::Borrowed(s));
+                }
+                self.syntax_expr_kind = kind;
+                Ok(Expr::Null)
+            }
+            TokenKind::IdentEsc(idx) if syntax_only => {
+                self.advance();
+                let name = self.lexer.get_str(idx).to_owned();
+                let kind = if name == "eval" {
+                    SE_IDENT_EVAL
+                } else if name == "arguments" {
+                    SE_IDENT_ARGS
+                } else {
+                    SE_IDENT
+                };
+                self.validate_ident_ref(&name)?;
+                if let Some(scope) = self.syntax_scopes.last_mut() {
+                    scope.record_ident_cow(std::borrow::Cow::Owned(name));
+                }
                 self.syntax_expr_kind = kind;
                 Ok(Expr::Null)
             }
             TokenKind::Ident(s) => {
-                let s = s.as_ref().to_owned();
+                let s = s.to_owned();
+                self.validate_ident_ref(&s)?;
+                self.advance();
+                Ok(Expr::Ident(s))
+            }
+            TokenKind::IdentEsc(idx) => {
+                let s = self.lexer.get_str(idx).to_owned();
                 self.validate_ident_ref(&s)?;
                 self.advance();
                 Ok(Expr::Ident(s))
@@ -1926,17 +2017,17 @@ impl<'a> Parser<'a> {
                 exprs.push(expr);
             }
             self.rescan_template_tail_at_current()?;
-            match self.advance() {
-                TokenKind::TemplateMiddle { cooked, raw } => {
-                    if !syntax_only {
-                        parts.push(cooked.as_deref().map(str::to_owned));
-                        raw_parts.push(raw.as_ref().to_owned());
+            match *self.advance() {
+                TokenKind::TemplateMiddle(idx) => {
+                    if !syntax_only && let Some(chunk) = self.lexer.get_template(idx) {
+                        parts.push(chunk.cooked.as_deref().map(str::to_owned));
+                        raw_parts.push(chunk.raw.as_ref().to_owned());
                     }
                 }
-                TokenKind::TemplateTail { cooked, raw } => {
-                    if !syntax_only {
-                        parts.push(cooked.as_deref().map(str::to_owned));
-                        raw_parts.push(raw.as_ref().to_owned());
+                TokenKind::TemplateTail(idx) => {
+                    if !syntax_only && let Some(chunk) = self.lexer.get_template(idx) {
+                        parts.push(chunk.cooked.as_deref().map(str::to_owned));
+                        raw_parts.push(chunk.raw.as_ref().to_owned());
                     }
                     break;
                 }
@@ -2093,7 +2184,7 @@ impl<'a> Parser<'a> {
         let is_async = matches!(self.peek(), TokenKind::Async)
             && !cur_has_escape
             && !self.has_newline_before_at(1)
-            && !is_non_modifier_next(self.peek_at(1));
+            && !is_non_modifier_next(&self.peek_at(1));
         if is_async {
             self.advance();
         }
@@ -2101,14 +2192,14 @@ impl<'a> Parser<'a> {
         let accessor_is_setter = if !is_async
             && !is_generator
             && !cur_has_escape
-            && !is_non_modifier_next(self.peek_at(1))
+            && !is_non_modifier_next(&self.peek_at(1))
         {
             match self.peek() {
-                TokenKind::Ident(s) if s == "get" => {
+                TokenKind::Ident(s) if *s == "get" => {
                     self.advance();
                     Some(false)
                 }
-                TokenKind::Ident(s) if s == "set" => {
+                TokenKind::Ident(s) if *s == "set" => {
                     self.advance();
                     Some(true)
                 }
@@ -2388,44 +2479,37 @@ impl<'a> Parser<'a> {
         if let Some(&cached) = self.cover_init_decisions.get(&lbrace_byte) {
             return cached;
         }
-        let mut win_idx = 0usize;
-        let win_len = self.window.len();
-        let mut scan_lex = self.lexer.clone();
-        let mut scan_eof = self.lex_eof;
+        let mut scan_lex = Lexer::new_at_with_pos(
+            self.lexer.src(),
+            self.cur.byte_pos,
+            self.cur.span.line,
+            self.cur.span.col,
+            self.lexer.is_module(),
+        );
+        let mut scan_eof = false;
         let mut tpl_braces: Vec<usize> = Vec::new();
         let mut brace_depth = 1usize;
         let mut regex_allowed = true;
-        let mut next_kind = |win_idx: &mut usize| -> Option<TokenKind<'a>> {
-            let (mut k, byte_pos, span, flags, from_win) = if *win_idx < win_len {
-                let t = &self.window[*win_idx];
-                *win_idx += 1;
-                (t.kind.clone(), t.byte_pos, t.span, t.flags, true)
-            } else if scan_eof {
+        let mut next_kind = || -> Option<TokenKind<'a>> {
+            if scan_eof {
                 return None;
-            } else {
-                match scan_lex.next_token() {
-                    Ok(t) => {
-                        if matches!(t.kind, TokenKind::Eof) {
-                            scan_eof = true;
-                            return None;
-                        }
-                        (t.kind, t.byte_pos, t.span, t.flags, false)
-                    }
-                    Err(_) => {
+            }
+            let (mut k, byte_pos, span, flags) = match scan_lex.next_token() {
+                Ok(t) => {
+                    if matches!(t.kind, TokenKind::Eof) {
                         scan_eof = true;
                         return None;
                     }
+                    (t.kind, t.byte_pos, t.span, t.flags)
+                }
+                Err(_) => {
+                    scan_eof = true;
+                    return None;
                 }
             };
             if matches!(k, TokenKind::Slash | TokenKind::SlashEq) && regex_allowed {
                 match scan_lex.rescan_regex(byte_pos, span, flags) {
-                    Ok(t) => {
-                        k = t.kind;
-                        if from_win {
-                            *win_idx = win_len;
-                            scan_eof = false;
-                        }
-                    }
+                    Ok(t) => k = t.kind,
                     Err(_) => {
                         scan_eof = true;
                         return None;
@@ -2435,14 +2519,10 @@ impl<'a> Parser<'a> {
                 tpl_braces.pop();
                 match scan_lex.rescan_template_tail(byte_pos, span, flags) {
                     Ok(t) => {
-                        if matches!(t.kind, TokenKind::TemplateMiddle { .. }) {
+                        if matches!(t.kind, TokenKind::TemplateMiddle(_)) {
                             tpl_braces.push(brace_depth);
                         }
                         k = t.kind;
-                        if from_win {
-                            *win_idx = win_len;
-                            scan_eof = false;
-                        }
                     }
                     Err(_) => {
                         scan_eof = true;
@@ -2453,7 +2533,7 @@ impl<'a> Parser<'a> {
                 brace_depth += 1;
             } else if matches!(k, TokenKind::RBrace) {
                 brace_depth = brace_depth.saturating_sub(1);
-            } else if matches!(k, TokenKind::TemplateHead { .. }) {
+            } else if matches!(k, TokenKind::TemplateHead(_)) {
                 tpl_braces.push(brace_depth);
             }
             regex_allowed = super::stmt::lookahead_token_allows_regex(&k);
@@ -2462,12 +2542,12 @@ impl<'a> Parser<'a> {
 
         // Advance past the enclosing object literal's matching `}` (we start at depth 1).
         let mut stack: Vec<u8> = vec![2]; // 0=paren, 1=bracket, 2=brace, 3=template
-        while let Some(k) = next_kind(&mut win_idx) {
+        while let Some(k) = next_kind() {
             match k {
                 TokenKind::LParen => stack.push(0),
                 TokenKind::LBracket => stack.push(1),
                 TokenKind::LBrace => stack.push(2),
-                TokenKind::TemplateHead { .. } => stack.push(3),
+                TokenKind::TemplateHead(_) => stack.push(3),
                 TokenKind::RParen => {
                     if stack.last() == Some(&0) {
                         stack.pop();
@@ -2486,13 +2566,13 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                TokenKind::TemplateMiddle { .. } => {
+                TokenKind::TemplateMiddle(_) => {
                     if stack.last() == Some(&3) {
                         stack.pop();
                         stack.push(3);
                     }
                 }
-                TokenKind::TemplateTail { .. } if stack.last() == Some(&3) => {
+                TokenKind::TemplateTail(_) if stack.last() == Some(&3) => {
                     stack.pop();
                 }
                 _ => {}
@@ -2504,7 +2584,7 @@ impl<'a> Parser<'a> {
         }
 
         let mut result = false;
-        while let Some(k) = next_kind(&mut win_idx) {
+        while let Some(k) = next_kind() {
             match k {
                 TokenKind::Eq | TokenKind::In | TokenKind::Of => {
                     result = true;
@@ -2514,12 +2594,12 @@ impl<'a> Parser<'a> {
                 TokenKind::Comma => {
                     let mut inner_stack: Vec<u8> = Vec::new();
                     let mut found_close = false;
-                    while let Some(ik) = next_kind(&mut win_idx) {
+                    while let Some(ik) = next_kind() {
                         match ik {
                             TokenKind::LParen => inner_stack.push(0),
                             TokenKind::LBracket => inner_stack.push(1),
                             TokenKind::LBrace => inner_stack.push(2),
-                            TokenKind::TemplateHead { .. } => inner_stack.push(3),
+                            TokenKind::TemplateHead(_) => inner_stack.push(3),
                             TokenKind::RParen => {
                                 if inner_stack.last() == Some(&0) {
                                     inner_stack.pop();
@@ -2543,13 +2623,13 @@ impl<'a> Parser<'a> {
                                     break;
                                 }
                             }
-                            TokenKind::TemplateMiddle { .. } => {
+                            TokenKind::TemplateMiddle(_) => {
                                 if inner_stack.last() == Some(&3) {
                                     inner_stack.pop();
                                     inner_stack.push(3);
                                 }
                             }
-                            TokenKind::TemplateTail { .. } => {
+                            TokenKind::TemplateTail(_) => {
                                 if inner_stack.last() == Some(&3) {
                                     inner_stack.pop();
                                 }

@@ -1,6 +1,7 @@
 //! Statement parser and core cursor helpers for [`Parser`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use crate::fxhash::FxHashSet;
 
@@ -86,29 +87,29 @@ pub(super) const SE_ASSIGN_VALID: u8 = 14;
 
 /// Lightweight scope record maintained per function/arrow when `SyntaxOnly` mode is active.
 #[derive(Debug, Clone)]
-pub(super) struct SyntaxScope {
+pub(super) struct SyntaxScope<'a> {
     #[allow(dead_code)]
     pub(super) is_arrow: bool,
     pub(super) is_strict: bool,
     /// Parameter binding names (for param/body duplicate checks and free-var subtraction).
-    pub(super) params: Vec<String>,
+    pub(super) params: Vec<Cow<'a, str>>,
     /// Function-level `var` declarations (hoisted to function scope).
-    pub(super) var_decls: Vec<String>,
+    pub(super) var_decls: Vec<Cow<'a, str>>,
     /// Active block-level `var` declarations tagged with the block depth they currently sit in.
     /// Promoted upward when a block exits so `var` vs enclosing `let` conflicts are caught.
-    pub(super) block_var_decls: Vec<(String, u32)>,
+    pub(super) block_var_decls: Vec<(Cow<'a, str>, u32)>,
     /// Active block-level lexical declarations: `(name, block_depth)`.
-    pub(super) lex_decls: Vec<(String, u32)>,
+    pub(super) lex_decls: Vec<(Cow<'a, str>, u32)>,
     /// Active catch parameters: `(name, block_depth, is_simple_ident)`.
-    pub(super) catch_params: Vec<(String, u32, bool)>,
+    pub(super) catch_params: Vec<(Cow<'a, str>, u32, bool)>,
     /// Active `function` declarations: `(name, block_depth)`.
-    pub(super) func_decls: Vec<(String, u32)>,
+    pub(super) func_decls: Vec<(Cow<'a, str>, u32)>,
     /// Current block nesting depth inside this function (`0` = function body top-level).
     pub(super) block_depth: u32,
     /// Free/referenced identifier names seen inside this function (including propagated from inner functions).
-    pub(super) used_idents: Vec<String>,
+    pub(super) used_idents: Vec<Cow<'a, str>>,
     /// Deduplication set for `used_idents`.
-    pub(super) used_set: FxHashSet<String>,
+    pub(super) used_set: FxHashSet<Cow<'a, str>>,
     /// Packed `PREPARSE_FLAG_*` bits.
     pub(super) flags: u8,
     /// Number of top-level statements inside the body.
@@ -116,7 +117,7 @@ pub(super) struct SyntaxScope {
     /// Direct nested function metadata inside this body, sorted by `body_start`.
     pub(super) inner_functions: Vec<PreparsedBody>,
     /// Unresolved private identifier names referenced inside this body (or nested functions).
-    pub(super) private_refs: Vec<String>,
+    pub(super) private_refs: Vec<Cow<'a, str>>,
     /// Whether directive prologue is still active for the function body.
     pub(super) in_directive_prologue: bool,
     /// Whether an unescaped `"use strict"` directive was seen in the prologue.
@@ -193,11 +194,11 @@ pub(super) fn lookahead_token_allows_regex(kind: &TokenKind<'_>) -> bool {
             | TokenKind::Yield
             | TokenKind::Else
             | TokenKind::Do
-            | TokenKind::TemplateHead { .. }
-            | TokenKind::TemplateMiddle { .. }
+            | TokenKind::TemplateHead(_)
+            | TokenKind::TemplateMiddle(_)
     )
 }
-impl SyntaxScope {
+impl<'a> SyntaxScope<'a> {
     pub(super) fn new(is_arrow: bool, is_strict: bool) -> Self {
         Self {
             is_arrow,
@@ -222,6 +223,28 @@ impl SyntaxScope {
     }
 
     #[inline]
+    pub(super) fn reset(&mut self, is_arrow: bool, is_strict: bool, track_idents: bool) {
+        self.is_arrow = is_arrow;
+        self.is_strict = is_strict;
+        self.params.clear();
+        self.var_decls.clear();
+        self.block_var_decls.clear();
+        self.lex_decls.clear();
+        self.catch_params.clear();
+        self.func_decls.clear();
+        self.block_depth = 0;
+        self.used_idents.clear();
+        self.used_set.clear();
+        self.flags = 0;
+        self.stmt_count = 0;
+        self.inner_functions.clear();
+        self.private_refs.clear();
+        self.in_directive_prologue = true;
+        self.saw_use_strict = false;
+        self.track_idents = track_idents;
+    }
+
+    #[inline]
     pub(super) fn record_ident(&mut self, name: &str) {
         if !self.track_idents {
             return;
@@ -230,9 +253,23 @@ impl SyntaxScope {
             self.flags |= PREPARSE_FLAG_USES_ARGUMENTS;
         }
         if !self.used_set.contains(name) {
-            let owned = name.to_owned();
+            let owned: Cow<'a, str> = Cow::Owned(name.to_owned());
             self.used_set.insert(owned.clone());
             self.used_idents.push(owned);
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_ident_cow(&mut self, name: Cow<'a, str>) {
+        if !self.track_idents {
+            return;
+        }
+        if name == "arguments" {
+            self.flags |= PREPARSE_FLAG_USES_ARGUMENTS;
+        }
+        if !self.used_set.contains(name.as_ref()) {
+            self.used_set.insert(name.clone());
+            self.used_idents.push(name);
         }
     }
 }
@@ -259,9 +296,11 @@ pub(super) struct ParserCtx {
 /// Recursive-descent and Pratt parser producing an AST [`Program`].
 pub struct Parser<'a> {
     pub(super) lexer: Lexer<'a>,
-    pub(super) window: VecDeque<Token<'a>>,
+    pub(super) cur: Token<'a>,
+    pub(super) peeked: Option<Token<'a>>,
+    #[allow(clippy::box_collection)]
+    pub(super) extra_tokens: Option<Box<std::collections::VecDeque<Token<'a>>>>,
     pub(super) last_tok: Token<'a>,
-    pub(super) eof_tok: Token<'a>,
     pub(super) lex_eof: bool,
     pub(super) pending_lex_error: Option<EcmaError>,
     pub(super) last_legacy_octal_pos: Option<usize>,
@@ -291,7 +330,8 @@ pub struct Parser<'a> {
     pub(super) mode: ParseMode,
     pub(super) eager_functions: bool,
     pub(super) skip_table: Option<SkipTable>,
-    pub(super) syntax_scopes: Vec<SyntaxScope>,
+    pub(super) syntax_scopes: Vec<SyntaxScope<'a>>,
+    pub(super) syntax_scope_pool: Vec<SyntaxScope<'a>>,
     pub(super) syntax_private_scopes: Vec<(HashSet<String>, Vec<String>)>,
     pub(super) syntax_expr_kind: u8,
     pub(super) syntax_pattern_err: Option<&'static str>,
@@ -302,14 +342,30 @@ pub struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     /// Creates a streaming parser backed by `lexer`.
-    pub fn from_lexer(lexer: Lexer<'a>) -> Self {
+    pub fn from_lexer(mut lexer: Lexer<'a>) -> Self {
+        let mut lex_eof = false;
+        let mut pending_lex_error = None;
+        let cur = match lexer.next_token() {
+            Ok(tok) => {
+                if matches!(tok.kind, TokenKind::Eof) {
+                    lex_eof = true;
+                }
+                tok
+            }
+            Err(e) => {
+                pending_lex_error = Some(e);
+                lex_eof = true;
+                Token::eof()
+            }
+        };
         Self {
             lexer,
-            window: VecDeque::with_capacity(8),
+            cur,
+            peeked: None,
+            extra_tokens: None,
             last_tok: Token::eof(),
-            eof_tok: Token::eof(),
-            lex_eof: false,
-            pending_lex_error: None,
+            lex_eof,
+            pending_lex_error,
             last_legacy_octal_pos: None,
             arrow_decisions: HashMap::new(),
             cover_init_decisions: HashMap::new(),
@@ -338,6 +394,7 @@ impl<'a> Parser<'a> {
             eager_functions: false,
             skip_table: None,
             syntax_scopes: Vec::new(),
+            syntax_scope_pool: Vec::new(),
             syntax_private_scopes: Vec::new(),
             syntax_expr_kind: SE_OTHER,
             syntax_pattern_err: None,
@@ -358,15 +415,41 @@ impl<'a> Parser<'a> {
             // Inside an EmitAst class whose method body or field-init function
             // is being preparsed; record so validate_private_names_func checks it.
             if let Some(scope) = self.syntax_scopes.last_mut()
-                && !scope.private_refs.iter().any(|r| r == name)
+                && !scope.private_refs.iter().any(|r| r.as_ref() == name)
             {
-                scope.private_refs.push(name.to_owned());
+                scope.private_refs.push(Cow::Owned(name.to_owned()));
             }
             Ok(())
         } else {
             Err(EcmaError::SyntaxError(format!(
                 "Private field '{name}' must be declared in an enclosing class"
             )))
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_syntax_scope(
+        &mut self,
+        is_arrow: bool,
+        is_strict: bool,
+        track_idents: bool,
+    ) {
+        let scope = if let Some(mut s) = self.syntax_scope_pool.pop() {
+            s.reset(is_arrow, is_strict, track_idents);
+            s
+        } else {
+            let mut s = SyntaxScope::new(is_arrow, is_strict);
+            s.track_idents = track_idents;
+            s
+        };
+        self.syntax_scopes.push(scope);
+    }
+
+    #[inline]
+    pub(super) fn recycle_syntax_scope(&mut self, mut scope: SyntaxScope<'a>) {
+        if self.syntax_scope_pool.len() < 16 {
+            scope.reset(false, false, false);
+            self.syntax_scope_pool.push(scope);
         }
     }
 
@@ -442,7 +525,7 @@ impl<'a> Parser<'a> {
                 "Identifier '{name}' has already been declared"
             )));
         }
-        scope.lex_decls.push((name.to_owned(), depth));
+        scope.lex_decls.push((Cow::Owned(name.to_owned()), depth));
         Ok(())
     }
 
@@ -465,14 +548,16 @@ impl<'a> Parser<'a> {
         }
         if depth == 0 {
             if !scope.var_decls.iter().any(|n| n == name) {
-                scope.var_decls.push(name.to_owned());
+                scope.var_decls.push(Cow::Owned(name.to_owned()));
             }
         } else if !scope
             .block_var_decls
             .iter()
             .any(|(n, d)| *d == depth && n == name)
         {
-            scope.block_var_decls.push((name.to_owned(), depth));
+            scope
+                .block_var_decls
+                .push((Cow::Owned(name.to_owned()), depth));
         }
         Ok(())
     }
@@ -492,10 +577,10 @@ impl<'a> Parser<'a> {
                 )));
             }
             if !scope.var_decls.iter().any(|n| n == name) {
-                scope.var_decls.push(name.to_owned());
+                scope.var_decls.push(Cow::Owned(name.to_owned()));
             }
             if !scope.func_decls.iter().any(|(n, d)| *d == 0 && n == name) {
-                scope.func_decls.push((name.to_owned(), 0));
+                scope.func_decls.push((Cow::Owned(name.to_owned()), 0));
             }
         } else if strict || is_lexical {
             if scope
@@ -519,7 +604,7 @@ impl<'a> Parser<'a> {
                     "Identifier '{name}' has already been declared"
                 )));
             }
-            scope.lex_decls.push((name.to_owned(), depth));
+            scope.lex_decls.push((Cow::Owned(name.to_owned()), depth));
         } else {
             if scope
                 .lex_decls
@@ -538,7 +623,7 @@ impl<'a> Parser<'a> {
                     "Identifier '{name}' has already been declared"
                 )));
             }
-            scope.func_decls.push((name.to_owned(), depth));
+            scope.func_decls.push((Cow::Owned(name.to_owned()), depth));
         }
         Ok(())
     }
@@ -567,7 +652,7 @@ impl<'a> Parser<'a> {
         scope.catch_params.retain(|(_, d, _)| *d < depth);
         scope.func_decls.retain(|(_, d)| *d < depth);
         // Promote `var` declarations from `depth` to `parent_depth`.
-        let mut promoted = Vec::new();
+        let mut promoted: Vec<Cow<'a, str>> = Vec::new();
         scope.block_var_decls.retain(|(n, d)| {
             if *d == depth {
                 promoted.push(n.clone());
@@ -606,13 +691,12 @@ impl<'a> Parser<'a> {
 
     /// Captures the current token's `(byte_pos, line, col)` for a body opening `{`.
     #[inline]
-    pub(super) fn current_pos_triplet(&mut self) -> (u32, u32, u32) {
-        self.ensure_window(1);
-        if let Some(tok) = self.window.front() {
+    pub(super) fn current_pos_triplet(&self) -> (u32, u32, u32) {
+        if !matches!(self.cur.kind, TokenKind::Eof) {
             (
-                u32::try_from(tok.byte_pos).unwrap_or(u32::MAX),
-                tok.span.line,
-                tok.span.col,
+                u32::try_from(self.cur.byte_pos).unwrap_or(u32::MAX),
+                self.cur.span.line,
+                self.cur.span.col,
             )
         } else {
             (
@@ -654,14 +738,12 @@ impl<'a> Parser<'a> {
         if table.is_empty() {
             return None;
         }
-        self.ensure_window(1);
-        let lbrace_tok = self.window.front()?;
-        if !matches!(lbrace_tok.kind, TokenKind::LBrace) {
+        if !matches!(self.cur.kind, TokenKind::LBrace) {
             return None;
         }
-        let byte_pos = u32::try_from(lbrace_tok.byte_pos).unwrap_or(u32::MAX);
+        let byte_pos = u32::try_from(self.cur.byte_pos).unwrap_or(u32::MAX);
         let entry = self.skip_table.as_mut()?.take_at(byte_pos)?;
-        self.window.clear();
+        self.peeked = None;
         self.lex_eof = false;
         self.pending_lex_error = None;
         self.lexer.seek_after_skipped_body(
@@ -669,6 +751,7 @@ impl<'a> Parser<'a> {
             entry.body_end_line,
             entry.body_end_col,
         );
+        self.cur = self.next_from_lexer();
         self.last_tok = Token {
             kind: TokenKind::RBrace,
             span: crate::lexer::Span {
@@ -699,22 +782,30 @@ impl<'a> Parser<'a> {
         self.mode = ParseMode::SyntaxOnly;
         let track_idents = prev_mode != ParseMode::SyntaxOnly
             || self.syntax_scopes.last().is_some_and(|s| s.track_idents);
-        let mut scope = SyntaxScope::new(is_arrow, outer_strict);
-        scope.track_idents = track_idents;
-        for p in params {
-            collect_pattern_bound_names(&p.pattern, &mut scope.params);
+        self.push_syntax_scope(is_arrow, outer_strict, track_idents);
+        if let Some(scope) = self.syntax_scopes.last_mut() {
+            let mut param_names = Vec::new();
+            for p in params {
+                collect_pattern_bound_names(&p.pattern, &mut param_names);
+            }
+            scope.params.extend(param_names.into_iter().map(Cow::Owned));
         }
-        self.syntax_scopes.push(scope);
         let parse_res = self.parse_function_body();
         let popped = self.syntax_scopes.pop();
         self.mode = prev_mode;
-        parse_res?;
+        if let Err(err) = parse_res {
+            if let Some(scope) = popped {
+                self.recycle_syntax_scope(scope);
+            }
+            return Err(err);
+        }
         let (body_end, body_end_line, body_end_col) = self.last_end_pos_triplet();
         let Some(mut scope) = popped else {
             return Err(EcmaError::SyntaxError("Missing syntax scope".into()));
         };
         let strict = outer_strict || scope.saw_use_strict;
         if scope.saw_use_strict && !is_simple_params(params) {
+            self.recycle_syntax_scope(scope);
             return Err(EcmaError::SyntaxError(
                 "Illegal 'use strict' directive in function with non-simple parameter list".into(),
             ));
@@ -722,17 +813,25 @@ impl<'a> Parser<'a> {
         if strict
             && !outer_strict
             && let Some(n) = fn_name
-        {
-            validate_binding_name(
+            && let Err(err) = validate_binding_name(
                 n,
                 is_async || self.is_module,
                 is_generator,
                 self.is_module,
                 true,
-            )?;
+            )
+        {
+            self.recycle_syntax_scope(scope);
+            return Err(err);
         }
-        self.validate_params(params, is_async, is_generator, is_arrow, is_method, strict)?;
+        if let Err(err) =
+            self.validate_params(params, is_async, is_generator, is_arrow, is_method, strict)
+        {
+            self.recycle_syntax_scope(scope);
+            return Err(err);
+        }
         if !track_idents {
+            self.recycle_syntax_scope(scope);
             return Ok(PreparsedBody {
                 body_start,
                 body_end,
@@ -750,24 +849,24 @@ impl<'a> Parser<'a> {
             });
         }
         scope.is_strict = strict;
-        let mut declared_names = Vec::new();
+        let mut declared_names: Vec<String> = Vec::new();
         for n in &scope.var_decls {
-            if !declared_names.contains(n) {
-                declared_names.push(n.clone());
+            if !declared_names.iter().any(|d| d == n.as_ref()) {
+                declared_names.push(n.as_ref().to_owned());
             }
         }
         for (n, d) in &scope.lex_decls {
-            if *d == 0 && !declared_names.contains(n) {
-                declared_names.push(n.clone());
+            if *d == 0 && !declared_names.iter().any(|x| x == n.as_ref()) {
+                declared_names.push(n.as_ref().to_owned());
             }
         }
         for (n, d) in &scope.func_decls {
-            if *d == 0 && !declared_names.contains(n) {
-                declared_names.push(n.clone());
+            if *d == 0 && !declared_names.iter().any(|x| x == n.as_ref()) {
+                declared_names.push(n.as_ref().to_owned());
             }
         }
         let mut free_idents = Vec::new();
-        for name in scope.used_idents {
+        for name in scope.used_idents.drain(..) {
             if scope.params.iter().any(|p| p == &name)
                 || scope.var_decls.iter().any(|v| v == &name)
                 || scope.lex_decls.iter().any(|(l, d)| *d == 0 && l == &name)
@@ -775,9 +874,14 @@ impl<'a> Parser<'a> {
             {
                 continue;
             }
-            free_idents.push(name);
+            free_idents.push(name.into_owned());
         }
         scope.inner_functions.sort_unstable_by_key(|f| f.body_start);
+        let inner_functions = std::mem::take(&mut scope.inner_functions);
+        let private_refs: Vec<String> = scope.private_refs.drain(..).map(Cow::into_owned).collect();
+        let flags = scope.flags;
+        let stmt_count = scope.stmt_count;
+        self.recycle_syntax_scope(scope);
         let preparsed = PreparsedBody {
             body_start,
             body_end,
@@ -786,12 +890,12 @@ impl<'a> Parser<'a> {
             body_end_line,
             body_end_col,
             is_strict: strict,
-            flags: scope.flags,
+            flags,
             declared_names: declared_names.into_boxed_slice(),
             free_idents: free_idents.into_boxed_slice(),
-            inner_functions: scope.inner_functions.into_boxed_slice(),
-            private_refs: scope.private_refs.into_boxed_slice(),
-            stmt_count: scope.stmt_count,
+            inner_functions: inner_functions.into_boxed_slice(),
+            private_refs: private_refs.into_boxed_slice(),
+            stmt_count,
         };
         // Propagate captures and dynamic flags into parent SyntaxScope when nested inside SyntaxOnly.
         if let Some(parent) = self.syntax_scopes.last_mut() {
@@ -799,8 +903,12 @@ impl<'a> Parser<'a> {
                 parent.record_ident(ident);
             }
             for name in preparsed.private_refs.iter() {
-                if !parent.private_refs.iter().any(|r| r == name) {
-                    parent.private_refs.push(name.clone());
+                if !parent
+                    .private_refs
+                    .iter()
+                    .any(|r| r.as_ref() == name.as_str())
+                {
+                    parent.private_refs.push(Cow::Owned(name.clone()));
                 }
             }
             let prop_mask = if is_arrow {
@@ -821,9 +929,14 @@ impl<'a> Parser<'a> {
 
     /// Creates a parser from a pre-tokenized stream.
     pub fn new(tokens: Vec<Token<'a>>) -> Self {
-        let window: VecDeque<Token<'a>> = tokens.into();
+        let mut iter = tokens.into_iter();
         let mut p = Self::from_lexer(Lexer::new(""));
-        p.window = window;
+        p.cur = iter.next().unwrap_or_else(Token::eof);
+        p.peeked = iter.next();
+        let rest: std::collections::VecDeque<Token<'a>> = iter.collect();
+        if !rest.is_empty() {
+            p.extra_tokens = Some(Box::new(rest));
+        }
         p.lex_eof = true;
         p
     }
@@ -860,25 +973,65 @@ impl<'a> Parser<'a> {
         self.in_class_field_init = in_class_field_init;
     }
 
-    fn ensure_window(&mut self, needed: usize) {
-        while self.window.len() < needed && !self.lex_eof {
-            match self.lexer.next_token() {
-                Ok(tok) => {
-                    let is_eof = matches!(tok.kind, TokenKind::Eof);
-                    self.window.push_back(tok);
-                    if is_eof {
-                        self.lex_eof = true;
-                    }
-                }
-                Err(e) => {
-                    if self.pending_lex_error.is_none() {
-                        self.pending_lex_error = Some(e);
-                    }
+    #[inline]
+    pub(super) fn next_from_lexer(&mut self) -> Token<'a> {
+        if let Some(extra) = self.extra_tokens.as_mut() {
+            if let Some(tok) = extra.pop_front() {
+                return tok;
+            }
+            self.extra_tokens = None;
+        }
+        if self.lex_eof {
+            return Token::eof();
+        }
+        match self.lexer.next_token() {
+            Ok(tok) => {
+                if matches!(tok.kind, TokenKind::Eof) {
                     self.lex_eof = true;
-                    self.window.push_back(Token::eof());
                 }
+                tok
+            }
+            Err(e) => {
+                if self.pending_lex_error.is_none() {
+                    self.pending_lex_error = Some(e);
+                }
+                self.lex_eof = true;
+                Token::eof()
             }
         }
+    }
+
+    #[inline]
+    pub(super) fn peek_tok_at(&mut self, offset: usize) -> Token<'a> {
+        if offset == 0 {
+            return self.cur;
+        }
+        if offset == 1 {
+            if let Some(t) = self.peeked {
+                return t;
+            }
+            let t = self.next_from_lexer();
+            self.peeked = Some(t);
+            return t;
+        }
+        if self.peeked.is_none() {
+            let t = self.next_from_lexer();
+            self.peeked = Some(t);
+        }
+        let mut scan_lex = self.lexer.fork_for_lookahead();
+        let mut tok = Token::eof();
+        for _ in 1..offset {
+            match scan_lex.next_token() {
+                Ok(t) => {
+                    if matches!(t.kind, TokenKind::Eof) {
+                        return Token::eof();
+                    }
+                    tok = t;
+                }
+                Err(_) => return Token::eof(),
+            }
+        }
+        tok
     }
 
     #[inline]
@@ -891,68 +1044,51 @@ impl<'a> Parser<'a> {
     }
 
     /// Re-scans the current `/` or `/=` token as a regular expression literal,
-    /// discarding any lookahead tokens buffered past index 0.
+    /// discarding any lookahead token.
     pub(super) fn rescan_regex_at_current(&mut self) -> EcmaResult<()> {
-        self.ensure_window(1);
-        let Some(cur) = self.window.front() else {
-            return Err(EcmaError::SyntaxError(
-                "Expected regular expression literal".into(),
-            ));
-        };
-        let (byte_pos, span, flags) = (cur.byte_pos, cur.span, cur.flags);
-        self.window.truncate(1);
+        let (byte_pos, span, flags) = (self.cur.byte_pos, self.cur.span, self.cur.flags);
+        self.peeked = None;
         self.lex_eof = false;
         self.pending_lex_error = None;
         let tok = self.lexer.rescan_regex(byte_pos, span, flags)?;
-        if let Some(slot) = self.window.front_mut() {
-            *slot = tok;
-        }
+        self.cur = tok;
         Ok(())
     }
 
     /// Re-scans the current `}` token as a template literal continuation
-    /// (`TemplateMiddle` or `TemplateTail`), discarding any lookahead tokens buffered past index 0.
+    /// (`TemplateMiddle` or `TemplateTail`), discarding any lookahead token.
     pub(super) fn rescan_template_tail_at_current(&mut self) -> EcmaResult<()> {
-        self.ensure_window(1);
-        let Some(cur) = self.window.front() else {
-            return Err(EcmaError::SyntaxError(
-                "Expected '}' in template literal".into(),
-            ));
-        };
-        if !matches!(cur.kind, TokenKind::RBrace) {
+        if !matches!(self.cur.kind, TokenKind::RBrace) {
             return Err(EcmaError::SyntaxError(
                 "Expected '}' in template literal".into(),
             ));
         }
-        let (byte_pos, span, flags) = (cur.byte_pos, cur.span, cur.flags);
-        self.window.truncate(1);
+        let (byte_pos, span, flags) = (self.cur.byte_pos, self.cur.span, self.cur.flags);
+        self.peeked = None;
         self.lex_eof = false;
         self.pending_lex_error = None;
         let tok = self.lexer.rescan_template_tail(byte_pos, span, flags)?;
-        if let Some(slot) = self.window.front_mut() {
-            *slot = tok;
-        }
+        self.cur = tok;
         Ok(())
     }
 
-    #[inline]
-    pub(super) fn current_byte_pos(&mut self) -> usize {
-        self.ensure_window(1);
-        self.window
-            .front()
-            .map_or(self.lexer.src().len(), |t| t.byte_pos)
+    #[inline(always)]
+    pub(super) fn current_byte_pos(&self) -> usize {
+        if matches!(self.cur.kind, TokenKind::Eof) {
+            self.lexer.src().len()
+        } else {
+            self.cur.byte_pos
+        }
     }
 
-    #[inline]
-    pub(super) fn current_has_escape(&mut self) -> bool {
-        self.ensure_window(1);
-        self.window.front().is_some_and(|t| t.has_escape())
+    #[inline(always)]
+    pub(super) fn current_has_escape(&self) -> bool {
+        self.cur.has_escape()
     }
 
-    #[inline]
-    pub(super) fn current_has_lone_surrogate(&mut self) -> bool {
-        self.ensure_window(1);
-        self.window.front().is_some_and(|t| t.has_lone_surrogate())
+    #[inline(always)]
+    pub(super) fn current_has_lone_surrogate(&self) -> bool {
+        self.cur.has_lone_surrogate()
     }
 
     #[inline]
@@ -963,10 +1099,7 @@ impl<'a> Parser<'a> {
     /// Determines whether the `(` at `offset` starts an arrow parameter list, using a
     /// single-pass lexical scan that caches the result for every nested `(` it visits.
     pub(super) fn is_paren_arrow(&mut self, offset: usize) -> bool {
-        self.ensure_window(offset + 1);
-        let Some(lparen) = self.window.get(offset) else {
-            return false;
-        };
+        let lparen = self.peek_tok_at(offset);
         if !matches!(lparen.kind, TokenKind::LParen) {
             return false;
         }
@@ -987,6 +1120,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::LBracket
                 | TokenKind::LBrace
                 | TokenKind::Ident(_)
+                | TokenKind::IdentEsc(_)
                 | TokenKind::Await
                 | TokenKind::Yield
                 | TokenKind::Async
@@ -999,51 +1133,43 @@ impl<'a> Parser<'a> {
         }
 
         let mut stack = vec![lparen_byte];
-        let mut win_idx = offset + 1;
-        let win_len = self.window.len();
-        let mut scan_lex = self.lexer.clone();
-        let mut scan_eof = self.lex_eof;
+        let mut scan_lex = Lexer::new_at_with_pos(
+            self.lexer.src(),
+            lparen_byte + 1,
+            lparen.span.line,
+            lparen.span.col + 1,
+            self.lexer.is_module(),
+        );
+        let mut scan_eof = false;
         let mut tpl_brace_stack: Vec<usize> = Vec::new();
         let mut brace_depth = 0usize;
         let mut regex_allowed = true;
         let mut pending: Option<(TokenKind<'a>, usize, u32)> = None;
 
-        let mut next_item = |win_idx: &mut usize,
-                             pending: &mut Option<(TokenKind<'a>, usize, u32)>|
+        let mut next_item = |pending: &mut Option<(TokenKind<'a>, usize, u32)>|
          -> Option<(TokenKind<'a>, usize, u32)> {
             if let Some(p) = pending.take() {
                 return Some(p);
             }
-            let (mut tok_kind, byte_pos, span, flags, from_win) = if *win_idx < win_len {
-                let t = &self.window[*win_idx];
-                *win_idx += 1;
-                (t.kind.clone(), t.byte_pos, t.span, t.flags, true)
-            } else if scan_eof {
+            if scan_eof {
                 return None;
-            } else {
-                match scan_lex.next_token() {
-                    Ok(t) => {
-                        if matches!(t.kind, TokenKind::Eof) {
-                            scan_eof = true;
-                            return None;
-                        }
-                        (t.kind, t.byte_pos, t.span, t.flags, false)
-                    }
-                    Err(_) => {
+            }
+            let (mut tok_kind, byte_pos, span, flags) = match scan_lex.next_token() {
+                Ok(t) => {
+                    if matches!(t.kind, TokenKind::Eof) {
                         scan_eof = true;
                         return None;
                     }
+                    (t.kind, t.byte_pos, t.span, t.flags)
+                }
+                Err(_) => {
+                    scan_eof = true;
+                    return None;
                 }
             };
             if matches!(tok_kind, TokenKind::Slash | TokenKind::SlashEq) && regex_allowed {
                 match scan_lex.rescan_regex(byte_pos, span, flags) {
-                    Ok(t) => {
-                        tok_kind = t.kind;
-                        if from_win {
-                            *win_idx = win_len;
-                            scan_eof = false;
-                        }
-                    }
+                    Ok(t) => tok_kind = t.kind,
                     Err(_) => {
                         scan_eof = true;
                         return None;
@@ -1055,14 +1181,10 @@ impl<'a> Parser<'a> {
                 tpl_brace_stack.pop();
                 match scan_lex.rescan_template_tail(byte_pos, span, flags) {
                     Ok(t) => {
-                        if matches!(t.kind, TokenKind::TemplateMiddle { .. }) {
+                        if matches!(t.kind, TokenKind::TemplateMiddle(_)) {
                             tpl_brace_stack.push(brace_depth);
                         }
                         tok_kind = t.kind;
-                        if from_win {
-                            *win_idx = win_len;
-                            scan_eof = false;
-                        }
                     }
                     Err(_) => {
                         scan_eof = true;
@@ -1073,19 +1195,19 @@ impl<'a> Parser<'a> {
                 brace_depth += 1;
             } else if matches!(tok_kind, TokenKind::RBrace) {
                 brace_depth = brace_depth.saturating_sub(1);
-            } else if matches!(tok_kind, TokenKind::TemplateHead { .. }) {
+            } else if matches!(tok_kind, TokenKind::TemplateHead(_)) {
                 tpl_brace_stack.push(brace_depth);
             }
             regex_allowed = lookahead_token_allows_regex(&tok_kind);
             Some((tok_kind, byte_pos, span.line))
         };
 
-        while let Some((kind, byte_pos, line)) = next_item(&mut win_idx, &mut pending) {
+        while let Some((kind, byte_pos, line)) = next_item(&mut pending) {
             match kind {
                 TokenKind::LParen => stack.push(byte_pos),
                 TokenKind::RParen => {
                     if let Some(open_byte) = stack.pop() {
-                        let after = next_item(&mut win_idx, &mut pending);
+                        let after = next_item(&mut pending);
                         let is_arrow = matches!(
                             &after,
                             Some((TokenKind::Arrow, _, after_line)) if *after_line == line
@@ -1214,7 +1336,7 @@ impl<'a> Parser<'a> {
             }
             let is_label = matches!(
                 self.peek_at(offset),
-                TokenKind::Ident(_) | TokenKind::Await | TokenKind::Yield
+                TokenKind::Ident(_) | TokenKind::IdentEsc(_) | TokenKind::Await | TokenKind::Yield
             );
             if is_label && matches!(self.peek_at(offset + 1), TokenKind::Colon) {
                 offset += 2;
@@ -1565,10 +1687,11 @@ impl<'a> Parser<'a> {
         let mut escaped_directive_indices = Vec::new();
         while !self.is_eof() {
             self.take_lex_error()?;
-            let start_is_string = matches!(self.peek(), TokenKind::String(_));
+            let start_is_string =
+                matches!(self.peek(), TokenKind::String(_) | TokenKind::StringEsc(_));
             let start_has_escape = self.current_has_escape();
             let start_string_is_use_strict = if syntax_only && in_directive_prologue {
-                matches!(self.peek(), TokenKind::String(s) if s == "use strict")
+                matches!(self.peek(), TokenKind::String(s) if *s == "use strict")
             } else {
                 false
             };
@@ -1596,7 +1719,10 @@ impl<'a> Parser<'a> {
             if syntax_only {
                 if in_directive_prologue {
                     if start_is_string
-                        && matches!(self.last_tok.kind, TokenKind::String(_) | TokenKind::Semi)
+                        && matches!(
+                            self.last_tok.kind,
+                            TokenKind::String(_) | TokenKind::StringEsc(_) | TokenKind::Semi
+                        )
                     {
                         if start_string_is_use_strict && !start_has_escape {
                             if !self.is_strict {
@@ -1648,37 +1774,29 @@ impl<'a> Parser<'a> {
         Ok(Program { body, is_module })
     }
 
-    pub(super) fn peek(&mut self) -> &TokenKind<'a> {
-        self.ensure_window(1);
-        self.window
-            .front()
-            .map(|t| &t.kind)
-            .unwrap_or(&self.eof_tok.kind)
+    #[inline(always)]
+    pub(super) fn peek(&self) -> &TokenKind<'a> {
+        &self.cur.kind
     }
 
-    pub(super) fn peek_at(&mut self, offset: usize) -> &TokenKind<'a> {
-        self.ensure_window(offset + 1);
-        self.window
-            .get(offset)
-            .map(|t| &t.kind)
-            .unwrap_or(&self.eof_tok.kind)
+    #[inline(always)]
+    pub(super) fn peek_at(&mut self, offset: usize) -> TokenKind<'a> {
+        self.peek_tok_at(offset).kind
     }
 
-    pub(super) fn is_eof(&mut self) -> bool {
-        matches!(self.peek(), TokenKind::Eof)
+    #[inline(always)]
+    pub(super) fn is_eof(&self) -> bool {
+        matches!(self.cur.kind, TokenKind::Eof)
     }
 
     /// Returns the starting byte offset of the current lookahead token.
-    #[inline]
-    pub(super) fn peek_byte_pos(&mut self) -> u32 {
-        self.ensure_window(1);
-        self.window
-            .front()
-            .filter(|t| !matches!(t.kind, TokenKind::Eof))
-            .map_or_else(
-                || u32::try_from(self.lexer.src().len()).unwrap_or(u32::MAX),
-                |t| u32::try_from(t.byte_pos).unwrap_or(u32::MAX),
-            )
+    #[inline(always)]
+    pub(super) fn peek_byte_pos(&self) -> u32 {
+        if matches!(self.cur.kind, TokenKind::Eof) {
+            u32::try_from(self.lexer.src().len()).unwrap_or(u32::MAX)
+        } else {
+            u32::try_from(self.cur.byte_pos).unwrap_or(u32::MAX)
+        }
     }
 
     /// Returns the exclusive end byte offset of the most recently consumed token.
@@ -1698,14 +1816,14 @@ impl<'a> Parser<'a> {
                 Some(start.saturating_add(s.len()))
             }
             TokenKind::PrivateIdent(s) if !self.last_tok.has_escape() => {
-                Some(start.saturating_add(1 + s.len()))
+                Some(start.saturating_add(s.len()))
             }
             TokenKind::True | TokenKind::Null | TokenKind::This => Some(start.saturating_add(4)),
             TokenKind::False => Some(start.saturating_add(5)),
-            TokenKind::RegExp { pattern, flags } => {
-                Some(start.saturating_add(2 + pattern.len() + flags.len()))
-            }
-            TokenKind::String(_) => bytes.get(start).and_then(|&quote| {
+            TokenKind::RegExp {
+                pat_len, flags_len, ..
+            } => Some(start.saturating_add(2 + *pat_len as usize + *flags_len as usize)),
+            TokenKind::String(_) | TokenKind::StringEsc(_) => bytes.get(start).and_then(|&quote| {
                 if quote != b'\'' && quote != b'"' {
                     return None;
                 }
@@ -1719,7 +1837,7 @@ impl<'a> Parser<'a> {
                 }
                 None
             }),
-            TokenKind::TemplateNoSub { .. } | TokenKind::TemplateTail { .. } => {
+            TokenKind::TemplateNoSub(_) | TokenKind::TemplateTail(_) => {
                 let mut i = start.saturating_add(1);
                 let mut found = None;
                 while i < bytes.len() {
@@ -1798,11 +1916,11 @@ impl<'a> Parser<'a> {
         if let Some(end) = exact {
             return u32::try_from(end.min(src.len())).unwrap_or(u32::MAX);
         }
-        let bound = self
-            .window
-            .front()
-            .filter(|t| !matches!(t.kind, TokenKind::Eof))
-            .map_or(src.len(), |t| t.byte_pos.min(src.len()));
+        let bound = if matches!(self.cur.kind, TokenKind::Eof) {
+            src.len()
+        } else {
+            self.cur.byte_pos.min(src.len())
+        };
         if bound <= start {
             return u32::try_from(start).unwrap_or(u32::MAX);
         }
@@ -1823,28 +1941,14 @@ impl<'a> Parser<'a> {
         u32::try_from(start.saturating_add(trimmed.len()).min(src.len())).unwrap_or(u32::MAX)
     }
 
+    #[inline]
     pub(super) fn advance(&mut self) -> &TokenKind<'a> {
         self.step_count += 1;
-        let tok = if let Some(t) = self.window.pop_front() {
+        let tok = self.cur;
+        self.cur = if let Some(t) = self.peeked.take() {
             t
-        } else if !self.lex_eof {
-            match self.lexer.next_token() {
-                Ok(t) => {
-                    if matches!(t.kind, TokenKind::Eof) {
-                        self.lex_eof = true;
-                    }
-                    t
-                }
-                Err(e) => {
-                    if self.pending_lex_error.is_none() {
-                        self.pending_lex_error = Some(e);
-                    }
-                    self.lex_eof = true;
-                    Token::eof()
-                }
-            }
         } else {
-            Token::eof()
+            self.next_from_lexer()
         };
         if !matches!(tok.kind, TokenKind::Eof) {
             if tok.has_legacy_octal() {
@@ -1881,6 +1985,7 @@ impl<'a> Parser<'a> {
         matches!(
             tok,
             TokenKind::Ident(_)
+                | TokenKind::IdentEsc(_)
                 | TokenKind::Of
                 | TokenKind::Async
                 | TokenKind::Static
@@ -1891,8 +1996,9 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn expect_ident(&mut self) -> EcmaResult<String> {
-        match self.advance() {
-            TokenKind::Ident(s) => Ok(s.as_ref().to_owned()),
+        match *self.advance() {
+            TokenKind::Ident(s) => Ok(s.to_owned()),
+            TokenKind::IdentEsc(idx) => Ok(self.lexer.get_str(idx).to_owned()),
             TokenKind::Of => Ok("of".into()),
             TokenKind::Async => Ok("async".into()),
             TokenKind::Static => Ok("static".into()),
@@ -1923,18 +2029,14 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn has_newline_before_current(&mut self) -> bool {
-        self.ensure_window(1);
-        self.window
-            .front()
-            .is_some_and(Token::had_line_terminator_before)
+    #[inline(always)]
+    pub(super) fn has_newline_before_current(&self) -> bool {
+        self.cur.had_line_terminator_before()
     }
 
+    #[inline(always)]
     pub(super) fn has_newline_before_at(&mut self, offset: usize) -> bool {
-        self.ensure_window(offset + 1);
-        self.window
-            .get(offset)
-            .is_some_and(Token::had_line_terminator_before)
+        self.peek_tok_at(offset).had_line_terminator_before()
     }
 
     /// Parses dynamic function parameter text alone as `FormalParameters` up to EOF.
@@ -1975,26 +2077,21 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn is_unescaped_ident(&mut self, offset: usize, name: &str) -> bool {
-        self.ensure_window(offset + 1);
-        match self.window.get(offset) {
-            Some(t) => !t.has_escape() && matches!(&t.kind, TokenKind::Ident(s) if s == name),
-            None => false,
-        }
+        let t = self.peek_tok_at(offset);
+        !t.has_escape() && matches!(t.kind, TokenKind::Ident(s) if s == name)
     }
 
     fn is_using_binding_start(&mut self, offset: usize) -> bool {
-        self.ensure_window(offset + 1);
         matches!(
-            self.window.get(offset).map(|t| &t.kind),
-            Some(
-                TokenKind::Ident(_)
-                    | TokenKind::Let
-                    | TokenKind::Of
-                    | TokenKind::Async
-                    | TokenKind::Static
-                    | TokenKind::Await
-                    | TokenKind::Yield
-            )
+            self.peek_at(offset),
+            TokenKind::Ident(_)
+                | TokenKind::IdentEsc(_)
+                | TokenKind::Let
+                | TokenKind::Of
+                | TokenKind::Async
+                | TokenKind::Static
+                | TokenKind::Await
+                | TokenKind::Yield
         )
     }
 
@@ -2018,6 +2115,7 @@ impl<'a> Parser<'a> {
         matches!(
             self.peek_at(offset),
             TokenKind::Ident(_)
+                | TokenKind::IdentEsc(_)
                 | TokenKind::LBrace
                 | TokenKind::LBracket
                 | TokenKind::Await
@@ -2106,7 +2204,9 @@ impl<'a> Parser<'a> {
             self.advance();
             return self.parse_var_stmt(VarKind::AwaitUsing);
         }
-        if matches!(self.peek(), TokenKind::Ident(_)) && self.is_using_decl_ahead() {
+        if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::IdentEsc(_))
+            && self.is_using_decl_ahead()
+        {
             return self.parse_var_stmt(VarKind::Using);
         }
         if matches!(self.peek(), TokenKind::Async)
@@ -2125,11 +2225,12 @@ impl<'a> Parser<'a> {
         }
         if matches!(
             self.peek(),
-            TokenKind::Ident(_) | TokenKind::Await | TokenKind::Yield
+            TokenKind::Ident(_) | TokenKind::IdentEsc(_) | TokenKind::Await | TokenKind::Yield
         ) && matches!(self.peek_at(1), TokenKind::Colon)
         {
-            let label = match self.advance() {
-                TokenKind::Ident(s) => s.as_ref().to_owned(),
+            let label = match *self.advance() {
+                TokenKind::Ident(s) => s.to_owned(),
+                TokenKind::IdentEsc(idx) => self.lexer.get_str(idx).to_owned(),
                 TokenKind::Await => "await".into(),
                 _ => "yield".into(),
             };
@@ -2207,7 +2308,7 @@ impl<'a> Parser<'a> {
             TokenKind::Throw => self.parse_throw(),
             TokenKind::Break => {
                 self.advance();
-                let label = if matches!(self.peek(), TokenKind::Ident(_))
+                let label = if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::IdentEsc(_))
                     && !self.has_newline_before_current()
                 {
                     let name = self.expect_ident()?;
@@ -2235,7 +2336,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Continue => {
                 self.advance();
-                let label = if matches!(self.peek(), TokenKind::Ident(_))
+                let label = if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::IdentEsc(_))
                     && !self.has_newline_before_current()
                 {
                     let name = self.expect_ident()?;
@@ -2275,7 +2376,7 @@ impl<'a> Parser<'a> {
             TokenKind::For => self.parse_for(),
             TokenKind::Try => self.parse_try(),
             TokenKind::With => self.parse_with(),
-            TokenKind::Ident(s) if s == "debugger" => {
+            TokenKind::Ident(s) if *s == "debugger" => {
                 self.advance();
                 self.eat_semi()?;
                 Ok(Stmt::Empty)
@@ -2314,10 +2415,11 @@ impl<'a> Parser<'a> {
             let mut escaped_directive_indices = Vec::new();
             while !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof) {
                 p.take_lex_error()?;
-                let start_is_string = matches!(p.peek(), TokenKind::String(_));
+                let start_is_string =
+                    matches!(p.peek(), TokenKind::String(_) | TokenKind::StringEsc(_));
                 let start_has_escape = p.current_has_escape();
                 let start_string_is_use_strict = if syntax_only && in_directive_prologue {
-                    matches!(p.peek(), TokenKind::String(s) if s == "use strict")
+                    matches!(p.peek(), TokenKind::String(s) if *s == "use strict")
                 } else {
                     false
                 };
@@ -2328,7 +2430,10 @@ impl<'a> Parser<'a> {
                     }
                     if in_directive_prologue {
                         if start_is_string
-                            && matches!(p.last_tok.kind, TokenKind::String(_) | TokenKind::Semi)
+                            && matches!(
+                                p.last_tok.kind,
+                                TokenKind::String(_) | TokenKind::StringEsc(_) | TokenKind::Semi
+                            )
                         {
                             if start_string_is_use_strict && !start_has_escape {
                                 if !p.is_strict {
@@ -2715,11 +2820,11 @@ impl<'a> Parser<'a> {
                                 | TokenKind::Star
                         ) {
                         match self.peek() {
-                            TokenKind::Ident(s) if s == "get" => {
+                            TokenKind::Ident(s) if *s == "get" => {
                                 self.advance();
                                 MethodKind::Getter
                             }
-                            TokenKind::Ident(s) if s == "set" => {
+                            TokenKind::Ident(s) if *s == "set" => {
                                 self.advance();
                                 MethodKind::Setter
                             }
@@ -2736,7 +2841,13 @@ impl<'a> Parser<'a> {
                     } else {
                         match self.peek() {
                             TokenKind::PrivateIdent(s) => {
-                                let s = s.as_ref().to_owned();
+                                let s = (*s).to_owned();
+                                self.advance();
+                                (s, None, true)
+                            }
+                            TokenKind::PrivateIdentEsc(idx) => {
+                                let idx = *idx;
+                                let s = self.lexer.get_str(idx).to_owned();
                                 self.advance();
                                 (s, None, true)
                             }
@@ -2992,8 +3103,12 @@ impl<'a> Parser<'a> {
                         } else if class_saved.class_depth > 0
                             && let Some(scope) = self.syntax_scopes.last_mut()
                         {
-                            if !scope.private_refs.iter().any(|existing| existing == &r) {
-                                scope.private_refs.push(r);
+                            if !scope
+                                .private_refs
+                                .iter()
+                                .any(|existing| existing.as_ref() == r.as_str())
+                            {
+                                scope.private_refs.push(Cow::Owned(r));
                             }
                         } else {
                             return Err(EcmaError::SyntaxError(format!(
@@ -3445,7 +3560,7 @@ impl<'a> Parser<'a> {
             exit_res?;
             return Ok(stmt);
         }
-        if let TokenKind::Ident(_) = self.peek()
+        if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::IdentEsc(_))
             && matches!(self.peek_at(1), TokenKind::Of | TokenKind::In)
         {
             let name = self.expect_ident()?;
@@ -3646,7 +3761,9 @@ impl<'a> Parser<'a> {
                         if let Some(scope) = self.syntax_scopes.last_mut() {
                             let depth = scope.block_depth;
                             for name in pat_names {
-                                scope.catch_params.push((name, depth, is_simple));
+                                scope
+                                    .catch_params
+                                    .push((Cow::Owned(name), depth, is_simple));
                             }
                         }
                         self.expect(&TokenKind::RParen)?;
@@ -3791,8 +3908,9 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_string_lit(&mut self) -> EcmaResult<String> {
-        match self.advance() {
-            TokenKind::String(s) => Ok(s.as_ref().to_owned()),
+        match *self.advance() {
+            TokenKind::String(s) => Ok(s.to_owned()),
+            TokenKind::StringEsc(idx) => Ok(self.lexer.get_str(idx).to_owned()),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected string literal, got {other:?}"
             ))),
@@ -3828,8 +3946,11 @@ impl<'a> Parser<'a> {
 
     fn parse_import_decl(&mut self) -> EcmaResult<Stmt> {
         self.advance();
-        if let TokenKind::String(source) = self.peek() {
-            let source = source.as_ref().to_owned();
+        if let Some(source) = match *self.peek() {
+            TokenKind::String(s) => Some(s.to_owned()),
+            TokenKind::StringEsc(idx) => Some(self.lexer.get_str(idx).to_owned()),
+            _ => None,
+        } {
             self.advance();
             let import_type = self.parse_import_attributes()?;
             self.eat_semi()?;
@@ -3848,8 +3969,11 @@ impl<'a> Parser<'a> {
         let mut default_binding = None;
         let mut namespace_binding = None;
         let mut named = Vec::new();
-        let is_source_from_default =
-            self.is_unescaped_ident(1, "from") && matches!(self.peek_at(2), TokenKind::String(_));
+        let is_source_from_default = self.is_unescaped_ident(1, "from")
+            && matches!(
+                self.peek_at(2),
+                TokenKind::String(_) | TokenKind::StringEsc(_)
+            );
         if self.is_unescaped_ident(0, "defer")
             && matches!(self.peek_at(1), TokenKind::Star)
             && !self.has_newline_before_at(1)
@@ -3866,7 +3990,7 @@ impl<'a> Parser<'a> {
             let name = self.expect_ident()?;
             self.validate_binding_name(&name)?;
             default_binding = Some(name);
-        } else if matches!(self.peek(), TokenKind::Ident(_)) {
+        } else if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::IdentEsc(_)) {
             let name = self.expect_ident()?;
             self.validate_binding_name(&name)?;
             default_binding = Some(name);
@@ -3892,7 +4016,9 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_module_export_name(&mut self) -> EcmaResult<String> {
-        if matches!(self.peek(), TokenKind::String(_)) && self.current_has_lone_surrogate() {
+        if matches!(self.peek(), TokenKind::String(_) | TokenKind::StringEsc(_))
+            && self.current_has_lone_surrogate()
+        {
             return Err(EcmaError::SyntaxError(
                 "Module export name must be well-formed Unicode".into(),
             ));
@@ -3970,7 +4096,7 @@ impl<'a> Parser<'a> {
             let mut specs = Vec::new();
             let mut local_was_string = false;
             while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
-                if matches!(self.peek(), TokenKind::String(_)) {
+                if matches!(self.peek(), TokenKind::String(_) | TokenKind::StringEsc(_)) {
                     local_was_string = true;
                 }
                 let local = self.expect_module_export_name()?;

@@ -22,55 +22,52 @@ pub struct Span {
     pub col: u32,
 }
 
-/// Token kind emitted by [`Lexer`].
+/// Cooked and raw text chunks for a template literal token.
 #[derive(Debug, Clone, PartialEq)]
+pub struct TemplateChunk<'a> {
+    /// Unescaped string value (`None` if an invalid escape sequence appeared).
+    pub cooked: Option<Cow<'a, str>>,
+    /// Raw source text with escape sequences preserved.
+    pub raw: Cow<'a, str>,
+}
+
+/// Token kind emitted by [`Lexer`].
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TokenKind<'a> {
     // Literals
     /// Numeric literal (integer or floating-point).
     Number(f64),
-    /// BigInt literal (e.g. `123n`, `0xffn`, `0b101n`, `0o77n`).
-    BigInt(crate::bigint::JsBigInt),
-    /// String literal content (unescaped).
-    String(Cow<'a, str>),
-    /// Template literal without interpolation: `` `hello` ``.
-    TemplateNoSub {
-        /// Unescaped string value (`None` if an invalid escape sequence appeared).
-        cooked: Option<Cow<'a, str>>,
-        /// Raw source text with escape sequences preserved.
-        raw: Cow<'a, str>,
-    },
-    /// Opening chunk of an interpolated template literal: `` `hello ${ ``.
-    TemplateHead {
-        /// Unescaped string value (`None` if an invalid escape sequence appeared).
-        cooked: Option<Cow<'a, str>>,
-        /// Raw source text with escape sequences preserved.
-        raw: Cow<'a, str>,
-    },
-    /// Middle chunk of an interpolated template literal: `` } mid ${ ``.
-    TemplateMiddle {
-        /// Unescaped string value (`None` if an invalid escape sequence appeared).
-        cooked: Option<Cow<'a, str>>,
-        /// Raw source text with escape sequences preserved.
-        raw: Cow<'a, str>,
-    },
-    /// Closing chunk of an interpolated template literal: `` } tail` ``.
-    TemplateTail {
-        /// Unescaped string value (`None` if an invalid escape sequence appeared).
-        cooked: Option<Cow<'a, str>>,
-        /// Raw source text with escape sequences preserved.
-        raw: Cow<'a, str>,
-    },
-    /// Regular expression literal `/pattern/flags`.
+    /// BigInt literal (index into lexer's BigInt pool).
+    BigInt(u32),
+    /// Unescaped string literal slice borrowed directly from source.
+    String(&'a str),
+    /// Escaped string literal (index into lexer's string pool).
+    StringEsc(u32),
+    /// Template literal without interpolation: `` `hello` `` (index into template pool).
+    TemplateNoSub(u32),
+    /// Opening chunk of an interpolated template literal: `` `hello ${ `` (index into template pool).
+    TemplateHead(u32),
+    /// Middle chunk of an interpolated template literal: `` } mid ${ `` (index into template pool).
+    TemplateMiddle(u32),
+    /// Closing chunk of an interpolated template literal: `` } tail` `` (index into template pool).
+    TemplateTail(u32),
+    /// Regular expression literal `/pattern/flags` encoded as source offsets.
     RegExp {
-        /// Pattern source without delimiting slashes.
-        pattern: &'a str,
-        /// Flag characters following the closing slash.
-        flags: &'a str,
+        /// Byte offset of pattern start (immediately after opening `/`).
+        start: u32,
+        /// Byte length of pattern (excluding delimiting slashes).
+        pat_len: u32,
+        /// Byte length of flags (following closing `/`).
+        flags_len: u32,
     },
-    /// Private identifier `#name`.
-    PrivateIdent(Cow<'a, str>),
-    /// Identifier name.
-    Ident(Cow<'a, str>),
+    /// Unescaped private identifier `#name` borrowed directly from source.
+    PrivateIdent(&'a str),
+    /// Escaped private identifier `#name` (index into lexer's string pool).
+    PrivateIdentEsc(u32),
+    /// Unescaped identifier name borrowed directly from source.
+    Ident(&'a str),
+    /// Escaped identifier name (index into lexer's string pool).
+    IdentEsc(u32),
     /// Boolean literal `true`.
     True,
     /// Boolean literal `false`.
@@ -277,7 +274,7 @@ pub enum TokenKind<'a> {
 }
 
 /// Token paired with its source [`Span`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Token<'a> {
     /// Kind and literal payload.
     pub kind: TokenKind<'a>,
@@ -326,11 +323,17 @@ impl<'a> Token<'a> {
     }
 }
 
+#[derive(Default)]
+struct LexerPools<'a> {
+    strings: Vec<String>,
+    bigints: Vec<crate::bigint::JsBigInt>,
+    templates: Vec<TemplateChunk<'a>>,
+}
+
 /// Stateless (context-free) UTF-8 ECMAScript lexer scanning a borrowed `&str` byte slice on demand.
 ///
 /// Contextual ambiguities (`/` vs regex literal, `}` vs template literal continuation)
 /// are resolved by the parser via [`Lexer::rescan_regex`] and [`Lexer::rescan_template_tail`].
-#[derive(Clone)]
 pub struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -344,6 +347,8 @@ pub struct Lexer<'a> {
     /// Whether the most recently parsed `\u` escape decoded to a lone surrogate.
     last_lone_surrogate: bool,
     last_lone_surrogate_unit: Option<u16>,
+    /// Lazy arena pools for rare escaped strings, BigInts, and template chunks.
+    pools: Option<Box<LexerPools<'a>>>,
 }
 
 impl<'a> Lexer<'a> {
@@ -359,7 +364,86 @@ impl<'a> Lexer<'a> {
             is_module: false,
             last_lone_surrogate: false,
             last_lone_surrogate_unit: None,
+            pools: None,
         }
+    }
+
+    /// Cheap O(1) fork positioned at the current byte offset with `pools: None`
+    /// for lookahead scanners that only inspect token kinds.
+    #[inline]
+    pub(crate) fn fork_for_lookahead(&self) -> Self {
+        Self {
+            src: self.src,
+            bytes: self.bytes,
+            pos: self.pos,
+            line: self.line,
+            col: self.col,
+            line_start: self.line_start,
+            is_module: self.is_module,
+            last_lone_surrogate: false,
+            last_lone_surrogate_unit: None,
+            pools: None,
+        }
+    }
+
+    #[inline]
+    fn push_string(&mut self, s: String) -> u32 {
+        let pools = self.pools.get_or_insert_with(Default::default);
+        let idx = pools.strings.len() as u32;
+        pools.strings.push(s);
+        idx
+    }
+
+    #[inline]
+    fn push_bigint(&mut self, val: crate::bigint::JsBigInt) -> u32 {
+        let pools = self.pools.get_or_insert_with(Default::default);
+        let idx = pools.bigints.len() as u32;
+        pools.bigints.push(val);
+        idx
+    }
+
+    #[inline]
+    fn push_template(&mut self, chunk: TemplateChunk<'a>) -> u32 {
+        let pools = self.pools.get_or_insert_with(Default::default);
+        let idx = pools.templates.len() as u32;
+        pools.templates.push(chunk);
+        idx
+    }
+
+    /// Returns the escaped string payload stored at `idx`.
+    #[inline]
+    pub fn get_str(&self, idx: u32) -> &str {
+        self.pools
+            .as_ref()
+            .and_then(|p| p.strings.get(idx as usize))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Returns the BigInt payload stored at `idx`.
+    #[inline]
+    pub fn get_bigint(&self, idx: u32) -> Option<&crate::bigint::JsBigInt> {
+        self.pools
+            .as_ref()
+            .and_then(|p| p.bigints.get(idx as usize))
+    }
+
+    /// Returns the template chunk payload stored at `idx`.
+    #[inline]
+    pub fn get_template(&self, idx: u32) -> Option<&TemplateChunk<'a>> {
+        self.pools
+            .as_ref()
+            .and_then(|p| p.templates.get(idx as usize))
+    }
+
+    /// Returns `(pattern, flags)` slices for a `TokenKind::RegExp` token.
+    #[inline]
+    pub fn regexp_parts(&self, start: u32, pat_len: u32, flags_len: u32) -> (&'a str, &'a str) {
+        let s = start as usize;
+        let pat_end = s + pat_len as usize;
+        let flags_start = pat_end + 1;
+        let flags_end = flags_start + flags_len as usize;
+        (&self.src[s..pat_end], &self.src[flags_start..flags_end])
     }
 
     /// Creates a new lexer configured for ES module source (disables Annex B quirks).
@@ -915,9 +999,9 @@ impl<'a> Lexer<'a> {
                 });
             }
             b'\'' | b'"' => {
-                let (s, flags) = self.read_string(b)?;
+                let (kind, flags) = self.read_string(b)?;
                 return Ok(Token {
-                    kind: TokenKind::String(s),
+                    kind,
                     span,
                     byte_pos,
                     flags: flags | nl_flag,
@@ -1094,10 +1178,10 @@ impl<'a> Lexer<'a> {
             }
             first = false;
         }
-        Ok(TokenKind::PrivateIdent(match owned {
-            Some(s) => Cow::Owned(s),
-            None => Cow::Borrowed(&self.src[start..self.pos]),
-        }))
+        Ok(match owned {
+            Some(s) => TokenKind::PrivateIdentEsc(self.push_string(s)),
+            None => TokenKind::PrivateIdent(&self.src[start..self.pos]),
+        })
     }
 
     fn read_regexp(&mut self) -> EcmaResult<TokenKind<'a>> {
@@ -1152,7 +1236,11 @@ impl<'a> Lexer<'a> {
         let pattern = &self.src[pat_start..pat_end];
         let flags = &self.src[flags_start..self.pos];
         crate::builtins::validate_regexp_literal(pattern, flags)?;
-        Ok(TokenKind::RegExp { pattern, flags })
+        Ok(TokenKind::RegExp {
+            start: pat_start as u32,
+            pat_len: (pat_end - pat_start) as u32,
+            flags_len: (self.pos - flags_start) as u32,
+        })
     }
 
     fn read_escape(&mut self) -> EcmaResult<(char, bool)> {
@@ -1307,7 +1395,7 @@ impl<'a> Lexer<'a> {
             .ok_or_else(|| EcmaError::SyntaxError(format!("Invalid code point: {code}")))
     }
 
-    fn read_string(&mut self, quote: u8) -> EcmaResult<(Cow<'a, str>, u8)> {
+    fn read_string(&mut self, quote: u8) -> EcmaResult<(TokenKind<'a>, u8)> {
         self.advance(); // opening quote
         let start = self.pos;
         let mut out: Option<String> = None;
@@ -1320,17 +1408,19 @@ impl<'a> Lexer<'a> {
                 self.col += 1;
                 if let Some(units) = u16_buf {
                     if crate::heap::has_lone_surrogate_u16(&units) {
+                        let s = crate::heap::encode_utf16_key(&units);
                         return Ok((
-                            Cow::Owned(crate::heap::encode_utf16_key(&units)),
+                            TokenKind::StringEsc(self.push_string(s)),
                             flags | FLAG_HAS_LONE_SURROGATE,
                         ));
                     }
-                    return Ok((Cow::Owned(String::from_utf16_lossy(&units)), flags));
+                    let s = String::from_utf16_lossy(&units);
+                    return Ok((TokenKind::StringEsc(self.push_string(s)), flags));
                 }
                 return Ok((
                     match out {
-                        Some(s) => Cow::Owned(s),
-                        None => Cow::Borrowed(&self.src[start..end]),
+                        Some(s) => TokenKind::StringEsc(self.push_string(s)),
+                        None => TokenKind::String(&self.src[start..end]),
                     },
                     flags,
                 ));
@@ -1428,10 +1518,11 @@ impl<'a> Lexer<'a> {
                     Some(s) => Cow::Owned(s),
                     None => Cow::Borrowed(&self.src[start..end]),
                 };
+                let idx = self.push_template(TemplateChunk { cooked, raw });
                 if !is_head {
-                    return Ok(TokenKind::TemplateTail { cooked, raw });
+                    return Ok(TokenKind::TemplateTail(idx));
                 }
-                return Ok(TokenKind::TemplateNoSub { cooked, raw });
+                return Ok(TokenKind::TemplateNoSub(idx));
             }
             if b == b'$' && self.peek_byte_at(1) == Some(b'{') {
                 let end = self.pos;
@@ -1455,10 +1546,11 @@ impl<'a> Lexer<'a> {
                     Some(s) => Cow::Owned(s),
                     None => Cow::Borrowed(&self.src[start..end]),
                 };
+                let idx = self.push_template(TemplateChunk { cooked, raw });
                 if is_head {
-                    return Ok(TokenKind::TemplateHead { cooked, raw });
+                    return Ok(TokenKind::TemplateHead(idx));
                 }
-                return Ok(TokenKind::TemplateMiddle { cooked, raw });
+                return Ok(TokenKind::TemplateMiddle(idx));
             }
             if b == b'\\' {
                 let before = self.pos;
@@ -1702,7 +1794,7 @@ impl<'a> Lexer<'a> {
             }
             let val = crate::bigint::JsBigInt::parse_radix(&s, 10)
                 .ok_or_else(|| EcmaError::SyntaxError(format!("Invalid BigInt literal: {s}n")))?;
-            return Ok((TokenKind::BigInt(val), false));
+            return Ok((TokenKind::BigInt(self.push_bigint(val)), false));
         }
         if self.peek() == Some('.') {
             s.push('.');
@@ -1748,7 +1840,7 @@ impl<'a> Lexer<'a> {
             let val = crate::bigint::JsBigInt::parse_radix(&s, radix).ok_or_else(|| {
                 EcmaError::SyntaxError(format!("Invalid base-{radix} BigInt literal: {s}n"))
             })?;
-            return Ok(TokenKind::BigInt(val));
+            return Ok(TokenKind::BigInt(self.push_bigint(val)));
         }
         if matches!(self.peek(), Some(c) if is_ident_start(c) || c == '\\') {
             return Err(EcmaError::SyntaxError(
@@ -1818,7 +1910,7 @@ impl<'a> Lexer<'a> {
         }
         if has_escape {
             let s = owned.unwrap_or_default();
-            return Ok((TokenKind::Ident(Cow::Owned(s)), true));
+            return Ok((TokenKind::IdentEsc(self.push_string(s)), true));
         }
         let slice = &self.src[start..self.pos];
         Ok((keyword_or_ident(slice), false))
@@ -2052,7 +2144,7 @@ fn keyword_or_ident<'a>(slice: &'a str) -> TokenKind<'a> {
         "delete" => TokenKind::Delete,
         "instanceof" => TokenKind::Instanceof,
         "with" => TokenKind::With,
-        _ => TokenKind::Ident(Cow::Borrowed(slice)),
+        _ => TokenKind::Ident(slice),
     }
 }
 

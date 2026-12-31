@@ -8,37 +8,44 @@ use ecmar::parser::Parser;
 
 #[test]
 fn lexer_borrows_unescaped_tokens_and_owns_escaped() -> EcmaResult<()> {
+    assert!(std::mem::size_of::<TokenKind<'_>>() <= 24);
     let src = r#"ident "plain" "esc\n" `tpl` `a\nb`; /foo[\/]bar/gi #priv"#;
     let mut lex = Lexer::new(src);
 
     let t = lex.next_token()?;
-    assert!(matches!(t.kind, TokenKind::Ident(Cow::Borrowed("ident"))));
+    assert!(matches!(t.kind, TokenKind::Ident("ident")));
     assert!(!t.has_escape());
 
     let t = lex.next_token()?;
-    assert!(matches!(t.kind, TokenKind::String(Cow::Borrowed("plain"))));
+    assert!(matches!(t.kind, TokenKind::String("plain")));
     assert!(!t.has_escape());
 
     let t = lex.next_token()?;
-    assert!(matches!(&t.kind, TokenKind::String(Cow::Owned(s)) if s == "esc\n"));
+    assert!(matches!(t.kind, TokenKind::StringEsc(idx) if lex.get_str(idx) == "esc\n"));
     assert!(t.has_escape());
 
     let t = lex.next_token()?;
     assert!(matches!(
         t.kind,
-        TokenKind::TemplateNoSub {
-            cooked: Some(Cow::Borrowed("tpl")),
-            raw: Cow::Borrowed("tpl"),
-        }
+        TokenKind::TemplateNoSub(idx) if matches!(
+            lex.get_template(idx),
+            Some(c) if matches!(
+                (&c.cooked, &c.raw),
+                (Some(Cow::Borrowed("tpl")), Cow::Borrowed("tpl"))
+            )
+        )
     ));
 
     let t = lex.next_token()?;
     assert!(matches!(
-        &t.kind,
-        TokenKind::TemplateNoSub {
-            cooked: Some(Cow::Owned(c)),
-            raw: Cow::Owned(r),
-        } if c == "a\nb" && r == r"a\nb"
+        t.kind,
+        TokenKind::TemplateNoSub(idx) if matches!(
+            lex.get_template(idx),
+            Some(c) if matches!(
+                (&c.cooked, &c.raw),
+                (Some(Cow::Owned(cooked)), Cow::Owned(raw)) if cooked == "a\nb" && raw == r"a\nb"
+            )
+        )
     ));
 
     let t = lex.next_token()?;
@@ -50,16 +57,14 @@ fn lexer_borrows_unescaped_tokens_and_owns_escaped() -> EcmaResult<()> {
     assert!(matches!(
         t.kind,
         TokenKind::RegExp {
-            pattern: r"foo[\/]bar",
-            flags: "gi",
-        }
+            start,
+            pat_len,
+            flags_len,
+        } if lex.regexp_parts(start, pat_len, flags_len) == (r"foo[\/]bar", "gi")
     ));
 
     let t = lex.next_token()?;
-    assert!(matches!(
-        t.kind,
-        TokenKind::PrivateIdent(Cow::Borrowed("#priv"))
-    ));
+    assert!(matches!(t.kind, TokenKind::PrivateIdent("#priv")));
     Ok(())
 }
 
