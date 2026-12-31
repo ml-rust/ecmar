@@ -3447,7 +3447,13 @@ fn ensure_fn_meta_prop(vm: &mut Vm, orig: JsValue, bag: Handle, key: &str) -> Ec
     }
     if key == "prototype" {
         if let Some(proto) = vm.ensure_fn_prototype(orig_h)? {
-            let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, false));
+            let is_class_ctor = vm
+                .heap
+                .func(orig_h)
+                .and_then(|f| vm.protos.get(f.proto_id() as usize))
+                .is_some_and(|p| p.is_class_ctor);
+            let desc =
+                PropertyDescriptor::data(PropertyAttributes::new(!is_class_ctor, false, false));
             let _ = vm.heap.define_property(
                 bag,
                 key,
@@ -3495,7 +3501,7 @@ fn ensure_fn_meta_prop(vm: &mut Vm, orig: JsValue, bag: Handle, key: &str) -> Ec
     Ok(())
 }
 
-fn build_property_descriptor(
+pub(crate) fn build_property_descriptor(
     vm: &mut Vm,
     val: JsValue,
     desc: PropertyDescriptor,
@@ -3889,7 +3895,7 @@ fn all_own_string_keys(vm: &mut Vm, target: JsValue) -> EcmaResult<Vec<String>> 
     })
 }
 
-fn get_own_descriptor_for(
+pub(crate) fn get_own_descriptor_for(
     vm: &mut Vm,
     target_h: Handle,
     key: &str,
@@ -4100,6 +4106,11 @@ fn get_own_descriptor_for(
             let Some(nid) = vm.heap.native_fn(target_h).map(|id| id.0) else {
                 return Ok(None);
             };
+            if let Some(bag) = vm.native_props.get(&nid).copied()
+                && let Some(found) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
+            {
+                return Ok(Some(found));
+            }
             if key == "prototype"
                 && let Some(
                     crate::vm::NativeCallable::HostCtor { prototype, .. }
@@ -4110,11 +4121,6 @@ fn get_own_descriptor_for(
                     JsValue::from_handle(*prototype),
                     PropertyDescriptor::data(PropertyAttributes::new(false, false, false)),
                 )));
-            }
-            if let Some(bag) = vm.native_props.get(&nid).copied()
-                && let Some(found) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
-            {
-                return Ok(Some(found));
             }
             match key {
                 "name" => {
@@ -5071,6 +5077,11 @@ fn obj_seal(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue
                     return Err(EcmaError::TypeError("Cannot seal host collection".into()));
                 }
                 let bag = vm.resolve_prop_target(th)?;
+                if th.kind() == HeapKind::Function {
+                    for key in ["length", "name", "prototype"] {
+                        ensure_fn_meta_prop(vm, target, bag, key)?;
+                    }
+                }
                 if th.kind() == HeapKind::RegExp
                     && vm
                         .heap
@@ -5649,6 +5660,11 @@ fn obj_freeze(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     return Err(EcmaError::TypeError("Cannot freeze host collection".into()));
                 }
                 let bag = vm.resolve_prop_target(th)?;
+                if th.kind() == HeapKind::Function {
+                    for key in ["length", "name", "prototype"] {
+                        ensure_fn_meta_prop(vm, target, bag, key)?;
+                    }
+                }
                 if th.kind() == HeapKind::RegExp
                     && vm
                         .heap
