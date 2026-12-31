@@ -1902,10 +1902,10 @@ impl Compiler {
         Ok(())
     }
 
-    /// Initializes block-scoped `FunctionDeclaration` bindings at the start of a sloppy-mode block
-    /// so calls inside the block before the declaration line resolve to the block-local function.
+    /// Initializes block-scoped `FunctionDeclaration` bindings at the start of a block so calls
+    /// inside the block before the declaration line resolve to the block-local function.
     pub(super) fn preinit_block_functions(&mut self, stmts: &[Stmt]) -> EcmaResult<()> {
-        if self.is_module || self.cur()?.is_strict || self.cur()?.scope_depth == 0 {
+        if self.cur()?.scope_depth == 0 {
             return Ok(());
         }
         for stmt in stmts {
@@ -2234,10 +2234,10 @@ impl Compiler {
     pub(super) fn compile_func_stmt(&mut self, func: &FuncDecl) -> EcmaResult<()> {
         let name = func.name.clone().unwrap_or_default();
         if self.cur()?.is_script && self.cur()?.scope_depth > 0 && self.cur()?.is_strict {
-            let reg = match self.lookup_local_in_scope(&name) {
-                Some((existing, _)) => existing,
-                None => self.declare_local(&name, false)?,
-            };
+            if self.lookup_local_in_scope(&name).is_some() {
+                return Ok(());
+            }
+            let reg = self.declare_local(&name, false)?;
             self.compile_func_value(func, reg)?;
             self.emit_sync_local(reg)?;
             return Ok(());
@@ -2297,6 +2297,7 @@ impl Compiler {
             Ok(())
         } else {
             let reg = match self.lookup_local_in_scope(&name) {
+                Some(_) if self.cur()?.scope_depth > 0 => return Ok(()),
                 Some((existing, _)) => existing,
                 None => self.declare_local(&name, false)?,
             };
