@@ -756,6 +756,10 @@ impl<'a> Parser<'a> {
         self.in_function = in_fn;
     }
 
+    pub(crate) fn set_is_module(&mut self, is_module: bool) {
+        self.is_module = is_module;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_body_ctx(
         &mut self,

@@ -1179,6 +1179,8 @@ pub enum LazyBodyRepr {
         flags: u8,
         /// Direct nested preparsed bodies sorted by `body_start` for O(1) cursor skipping.
         inner_functions: Box<[crate::ast::PreparsedBody]>,
+        /// Whether this body belongs to an ES module (enables `import.meta` and module lexing).
+        is_module: bool,
     },
 }
 

@@ -853,8 +853,9 @@ impl Compiler {
         program: &Program,
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
+        source: Option<std::sync::Arc<str>>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, imported_bindings, exported_bindings, None, None)
+        Self::compile_with_module_env(program, imported_bindings, exported_bindings, None, source)
     }
 
     /// Returns the context depth from the current instruction's active context
@@ -4240,6 +4241,29 @@ fn node_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) ->
                     .is_some_and(|o| expr_mentions_ident_mode(o, name, include_non_arrow))
         }
     }
+}
+
+/// Collects free identifier references appearing in parameter patterns and
+/// default expressions, returning `None` if any parameter expression requires
+/// eager compilation (`eval`, `super`, `new.target`, classes, etc.).
+pub(super) fn collect_param_free_identifiers(params: &[crate::ast::Param]) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut seen = crate::fxhash::FxHashSet::default();
+    let mut bound = crate::fxhash::FxHashSet::default();
+    let mut added = Vec::new();
+    for param in params {
+        if !collect_pattern_free_idents(&param.pattern, &mut bound, &mut seen, &mut out) {
+            return None;
+        }
+        if let Some(default_expr) = &param.default
+            && !collect_expr_free_idents(default_expr, &mut bound, &mut seen, &mut out)
+        {
+            return None;
+        }
+        bind_pattern_names(&param.pattern, &mut bound, &mut added);
+    }
+    unbind_names(&mut bound, added);
+    Some(out)
 }
 
 /// Collects all candidate free identifier names referenced inside a function's

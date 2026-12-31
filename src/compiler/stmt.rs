@@ -22,6 +22,7 @@ fn reparse_preparsed_body(
     body_start_col: u32,
     inner_functions: &[crate::ast::PreparsedBody],
     is_strict: bool,
+    is_module: bool,
     is_async: bool,
     is_generator: bool,
     allow_super_property: bool,
@@ -42,13 +43,14 @@ fn reparse_preparsed_body(
         start,
         body_start_line,
         body_start_col,
-        false,
+        is_module,
     );
     let mut parser = crate::parser::Parser::from_lexer(lexer);
     if !inner_functions.is_empty() {
         parser.set_skip_table(crate::parser::SkipTable::new(inner_functions.into()));
     }
     parser.set_strict(is_strict);
+    parser.set_is_module(is_module);
     parser.set_in_function(true);
     parser.set_body_ctx(
         is_async,
@@ -238,10 +240,12 @@ pub(super) fn func_has_super(func: &FuncDecl) -> bool {
         .iter()
         .any(|p| pattern_has_super(&p.pattern) || p.default.as_ref().is_some_and(expr_has_super))
         || func.body.iter().any(stmt_has_super)
-        || func
-            .preparsed
-            .as_ref()
-            .is_some_and(|p| (p.flags & crate::ast::PREPARSE_FLAG_USES_SUPER) != 0)
+        || func.preparsed.as_ref().is_some_and(|p| {
+            (p.flags
+                & (crate::ast::PREPARSE_FLAG_USES_SUPER
+                    | crate::ast::PREPARSE_FLAG_HAS_DIRECT_EVAL))
+                != 0
+        })
 }
 
 fn pattern_has_super(pat: &Pattern) -> bool {
@@ -2683,8 +2687,13 @@ impl Compiler {
                     != 0;
                 if has_dynamic {
                     None
-                } else {
-                    for name in pre.free_idents.iter().map(String::as_str) {
+                } else if let Some(param_free) =
+                    super::scope::collect_param_free_identifiers(&func.params)
+                {
+                    for name in param_free
+                        .into_iter()
+                        .chain(pre.free_idents.iter().map(String::as_str))
+                    {
                         self.bump_steps(1);
                         if !seen_captures.insert(name.to_owned()) {
                             continue;
@@ -2714,8 +2723,11 @@ impl Compiler {
                             body_start_col: pre.body_start_col,
                             flags: pre.flags,
                             inner_functions: pre.inner_functions.clone(),
+                            is_module: self.is_module,
                         },
                     ))
+                } else {
+                    None
                 }
             } else if can_defer_base
                 && func.body.len() >= 3
@@ -2820,6 +2832,7 @@ impl Compiler {
                 pre.body_start_col,
                 &pre.inner_functions,
                 is_strict,
+                self.is_module,
                 func.is_async,
                 func.is_generator,
                 eval_allow_super_property,
@@ -3597,8 +3610,12 @@ impl Compiler {
         Vec<crate::bytecode::FunctionProto>,
     )> {
         let parsed_body: Vec<Stmt>;
+        let is_module;
         let (params, body): (&[Param], &[Stmt]) = match &lazy.repr {
-            crate::bytecode::LazyBodyRepr::Ast { params, body } => (params.as_ref(), body.as_ref()),
+            crate::bytecode::LazyBodyRepr::Ast { params, body } => {
+                is_module = false;
+                (params.as_ref(), body.as_ref())
+            }
             crate::bytecode::LazyBodyRepr::Source {
                 params,
                 body_start,
@@ -3606,8 +3623,10 @@ impl Compiler {
                 body_start_line,
                 body_start_col,
                 inner_functions,
+                is_module: repr_is_module,
                 ..
             } => {
+                is_module = *repr_is_module;
                 let src = source.ok_or_else(|| {
                     EcmaError::SyntaxError("Missing source text for lazy function body".into())
                 })?;
@@ -3619,6 +3638,7 @@ impl Compiler {
                     *body_start_col,
                     inner_functions,
                     lazy.is_strict,
+                    is_module,
                     false,
                     false,
                     false,
@@ -3632,7 +3652,7 @@ impl Compiler {
         let mut compiler = Self {
             funcs: Vec::with_capacity(1),
             finished: Vec::new(),
-            is_module: false,
+            is_module,
             imported_bindings: std::collections::HashMap::new(),
             exported_bindings: std::collections::HashMap::new(),
             private_scopes: Vec::new(),

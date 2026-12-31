@@ -1695,15 +1695,16 @@ impl Vm {
         self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
         let program = Parser::parse_module_source(source).map_err(|e| (EvalPhase::Parse, e))?;
         let meta = Arc::new(collect_module_static_meta(&program));
+        let src_arc: Arc<str> = shared_source
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::from(source));
         let (mut protos, entry_id) = Compiler::compile_module(
             &program,
             meta.imported_bindings.clone(),
             meta.exported_bindings.clone(),
+            Some(Arc::clone(&src_arc)),
         )
         .map_err(|e| (EvalPhase::Parse, e))?;
-        let src_arc: Arc<str> = shared_source
-            .map(Arc::clone)
-            .unwrap_or_else(|| Arc::from(source));
         crate::bytecode::FunctionProto::attach_source_arc(&mut protos, &src_arc);
         let count = protos.len();
         let remap = self.rebase_and_load_protos_with_map(&mut protos);

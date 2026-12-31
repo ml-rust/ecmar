@@ -3833,9 +3833,6 @@ fn op_is_general_form(
                     Some(
                         OpCode::ObjectSpread { .. }
                             | OpCode::New { .. }
-                            | OpCode::PushContext { .. }
-                            | OpCode::PopContext
-                            | OpCode::MakeClosure { .. }
                             | OpCode::NewRegExp { .. }
                             | OpCode::ConcatN { .. }
                     )
