@@ -10,11 +10,8 @@ annexB/language/statements/try/catch-redeclared-for-in-var.js	strict	FAIL
 annexB/language/statements/try/catch-redeclared-for-of-var.js	sloppy	FAIL
 annexB/language/statements/try/catch-redeclared-for-of-var.js	strict	FAIL
 annexB/language/statements/try/catch-redeclared-for-var.js	sloppy	FAIL
-annexB/language/statements/try/catch-redeclared-for-var.js	strict	FAIL
 annexB/language/statements/try/catch-redeclared-var-statement-captured.js	sloppy	FAIL
-annexB/language/statements/try/catch-redeclared-var-statement-captured.js	strict	FAIL
 annexB/language/statements/try/catch-redeclared-var-statement.js	sloppy	FAIL
-annexB/language/statements/try/catch-redeclared-var-statement.js	strict	FAIL
 built-ins/AbstractModuleSource/length.js	module	FAIL
 built-ins/AbstractModuleSource/name.js	module	FAIL
 built-ins/AbstractModuleSource/proto.js	module	FAIL
@@ -391,7 +388,6 @@ language/arguments-object/10.6-13-a-3.js	sloppy	FAIL
 language/computed-property-names/class/static/method-number-order.js	sloppy	FAIL
 language/computed-property-names/class/static/method-number-order.js	strict	FAIL
 language/destructuring/binding/keyed-destructuring-property-reference-target-evaluation-order-with-bindings.js	sloppy	FAIL
-language/eval-code/direct/cptn-nrml-empty-var.js	strict	FAIL
 language/expressions/arrow-function/lexical-super-call-from-within-constructor.js	sloppy	FAIL
 language/expressions/arrow-function/lexical-super-call-from-within-constructor.js	strict	FAIL
 language/expressions/assignment/destructuring/keyed-destructuring-property-reference-target-evaluation-order-with-bindings.js	sloppy	FAIL
@@ -567,7 +563,6 @@ language/statements/try/tco-finally.js	strict	FAIL
 language/statements/using/initializer-disposed-at-end-of-imported-module.js	module	FAIL
 language/statements/using/throws-suppressederror-if-multiple-errors-during-disposal.js	sloppy	FAIL
 language/statements/using/throws-suppressederror-if-multiple-errors-during-disposal.js	strict	FAIL
-language/statements/variable/cptn-value.js	strict	FAIL
 language/statements/while/tco-body.js	strict	FAIL
 language/types/reference/put-value-prop-base-primitive-realm.js	sloppy	FAIL
 language/types/reference/put-value-prop-base-primitive-realm.js	strict	FAIL
@@ -741,8 +736,6 @@ staging/sm/TypedArray/test-integrity-level-detached.js	sloppy	FAIL
 staging/sm/TypedArray/test-integrity-level-detached.js	strict	FAIL
 staging/sm/TypedArray/test-integrity-level.js	sloppy	FAIL
 staging/sm/TypedArray/test-integrity-level.js	strict	FAIL
-staging/sm/async-functions/await-in-arrow-parameters.js	sloppy	FAIL
-staging/sm/async-functions/await-in-arrow-parameters.js	strict	FAIL
 staging/sm/async-functions/create-function-parse-before-getprototype.js	sloppy	FAIL
 staging/sm/async-functions/create-function-parse-before-getprototype.js	strict	FAIL
 staging/sm/class/classHeritage.js	strict	FAIL
@@ -786,7 +779,6 @@ staging/sm/generators/create-function-parse-before-getprototype.js	strict	FAIL
 staging/sm/generators/objects.js	sloppy	FAIL
 staging/sm/generators/objects.js	strict	FAIL
 staging/sm/generators/regress-366941.js	strict	FAIL
-staging/sm/generators/yield-non-regexp.js	sloppy	FAIL
 staging/sm/global/eval-02.js	sloppy	FAIL
 staging/sm/global/parseInt-01.js	sloppy	FAIL
 staging/sm/global/parseInt-01.js	strict	FAIL
@@ -816,8 +808,6 @@ staging/sm/regress/regress-699682.js	sloppy	FAIL
 staging/sm/regress/regress-699682.js	strict	FAIL
 staging/sm/statements/arrow-function-in-for-statement-head.js	sloppy	FAIL
 staging/sm/statements/arrow-function-in-for-statement-head.js	strict	FAIL
-staging/sm/statements/regress-642975.js	sloppy	FAIL
-staging/sm/statements/regress-642975.js	strict	FAIL
 staging/sm/statements/try-completion.js	sloppy	FAIL
 staging/sm/statements/try-completion.js	strict	FAIL
 staging/sm/strict/15.5.5.1.js	sloppy	FAIL
