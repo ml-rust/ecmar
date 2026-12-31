@@ -125,6 +125,78 @@ pub(super) struct SyntaxScope {
     pub(super) track_idents: bool,
 }
 
+/// Returns `true` if a lookahead scanner should treat an immediately following
+/// `/` or `/=` token as the start of a regular expression literal.
+pub(super) fn lookahead_token_allows_regex(kind: &TokenKind<'_>) -> bool {
+    matches!(
+        kind,
+        TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::LBrace
+            | TokenKind::Comma
+            | TokenKind::Semi
+            | TokenKind::Colon
+            | TokenKind::Question
+            | TokenKind::Arrow
+            | TokenKind::Ellipsis
+            | TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Star
+            | TokenKind::StarStar
+            | TokenKind::Slash
+            | TokenKind::Percent
+            | TokenKind::Eq
+            | TokenKind::PlusEq
+            | TokenKind::MinusEq
+            | TokenKind::StarEq
+            | TokenKind::SlashEq
+            | TokenKind::PercentEq
+            | TokenKind::StarStarEq
+            | TokenKind::AmpEq
+            | TokenKind::PipeEq
+            | TokenKind::CaretEq
+            | TokenKind::ShlEq
+            | TokenKind::ShrEq
+            | TokenKind::UShrEq
+            | TokenKind::AndAndEq
+            | TokenKind::OrOrEq
+            | TokenKind::NullishEq
+            | TokenKind::EqEq
+            | TokenKind::BangEq
+            | TokenKind::EqEqEq
+            | TokenKind::BangEqEq
+            | TokenKind::Lt
+            | TokenKind::LtEq
+            | TokenKind::Gt
+            | TokenKind::GtEq
+            | TokenKind::Bang
+            | TokenKind::AndAnd
+            | TokenKind::OrOr
+            | TokenKind::Nullish
+            | TokenKind::Amp
+            | TokenKind::Pipe
+            | TokenKind::Caret
+            | TokenKind::Tilde
+            | TokenKind::Shl
+            | TokenKind::Shr
+            | TokenKind::UShr
+            | TokenKind::Return
+            | TokenKind::Throw
+            | TokenKind::Case
+            | TokenKind::In
+            | TokenKind::Instanceof
+            | TokenKind::Typeof
+            | TokenKind::Void
+            | TokenKind::Delete
+            | TokenKind::New
+            | TokenKind::Await
+            | TokenKind::Yield
+            | TokenKind::Else
+            | TokenKind::Do
+            | TokenKind::TemplateHead { .. }
+            | TokenKind::TemplateMiddle { .. }
+    )
+}
 impl SyntaxScope {
     pub(super) fn new(is_arrow: bool, is_strict: bool) -> Self {
         Self {
@@ -574,10 +646,7 @@ impl<'a> Parser<'a> {
 
     /// If a `SkipTable` is installed and its next entry matches the current `{` byte position,
     /// advances the lexer directly past the closing `}` and returns the cached [`PreparsedBody`].
-    pub(super) fn try_skip_preparsed_body(
-        &mut self,
-        after_expr_brace: bool,
-    ) -> Option<PreparsedBody> {
+    pub(super) fn try_skip_preparsed_body(&mut self) -> Option<PreparsedBody> {
         if self.mode != ParseMode::EmitAst {
             return None;
         }
@@ -592,8 +661,6 @@ impl<'a> Parser<'a> {
         }
         let byte_pos = u32::try_from(lbrace_tok.byte_pos).unwrap_or(u32::MAX);
         let entry = self.skip_table.as_mut()?.take_at(byte_pos)?;
-        // Unwind lexer nesting state for buffered tokens inside the skipped body, then seek.
-        self.lexer.unwind_discarded_tokens(self.window.iter());
         self.window.clear();
         self.lex_eof = false;
         self.pending_lex_error = None;
@@ -601,7 +668,6 @@ impl<'a> Parser<'a> {
             entry.body_end as usize,
             entry.body_end_line,
             entry.body_end_col,
-            after_expr_brace,
         );
         self.last_tok = Token {
             kind: TokenKind::RBrace,
@@ -824,6 +890,51 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Re-scans the current `/` or `/=` token as a regular expression literal,
+    /// discarding any lookahead tokens buffered past index 0.
+    pub(super) fn rescan_regex_at_current(&mut self) -> EcmaResult<()> {
+        self.ensure_window(1);
+        let Some(cur) = self.window.front() else {
+            return Err(EcmaError::SyntaxError(
+                "Expected regular expression literal".into(),
+            ));
+        };
+        let (byte_pos, span, flags) = (cur.byte_pos, cur.span, cur.flags);
+        self.window.truncate(1);
+        self.lex_eof = false;
+        self.pending_lex_error = None;
+        let tok = self.lexer.rescan_regex(byte_pos, span, flags)?;
+        if let Some(slot) = self.window.front_mut() {
+            *slot = tok;
+        }
+        Ok(())
+    }
+
+    /// Re-scans the current `}` token as a template literal continuation
+    /// (`TemplateMiddle` or `TemplateTail`), discarding any lookahead tokens buffered past index 0.
+    pub(super) fn rescan_template_tail_at_current(&mut self) -> EcmaResult<()> {
+        self.ensure_window(1);
+        let Some(cur) = self.window.front() else {
+            return Err(EcmaError::SyntaxError(
+                "Expected '}' in template literal".into(),
+            ));
+        };
+        if !matches!(cur.kind, TokenKind::RBrace) {
+            return Err(EcmaError::SyntaxError(
+                "Expected '}' in template literal".into(),
+            ));
+        }
+        let (byte_pos, span, flags) = (cur.byte_pos, cur.span, cur.flags);
+        self.window.truncate(1);
+        self.lex_eof = false;
+        self.pending_lex_error = None;
+        let tok = self.lexer.rescan_template_tail(byte_pos, span, flags)?;
+        if let Some(slot) = self.window.front_mut() {
+            *slot = tok;
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(super) fn current_byte_pos(&mut self) -> usize {
         self.ensure_window(1);
@@ -892,6 +1003,9 @@ impl<'a> Parser<'a> {
         let win_len = self.window.len();
         let mut scan_lex = self.lexer.clone();
         let mut scan_eof = self.lex_eof;
+        let mut tpl_brace_stack: Vec<usize> = Vec::new();
+        let mut brace_depth = 0usize;
+        let mut regex_allowed = true;
         let mut pending: Option<(TokenKind<'a>, usize, u32)> = None;
 
         let mut next_item = |win_idx: &mut usize,
@@ -900,27 +1014,70 @@ impl<'a> Parser<'a> {
             if let Some(p) = pending.take() {
                 return Some(p);
             }
-            if *win_idx < win_len {
+            let (mut tok_kind, byte_pos, span, flags, from_win) = if *win_idx < win_len {
                 let t = &self.window[*win_idx];
                 *win_idx += 1;
-                return Some((t.kind.clone(), t.byte_pos, t.span.line));
-            }
-            if scan_eof {
+                (t.kind.clone(), t.byte_pos, t.span, t.flags, true)
+            } else if scan_eof {
                 return None;
-            }
-            match scan_lex.next_token() {
-                Ok(t) => {
-                    if matches!(t.kind, TokenKind::Eof) {
+            } else {
+                match scan_lex.next_token() {
+                    Ok(t) => {
+                        if matches!(t.kind, TokenKind::Eof) {
+                            scan_eof = true;
+                            return None;
+                        }
+                        (t.kind, t.byte_pos, t.span, t.flags, false)
+                    }
+                    Err(_) => {
                         scan_eof = true;
                         return None;
                     }
-                    Some((t.kind, t.byte_pos, t.span.line))
                 }
-                Err(_) => {
-                    scan_eof = true;
-                    None
+            };
+            if matches!(tok_kind, TokenKind::Slash | TokenKind::SlashEq) && regex_allowed {
+                match scan_lex.rescan_regex(byte_pos, span, flags) {
+                    Ok(t) => {
+                        tok_kind = t.kind;
+                        if from_win {
+                            *win_idx = win_len;
+                            scan_eof = false;
+                        }
+                    }
+                    Err(_) => {
+                        scan_eof = true;
+                        return None;
+                    }
                 }
+            } else if matches!(tok_kind, TokenKind::RBrace)
+                && tpl_brace_stack.last() == Some(&brace_depth)
+            {
+                tpl_brace_stack.pop();
+                match scan_lex.rescan_template_tail(byte_pos, span, flags) {
+                    Ok(t) => {
+                        if matches!(t.kind, TokenKind::TemplateMiddle { .. }) {
+                            tpl_brace_stack.push(brace_depth);
+                        }
+                        tok_kind = t.kind;
+                        if from_win {
+                            *win_idx = win_len;
+                            scan_eof = false;
+                        }
+                    }
+                    Err(_) => {
+                        scan_eof = true;
+                        return None;
+                    }
+                }
+            } else if matches!(tok_kind, TokenKind::LBrace) {
+                brace_depth += 1;
+            } else if matches!(tok_kind, TokenKind::RBrace) {
+                brace_depth = brace_depth.saturating_sub(1);
+            } else if matches!(tok_kind, TokenKind::TemplateHead { .. }) {
+                tpl_brace_stack.push(brace_depth);
             }
+            regex_allowed = lookahead_token_allows_regex(&tok_kind);
+            Some((tok_kind, byte_pos, span.line))
         };
 
         while let Some((kind, byte_pos, line)) = next_item(&mut win_idx, &mut pending) {
@@ -2369,7 +2526,7 @@ impl<'a> Parser<'a> {
         let res = (|| {
             let params = self.parse_params()?;
             self.in_async_params = false;
-            if let Some(pre) = self.try_skip_preparsed_body(!require_name) {
+            if let Some(pre) = self.try_skip_preparsed_body() {
                 self.validate_params(&params, is_async, is_generator, false, false, pre.is_strict)?;
                 let src_end = self.last_tok_end_byte_pos();
                 return Ok(FuncDecl {
@@ -2684,7 +2841,7 @@ impl<'a> Parser<'a> {
                                 _ => {}
                             }
                             self.in_async_params = false;
-                            if let Some(pre) = self.try_skip_preparsed_body(false) {
+                            if let Some(pre) = self.try_skip_preparsed_body() {
                                 self.validate_params(
                                     &params,
                                     is_async,

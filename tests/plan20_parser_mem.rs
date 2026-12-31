@@ -45,6 +45,8 @@ fn lexer_borrows_unescaped_tokens_and_owns_escaped() -> EcmaResult<()> {
     assert!(matches!(t.kind, TokenKind::Semi));
 
     let t = lex.next_token()?;
+    assert!(matches!(t.kind, TokenKind::Slash));
+    let t = lex.rescan_regex(t.byte_pos, t.span, t.flags)?;
     assert!(matches!(
         t.kind,
         TokenKind::RegExp {
