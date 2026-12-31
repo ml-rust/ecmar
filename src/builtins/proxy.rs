@@ -776,19 +776,213 @@ pub(crate) fn proxy_set_with_handle(
     })
 }
 
+fn desc_object_to_property_descriptor(
+    vm: &mut Vm,
+    desc_obj: JsValue,
+) -> EcmaResult<Option<(JsValue, Option<crate::property::PropertyDescriptor>)>> {
+    if desc_obj.is_undefined() {
+        return Ok(None);
+    }
+    let mark = vm.save_roots();
+    let res = (|| {
+        vm.push_root(desc_obj);
+        let cfg_val = vm.get_property(desc_obj, "configurable")?;
+        let configurable = vm.is_truthy(cfg_val);
+        let enum_val = vm.get_property(desc_obj, "enumerable")?;
+        let enumerable = vm.is_truthy(enum_val);
+        let get_key = vm.heap.alloc_string("get")?;
+        let set_key = vm.heap.alloc_string("set")?;
+        let has_get = vm.has_property(desc_obj, get_key);
+        let has_set = vm.has_property(desc_obj, set_key);
+        if has_get || has_set {
+            let getter = if has_get {
+                let g = vm.get_property(desc_obj, "get")?;
+                if g.is_undefined() { None } else { Some(g) }
+            } else {
+                None
+            };
+            if let Some(g) = getter {
+                vm.push_root(g);
+            }
+            let setter = if has_set {
+                let s = vm.get_property(desc_obj, "set")?;
+                if s.is_undefined() { None } else { Some(s) }
+            } else {
+                None
+            };
+            let attrs = crate::property::PropertyAttributes::new(false, enumerable, configurable);
+            return Ok(Some((
+                JsValue::undefined(),
+                Some(crate::property::PropertyDescriptor::accessor(
+                    getter, setter, attrs,
+                )),
+            )));
+        }
+        let val = vm.get_property(desc_obj, "value")?;
+        vm.push_root(val);
+        let wr_val = vm.get_property(desc_obj, "writable")?;
+        let writable = vm.is_truthy(wr_val);
+        let attrs = crate::property::PropertyAttributes::new(writable, enumerable, configurable);
+        Ok(Some((
+            val,
+            Some(crate::property::PropertyDescriptor::data(attrs)),
+        )))
+    })();
+    vm.restore_roots(mark);
+    res
+}
+
 /// Returns `(value, Option<PropertyDescriptor>)` for an own property on `target` if it exists.
 fn target_own_descriptor(
     vm: &mut Vm,
     target: JsValue,
     key: &str,
 ) -> EcmaResult<Option<(JsValue, Option<crate::property::PropertyDescriptor>)>> {
-    if let Some(h) = target.as_handle()
-        && vm.heap.is_host_collection(h)
-        && !Vm::is_symbol_key(key)
-    {
-        return Ok(vm
-            .host_collection_own_descriptor_checked(h, key)?
-            .map(|(v, d)| (v, Some(d))));
+    if let Some(h) = target.as_handle() {
+        match h.kind() {
+            HeapKind::Proxy => {
+                let key_val = prop_key_to_js_value(vm, key)?;
+                let desc_obj = proxy_get_own_descriptor(vm, h, key_val)?;
+                return desc_object_to_property_descriptor(vm, desc_obj);
+            }
+            HeapKind::Function => {
+                let (props, proto_id) = match vm.heap.func(h) {
+                    Some(f) => (f.props(), f.proto_id()),
+                    _ => return Ok(None),
+                };
+                if let Some(bag) = props
+                    && let Some((val, desc)) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
+                {
+                    return Ok(Some((val, Some(desc))));
+                }
+                return match key {
+                    "name" => {
+                        if props.is_some_and(|p| {
+                            vm.heap
+                                .get_own_property(p, "__ecmar_del_name", &vm.shapes)
+                                .is_some()
+                        }) {
+                            return Ok(None);
+                        }
+                        let fn_name = vm
+                            .protos
+                            .get(proto_id as usize)
+                            .and_then(|p| p.name.clone())
+                            .unwrap_or_default();
+                        let val = vm.heap.alloc_string(fn_name)?;
+                        Ok(Some((
+                            val,
+                            Some(crate::property::PropertyDescriptor::data(
+                                crate::property::PropertyAttributes::new(false, false, true),
+                            )),
+                        )))
+                    }
+                    "length" => {
+                        if props.is_some_and(|p| {
+                            vm.heap
+                                .get_own_property(p, "__ecmar_del_length", &vm.shapes)
+                                .is_some()
+                        }) {
+                            return Ok(None);
+                        }
+                        let arity = vm
+                            .protos
+                            .get(proto_id as usize)
+                            .map_or(0, |p| p.param_count);
+                        Ok(Some((
+                            JsValue::from_int(i32::from(arity)),
+                            Some(crate::property::PropertyDescriptor::data(
+                                crate::property::PropertyAttributes::new(false, false, true),
+                            )),
+                        )))
+                    }
+                    "prototype" => {
+                        let prototype = vm.ensure_fn_prototype(h)?;
+                        let is_class_ctor = vm
+                            .heap
+                            .func(h)
+                            .and_then(|f| vm.protos.get(f.proto_id() as usize))
+                            .is_some_and(|p| p.is_class_ctor);
+                        Ok(prototype.map(|p| {
+                            (
+                                JsValue::from_handle(p),
+                                Some(crate::property::PropertyDescriptor::data(
+                                    crate::property::PropertyAttributes::new(
+                                        !is_class_ctor,
+                                        false,
+                                        false,
+                                    ),
+                                )),
+                            )
+                        }))
+                    }
+                    _ => Ok(None),
+                };
+            }
+            HeapKind::NativeFn => {
+                let Some(nid) = vm.heap.native_fn(h).map(|id| id.0) else {
+                    return Ok(None);
+                };
+                if key == "prototype"
+                    && let Some(
+                        crate::vm::NativeCallable::HostCtor { prototype, .. }
+                        | crate::vm::NativeCallable::BuiltinCtor { prototype, .. },
+                    ) = vm.natives.get(nid as usize)
+                {
+                    return Ok(Some((
+                        JsValue::from_handle(*prototype),
+                        Some(crate::property::PropertyDescriptor::data(
+                            crate::property::PropertyAttributes::new(false, false, false),
+                        )),
+                    )));
+                }
+                if let Some(bag) = vm.native_props.get(&nid).copied()
+                    && let Some((val, desc)) = vm.heap.get_property_descriptor(bag, key, &vm.shapes)
+                {
+                    return Ok(Some((val, Some(desc))));
+                }
+                return match key {
+                    "name" => {
+                        if vm.native_props.get(&nid).copied().is_some_and(|p| {
+                            vm.heap
+                                .get_own_property(p, "__ecmar_del_name", &vm.shapes)
+                                .is_some()
+                        }) {
+                            return Ok(None);
+                        }
+                        let val = vm.heap.alloc_string("")?;
+                        Ok(Some((
+                            val,
+                            Some(crate::property::PropertyDescriptor::data(
+                                crate::property::PropertyAttributes::new(false, false, true),
+                            )),
+                        )))
+                    }
+                    "length" => {
+                        if vm.native_props.get(&nid).copied().is_some_and(|p| {
+                            vm.heap
+                                .get_own_property(p, "__ecmar_del_length", &vm.shapes)
+                                .is_some()
+                        }) {
+                            return Ok(None);
+                        }
+                        Ok(Some((
+                            JsValue::from_int(0),
+                            Some(crate::property::PropertyDescriptor::data(
+                                crate::property::PropertyAttributes::new(false, false, true),
+                            )),
+                        )))
+                    }
+                    _ => Ok(None),
+                };
+            }
+            _ => {}
+        }
+        if vm.heap.is_host_collection(h) && !Vm::is_symbol_key(key) {
+            return Ok(vm
+                .host_collection_own_descriptor_checked(h, key)?
+                .map(|(v, d)| (v, Some(d))));
+        }
     }
     Ok(target_own_descriptor_ordinary(vm, target, key))
 }
