@@ -14,6 +14,7 @@ const STACK_FRAME_NATIVE: u16 = 1 << 15;
 pub(crate) struct StackFrameRecord {
     proto_id: u32,
     pc: u32,
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     frame_idx: u32,
     flags: u16,
     /// Per-function lazy eval caller captured from `vm.fn_eval_origins` for `new Function`.
@@ -117,6 +118,7 @@ impl CapturedFrames {
         }
     }
 
+    #[cfg(feature = "jit")]
     pub(crate) fn patch_frame_pc(&mut self, frame_idx: u32, pc: u32) {
         let slice = match self {
             Self::Inline { len, buf } => &mut buf[..usize::from(*len)],

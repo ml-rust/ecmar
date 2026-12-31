@@ -476,6 +476,7 @@ impl Vm {
     }
 
     /// Returns the `TypeError` carrying the message at constant `msg_idx`.
+    #[cfg(feature = "jit")]
     pub(super) fn op_throw_type_error(&mut self, proto_id: u32, msg_idx: u16) -> EcmaError {
         let frame_idx = self.frames.len().saturating_sub(1);
         self.exec_throw_type_error(frame_idx, proto_id, msg_idx)

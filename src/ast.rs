@@ -90,6 +90,10 @@ pub const PREPARSE_FLAG_USES_THIS: u8 = 1 << 3;
 pub const PREPARSE_FLAG_USES_SUPER: u8 = 1 << 4;
 /// Bitflag: function body references `new.target` (or inherits from arrow body).
 pub const PREPARSE_FLAG_USES_NEW_TARGET: u8 = 1 << 5;
+/// Bitflag: function body contains a nested `function` declaration (at any depth).
+pub const PREPARSE_FLAG_HAS_NESTED_FN_DECL: u8 = 1 << 6;
+/// Bitflag: function body contains a private identifier (`#name`).
+pub const PREPARSE_FLAG_HAS_PRIVATE: u8 = 1 << 7;
 
 /// Syntax- and scope-checked function body deferred as a source byte range without an AST.
 #[derive(Debug, Clone)]

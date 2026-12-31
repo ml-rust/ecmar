@@ -3762,7 +3762,7 @@ impl Compiler {
             } => {
                 is_module = *repr_is_module;
                 preparse_flags = Some(*flags);
-                has_nested_fns = !inner_functions.is_empty();
+                has_nested_fns = (*flags & crate::ast::PREPARSE_FLAG_HAS_NESTED_FN_DECL) != 0;
                 let src = source.ok_or_else(|| {
                     EcmaError::SyntaxError("Missing source text for lazy function body".into())
                 })?;

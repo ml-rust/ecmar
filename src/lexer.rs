@@ -1861,9 +1861,24 @@ impl<'a> Lexer<'a> {
 
     fn read_ident_or_keyword(&mut self) -> EcmaResult<(TokenKind<'a>, bool)> {
         let start = self.pos;
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut p = start;
+        // Fast path: scan contiguous ASCII identifier-continue bytes using a 256-entry table.
+        while p < len && IDENT_CONT_ASCII[bytes[p] as usize] {
+            p += 1;
+        }
+        self.col += (p - start) as u32;
+        self.pos = p;
+        // If stopped at ASCII non-escape (the 99.9% common case), emit immediately.
+        if p == len || (bytes[p] < 0x80 && bytes[p] != b'\\') {
+            let slice = &self.src[start..p];
+            return Ok((keyword_or_ident(slice), false));
+        }
+        // Slow path: Unicode escape or non-ASCII identifier continuation.
         let mut owned: Option<String> = None;
         let mut has_escape = false;
-        let mut first = true;
+        let mut first = p == start;
         while let Some(&b) = self.bytes.get(self.pos) {
             if b == b'\\' && self.peek_byte_at(1) == Some(b'u') {
                 has_escape = true;
@@ -1883,7 +1898,7 @@ impl<'a> Lexer<'a> {
                 }
                 s.push(decoded);
             } else if b < 0x80 {
-                if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                if IDENT_CONT_ASCII[b as usize] {
                     self.pos += 1;
                     self.col += 1;
                     if let Some(s) = owned.as_mut() {
@@ -2004,49 +2019,85 @@ impl<'a> Lexer<'a> {
     }
 }
 
-#[inline]
+const IDENT_CONT_ASCII: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = matches!(i as u8, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'$');
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
 fn keyword_or_ident<'a>(slice: &'a str) -> TokenKind<'a> {
-    match slice {
-        "true" => TokenKind::True,
-        "false" => TokenKind::False,
-        "null" => TokenKind::Null,
-        "let" => TokenKind::Let,
-        "const" => TokenKind::Const,
-        "var" => TokenKind::Var,
-        "function" => TokenKind::Function,
-        "async" => TokenKind::Async,
-        "await" => TokenKind::Await,
-        "yield" => TokenKind::Yield,
-        "import" => TokenKind::Import,
-        "export" => TokenKind::Export,
-        "return" => TokenKind::Return,
-        "if" => TokenKind::If,
-        "else" => TokenKind::Else,
-        "while" => TokenKind::While,
-        "do" => TokenKind::Do,
-        "for" => TokenKind::For,
-        "of" => TokenKind::Of,
-        "in" => TokenKind::In,
-        "break" => TokenKind::Break,
-        "continue" => TokenKind::Continue,
-        "switch" => TokenKind::Switch,
-        "case" => TokenKind::Case,
-        "default" => TokenKind::Default,
-        "class" => TokenKind::Class,
-        "extends" => TokenKind::Extends,
-        "static" => TokenKind::Static,
-        "new" => TokenKind::New,
-        "this" => TokenKind::This,
-        "super" => TokenKind::Super,
-        "try" => TokenKind::Try,
-        "catch" => TokenKind::Catch,
-        "finally" => TokenKind::Finally,
-        "throw" => TokenKind::Throw,
-        "typeof" => TokenKind::Typeof,
-        "void" => TokenKind::Void,
-        "delete" => TokenKind::Delete,
-        "instanceof" => TokenKind::Instanceof,
-        "with" => TokenKind::With,
+    let b = slice.as_bytes();
+    let len = b.len();
+    if !(2..=10).contains(&len) {
+        return TokenKind::Ident(slice);
+    }
+    match len {
+        2 => match (b[0], b[1]) {
+            (b'i', b'f') => TokenKind::If,
+            (b'i', b'n') => TokenKind::In,
+            (b'd', b'o') => TokenKind::Do,
+            (b'o', b'f') => TokenKind::Of,
+            _ => TokenKind::Ident(slice),
+        },
+        3 => match b[0] {
+            b'l' if b == b"let" => TokenKind::Let,
+            b'v' if b == b"var" => TokenKind::Var,
+            b'f' if b == b"for" => TokenKind::For,
+            b'n' if b == b"new" => TokenKind::New,
+            b't' if b == b"try" => TokenKind::Try,
+            _ => TokenKind::Ident(slice),
+        },
+        4 => match b[0] {
+            b't' if b == b"true" => TokenKind::True,
+            b't' if b == b"this" => TokenKind::This,
+            b'n' if b == b"null" => TokenKind::Null,
+            b'e' if b == b"else" => TokenKind::Else,
+            b'c' if b == b"case" => TokenKind::Case,
+            b'v' if b == b"void" => TokenKind::Void,
+            b'w' if b == b"with" => TokenKind::With,
+            _ => TokenKind::Ident(slice),
+        },
+        5 => match b[0] {
+            b'f' if b == b"false" => TokenKind::False,
+            b'c' if b == b"const" => TokenKind::Const,
+            b'c' if b == b"class" => TokenKind::Class,
+            b'c' if b == b"catch" => TokenKind::Catch,
+            b'a' if b == b"async" => TokenKind::Async,
+            b'a' if b == b"await" => TokenKind::Await,
+            b'y' if b == b"yield" => TokenKind::Yield,
+            b'w' if b == b"while" => TokenKind::While,
+            b'b' if b == b"break" => TokenKind::Break,
+            b's' if b == b"super" => TokenKind::Super,
+            b't' if b == b"throw" => TokenKind::Throw,
+            _ => TokenKind::Ident(slice),
+        },
+        6 => match b[0] {
+            b'r' if b == b"return" => TokenKind::Return,
+            b'i' if b == b"import" => TokenKind::Import,
+            b'e' if b == b"export" => TokenKind::Export,
+            b's' if b == b"switch" => TokenKind::Switch,
+            b's' if b == b"static" => TokenKind::Static,
+            b't' if b == b"typeof" => TokenKind::Typeof,
+            b'd' if b == b"delete" => TokenKind::Delete,
+            _ => TokenKind::Ident(slice),
+        },
+        7 => match b[0] {
+            b'd' if b == b"default" => TokenKind::Default,
+            b'e' if b == b"extends" => TokenKind::Extends,
+            b'f' if b == b"finally" => TokenKind::Finally,
+            _ => TokenKind::Ident(slice),
+        },
+        8 => match b[0] {
+            b'f' if b == b"function" => TokenKind::Function,
+            b'c' if b == b"continue" => TokenKind::Continue,
+            _ => TokenKind::Ident(slice),
+        },
+        10 if b == b"instanceof" => TokenKind::Instanceof,
         _ => TokenKind::Ident(slice),
     }
 }

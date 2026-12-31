@@ -1,5 +1,6 @@
 //! Expression parser implementing ECMAScript precedence, arrow functions, and literals.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::{
@@ -1854,57 +1855,63 @@ impl<'a> Parser<'a> {
         self.expect_property_name()
     }
 
+    #[inline]
     pub(super) fn expect_property_name(&mut self) -> EcmaResult<String> {
+        self.expect_property_name_cow().map(Cow::into_owned)
+    }
+
+    pub(super) fn expect_property_name_cow(&mut self) -> EcmaResult<Cow<'a, str>> {
         match *self.advance() {
-            TokenKind::Ident(s) => Ok(s.to_owned()),
-            TokenKind::IdentEsc(idx) => Ok(self.lexer.get_str(idx).to_owned()),
-            TokenKind::String(s) => Ok(s.to_owned()),
-            TokenKind::StringEsc(idx) => Ok(self.lexer.get_str(idx).to_owned()),
-            TokenKind::Number(n) => Ok(format_js_number_key(n)),
-            TokenKind::BigInt(idx) => Ok(self
-                .lexer
-                .get_bigint(idx)
-                .map_or_else(|| "0".to_owned(), ToString::to_string)),
-            TokenKind::True => Ok("true".into()),
-            TokenKind::False => Ok("false".into()),
-            TokenKind::Null => Ok("null".into()),
-            TokenKind::Let => Ok("let".into()),
-            TokenKind::Const => Ok("const".into()),
-            TokenKind::Var => Ok("var".into()),
-            TokenKind::Function => Ok("function".into()),
-            TokenKind::Async => Ok("async".into()),
-            TokenKind::Await => Ok("await".into()),
-            TokenKind::Yield => Ok("yield".into()),
-            TokenKind::Import => Ok("import".into()),
-            TokenKind::Export => Ok("export".into()),
-            TokenKind::Return => Ok("return".into()),
-            TokenKind::If => Ok("if".into()),
-            TokenKind::Else => Ok("else".into()),
-            TokenKind::While => Ok("while".into()),
-            TokenKind::Do => Ok("do".into()),
-            TokenKind::For => Ok("for".into()),
-            TokenKind::Of => Ok("of".into()),
-            TokenKind::In => Ok("in".into()),
-            TokenKind::Break => Ok("break".into()),
-            TokenKind::Continue => Ok("continue".into()),
-            TokenKind::Switch => Ok("switch".into()),
-            TokenKind::Case => Ok("case".into()),
-            TokenKind::Default => Ok("default".into()),
-            TokenKind::Class => Ok("class".into()),
-            TokenKind::Extends => Ok("extends".into()),
-            TokenKind::Static => Ok("static".into()),
-            TokenKind::New => Ok("new".into()),
-            TokenKind::This => Ok("this".into()),
-            TokenKind::Super => Ok("super".into()),
-            TokenKind::Try => Ok("try".into()),
-            TokenKind::Catch => Ok("catch".into()),
-            TokenKind::Finally => Ok("finally".into()),
-            TokenKind::Throw => Ok("throw".into()),
-            TokenKind::Typeof => Ok("typeof".into()),
-            TokenKind::Void => Ok("void".into()),
-            TokenKind::Delete => Ok("delete".into()),
-            TokenKind::Instanceof => Ok("instanceof".into()),
-            TokenKind::With => Ok("with".into()),
+            TokenKind::Ident(s) => Ok(Cow::Borrowed(s)),
+            TokenKind::IdentEsc(idx) => Ok(Cow::Owned(self.lexer.get_str(idx).to_owned())),
+            TokenKind::String(s) => Ok(Cow::Borrowed(s)),
+            TokenKind::StringEsc(idx) => Ok(Cow::Owned(self.lexer.get_str(idx).to_owned())),
+            TokenKind::Number(n) => Ok(Cow::Owned(format_js_number_key(n))),
+            TokenKind::BigInt(idx) => Ok(Cow::Owned(
+                self.lexer
+                    .get_bigint(idx)
+                    .map_or_else(|| "0".to_owned(), ToString::to_string),
+            )),
+            TokenKind::True => Ok(Cow::Borrowed("true")),
+            TokenKind::False => Ok(Cow::Borrowed("false")),
+            TokenKind::Null => Ok(Cow::Borrowed("null")),
+            TokenKind::Let => Ok(Cow::Borrowed("let")),
+            TokenKind::Const => Ok(Cow::Borrowed("const")),
+            TokenKind::Var => Ok(Cow::Borrowed("var")),
+            TokenKind::Function => Ok(Cow::Borrowed("function")),
+            TokenKind::Async => Ok(Cow::Borrowed("async")),
+            TokenKind::Await => Ok(Cow::Borrowed("await")),
+            TokenKind::Yield => Ok(Cow::Borrowed("yield")),
+            TokenKind::Import => Ok(Cow::Borrowed("import")),
+            TokenKind::Export => Ok(Cow::Borrowed("export")),
+            TokenKind::Return => Ok(Cow::Borrowed("return")),
+            TokenKind::If => Ok(Cow::Borrowed("if")),
+            TokenKind::Else => Ok(Cow::Borrowed("else")),
+            TokenKind::While => Ok(Cow::Borrowed("while")),
+            TokenKind::Do => Ok(Cow::Borrowed("do")),
+            TokenKind::For => Ok(Cow::Borrowed("for")),
+            TokenKind::Of => Ok(Cow::Borrowed("of")),
+            TokenKind::In => Ok(Cow::Borrowed("in")),
+            TokenKind::Break => Ok(Cow::Borrowed("break")),
+            TokenKind::Continue => Ok(Cow::Borrowed("continue")),
+            TokenKind::Switch => Ok(Cow::Borrowed("switch")),
+            TokenKind::Case => Ok(Cow::Borrowed("case")),
+            TokenKind::Default => Ok(Cow::Borrowed("default")),
+            TokenKind::Class => Ok(Cow::Borrowed("class")),
+            TokenKind::Extends => Ok(Cow::Borrowed("extends")),
+            TokenKind::Static => Ok(Cow::Borrowed("static")),
+            TokenKind::New => Ok(Cow::Borrowed("new")),
+            TokenKind::This => Ok(Cow::Borrowed("this")),
+            TokenKind::Super => Ok(Cow::Borrowed("super")),
+            TokenKind::Try => Ok(Cow::Borrowed("try")),
+            TokenKind::Catch => Ok(Cow::Borrowed("catch")),
+            TokenKind::Finally => Ok(Cow::Borrowed("finally")),
+            TokenKind::Throw => Ok(Cow::Borrowed("throw")),
+            TokenKind::Typeof => Ok(Cow::Borrowed("typeof")),
+            TokenKind::Void => Ok(Cow::Borrowed("void")),
+            TokenKind::Delete => Ok(Cow::Borrowed("delete")),
+            TokenKind::Instanceof => Ok(Cow::Borrowed("instanceof")),
+            TokenKind::With => Ok(Cow::Borrowed("with")),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected property name, got {other:?}"
             ))),
@@ -2159,9 +2166,7 @@ impl<'a> Parser<'a> {
                     SE_IDENT
                 };
                 self.validate_ident_ref(s)?;
-                if let Some(scope) = self.syntax_scopes.last_mut() {
-                    scope.record_ident_cow(std::borrow::Cow::Borrowed(s));
-                }
+                self.record_syntax_ident_borrowed(s);
                 self.syntax_expr_kind = kind;
                 Ok(Expr::Null)
             }
@@ -2176,9 +2181,7 @@ impl<'a> Parser<'a> {
                     SE_IDENT
                 };
                 self.validate_ident_ref(&name)?;
-                if let Some(scope) = self.syntax_scopes.last_mut() {
-                    scope.record_ident_cow(std::borrow::Cow::Owned(name));
-                }
+                self.record_syntax_ident_owned(name);
                 self.syntax_expr_kind = kind;
                 Ok(Expr::Null)
             }
@@ -2365,49 +2368,59 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LBracket)?;
         let syntax_only = self.is_syntax_only();
         let mut my_pat_err: Option<&'static str> = None;
+        if syntax_only {
+            self.with_allow_in(true, |p| {
+                while !matches!(p.peek(), TokenKind::RBracket | TokenKind::Eof) {
+                    if p.eat(&TokenKind::Comma) {
+                        continue;
+                    }
+                    let is_spread = p.eat(&TokenKind::Ellipsis);
+                    let _ = p.parse_assign_expr()?;
+                    if my_pat_err.is_none() {
+                        my_pat_err = p.syntax_pattern_elem_err();
+                    }
+                    if !p.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    if is_spread
+                        && my_pat_err.is_none()
+                        && !matches!(p.peek(), TokenKind::RBracket | TokenKind::Eof)
+                    {
+                        my_pat_err = Some("Rest element must be last element");
+                    }
+                }
+                Ok(())
+            })?;
+            self.expect(&TokenKind::RBracket)?;
+            self.syntax_pattern_err = my_pat_err;
+            self.syntax_expr_kind = SE_ARRAY;
+            return Ok(Expr::Null);
+        }
         let elems = self.with_allow_in(true, |p| {
             let mut elems = Vec::new();
             while !matches!(p.peek(), TokenKind::RBracket | TokenKind::Eof) {
                 if p.eat(&TokenKind::Comma) {
-                    if !syntax_only {
-                        elems.push(ArrayElem::Hole);
-                    }
+                    elems.push(ArrayElem::Hole);
                     continue;
                 }
                 let is_spread = p.eat(&TokenKind::Ellipsis);
                 let val_offset = p.peek_byte_pos();
                 let val = p.parse_assign_expr()?;
-                if syntax_only && my_pat_err.is_none() {
-                    my_pat_err = p.syntax_pattern_elem_err();
-                }
-                if !syntax_only {
-                    elems.push(if is_spread {
-                        ArrayElem::Spread(val, val_offset)
-                    } else {
-                        ArrayElem::Value(val)
-                    });
-                }
+                elems.push(if is_spread {
+                    ArrayElem::Spread(val, val_offset)
+                } else {
+                    ArrayElem::Value(val)
+                });
                 if !p.eat(&TokenKind::Comma) {
                     break;
-                }
-                if syntax_only
-                    && is_spread
-                    && my_pat_err.is_none()
-                    && !matches!(p.peek(), TokenKind::RBracket | TokenKind::Eof)
-                {
-                    my_pat_err = Some("Rest element must be last element");
                 }
             }
             Ok(elems)
         })?;
         self.expect(&TokenKind::RBracket)?;
-        self.syntax_pattern_err = my_pat_err;
+        self.syntax_pattern_err = None;
         self.syntax_expr_kind = SE_ARRAY;
-        if syntax_only {
-            Ok(Expr::Null)
-        } else {
-            Ok(Expr::Array(elems))
-        }
+        Ok(Expr::Array(elems))
     }
 
     fn parse_object_literal(&mut self) -> EcmaResult<Expr> {
@@ -2416,40 +2429,53 @@ impl<'a> Parser<'a> {
         let mut proto_data_count: u8 = 0;
         let syntax_only = self.is_syntax_only();
         let mut my_pat_err: Option<&'static str> = None;
-        let props = self.with_allow_in(true, |p| {
-            let mut props = Vec::new();
-            while !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof) {
-                let is_spread = p.eat(&TokenKind::Ellipsis);
-                if is_spread {
-                    let spread = p.parse_assign_expr()?;
-                    if syntax_only && my_pat_err.is_none() {
-                        my_pat_err = p.syntax_pattern_elem_err();
+        let props = if syntax_only {
+            self.with_allow_in(true, |p| {
+                while !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                    let is_spread = p.eat(&TokenKind::Ellipsis);
+                    if is_spread {
+                        let _ = p.parse_assign_expr()?;
+                        if my_pat_err.is_none() {
+                            my_pat_err = p.syntax_pattern_elem_err();
+                        }
+                    } else {
+                        p.parse_object_prop_syntax(&mut proto_data_count, lbrace_byte)?;
+                        if my_pat_err.is_none() {
+                            my_pat_err = p.syntax_pattern_elem_err();
+                        }
                     }
-                    if !syntax_only {
+                    if !p.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    if is_spread
+                        && my_pat_err.is_none()
+                        && !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof)
+                    {
+                        my_pat_err = Some("Rest element must be last element");
+                    }
+                }
+                Ok(())
+            })?;
+            Vec::new()
+        } else {
+            self.with_allow_in(true, |p| {
+                let mut props = Vec::new();
+                while !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                    let is_spread = p.eat(&TokenKind::Ellipsis);
+                    if is_spread {
+                        let spread = p.parse_assign_expr()?;
                         props.push(ObjectProp::Spread(spread));
-                    }
-                } else {
-                    let prop = p.parse_object_prop(&mut proto_data_count, lbrace_byte)?;
-                    if syntax_only && my_pat_err.is_none() {
-                        my_pat_err = p.syntax_pattern_elem_err();
-                    }
-                    if !syntax_only {
+                    } else {
+                        let prop = p.parse_object_prop(&mut proto_data_count, lbrace_byte)?;
                         props.push(prop);
                     }
+                    if !p.eat(&TokenKind::Comma) {
+                        break;
+                    }
                 }
-                if !p.eat(&TokenKind::Comma) {
-                    break;
-                }
-                if syntax_only
-                    && is_spread
-                    && my_pat_err.is_none()
-                    && !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof)
-                {
-                    my_pat_err = Some("Rest element must be last element");
-                }
-            }
-            Ok(props)
-        })?;
+                Ok(props)
+            })?
+        };
         self.expect(&TokenKind::RBrace)?;
         if proto_data_count > 1 {
             let mut look = 0usize;
@@ -2471,6 +2497,217 @@ impl<'a> Parser<'a> {
             Ok(Expr::Null)
         } else {
             Ok(Expr::Object(props))
+        }
+    }
+
+    fn parse_object_prop_syntax(
+        &mut self,
+        proto_data_count: &mut u8,
+        lbrace_pos: usize,
+    ) -> EcmaResult<()> {
+        let is_non_modifier_next = |tok: &TokenKind| {
+            matches!(
+                tok,
+                TokenKind::Colon
+                    | TokenKind::Comma
+                    | TokenKind::RBrace
+                    | TokenKind::LParen
+                    | TokenKind::Eq
+            )
+        };
+        let cur_has_escape = self.current_has_escape();
+        let is_async = matches!(self.peek(), TokenKind::Async)
+            && !cur_has_escape
+            && !self.has_newline_before_at(1)
+            && !is_non_modifier_next(&self.peek_at(1));
+        if is_async {
+            self.advance();
+        }
+        let is_generator = self.eat(&TokenKind::Star);
+        let accessor_is_setter = if !is_async
+            && !is_generator
+            && !cur_has_escape
+            && !is_non_modifier_next(&self.peek_at(1))
+        {
+            match self.peek() {
+                TokenKind::Ident(s) if *s == "get" => {
+                    self.advance();
+                    Some(false)
+                }
+                TokenKind::Ident(s) if *s == "set" => {
+                    self.advance();
+                    Some(true)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let (computed, fn_name, is_ident_key) = if self.eat(&TokenKind::LBracket) {
+            let _ = self.parse_assign_expr()?;
+            self.expect(&TokenKind::RBracket)?;
+            (true, None, false)
+        } else {
+            let is_ident = Self::is_contextual_ident(self.peek());
+            let name = self.expect_property_name_cow()?;
+            (false, Some(name), is_ident)
+        };
+
+        if let Some(is_setter) = accessor_is_setter {
+            let saved = self.save_ctx();
+            self.allow_in = true;
+            self.in_async = false;
+            self.in_async_params = false;
+            self.in_static_block = false;
+            self.in_generator = false;
+            self.in_method = true;
+            self.in_derived_ctor = false;
+            self.in_function = true;
+            self.in_new_target = true;
+            self.in_class_field_init = false;
+            self.loop_depth = 0;
+            self.switch_depth = 0;
+            self.active_labels.clear();
+            let m_res = (|| {
+                let params = self.parse_params()?;
+                if !is_setter && !params.is_empty() {
+                    return Err(EcmaError::SyntaxError(
+                        "Getter must not have any formal parameters".into(),
+                    ));
+                }
+                if is_setter && (params.len() != 1 || params.first().is_some_and(|p| p.is_rest)) {
+                    return Err(EcmaError::SyntaxError(
+                        "Setter must have exactly one formal parameter".into(),
+                    ));
+                }
+                let _ = self.preparse_function_body_unified(
+                    false,
+                    self.is_strict,
+                    None,
+                    &params,
+                    false,
+                    false,
+                    true,
+                )?;
+                Ok(())
+            })();
+            self.restore_ctx(saved);
+            m_res?;
+            self.syntax_expr_kind = SE_OTHER;
+            return Ok(());
+        }
+
+        if is_async || is_generator || matches!(self.peek(), TokenKind::LParen) {
+            let saved = self.save_ctx();
+            self.allow_in = true;
+            self.in_async = is_async;
+            self.in_async_params = is_async;
+            self.in_static_block = false;
+            self.in_generator = is_generator;
+            self.in_method = true;
+            self.in_derived_ctor = false;
+            self.in_function = true;
+            self.in_new_target = true;
+            self.in_class_field_init = false;
+            self.loop_depth = 0;
+            self.switch_depth = 0;
+            self.active_labels.clear();
+            let m_res: EcmaResult<()> = (|| {
+                let params = self.parse_params()?;
+                self.in_async_params = false;
+                let _ = self.preparse_function_body_unified(
+                    false,
+                    self.is_strict,
+                    None,
+                    &params,
+                    is_async,
+                    is_generator,
+                    true,
+                )?;
+                Ok(())
+            })();
+            self.restore_ctx(saved);
+            m_res?;
+            self.syntax_expr_kind = SE_OTHER;
+            return Ok(());
+        }
+
+        if computed {
+            self.expect(&TokenKind::Colon)?;
+            let _ = self.parse_assign_expr()?;
+            return Ok(());
+        }
+
+        if self.eat(&TokenKind::Colon) {
+            if matches!(fn_name.as_deref(), Some("__proto__")) {
+                *proto_data_count = proto_data_count.saturating_add(1);
+            }
+            let _ = self.parse_assign_expr()?;
+            Ok(())
+        } else if self.eat(&TokenKind::Eq) {
+            if !is_ident_key || !self.cover_init_is_assign_target(lbrace_pos) {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid shorthand property initializer".into(),
+                ));
+            }
+            let name = fn_name.unwrap_or(Cow::Borrowed(""));
+            self.validate_ident_ref(&name)?;
+            match name {
+                Cow::Borrowed(s) => {
+                    self.syntax_expr_kind = if s == "eval" {
+                        SE_IDENT_EVAL
+                    } else if s == "arguments" {
+                        SE_IDENT_ARGS
+                    } else {
+                        SE_IDENT
+                    };
+                    self.record_syntax_ident_borrowed(s);
+                }
+                Cow::Owned(s) => {
+                    self.syntax_expr_kind = if s == "eval" {
+                        SE_IDENT_EVAL
+                    } else if s == "arguments" {
+                        SE_IDENT_ARGS
+                    } else {
+                        SE_IDENT
+                    };
+                    self.record_syntax_ident_owned(s);
+                }
+            }
+            let _ = self.parse_assign_expr()?;
+            Ok(())
+        } else {
+            if !is_ident_key {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid shorthand property name".into(),
+                ));
+            }
+            let name = fn_name.unwrap_or(Cow::Borrowed(""));
+            self.validate_ident_ref(&name)?;
+            match name {
+                Cow::Borrowed(s) => {
+                    self.syntax_expr_kind = if s == "eval" {
+                        SE_IDENT_EVAL
+                    } else if s == "arguments" {
+                        SE_IDENT_ARGS
+                    } else {
+                        SE_IDENT
+                    };
+                    self.record_syntax_ident_borrowed(s);
+                }
+                Cow::Owned(s) => {
+                    self.syntax_expr_kind = if s == "eval" {
+                        SE_IDENT_EVAL
+                    } else if s == "arguments" {
+                        SE_IDENT_ARGS
+                    } else {
+                        SE_IDENT
+                    };
+                    self.record_syntax_ident_owned(s);
+                }
+            }
+            Ok(())
         }
     }
 

@@ -3,15 +3,15 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::fxhash::FxHashSet;
+use crate::fxhash::{FxHashMap, FxHashSet};
 
 use crate::ast::{
     ArrayElem, AssignOp, CallArg, ClassDecl, ClassField, ClassMethod, ExportDecl, ExportSpec, Expr,
     ForInStmt, ForInit, ForOfStmt, ForStmt, FuncDecl, ImportDecl, ImportSpec, MethodKind,
-    ObjectPatProp, ObjectProp, PREPARSE_FLAG_HAS_DIRECT_EVAL, PREPARSE_FLAG_HAS_WITH,
-    PREPARSE_FLAG_USES_ARGUMENTS, PREPARSE_FLAG_USES_NEW_TARGET, PREPARSE_FLAG_USES_SUPER,
-    PREPARSE_FLAG_USES_THIS, Param, Pattern, PreparsedBody, Program, Stmt, SwitchCase, SwitchStmt,
-    TryStmt, VarKind,
+    ObjectPatProp, ObjectProp, PREPARSE_FLAG_HAS_DIRECT_EVAL, PREPARSE_FLAG_HAS_NESTED_FN_DECL,
+    PREPARSE_FLAG_HAS_PRIVATE, PREPARSE_FLAG_HAS_WITH, PREPARSE_FLAG_USES_ARGUMENTS,
+    PREPARSE_FLAG_USES_NEW_TARGET, PREPARSE_FLAG_USES_SUPER, PREPARSE_FLAG_USES_THIS, Param,
+    Pattern, PreparsedBody, Program, Stmt, SwitchCase, SwitchStmt, TryStmt, VarKind,
 };
 use crate::bytecode::EvalPrivateName;
 use crate::error::{EcmaError, EcmaResult};
@@ -85,39 +85,119 @@ pub(super) const SE_PRIVATE_MEMBER: u8 = 12;
 pub(super) const SE_PRIVATE_OPTIONAL: u8 = 13;
 pub(super) const SE_ASSIGN_VALID: u8 = 14;
 
+/// Compact identifier handle into [`NameTable`].
+pub(super) type NameId = u32;
+
+/// Per-script identifier interner backing `SyntaxScope` so preparsing compares and hashes `u32` IDs
+/// instead of allocating/cloning `String` or `Cow<str>` values.
+#[derive(Debug)]
+pub(super) struct NameTable<'a> {
+    names: Vec<Cow<'a, str>>,
+    borrowed_map: FxHashMap<&'a str, NameId>,
+    owned_map: FxHashMap<String, NameId>,
+    pub(super) arguments_id: NameId,
+}
+
+impl<'a> NameTable<'a> {
+    pub(super) fn new() -> Self {
+        let mut table = Self {
+            names: Vec::new(),
+            borrowed_map: FxHashMap::default(),
+            owned_map: FxHashMap::default(),
+            arguments_id: 0,
+        };
+        table.arguments_id = table.intern_borrowed("arguments");
+        table
+    }
+
+    #[inline]
+    pub(super) fn intern_borrowed(&mut self, s: &'a str) -> NameId {
+        if let Some(&id) = self.borrowed_map.get(s) {
+            return id;
+        }
+        if !self.owned_map.is_empty()
+            && let Some(&id) = self.owned_map.get(s)
+        {
+            return id;
+        }
+        let id = self.names.len() as NameId;
+        self.names.push(Cow::Borrowed(s));
+        self.borrowed_map.insert(s, id);
+        id
+    }
+
+    #[inline]
+    pub(super) fn intern_str(&mut self, s: &str) -> NameId {
+        if let Some(&id) = self.borrowed_map.get(s) {
+            return id;
+        }
+        if !self.owned_map.is_empty()
+            && let Some(&id) = self.owned_map.get(s)
+        {
+            return id;
+        }
+        let owned = s.to_owned();
+        let id = self.names.len() as NameId;
+        self.names.push(Cow::Owned(owned.clone()));
+        self.owned_map.insert(owned, id);
+        id
+    }
+
+    #[inline]
+    pub(super) fn intern_owned(&mut self, s: String) -> NameId {
+        if let Some(&id) = self.borrowed_map.get(s.as_str()) {
+            return id;
+        }
+        if !self.owned_map.is_empty()
+            && let Some(&id) = self.owned_map.get(s.as_str())
+        {
+            return id;
+        }
+        let id = self.names.len() as NameId;
+        self.names.push(Cow::Owned(s.clone()));
+        self.owned_map.insert(s, id);
+        id
+    }
+
+    #[inline]
+    pub(super) fn resolve(&self, id: NameId) -> &str {
+        self.names.get(id as usize).map_or("", Cow::as_ref)
+    }
+}
+
 /// Lightweight scope record maintained per function/arrow when `SyntaxOnly` mode is active.
 #[derive(Debug, Clone)]
-pub(super) struct SyntaxScope<'a> {
+pub(super) struct SyntaxScope {
     #[allow(dead_code)]
     pub(super) is_arrow: bool,
     pub(super) is_strict: bool,
-    /// Parameter binding names (for param/body duplicate checks and free-var subtraction).
-    pub(super) params: Vec<Cow<'a, str>>,
-    /// Function-level `var` declarations (hoisted to function scope).
-    pub(super) var_decls: Vec<Cow<'a, str>>,
+    /// Parameter binding name IDs (for param/body duplicate checks and free-var subtraction).
+    pub(super) params: Vec<NameId>,
+    /// Function-level `var` declaration IDs (hoisted to function scope).
+    pub(super) var_decls: Vec<NameId>,
     /// Active block-level `var` declarations tagged with the block depth they currently sit in.
     /// Promoted upward when a block exits so `var` vs enclosing `let` conflicts are caught.
-    pub(super) block_var_decls: Vec<(Cow<'a, str>, u32)>,
-    /// Active block-level lexical declarations: `(name, block_depth)`.
-    pub(super) lex_decls: Vec<(Cow<'a, str>, u32)>,
-    /// Active catch parameters: `(name, block_depth, is_simple_ident)`.
-    pub(super) catch_params: Vec<(Cow<'a, str>, u32, bool)>,
-    /// Active `function` declarations: `(name, block_depth)`.
-    pub(super) func_decls: Vec<(Cow<'a, str>, u32)>,
+    pub(super) block_var_decls: Vec<(NameId, u32)>,
+    /// Active block-level lexical declarations: `(name_id, block_depth)`.
+    pub(super) lex_decls: Vec<(NameId, u32)>,
+    /// Active catch parameters: `(name_id, block_depth, is_simple_ident)`.
+    pub(super) catch_params: Vec<(NameId, u32, bool)>,
+    /// Active `function` declarations: `(name_id, block_depth)`.
+    pub(super) func_decls: Vec<(NameId, u32)>,
     /// Current block nesting depth inside this function (`0` = function body top-level).
     pub(super) block_depth: u32,
-    /// Free/referenced identifier names seen inside this function (including propagated from inner functions).
-    pub(super) used_idents: Vec<Cow<'a, str>>,
+    /// Free/referenced identifier IDs seen inside this function (including propagated from inner functions).
+    pub(super) used_idents: Vec<NameId>,
     /// Deduplication set for `used_idents`.
-    pub(super) used_set: FxHashSet<Cow<'a, str>>,
+    pub(super) used_set: FxHashSet<NameId>,
     /// Packed `PREPARSE_FLAG_*` bits.
     pub(super) flags: u8,
     /// Number of top-level statements inside the body.
     pub(super) stmt_count: u32,
     /// Direct nested function metadata inside this body, sorted by `body_start`.
     pub(super) inner_functions: Vec<PreparsedBody>,
-    /// Unresolved private identifier names referenced inside this body (or nested functions).
-    pub(super) private_refs: Vec<Cow<'a, str>>,
+    /// Unresolved private identifier IDs referenced inside this body (or nested functions).
+    pub(super) private_refs: Vec<NameId>,
     /// Whether directive prologue is still active for the function body.
     pub(super) in_directive_prologue: bool,
     /// Whether an unescaped `"use strict"` directive was seen in the prologue.
@@ -198,7 +278,7 @@ pub(super) fn lookahead_token_allows_regex(kind: &TokenKind<'_>) -> bool {
             | TokenKind::TemplateMiddle(_)
     )
 }
-impl<'a> SyntaxScope<'a> {
+impl SyntaxScope {
     pub(super) fn new(is_arrow: bool, is_strict: bool) -> Self {
         Self {
             is_arrow,
@@ -244,32 +324,13 @@ impl<'a> SyntaxScope<'a> {
         self.track_idents = track_idents;
     }
 
-    #[inline]
-    pub(super) fn record_ident(&mut self, name: &str) {
-        if !self.track_idents {
-            return;
-        }
-        if name == "arguments" {
+    #[inline(always)]
+    pub(super) fn record_ident_id(&mut self, id: NameId, arguments_id: NameId) {
+        if id == arguments_id {
             self.flags |= PREPARSE_FLAG_USES_ARGUMENTS;
         }
-        if !self.used_set.contains(name) {
-            let owned: Cow<'a, str> = Cow::Owned(name.to_owned());
-            self.used_set.insert(owned.clone());
-            self.used_idents.push(owned);
-        }
-    }
-
-    #[inline]
-    pub(super) fn record_ident_cow(&mut self, name: Cow<'a, str>) {
-        if !self.track_idents {
-            return;
-        }
-        if name == "arguments" {
-            self.flags |= PREPARSE_FLAG_USES_ARGUMENTS;
-        }
-        if !self.used_set.contains(name.as_ref()) {
-            self.used_set.insert(name.clone());
-            self.used_idents.push(name);
+        if self.used_set.insert(id) {
+            self.used_idents.push(id);
         }
     }
 }
@@ -330,8 +391,9 @@ pub struct Parser<'a> {
     pub(super) mode: ParseMode,
     pub(super) eager_functions: bool,
     pub(super) skip_table: Option<SkipTable>,
-    pub(super) syntax_scopes: Vec<SyntaxScope<'a>>,
-    pub(super) syntax_scope_pool: Vec<SyntaxScope<'a>>,
+    pub(super) name_table: NameTable<'a>,
+    pub(super) syntax_scopes: Vec<SyntaxScope>,
+    pub(super) syntax_scope_pool: Vec<SyntaxScope>,
     pub(super) syntax_private_scopes: Vec<(HashSet<String>, Vec<String>)>,
     pub(super) syntax_expr_kind: u8,
     pub(super) syntax_pattern_err: Option<&'static str>,
@@ -393,6 +455,7 @@ impl<'a> Parser<'a> {
             mode: ParseMode::EmitAst,
             eager_functions: false,
             skip_table: None,
+            name_table: NameTable::new(),
             syntax_scopes: Vec::new(),
             syntax_scope_pool: Vec::new(),
             syntax_private_scopes: Vec::new(),
@@ -408,16 +471,20 @@ impl<'a> Parser<'a> {
         if !self.is_syntax_only() {
             return Ok(());
         }
+        if let Some(scope) = self.syntax_scopes.last_mut() {
+            scope.flags |= PREPARSE_FLAG_HAS_PRIVATE;
+        }
         if let Some((_, refs)) = self.syntax_private_scopes.last_mut() {
             refs.push(name.to_owned());
             Ok(())
         } else if self.class_depth > 0 {
             // Inside an EmitAst class whose method body or field-init function
             // is being preparsed; record so validate_private_names_func checks it.
+            let id = self.name_table.intern_str(name);
             if let Some(scope) = self.syntax_scopes.last_mut()
-                && !scope.private_refs.iter().any(|r| r.as_ref() == name)
+                && !scope.private_refs.contains(&id)
             {
-                scope.private_refs.push(Cow::Owned(name.to_owned()));
+                scope.private_refs.push(id);
             }
             Ok(())
         } else {
@@ -446,7 +513,7 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
-    pub(super) fn recycle_syntax_scope(&mut self, mut scope: SyntaxScope<'a>) {
+    pub(super) fn recycle_syntax_scope(&mut self, mut scope: SyntaxScope) {
         if self.syntax_scope_pool.len() < 16 {
             scope.reset(false, false, false);
             self.syntax_scope_pool.push(scope);
@@ -481,8 +548,54 @@ impl<'a> Parser<'a> {
     /// Records a referenced identifier in the active `SyntaxScope` (no-op outside `SyntaxOnly` mode).
     #[inline]
     pub(super) fn record_syntax_ident(&mut self, name: &str) {
+        if let Some(scope) = self.syntax_scopes.last()
+            && !scope.track_idents
+        {
+            return;
+        }
+        if self.syntax_scopes.is_empty() {
+            return;
+        }
+        let id = self.name_table.intern_str(name);
+        let args_id = self.name_table.arguments_id;
         if let Some(scope) = self.syntax_scopes.last_mut() {
-            scope.record_ident(name);
+            scope.record_ident_id(id, args_id);
+        }
+    }
+
+    /// Records a source-borrowed referenced identifier without allocating.
+    #[inline(always)]
+    pub(super) fn record_syntax_ident_borrowed(&mut self, name: &'a str) {
+        if let Some(scope) = self.syntax_scopes.last()
+            && !scope.track_idents
+        {
+            return;
+        }
+        if self.syntax_scopes.is_empty() {
+            return;
+        }
+        let id = self.name_table.intern_borrowed(name);
+        let args_id = self.name_table.arguments_id;
+        if let Some(scope) = self.syntax_scopes.last_mut() {
+            scope.record_ident_id(id, args_id);
+        }
+    }
+
+    /// Records an owned (escaped) referenced identifier in the active `SyntaxScope`.
+    #[inline]
+    pub(super) fn record_syntax_ident_owned(&mut self, name: String) {
+        if let Some(scope) = self.syntax_scopes.last()
+            && !scope.track_idents
+        {
+            return;
+        }
+        if self.syntax_scopes.is_empty() {
+            return;
+        }
+        let id = self.name_table.intern_owned(name);
+        let args_id = self.name_table.arguments_id;
+        if let Some(scope) = self.syntax_scopes.last_mut() {
+            scope.record_ident_id(id, args_id);
         }
     }
 
@@ -496,68 +609,66 @@ impl<'a> Parser<'a> {
 
     /// Records a lexical binding in the active `SyntaxScope` and checks for early-error duplicates.
     pub(super) fn syntax_declare_lex(&mut self, name: &str) -> EcmaResult<()> {
+        if self.syntax_scopes.is_empty() {
+            return Ok(());
+        }
+        let id = self.name_table.intern_str(name);
         let Some(scope) = self.syntax_scopes.last_mut() else {
             return Ok(());
         };
         let depth = scope.block_depth;
-        if scope
-            .lex_decls
-            .iter()
-            .any(|(n, d)| *d == depth && n == name)
-            || scope
-                .func_decls
-                .iter()
-                .any(|(n, d)| *d == depth && n == name)
+        if scope.lex_decls.iter().any(|&(n, d)| d == depth && n == id)
+            || scope.func_decls.iter().any(|&(n, d)| d == depth && n == id)
             || scope
                 .block_var_decls
                 .iter()
-                .any(|(n, d)| *d == depth && n == name)
+                .any(|&(n, d)| d == depth && n == id)
             || (depth > 0
                 && scope
                     .catch_params
                     .iter()
-                    .any(|(n, d, _)| *d == depth && n == name))
-            || (depth == 0
-                && (scope.var_decls.iter().any(|n| n == name)
-                    || scope.params.iter().any(|n| n == name)))
+                    .any(|&(n, d, _)| d == depth && n == id))
+            || (depth == 0 && (scope.var_decls.contains(&id) || scope.params.contains(&id)))
         {
             return Err(EcmaError::SyntaxError(format!(
                 "Identifier '{name}' has already been declared"
             )));
         }
-        scope.lex_decls.push((Cow::Owned(name.to_owned()), depth));
+        scope.lex_decls.push((id, depth));
         Ok(())
     }
 
     /// Records a `var` binding in the active `SyntaxScope` and checks against enclosing lexical bindings.
     pub(super) fn syntax_declare_var(&mut self, name: &str) -> EcmaResult<()> {
+        if self.syntax_scopes.is_empty() {
+            return Ok(());
+        }
+        let id = self.name_table.intern_str(name);
         let Some(scope) = self.syntax_scopes.last_mut() else {
             return Ok(());
         };
         let depth = scope.block_depth;
-        if scope.lex_decls.iter().any(|(n, _)| n == name)
-            || scope.func_decls.iter().any(|(n, d)| *d > 0 && n == name)
+        if scope.lex_decls.iter().any(|&(n, _)| n == id)
+            || scope.func_decls.iter().any(|&(n, d)| d > 0 && n == id)
             || scope
                 .catch_params
                 .iter()
-                .any(|(n, _, is_simple)| !*is_simple && n == name)
+                .any(|&(n, _, is_simple)| !is_simple && n == id)
         {
             return Err(EcmaError::SyntaxError(format!(
                 "Identifier '{name}' has already been declared"
             )));
         }
         if depth == 0 {
-            if !scope.var_decls.iter().any(|n| n == name) {
-                scope.var_decls.push(Cow::Owned(name.to_owned()));
+            if !scope.var_decls.contains(&id) {
+                scope.var_decls.push(id);
             }
         } else if !scope
             .block_var_decls
             .iter()
-            .any(|(n, d)| *d == depth && n == name)
+            .any(|&(n, d)| d == depth && n == id)
         {
-            scope
-                .block_var_decls
-                .push((Cow::Owned(name.to_owned()), depth));
+            scope.block_var_decls.push((id, depth));
         }
         Ok(())
     }
@@ -565,65 +676,61 @@ impl<'a> Parser<'a> {
     /// Records a `function` declaration binding in the active `SyntaxScope` and checks for duplicates.
     /// `is_lexical` is `true` for `async function` and `function*`, which are always lexical inside blocks.
     pub(super) fn syntax_declare_func(&mut self, name: &str, is_lexical: bool) -> EcmaResult<()> {
+        if self.syntax_scopes.is_empty() {
+            return Ok(());
+        }
         let strict = self.is_strict;
+        let id = self.name_table.intern_str(name);
         let Some(scope) = self.syntax_scopes.last_mut() else {
             return Ok(());
         };
+        scope.flags |= PREPARSE_FLAG_HAS_NESTED_FN_DECL;
         let depth = scope.block_depth;
         if depth == 0 {
-            if scope.lex_decls.iter().any(|(n, d)| *d == 0 && n == name) {
+            if scope.lex_decls.iter().any(|&(n, d)| d == 0 && n == id) {
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
                 )));
             }
-            if !scope.var_decls.iter().any(|n| n == name) {
-                scope.var_decls.push(Cow::Owned(name.to_owned()));
+            if !scope.var_decls.contains(&id) {
+                scope.var_decls.push(id);
             }
-            if !scope.func_decls.iter().any(|(n, d)| *d == 0 && n == name) {
-                scope.func_decls.push((Cow::Owned(name.to_owned()), 0));
+            if !scope.func_decls.iter().any(|&(n, d)| d == 0 && n == id) {
+                scope.func_decls.push((id, 0));
             }
         } else if strict || is_lexical {
-            if scope
-                .lex_decls
-                .iter()
-                .any(|(n, d)| *d == depth && n == name)
-                || scope
-                    .func_decls
-                    .iter()
-                    .any(|(n, d)| *d == depth && n == name)
+            if scope.lex_decls.iter().any(|&(n, d)| d == depth && n == id)
+                || scope.func_decls.iter().any(|&(n, d)| d == depth && n == id)
                 || scope
                     .block_var_decls
                     .iter()
-                    .any(|(n, d)| *d == depth && n == name)
+                    .any(|&(n, d)| d == depth && n == id)
                 || scope
                     .catch_params
                     .iter()
-                    .any(|(n, d, _)| *d == depth && n == name)
+                    .any(|&(n, d, _)| d == depth && n == id)
             {
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
                 )));
             }
-            scope.lex_decls.push((Cow::Owned(name.to_owned()), depth));
+            scope.lex_decls.push((id, depth));
         } else {
-            if scope
-                .lex_decls
-                .iter()
-                .any(|(n, d)| *d == depth && n == name)
+            if scope.lex_decls.iter().any(|&(n, d)| d == depth && n == id)
                 || scope
                     .block_var_decls
                     .iter()
-                    .any(|(n, d)| *d == depth && n == name)
+                    .any(|&(n, d)| d == depth && n == id)
                 || scope
                     .catch_params
                     .iter()
-                    .any(|(n, d, _)| *d == depth && n == name)
+                    .any(|&(n, d, _)| d == depth && n == id)
             {
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
                 )));
             }
-            scope.func_decls.push((Cow::Owned(name.to_owned()), depth));
+            scope.func_decls.push((id, depth));
         }
         Ok(())
     }
@@ -651,38 +758,44 @@ impl<'a> Parser<'a> {
         scope.lex_decls.retain(|(_, d)| *d < depth);
         scope.catch_params.retain(|(_, d, _)| *d < depth);
         scope.func_decls.retain(|(_, d)| *d < depth);
+        // Fast path: no `var` declarations to promote at this depth (common case).
+        if !scope.block_var_decls.iter().any(|&(_, d)| d == depth) {
+            scope.block_depth = parent_depth;
+            return Ok(());
+        }
         // Promote `var` declarations from `depth` to `parent_depth`.
-        let mut promoted: Vec<Cow<'a, str>> = Vec::new();
-        scope.block_var_decls.retain(|(n, d)| {
-            if *d == depth {
-                promoted.push(n.clone());
+        let mut promoted: Vec<NameId> = Vec::new();
+        scope.block_var_decls.retain(|&(n, d)| {
+            if d == depth {
+                promoted.push(n);
                 false
             } else {
                 true
             }
         });
-        for name in promoted {
-            if scope.lex_decls.iter().any(|(n, _)| n == &name)
-                || scope.func_decls.iter().any(|(n, d)| *d > 0 && n == &name)
+        for id in promoted {
+            if scope.lex_decls.iter().any(|&(n, _)| n == id)
+                || scope.func_decls.iter().any(|&(n, d)| d > 0 && n == id)
                 || scope
                     .catch_params
                     .iter()
-                    .any(|(n, _, is_simple)| !*is_simple && n == &name)
+                    .any(|&(n, _, is_simple)| !is_simple && n == id)
             {
+                let name = self.name_table.resolve(id);
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
                 )));
             }
             if parent_depth == 0 {
-                if !scope.var_decls.iter().any(|n| n == &name) {
-                    scope.var_decls.push(name);
+                if !scope.var_decls.contains(&id) {
+                    scope.var_decls.push(id);
                 }
             } else if !scope
                 .block_var_decls
                 .iter()
-                .any(|(n, d)| *d == parent_depth && n == &name)
+                .any(|&(n, d)| d == parent_depth && n == id)
             {
-                scope.block_var_decls.push((name, parent_depth));
+                scope.block_var_decls.push((id, parent_depth));
             }
         }
         scope.block_depth = parent_depth;
@@ -783,12 +896,18 @@ impl<'a> Parser<'a> {
         let track_idents = prev_mode != ParseMode::SyntaxOnly
             || self.syntax_scopes.last().is_some_and(|s| s.track_idents);
         self.push_syntax_scope(is_arrow, outer_strict, track_idents);
-        if let Some(scope) = self.syntax_scopes.last_mut() {
+        if !params.is_empty() && !self.syntax_scopes.is_empty() {
             let mut param_names = Vec::new();
             for p in params {
                 collect_pattern_bound_names(&p.pattern, &mut param_names);
             }
-            scope.params.extend(param_names.into_iter().map(Cow::Owned));
+            let param_ids: Vec<NameId> = param_names
+                .into_iter()
+                .map(|n| self.name_table.intern_owned(n))
+                .collect();
+            if let Some(scope) = self.syntax_scopes.last_mut() {
+                scope.params.extend(param_ids);
+            }
         }
         let parse_res = self.parse_function_body();
         let popped = self.syntax_scopes.pop();
@@ -849,36 +968,48 @@ impl<'a> Parser<'a> {
             });
         }
         scope.is_strict = strict;
-        let mut declared_names: Vec<String> = Vec::new();
-        for n in &scope.var_decls {
-            if !declared_names.iter().any(|d| d == n.as_ref()) {
-                declared_names.push(n.as_ref().to_owned());
+        let mut declared_ids: Vec<NameId> = Vec::new();
+        for &id in &scope.var_decls {
+            if !declared_ids.contains(&id) {
+                declared_ids.push(id);
             }
         }
-        for (n, d) in &scope.lex_decls {
-            if *d == 0 && !declared_names.iter().any(|x| x == n.as_ref()) {
-                declared_names.push(n.as_ref().to_owned());
+        for &(id, d) in &scope.lex_decls {
+            if d == 0 && !declared_ids.contains(&id) {
+                declared_ids.push(id);
             }
         }
-        for (n, d) in &scope.func_decls {
-            if *d == 0 && !declared_names.iter().any(|x| x == n.as_ref()) {
-                declared_names.push(n.as_ref().to_owned());
+        for &(id, d) in &scope.func_decls {
+            if d == 0 && !declared_ids.contains(&id) {
+                declared_ids.push(id);
             }
         }
-        let mut free_idents = Vec::new();
-        for name in scope.used_idents.drain(..) {
-            if scope.params.iter().any(|p| p == &name)
-                || scope.var_decls.iter().any(|v| v == &name)
-                || scope.lex_decls.iter().any(|(l, d)| *d == 0 && l == &name)
-                || scope.func_decls.iter().any(|(f, d)| *d == 0 && f == &name)
+        let declared_names: Vec<String> = declared_ids
+            .into_iter()
+            .map(|id| self.name_table.resolve(id).to_owned())
+            .collect();
+        let mut free_ids: Vec<NameId> = Vec::new();
+        for id in scope.used_idents.drain(..) {
+            if scope.params.contains(&id)
+                || scope.var_decls.contains(&id)
+                || scope.lex_decls.iter().any(|&(l, d)| d == 0 && l == id)
+                || scope.func_decls.iter().any(|&(f, d)| d == 0 && f == id)
             {
                 continue;
             }
-            free_idents.push(name.into_owned());
+            free_ids.push(id);
         }
+        let free_idents: Vec<String> = free_ids
+            .iter()
+            .map(|&id| self.name_table.resolve(id).to_owned())
+            .collect();
         scope.inner_functions.sort_unstable_by_key(|f| f.body_start);
         let inner_functions = std::mem::take(&mut scope.inner_functions);
-        let private_refs: Vec<String> = scope.private_refs.drain(..).map(Cow::into_owned).collect();
+        let private_ids: Vec<NameId> = std::mem::take(&mut scope.private_refs);
+        let private_refs: Vec<String> = private_ids
+            .iter()
+            .map(|&id| self.name_table.resolve(id).to_owned())
+            .collect();
         let flags = scope.flags;
         let stmt_count = scope.stmt_count;
         self.recycle_syntax_scope(scope);
@@ -899,16 +1030,13 @@ impl<'a> Parser<'a> {
         };
         // Propagate captures and dynamic flags into parent SyntaxScope when nested inside SyntaxOnly.
         if let Some(parent) = self.syntax_scopes.last_mut() {
-            for ident in preparsed.free_idents.iter() {
-                parent.record_ident(ident);
+            let args_id = self.name_table.arguments_id;
+            for id in free_ids {
+                parent.record_ident_id(id, args_id);
             }
-            for name in preparsed.private_refs.iter() {
-                if !parent
-                    .private_refs
-                    .iter()
-                    .any(|r| r.as_ref() == name.as_str())
-                {
-                    parent.private_refs.push(Cow::Owned(name.clone()));
+            for id in private_ids {
+                if !parent.private_refs.contains(&id) {
+                    parent.private_refs.push(id);
                 }
             }
             let prop_mask = if is_arrow {
@@ -918,8 +1046,9 @@ impl<'a> Parser<'a> {
                     | PREPARSE_FLAG_USES_THIS
                     | PREPARSE_FLAG_USES_SUPER
                     | PREPARSE_FLAG_USES_NEW_TARGET
+                    | PREPARSE_FLAG_HAS_PRIVATE
             } else {
-                PREPARSE_FLAG_HAS_DIRECT_EVAL | PREPARSE_FLAG_HAS_WITH
+                PREPARSE_FLAG_HAS_DIRECT_EVAL | PREPARSE_FLAG_HAS_WITH | PREPARSE_FLAG_HAS_PRIVATE
             };
             parent.flags |= preparsed.flags & prop_mask;
             parent.inner_functions.push(preparsed.clone());
@@ -1993,6 +2122,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     pub(super) fn expect(&mut self, expected: &TokenKind<'_>) -> EcmaResult<()> {
         if self.eat(expected) {
             Ok(())
@@ -2037,6 +2167,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     pub(super) fn eat_semi(&mut self) -> EcmaResult<()> {
         if self.eat(&TokenKind::Semi)
             || matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
@@ -3128,15 +3259,12 @@ impl<'a> Parser<'a> {
                     if !declared.contains(&r) {
                         if let Some((_, parent_refs)) = self.syntax_private_scopes.last_mut() {
                             parent_refs.push(r);
-                        } else if class_saved.class_depth > 0
-                            && let Some(scope) = self.syntax_scopes.last_mut()
-                        {
-                            if !scope
-                                .private_refs
-                                .iter()
-                                .any(|existing| existing.as_ref() == r.as_str())
+                        } else if class_saved.class_depth > 0 && !self.syntax_scopes.is_empty() {
+                            let id = self.name_table.intern_owned(r);
+                            if let Some(scope) = self.syntax_scopes.last_mut()
+                                && !scope.private_refs.contains(&id)
                             {
-                                scope.private_refs.push(Cow::Owned(r));
+                                scope.private_refs.push(id);
                             }
                         } else {
                             return Err(EcmaError::SyntaxError(format!(
@@ -3807,12 +3935,16 @@ impl<'a> Parser<'a> {
                                 }
                             }
                         }
-                        if let Some(scope) = self.syntax_scopes.last_mut() {
-                            let depth = scope.block_depth;
-                            for name in pat_names {
-                                scope
-                                    .catch_params
-                                    .push((Cow::Owned(name), depth, is_simple));
+                        if !pat_names.is_empty() && !self.syntax_scopes.is_empty() {
+                            let pat_ids: Vec<NameId> = pat_names
+                                .into_iter()
+                                .map(|n| self.name_table.intern_owned(n))
+                                .collect();
+                            if let Some(scope) = self.syntax_scopes.last_mut() {
+                                let depth = scope.block_depth;
+                                for id in pat_ids {
+                                    scope.catch_params.push((id, depth, is_simple));
+                                }
                             }
                         }
                         self.expect(&TokenKind::RParen)?;
