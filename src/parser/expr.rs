@@ -2675,7 +2675,10 @@ impl<'a> Parser<'a> {
                     self.record_syntax_ident_owned(s);
                 }
             }
+            let lhs_kind = self.syntax_expr_kind;
             let _ = self.parse_assign_expr()?;
+            self.syntax_expr_kind = lhs_kind;
+            self.syntax_pattern_err = None;
             Ok(())
         } else {
             if !is_ident_key {
