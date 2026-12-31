@@ -698,6 +698,9 @@ impl<'a> Parser<'a> {
                         pre.is_strict,
                     )?;
                     self.syntax_expr_kind = SE_OTHER;
+                    if self.is_syntax_only() {
+                        return Ok(Expr::Null);
+                    }
                     let src_end = self.last_tok_end_byte_pos();
                     return Ok(Expr::Function(Box::new(FuncDecl {
                         name: None,
@@ -722,6 +725,9 @@ impl<'a> Parser<'a> {
                         false,
                     )?;
                     self.syntax_expr_kind = SE_OTHER;
+                    if self.is_syntax_only() {
+                        return Ok(Expr::Null);
+                    }
                     let src_end = self.last_tok_end_byte_pos();
                     return Ok(Expr::Function(Box::new(FuncDecl {
                         name: None,
@@ -757,6 +763,9 @@ impl<'a> Parser<'a> {
                 false,
                 strict,
             )?;
+            if self.is_syntax_only() {
+                return Ok(Expr::Null);
+            }
             let src_end = self.last_tok_end_byte_pos();
             Ok(Expr::Function(Box::new(FuncDecl {
                 name: None,
@@ -846,11 +855,12 @@ impl<'a> Parser<'a> {
         ) || (matches!(self.peek(), TokenKind::Await) && self.in_async);
         let left = if min_bp <= 14
             && self.allow_in
-            && matches!(self.peek_at(1), TokenKind::In)
             && matches!(
                 self.peek(),
                 TokenKind::PrivateIdent(_) | TokenKind::PrivateIdentEsc(_)
-            ) {
+            )
+            && matches!(self.peek_at(1), TokenKind::In)
+        {
             self.parse_has_private()?
         } else {
             self.parse_unary()?
@@ -875,6 +885,24 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_has_private(&mut self) -> EcmaResult<Expr> {
+        if self.is_syntax_only() {
+            match *self.advance() {
+                TokenKind::PrivateIdent(s) => {
+                    self.record_syntax_private_ref(s)?;
+                }
+                TokenKind::PrivateIdentEsc(idx) => {
+                    let s = self.lexer.get_str(idx).to_owned();
+                    self.record_syntax_private_ref(&s)?;
+                }
+                _ => {
+                    return Err(EcmaError::SyntaxError("Expected private name".into()));
+                }
+            }
+            self.advance();
+            self.parse_binary(15)?;
+            self.syntax_expr_kind = SE_OTHER;
+            return Ok(Expr::Null);
+        }
         let name = match *self.advance() {
             TokenKind::PrivateIdent(s) => s.to_owned(),
             TokenKind::PrivateIdentEsc(idx) => self.lexer.get_str(idx).to_owned(),
@@ -885,9 +913,6 @@ impl<'a> Parser<'a> {
         self.record_syntax_private_ref(&name)?;
         self.advance();
         let object = Box::new(self.parse_binary(15)?);
-        if self.is_syntax_only() {
-            self.syntax_expr_kind = SE_OTHER;
-        }
         Ok(Expr::HasPrivate { name, object })
     }
 
@@ -941,11 +966,13 @@ impl<'a> Parser<'a> {
                     self.parse_binary(r_bp)?
                 }
             };
-            left = Expr::Binary {
-                op,
-                left: Link::new(left),
-                right: Box::new(right),
-            };
+            if !self.is_syntax_only() {
+                left = Expr::Binary {
+                    op,
+                    left: Link::new(left),
+                    right: Box::new(right),
+                };
+            }
         }
         Ok(left)
     }
@@ -958,7 +985,7 @@ impl<'a> Parser<'a> {
         self.advance();
         let same_line = !self.has_newline_before_current();
         let delegate = same_line && self.eat(&TokenKind::Star);
-        let arg = if !same_line
+        let has_arg = !(!same_line
             || matches!(
                 self.peek(),
                 TokenKind::Semi
@@ -970,19 +997,24 @@ impl<'a> Parser<'a> {
                     | TokenKind::TemplateMiddle(_)
                     | TokenKind::TemplateTail(_)
                     | TokenKind::Eof
-            ) {
-            if delegate {
-                return Err(EcmaError::SyntaxError(
-                    "Expected expression after 'yield*'".into(),
-                ));
-            }
-            None
-        } else {
-            Some(Box::new(self.parse_assign_expr()?))
-        };
-        if self.is_syntax_only() {
-            self.syntax_expr_kind = SE_OTHER;
+            ));
+        if !has_arg && delegate {
+            return Err(EcmaError::SyntaxError(
+                "Expected expression after 'yield*'".into(),
+            ));
         }
+        if self.is_syntax_only() {
+            if has_arg {
+                self.parse_assign_expr()?;
+            }
+            self.syntax_expr_kind = SE_OTHER;
+            return Ok(Expr::Null);
+        }
+        let arg = if has_arg {
+            Some(Box::new(self.parse_assign_expr()?))
+        } else {
+            None
+        };
         Ok(Expr::Yield { arg, delegate })
     }
 
@@ -1014,6 +1046,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_prefix_operator(&mut self) -> EcmaResult<Expr> {
         let in_async = self.in_async;
+        let syntax_only = self.is_syntax_only();
         match self.peek() {
             TokenKind::Await if in_async => {
                 if self.in_async_params {
@@ -1022,74 +1055,117 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.advance();
-                Ok(Expr::Await(Box::new(self.parse_unary()?)))
+                let arg = self.parse_unary()?;
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Await(Box::new(arg)))
+                }
             }
             TokenKind::PlusPlus => {
                 self.advance();
                 let target = self.parse_unary()?;
                 self.validate_assign_target(&target)?;
-                Ok(Expr::Update {
-                    target: Box::new(target),
-                    increment: true,
-                    prefix: true,
-                })
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Update {
+                        target: Box::new(target),
+                        increment: true,
+                        prefix: true,
+                    })
+                }
             }
             TokenKind::MinusMinus => {
                 self.advance();
                 let target = self.parse_unary()?;
                 self.validate_assign_target(&target)?;
-                Ok(Expr::Update {
-                    target: Box::new(target),
-                    increment: false,
-                    prefix: true,
-                })
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Update {
+                        target: Box::new(target),
+                        increment: false,
+                        prefix: true,
+                    })
+                }
             }
             TokenKind::Minus => {
                 self.advance();
-                Ok(Expr::Unary {
-                    op: UnaryOp::Neg,
-                    arg: Box::new(self.parse_unary()?),
-                })
+                let arg = self.parse_unary()?;
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Unary {
+                        op: UnaryOp::Neg,
+                        arg: Box::new(arg),
+                    })
+                }
             }
             TokenKind::Plus => {
                 self.advance();
-                Ok(Expr::Unary {
-                    op: UnaryOp::Pos,
-                    arg: Box::new(self.parse_unary()?),
-                })
+                let arg = self.parse_unary()?;
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Unary {
+                        op: UnaryOp::Pos,
+                        arg: Box::new(arg),
+                    })
+                }
             }
             TokenKind::Bang => {
                 self.advance();
-                Ok(Expr::Unary {
-                    op: UnaryOp::Not,
-                    arg: Box::new(self.parse_unary()?),
-                })
+                let arg = self.parse_unary()?;
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Unary {
+                        op: UnaryOp::Not,
+                        arg: Box::new(arg),
+                    })
+                }
             }
             TokenKind::Tilde => {
                 self.advance();
-                Ok(Expr::Unary {
-                    op: UnaryOp::BitNot,
-                    arg: Box::new(self.parse_unary()?),
-                })
+                let arg = self.parse_unary()?;
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Unary {
+                        op: UnaryOp::BitNot,
+                        arg: Box::new(arg),
+                    })
+                }
             }
             TokenKind::Typeof => {
                 self.advance();
-                Ok(Expr::Unary {
-                    op: UnaryOp::Typeof,
-                    arg: Box::new(self.parse_unary()?),
-                })
+                let arg = self.parse_unary()?;
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Unary {
+                        op: UnaryOp::Typeof,
+                        arg: Box::new(arg),
+                    })
+                }
             }
             TokenKind::Void => {
                 self.advance();
-                Ok(Expr::Unary {
-                    op: UnaryOp::Void,
-                    arg: Box::new(self.parse_unary()?),
-                })
+                let arg = self.parse_unary()?;
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Unary {
+                        op: UnaryOp::Void,
+                        arg: Box::new(arg),
+                    })
+                }
             }
             TokenKind::Delete => {
                 self.advance();
                 let arg = self.parse_unary()?;
-                let (is_ident, is_private_member) = if self.is_syntax_only() {
+                let (is_ident, is_private_member) = if syntax_only {
                     (
                         matches!(
                             self.syntax_expr_kind,
@@ -1122,10 +1198,14 @@ impl<'a> Parser<'a> {
                         "Private fields can not be deleted".into(),
                     ));
                 }
-                Ok(Expr::Unary {
-                    op: UnaryOp::Delete,
-                    arg: Box::new(arg),
-                })
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Unary {
+                        op: UnaryOp::Delete,
+                        arg: Box::new(arg),
+                    })
+                }
             }
             _ => self.parse_postfix(),
         }
@@ -1147,18 +1227,26 @@ impl<'a> Parser<'a> {
             if self.eat(&TokenKind::PlusPlus) {
                 self.validate_assign_target(&expr)?;
                 self.syntax_expr_kind = SE_OTHER;
-                expr = Expr::Update {
-                    target: Box::new(expr),
-                    increment: true,
-                    prefix: false,
+                expr = if self.is_syntax_only() {
+                    Expr::Null
+                } else {
+                    Expr::Update {
+                        target: Box::new(expr),
+                        increment: true,
+                        prefix: false,
+                    }
                 };
             } else if self.eat(&TokenKind::MinusMinus) {
                 self.validate_assign_target(&expr)?;
                 self.syntax_expr_kind = SE_OTHER;
-                expr = Expr::Update {
-                    target: Box::new(expr),
-                    increment: false,
-                    prefix: false,
+                expr = if self.is_syntax_only() {
+                    Expr::Null
+                } else {
+                    Expr::Update {
+                        target: Box::new(expr),
+                        increment: false,
+                        prefix: false,
+                    }
                 };
             }
         }
@@ -1202,11 +1290,15 @@ impl<'a> Parser<'a> {
                 Vec::new()
             };
             self.syntax_expr_kind = SE_OTHER;
-            Ok(Expr::New {
-                callee: Link::new(callee),
-                args,
-                offset: new_pos,
-            })
+            if self.is_syntax_only() {
+                Ok(Expr::Null)
+            } else {
+                Ok(Expr::New {
+                    callee: Link::new(callee),
+                    args,
+                    offset: new_pos,
+                })
+            }
         } else {
             self.parse_member_base()
         }
@@ -1245,23 +1337,28 @@ impl<'a> Parser<'a> {
                             "Invalid tagged template on optional chain".into(),
                         ));
                     }
-                    let (cooked, raw) = match self.lexer.get_template(idx) {
-                        Some(chunk) => (
-                            chunk.cooked.as_deref().map(str::to_owned),
-                            chunk.raw.as_ref().to_owned(),
-                        ),
-                        None => (None, String::new()),
-                    };
-                    self.advance();
-                    let args =
-                        Self::build_tagged_template_args(vec![cooked], vec![raw], Vec::new());
-                    self.syntax_expr_kind = SE_OTHER;
-                    expr = Expr::Call {
-                        callee: Link::new(expr),
-                        args,
-                        optional: false,
-                        offset: expr_start,
-                    };
+                    if self.is_syntax_only() {
+                        self.advance();
+                        self.syntax_expr_kind = SE_OTHER;
+                        expr = Expr::Null;
+                    } else {
+                        let (cooked, raw) = match self.lexer.get_template(idx) {
+                            Some(chunk) => (
+                                chunk.cooked.as_deref().map(str::to_owned),
+                                chunk.raw.as_ref().to_owned(),
+                            ),
+                            None => (None, String::new()),
+                        };
+                        self.advance();
+                        let args =
+                            Self::build_tagged_template_args(vec![cooked], vec![raw], Vec::new());
+                        expr = Expr::Call {
+                            callee: Link::new(expr),
+                            args,
+                            optional: false,
+                            offset: expr_start,
+                        };
+                    }
                 }
                 TokenKind::TemplateHead(idx) => {
                     if is_optional {
@@ -1269,60 +1366,62 @@ impl<'a> Parser<'a> {
                             "Invalid tagged template on optional chain".into(),
                         ));
                     }
-                    let (cooked, raw) = match self.lexer.get_template(idx) {
-                        Some(chunk) => (
-                            chunk.cooked.as_deref().map(str::to_owned),
-                            chunk.raw.as_ref().to_owned(),
-                        ),
-                        None => (None, String::new()),
-                    };
-                    let (parts, raw_parts, exprs) = self.parse_template_parts(cooked, raw)?;
-                    let args = Self::build_tagged_template_args(parts, raw_parts, exprs);
-                    self.syntax_expr_kind = SE_OTHER;
-                    expr = Expr::Call {
-                        callee: Link::new(expr),
-                        args,
-                        optional: false,
-                        offset: expr_start,
-                    };
+                    if self.is_syntax_only() {
+                        self.parse_template_parts(None, String::new())?;
+                        self.syntax_expr_kind = SE_OTHER;
+                        expr = Expr::Null;
+                    } else {
+                        let (cooked, raw) = match self.lexer.get_template(idx) {
+                            Some(chunk) => (
+                                chunk.cooked.as_deref().map(str::to_owned),
+                                chunk.raw.as_ref().to_owned(),
+                            ),
+                            None => (None, String::new()),
+                        };
+                        let (parts, raw_parts, exprs) = self.parse_template_parts(cooked, raw)?;
+                        let args = Self::build_tagged_template_args(parts, raw_parts, exprs);
+                        expr = Expr::Call {
+                            callee: Link::new(expr),
+                            args,
+                            optional: false,
+                            offset: expr_start,
+                        };
+                    }
                 }
                 TokenKind::Dot => {
                     self.advance();
                     let prop_pos = self.peek_byte_pos();
+                    let syntax_only = self.is_syntax_only();
                     let is_super = matches!(expr, Expr::Super)
-                        || (self.is_syntax_only() && self.syntax_expr_kind == SE_SUPER);
-                    let is_private_prop;
-                    let property = match self.peek() {
-                        TokenKind::PrivateIdent(s) => {
-                            if is_super {
-                                return Err(EcmaError::SyntaxError(
-                                    "Private fields cannot be accessed on super".into(),
-                                ));
+                        || (syntax_only && self.syntax_expr_kind == SE_SUPER);
+                    if syntax_only {
+                        let is_private_prop = match *self.peek() {
+                            TokenKind::PrivateIdent(s) => {
+                                if is_super {
+                                    return Err(EcmaError::SyntaxError(
+                                        "Private fields cannot be accessed on super".into(),
+                                    ));
+                                }
+                                self.record_syntax_private_ref(s)?;
+                                self.advance();
+                                true
                             }
-                            is_private_prop = true;
-                            let s = (*s).to_owned();
-                            self.record_syntax_private_ref(&s)?;
-                            self.advance();
-                            s
-                        }
-                        TokenKind::PrivateIdentEsc(idx) => {
-                            if is_super {
-                                return Err(EcmaError::SyntaxError(
-                                    "Private fields cannot be accessed on super".into(),
-                                ));
+                            TokenKind::PrivateIdentEsc(idx) => {
+                                if is_super {
+                                    return Err(EcmaError::SyntaxError(
+                                        "Private fields cannot be accessed on super".into(),
+                                    ));
+                                }
+                                let s = self.lexer.get_str(idx).to_owned();
+                                self.record_syntax_private_ref(&s)?;
+                                self.advance();
+                                true
                             }
-                            is_private_prop = true;
-                            let s = self.lexer.get_str(*idx).to_owned();
-                            self.record_syntax_private_ref(&s)?;
-                            self.advance();
-                            s
-                        }
-                        _ => {
-                            is_private_prop = false;
-                            self.expect_ident_name()?
-                        }
-                    };
-                    if self.is_syntax_only() {
+                            _ => {
+                                self.skip_ident_name()?;
+                                false
+                            }
+                        };
                         self.syntax_expr_kind = match (is_optional, is_private_prop) {
                             (true, true) => SE_PRIVATE_OPTIONAL,
                             (true, false) => SE_OPTIONAL,
@@ -1330,6 +1429,31 @@ impl<'a> Parser<'a> {
                             (false, false) => SE_MEMBER,
                         };
                     } else {
+                        let property = match self.peek() {
+                            TokenKind::PrivateIdent(s) => {
+                                if is_super {
+                                    return Err(EcmaError::SyntaxError(
+                                        "Private fields cannot be accessed on super".into(),
+                                    ));
+                                }
+                                let s = (*s).to_owned();
+                                self.record_syntax_private_ref(&s)?;
+                                self.advance();
+                                s
+                            }
+                            TokenKind::PrivateIdentEsc(idx) => {
+                                if is_super {
+                                    return Err(EcmaError::SyntaxError(
+                                        "Private fields cannot be accessed on super".into(),
+                                    ));
+                                }
+                                let s = self.lexer.get_str(*idx).to_owned();
+                                self.record_syntax_private_ref(&s)?;
+                                self.advance();
+                                s
+                            }
+                            _ => self.expect_ident_name()?,
+                        };
                         expr = Expr::Member {
                             object: Link::new(expr),
                             property,
@@ -1410,49 +1534,58 @@ impl<'a> Parser<'a> {
                                 offset: expr_start,
                             };
                         }
+                    } else if self.is_syntax_only() {
+                        let is_private_prop = match *self.peek() {
+                            TokenKind::PrivateIdent(s) => {
+                                self.record_syntax_private_ref(s)?;
+                                self.advance();
+                                true
+                            }
+                            TokenKind::PrivateIdentEsc(idx) => {
+                                let s = self.lexer.get_str(idx).to_owned();
+                                self.record_syntax_private_ref(&s)?;
+                                self.advance();
+                                true
+                            }
+                            _ => {
+                                self.skip_ident_name()?;
+                                false
+                            }
+                        };
+                        self.syntax_expr_kind = if is_private_prop {
+                            SE_PRIVATE_OPTIONAL
+                        } else {
+                            SE_OPTIONAL
+                        };
                     } else {
                         let prop_pos = self.peek_byte_pos();
-                        let is_private_prop;
                         let property = match self.peek() {
                             TokenKind::PrivateIdent(s) => {
-                                is_private_prop = true;
                                 let s = (*s).to_owned();
                                 self.record_syntax_private_ref(&s)?;
                                 self.advance();
                                 s
                             }
                             TokenKind::PrivateIdentEsc(idx) => {
-                                is_private_prop = true;
                                 let s = self.lexer.get_str(*idx).to_owned();
                                 self.record_syntax_private_ref(&s)?;
                                 self.advance();
                                 s
                             }
-                            _ => {
-                                is_private_prop = false;
-                                self.expect_ident_name()?
-                            }
+                            _ => self.expect_ident_name()?,
                         };
-                        if self.is_syntax_only() {
-                            self.syntax_expr_kind = if is_private_prop {
-                                SE_PRIVATE_OPTIONAL
-                            } else {
-                                SE_OPTIONAL
-                            };
-                        } else {
-                            expr = Expr::Member {
-                                object: Link::new(expr),
-                                property,
-                                optional: true,
-                                offset: prop_pos,
-                            };
-                        }
+                        expr = Expr::Member {
+                            object: Link::new(expr),
+                            property,
+                            optional: true,
+                            offset: prop_pos,
+                        };
                     }
                 }
                 _ => break,
             }
         }
-        if is_optional {
+        if is_optional && !self.is_syntax_only() {
             Ok(Expr::OptionalChain(Link::new(expr)))
         } else {
             Ok(expr)
@@ -1474,46 +1607,68 @@ impl<'a> Parser<'a> {
                 TokenKind::Dot => {
                     self.advance();
                     let prop_pos = self.peek_byte_pos();
+                    let syntax_only = self.is_syntax_only();
                     let is_super = matches!(expr, Expr::Super)
-                        || (self.is_syntax_only() && self.syntax_expr_kind == SE_SUPER);
-                    let is_private_prop;
-                    let property = match self.peek() {
-                        TokenKind::PrivateIdent(s) => {
-                            if is_super {
-                                return Err(EcmaError::SyntaxError(
-                                    "Private fields cannot be accessed on super".into(),
-                                ));
+                        || (syntax_only && self.syntax_expr_kind == SE_SUPER);
+                    if syntax_only {
+                        let is_private_prop = match *self.peek() {
+                            TokenKind::PrivateIdent(s) => {
+                                if is_super {
+                                    return Err(EcmaError::SyntaxError(
+                                        "Private fields cannot be accessed on super".into(),
+                                    ));
+                                }
+                                self.record_syntax_private_ref(s)?;
+                                self.advance();
+                                true
                             }
-                            is_private_prop = true;
-                            let s = (*s).to_owned();
-                            self.record_syntax_private_ref(&s)?;
-                            self.advance();
-                            s
-                        }
-                        TokenKind::PrivateIdentEsc(idx) => {
-                            if is_super {
-                                return Err(EcmaError::SyntaxError(
-                                    "Private fields cannot be accessed on super".into(),
-                                ));
+                            TokenKind::PrivateIdentEsc(idx) => {
+                                if is_super {
+                                    return Err(EcmaError::SyntaxError(
+                                        "Private fields cannot be accessed on super".into(),
+                                    ));
+                                }
+                                let s = self.lexer.get_str(idx).to_owned();
+                                self.record_syntax_private_ref(&s)?;
+                                self.advance();
+                                true
                             }
-                            is_private_prop = true;
-                            let s = self.lexer.get_str(*idx).to_owned();
-                            self.record_syntax_private_ref(&s)?;
-                            self.advance();
-                            s
-                        }
-                        _ => {
-                            is_private_prop = false;
-                            self.expect_ident_name()?
-                        }
-                    };
-                    if self.is_syntax_only() {
+                            _ => {
+                                self.skip_ident_name()?;
+                                false
+                            }
+                        };
                         self.syntax_expr_kind = if is_private_prop {
                             SE_PRIVATE_MEMBER
                         } else {
                             SE_MEMBER
                         };
                     } else {
+                        let property = match self.peek() {
+                            TokenKind::PrivateIdent(s) => {
+                                if is_super {
+                                    return Err(EcmaError::SyntaxError(
+                                        "Private fields cannot be accessed on super".into(),
+                                    ));
+                                }
+                                let s = (*s).to_owned();
+                                self.record_syntax_private_ref(&s)?;
+                                self.advance();
+                                s
+                            }
+                            TokenKind::PrivateIdentEsc(idx) => {
+                                if is_super {
+                                    return Err(EcmaError::SyntaxError(
+                                        "Private fields cannot be accessed on super".into(),
+                                    ));
+                                }
+                                let s = self.lexer.get_str(*idx).to_owned();
+                                self.record_syntax_private_ref(&s)?;
+                                self.advance();
+                                s
+                            }
+                            _ => self.expect_ident_name()?,
+                        };
                         expr = Expr::Member {
                             object: Link::new(expr),
                             property,
@@ -1567,6 +1722,60 @@ impl<'a> Parser<'a> {
         })?;
         self.expect(&TokenKind::RParen)?;
         Ok(args)
+    }
+
+    #[inline]
+    pub(super) fn skip_ident_name(&mut self) -> EcmaResult<()> {
+        match *self.peek() {
+            TokenKind::Ident(_)
+            | TokenKind::IdentEsc(_)
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Null
+            | TokenKind::Let
+            | TokenKind::Const
+            | TokenKind::Var
+            | TokenKind::Function
+            | TokenKind::Async
+            | TokenKind::Await
+            | TokenKind::Yield
+            | TokenKind::Import
+            | TokenKind::Export
+            | TokenKind::Return
+            | TokenKind::If
+            | TokenKind::Else
+            | TokenKind::While
+            | TokenKind::Do
+            | TokenKind::For
+            | TokenKind::Of
+            | TokenKind::In
+            | TokenKind::Break
+            | TokenKind::Continue
+            | TokenKind::Switch
+            | TokenKind::Case
+            | TokenKind::Default
+            | TokenKind::Class
+            | TokenKind::Extends
+            | TokenKind::Static
+            | TokenKind::New
+            | TokenKind::This
+            | TokenKind::Super
+            | TokenKind::Try
+            | TokenKind::Catch
+            | TokenKind::Finally
+            | TokenKind::Throw
+            | TokenKind::Typeof
+            | TokenKind::Void
+            | TokenKind::Delete
+            | TokenKind::Instanceof
+            | TokenKind::With => {
+                self.advance();
+                Ok(())
+            }
+            other => Err(EcmaError::SyntaxError(format!(
+                "Expected identifier name, got {other:?}"
+            ))),
+        }
     }
 
     pub(super) fn expect_ident_name(&mut self) -> EcmaResult<String> {
@@ -1981,7 +2190,11 @@ impl<'a> Parser<'a> {
             TokenKind::Function => {
                 let func = self.parse_func_decl(false, false)?;
                 self.syntax_expr_kind = SE_OTHER;
-                Ok(Expr::Function(Box::new(func)))
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Function(Box::new(func)))
+                }
             }
             TokenKind::Async => {
                 if matches!(self.peek_at(1), TokenKind::Function) && !self.has_newline_before_at(1)
@@ -1989,12 +2202,16 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let func = self.parse_func_decl(true, false)?;
                     self.syntax_expr_kind = SE_OTHER;
-                    Ok(Expr::Function(Box::new(func)))
+                    if syntax_only {
+                        Ok(Expr::Null)
+                    } else {
+                        Ok(Expr::Function(Box::new(func)))
+                    }
                 } else {
                     self.record_syntax_ident("async");
                     self.advance();
                     self.syntax_expr_kind = SE_IDENT;
-                    if self.is_syntax_only() {
+                    if syntax_only {
                         Ok(Expr::Null)
                     } else {
                         Ok(Expr::Ident("async".into()))
@@ -2004,7 +2221,11 @@ impl<'a> Parser<'a> {
             TokenKind::Class => {
                 let class = self.parse_class_decl(false)?;
                 self.syntax_expr_kind = SE_OTHER;
-                Ok(Expr::Class(Box::new(class)))
+                if syntax_only {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Class(Box::new(class)))
+                }
             }
             other => Err(EcmaError::SyntaxError(format!(
                 "Unexpected token in expression: {other:?}"
@@ -2121,7 +2342,11 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RBracket)?;
         self.syntax_pattern_err = my_pat_err;
         self.syntax_expr_kind = SE_ARRAY;
-        Ok(Expr::Array(elems))
+        if syntax_only {
+            Ok(Expr::Null)
+        } else {
+            Ok(Expr::Array(elems))
+        }
     }
 
     fn parse_object_literal(&mut self) -> EcmaResult<Expr> {
@@ -2181,7 +2406,11 @@ impl<'a> Parser<'a> {
         }
         self.syntax_pattern_err = my_pat_err;
         self.syntax_expr_kind = SE_OBJECT;
-        Ok(Expr::Object(props))
+        if syntax_only {
+            Ok(Expr::Null)
+        } else {
+            Ok(Expr::Object(props))
+        }
     }
 
     fn parse_object_prop(

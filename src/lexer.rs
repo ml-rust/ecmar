@@ -1916,187 +1916,90 @@ impl<'a> Lexer<'a> {
         Ok((keyword_or_ident(slice), false))
     }
 
+    #[inline]
     fn read_punct_or_op(&mut self) -> EcmaResult<TokenKind<'a>> {
-        let c = self
-            .advance()
-            .ok_or_else(|| EcmaError::SyntaxError("Unexpected EOF".into()))?;
-        let n1 = self.peek();
-        let n2 = self.peek_at(1);
-        let tok = match (c, n1, n2) {
-            ('=', Some('='), Some('=')) => {
-                self.advance();
-                self.advance();
-                TokenKind::EqEqEq
-            }
-            ('!', Some('='), Some('=')) => {
-                self.advance();
-                self.advance();
-                TokenKind::BangEqEq
-            }
-            ('.', Some('.'), Some('.')) => {
-                self.advance();
-                self.advance();
-                TokenKind::Ellipsis
-            }
-            ('>', Some('>'), Some('>')) => {
-                self.advance();
-                self.advance();
-                if self.peek() == Some('=') {
-                    self.advance();
-                    TokenKind::UShrEq
+        let bytes = self.bytes;
+        let p = self.pos;
+        let Some(&b) = bytes.get(p) else {
+            return Err(EcmaError::SyntaxError("Unexpected EOF".into()));
+        };
+        let n1 = bytes.get(p + 1).copied().unwrap_or(0);
+        let n2 = bytes.get(p + 2).copied().unwrap_or(0);
+        let (tok, len) = match (b, n1, n2) {
+            (b'=', b'=', b'=') => (TokenKind::EqEqEq, 3),
+            (b'!', b'=', b'=') => (TokenKind::BangEqEq, 3),
+            (b'.', b'.', b'.') => (TokenKind::Ellipsis, 3),
+            (b'>', b'>', b'>') => {
+                if bytes.get(p + 3).copied() == Some(b'=') {
+                    (TokenKind::UShrEq, 4)
                 } else {
-                    TokenKind::UShr
+                    (TokenKind::UShr, 3)
                 }
             }
-            ('<', Some('<'), Some('=')) => {
-                self.advance();
-                self.advance();
-                TokenKind::ShlEq
-            }
-            ('>', Some('>'), Some('=')) => {
-                self.advance();
-                self.advance();
-                TokenKind::ShrEq
-            }
-            ('*', Some('*'), Some('=')) => {
-                self.advance();
-                self.advance();
-                TokenKind::StarStarEq
-            }
-            ('&', Some('&'), Some('=')) => {
-                self.advance();
-                self.advance();
-                TokenKind::AndAndEq
-            }
-            ('|', Some('|'), Some('=')) => {
-                self.advance();
-                self.advance();
-                TokenKind::OrOrEq
-            }
-            ('?', Some('?'), Some('=')) => {
-                self.advance();
-                self.advance();
-                TokenKind::NullishEq
-            }
-            ('=', Some('='), _) => {
-                self.advance();
-                TokenKind::EqEq
-            }
-            ('!', Some('='), _) => {
-                self.advance();
-                TokenKind::BangEq
-            }
-            ('=', Some('>'), _) => {
-                self.advance();
-                TokenKind::Arrow
-            }
-            ('<', Some('='), _) => {
-                self.advance();
-                TokenKind::LtEq
-            }
-            ('>', Some('='), _) => {
-                self.advance();
-                TokenKind::GtEq
-            }
-            ('<', Some('<'), _) => {
-                self.advance();
-                TokenKind::Shl
-            }
-            ('>', Some('>'), _) => {
-                self.advance();
-                TokenKind::Shr
-            }
-            ('+', Some('+'), _) => {
-                self.advance();
-                TokenKind::PlusPlus
-            }
-            ('-', Some('-'), _) => {
-                self.advance();
-                TokenKind::MinusMinus
-            }
-            ('+', Some('='), _) => {
-                self.advance();
-                TokenKind::PlusEq
-            }
-            ('-', Some('='), _) => {
-                self.advance();
-                TokenKind::MinusEq
-            }
-            ('*', Some('*'), _) => {
-                self.advance();
-                TokenKind::StarStar
-            }
-            ('*', Some('='), _) => {
-                self.advance();
-                TokenKind::StarEq
-            }
-            ('/', Some('='), _) => {
-                self.advance();
-                TokenKind::SlashEq
-            }
-            ('%', Some('='), _) => {
-                self.advance();
-                TokenKind::PercentEq
-            }
-            ('&', Some('='), _) => {
-                self.advance();
-                TokenKind::AmpEq
-            }
-            ('|', Some('='), _) => {
-                self.advance();
-                TokenKind::PipeEq
-            }
-            ('^', Some('='), _) => {
-                self.advance();
-                TokenKind::CaretEq
-            }
-            ('&', Some('&'), _) => {
-                self.advance();
-                TokenKind::AndAnd
-            }
-            ('|', Some('|'), _) => {
-                self.advance();
-                TokenKind::OrOr
-            }
-            ('?', Some('?'), _) => {
-                self.advance();
-                TokenKind::Nullish
-            }
-            ('?', Some('.'), Some(d)) if d.is_ascii_digit() => TokenKind::Question,
-            ('?', Some('.'), _) => {
-                self.advance();
-                TokenKind::QuestionDot
-            }
-            ('(', _, _) => TokenKind::LParen,
-            (')', _, _) => TokenKind::RParen,
-            ('}', _, _) => TokenKind::RBrace,
-            ('[', _, _) => TokenKind::LBracket,
-            (']', _, _) => TokenKind::RBracket,
-            ('.', _, _) => TokenKind::Dot,
-            (',', _, _) => TokenKind::Comma,
-            (';', _, _) => TokenKind::Semi,
-            (':', _, _) => TokenKind::Colon,
-            ('?', _, _) => TokenKind::Question,
-            ('+', _, _) => TokenKind::Plus,
-            ('-', _, _) => TokenKind::Minus,
-            ('*', _, _) => TokenKind::Star,
-            ('/', _, _) => TokenKind::Slash,
-            ('%', _, _) => TokenKind::Percent,
-            ('=', _, _) => TokenKind::Eq,
-            ('<', _, _) => TokenKind::Lt,
-            ('>', _, _) => TokenKind::Gt,
-            ('!', _, _) => TokenKind::Bang,
-            ('&', _, _) => TokenKind::Amp,
-            ('|', _, _) => TokenKind::Pipe,
-            ('^', _, _) => TokenKind::Caret,
-            ('~', _, _) => TokenKind::Tilde,
-            (other, _, _) => {
+            (b'<', b'<', b'=') => (TokenKind::ShlEq, 3),
+            (b'>', b'>', b'=') => (TokenKind::ShrEq, 3),
+            (b'*', b'*', b'=') => (TokenKind::StarStarEq, 3),
+            (b'&', b'&', b'=') => (TokenKind::AndAndEq, 3),
+            (b'|', b'|', b'=') => (TokenKind::OrOrEq, 3),
+            (b'?', b'?', b'=') => (TokenKind::NullishEq, 3),
+            (b'=', b'=', _) => (TokenKind::EqEq, 2),
+            (b'!', b'=', _) => (TokenKind::BangEq, 2),
+            (b'=', b'>', _) => (TokenKind::Arrow, 2),
+            (b'<', b'=', _) => (TokenKind::LtEq, 2),
+            (b'>', b'=', _) => (TokenKind::GtEq, 2),
+            (b'<', b'<', _) => (TokenKind::Shl, 2),
+            (b'>', b'>', _) => (TokenKind::Shr, 2),
+            (b'+', b'+', _) => (TokenKind::PlusPlus, 2),
+            (b'-', b'-', _) => (TokenKind::MinusMinus, 2),
+            (b'+', b'=', _) => (TokenKind::PlusEq, 2),
+            (b'-', b'=', _) => (TokenKind::MinusEq, 2),
+            (b'*', b'*', _) => (TokenKind::StarStar, 2),
+            (b'*', b'=', _) => (TokenKind::StarEq, 2),
+            (b'/', b'=', _) => (TokenKind::SlashEq, 2),
+            (b'%', b'=', _) => (TokenKind::PercentEq, 2),
+            (b'&', b'=', _) => (TokenKind::AmpEq, 2),
+            (b'|', b'=', _) => (TokenKind::PipeEq, 2),
+            (b'^', b'=', _) => (TokenKind::CaretEq, 2),
+            (b'&', b'&', _) => (TokenKind::AndAnd, 2),
+            (b'|', b'|', _) => (TokenKind::OrOr, 2),
+            (b'?', b'?', _) => (TokenKind::Nullish, 2),
+            (b'?', b'.', d) if d.is_ascii_digit() => (TokenKind::Question, 1),
+            (b'?', b'.', _) => (TokenKind::QuestionDot, 2),
+            (b'(', _, _) => (TokenKind::LParen, 1),
+            (b')', _, _) => (TokenKind::RParen, 1),
+            (b'}', _, _) => (TokenKind::RBrace, 1),
+            (b'[', _, _) => (TokenKind::LBracket, 1),
+            (b']', _, _) => (TokenKind::RBracket, 1),
+            (b'.', _, _) => (TokenKind::Dot, 1),
+            (b',', _, _) => (TokenKind::Comma, 1),
+            (b';', _, _) => (TokenKind::Semi, 1),
+            (b':', _, _) => (TokenKind::Colon, 1),
+            (b'?', _, _) => (TokenKind::Question, 1),
+            (b'+', _, _) => (TokenKind::Plus, 1),
+            (b'-', _, _) => (TokenKind::Minus, 1),
+            (b'*', _, _) => (TokenKind::Star, 1),
+            (b'/', _, _) => (TokenKind::Slash, 1),
+            (b'%', _, _) => (TokenKind::Percent, 1),
+            (b'=', _, _) => (TokenKind::Eq, 1),
+            (b'<', _, _) => (TokenKind::Lt, 1),
+            (b'>', _, _) => (TokenKind::Gt, 1),
+            (b'!', _, _) => (TokenKind::Bang, 1),
+            (b'&', _, _) => (TokenKind::Amp, 1),
+            (b'|', _, _) => (TokenKind::Pipe, 1),
+            (b'^', _, _) => (TokenKind::Caret, 1),
+            (b'~', _, _) => (TokenKind::Tilde, 1),
+            _ => {
+                let other = self
+                    .advance()
+                    .ok_or_else(|| EcmaError::SyntaxError("Unexpected EOF".into()))?;
                 return Err(EcmaError::SyntaxError(format!(
                     "Unexpected character '{other}' at {}:{}",
                     self.line, self.col
                 )));
             }
         };
+        self.pos = p + len;
+        self.col += len as u32;
         Ok(tok)
     }
 }

@@ -973,13 +973,34 @@ impl<'a> Parser<'a> {
         self.in_class_field_init = in_class_field_init;
     }
 
-    #[inline]
-    pub(super) fn next_from_lexer(&mut self) -> Token<'a> {
+    #[cold]
+    #[inline(never)]
+    fn next_from_lexer_extra(&mut self) -> Option<Token<'a>> {
         if let Some(extra) = self.extra_tokens.as_mut() {
             if let Some(tok) = extra.pop_front() {
-                return tok;
+                return Some(tok);
             }
             self.extra_tokens = None;
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_lex_error(&mut self, e: EcmaError) -> Token<'a> {
+        if self.pending_lex_error.is_none() {
+            self.pending_lex_error = Some(e);
+        }
+        self.lex_eof = true;
+        Token::eof()
+    }
+
+    #[inline(always)]
+    pub(super) fn next_from_lexer(&mut self) -> Token<'a> {
+        if self.extra_tokens.is_some()
+            && let Some(tok) = self.next_from_lexer_extra()
+        {
+            return tok;
         }
         if self.lex_eof {
             return Token::eof();
@@ -991,13 +1012,7 @@ impl<'a> Parser<'a> {
                 }
                 tok
             }
-            Err(e) => {
-                if self.pending_lex_error.is_none() {
-                    self.pending_lex_error = Some(e);
-                }
-                self.lex_eof = true;
-                Token::eof()
-            }
+            Err(e) => self.handle_lex_error(e),
         }
     }
 
@@ -1761,16 +1776,18 @@ impl<'a> Parser<'a> {
         } else {
             validate_script_redeclarations(&body)?;
         }
-        let mut private_scopes = Vec::new();
-        if !outer_private_names.is_empty() {
-            private_scopes.push(
-                outer_private_names
-                    .iter()
-                    .map(|p| p.name.as_str())
-                    .collect(),
-            );
+        if !body.is_empty() && self.lexer.src().as_bytes().contains(&b'#') {
+            let mut private_scopes = Vec::new();
+            if !outer_private_names.is_empty() {
+                private_scopes.push(
+                    outer_private_names
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect(),
+                );
+            }
+            validate_private_names_stmts(&body, &mut private_scopes)?;
         }
-        validate_private_names_stmts(&body, &mut private_scopes)?;
         Ok(Program { body, is_module })
     }
 
@@ -1941,12 +1958,18 @@ impl<'a> Parser<'a> {
         u32::try_from(start.saturating_add(trimmed.len()).min(src.len())).unwrap_or(u32::MAX)
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn take_peeked(&mut self) -> Token<'a> {
+        self.peeked.take().unwrap_or_else(|| self.next_from_lexer())
+    }
+
+    #[inline(always)]
     pub(super) fn advance(&mut self) -> &TokenKind<'a> {
         self.step_count += 1;
         let tok = self.cur;
-        self.cur = if let Some(t) = self.peeked.take() {
-            t
+        self.cur = if self.peeked.is_some() {
+            self.take_peeked()
         } else {
             self.next_from_lexer()
         };
@@ -1960,6 +1983,7 @@ impl<'a> Parser<'a> {
         &self.last_tok.kind
     }
 
+    #[inline(always)]
     pub(super) fn eat(&mut self, expected: &TokenKind<'_>) -> bool {
         if self.peek() == expected {
             self.advance();

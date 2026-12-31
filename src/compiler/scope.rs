@@ -708,10 +708,107 @@ impl FuncState {
         self.pc_offsets.push((pc, offset));
     }
 
-    pub(super) fn finish(mut self, finished: &[FunctionProto]) -> FunctionProto {
-        let open_scopes = self.scopes.clone();
-        for scope in &open_scopes {
-            self.patch_ctx_slots(scope);
+    /// Resets this `FuncState` for reuse when compiling a lazy function body,
+    /// preserving allocated scratch buffers while clearing every field.
+    pub(super) fn reset_for_lazy(
+        &mut self,
+        name: &Option<String>,
+        is_arrow: bool,
+        is_strict: bool,
+    ) {
+        self.name.clone_from(name);
+        self.param_count = 0;
+        self.has_rest = false;
+        self.is_script = false;
+        self.is_async = false;
+        self.is_generator = false;
+        self.is_arrow = is_arrow;
+        self.is_strict = is_strict;
+        self.arguments_reg = None;
+        self.unescaped_arguments = false;
+        self.rest_forward_param = None;
+        self.code.clear();
+        self.constants.clear();
+        self.const_map.clear();
+        self.ics.clear();
+        self.call_ics.clear();
+        self.template_sites.clear();
+        self.cur_byte_offset = u32::MAX;
+        self.pc_offsets.clear();
+        self.locals.clear();
+        self.reg_to_local.clear();
+        self.prebound.clear();
+        self.scope_depth = 0;
+        if let Some(root) = self.scopes.first_mut() {
+            root.id = 0;
+            root.ctx_push_pc = None;
+            root.ctx_slots = 0;
+            root.local_start = 0;
+            root.local_watermark = 0;
+            if let Some(map) = root.local_map.as_mut() {
+                map.clear();
+            }
+            self.scopes.truncate(1);
+        } else {
+            self.scopes.push(ScopeFrame {
+                id: 0,
+                ctx_push_pc: None,
+                ctx_slots: 0,
+                local_start: 0,
+                local_watermark: 0,
+                local_map: None,
+            });
+        }
+        self.next_scope_id = 1;
+        self.next_decl_id = 0;
+        self.capture_plan.decls.clear();
+        self.capture_plan.scopes.clear();
+        self.capture_plan.eval_params = false;
+        self.capture_plan.eval_body = false;
+        self.decl_scopes.clear();
+        self.discovered_captures.clear();
+        self.object_scopes.clear();
+        self.outer_with_depth = 0;
+        self.eval_scope = None;
+        self.body_eval_scope = None;
+        self.in_params = false;
+        self.found_eval_params = false;
+        self.found_eval_body = false;
+        self.next_reg = 0;
+        self.max_reg = 0;
+        self.loops.clear();
+        self.try_stack.clear();
+        self.pending_labels.clear();
+        self.super_ctx = None;
+        self.is_derived_ctor = false;
+        self.uses_derived_this_box = false;
+        self.eval_allow_super_property = false;
+        self.eval_allow_super_call = false;
+        self.eval_allow_new_target = false;
+        self.eval_in_class_field_init = false;
+        self.is_static_init = false;
+        self.has_param_exprs = false;
+        self.eval_param_names.clear();
+        self.eval_envs.clear();
+        self.eval_env_key = None;
+        self.eval_var_names.clear();
+        self.eval_conflict_names.clear();
+        self.pending_instance_inits = None;
+        self.script_tdz.clear();
+        self.script_tdz_flags.clear();
+        self.script_non_deletable.clear();
+        self.annex_b_fn_ptrs.clear();
+        self.annex_b_hoisted_names.clear();
+        self.for_await_iters.clear();
+    }
+
+    pub(super) fn finish_taking(&mut self, finished: &[FunctionProto]) -> FunctionProto {
+        for i in 0..self.scopes.len() {
+            if let Some(pc) = self.scopes[i].ctx_push_pc
+                && let Some(OpCode::PushContext { slots }) = self.code.get_mut(pc)
+            {
+                *slots = self.scopes[i].ctx_slots;
+            }
         }
         let has_loop = self
             .code
@@ -735,15 +832,31 @@ impl FuncState {
         if self.unescaped_arguments {
             code_flags |= crate::bytecode::CALL_FLAG_UNESCAPED_ARGS;
         }
-        self.code.shrink_to_fit();
-        self.constants.shrink_to_fit();
-        self.ics.shrink_to_fit();
-        self.call_ics.shrink_to_fit();
-        self.template_sites.shrink_to_fit();
-        self.pc_offsets.shrink_to_fit();
+        let mut code = std::mem::take(&mut self.code);
+        let mut constants = std::mem::take(&mut self.constants);
+        let mut ics = std::mem::take(&mut self.ics);
+        let mut call_ics = std::mem::take(&mut self.call_ics);
+        let mut template_sites = std::mem::take(&mut self.template_sites);
+        let pc_offsets = if self.pc_offsets.is_empty() {
+            Box::new([]) as Box<[(u32, u32)]>
+        } else {
+            std::mem::take(&mut self.pc_offsets).into_boxed_slice()
+        };
+        #[inline]
+        fn maybe_shrink<T>(v: &mut Vec<T>) {
+            let cap = v.capacity();
+            if cap > 32 && cap > v.len().saturating_mul(2) {
+                v.shrink_to_fit();
+            }
+        }
+        maybe_shrink(&mut code);
+        maybe_shrink(&mut constants);
+        maybe_shrink(&mut ics);
+        maybe_shrink(&mut call_ics);
+        maybe_shrink(&mut template_sites);
         let mut proto = FunctionProto::default();
         proto.observes_lexical_this = observes_lexical_this;
-        proto.name = self.name;
+        proto.name = self.name.take();
         proto.param_count = self.param_count;
         proto.has_rest = self.has_rest;
         proto.reg_count = self.max_reg.max(1);
@@ -752,21 +865,25 @@ impl FuncState {
         proto.is_arrow = self.is_arrow;
         proto.is_strict = self.is_strict;
         proto.arguments_reg = self.arguments_reg;
-        proto.code = std::sync::Arc::new(self.code);
-        proto.constants = std::sync::Arc::new(self.constants);
-        proto.call_ics = self.call_ics;
-        proto.template_sites = self.template_sites;
-        proto.pc_offsets = self.pc_offsets.into_boxed_slice();
+        proto.code = std::sync::Arc::new(code);
+        proto.constants = std::sync::Arc::new(constants);
+        proto.call_ics = call_ics;
+        proto.template_sites = template_sites;
+        proto.pc_offsets = pc_offsets;
         proto.has_loop = has_loop;
         proto.eval_allow_super_property = self.eval_allow_super_property;
         proto.eval_allow_super_call = self.eval_allow_super_call;
         proto.eval_allow_new_target = self.eval_allow_new_target;
         proto.eval_in_class_field_init = self.eval_in_class_field_init;
-        proto.eval_envs = self.eval_envs;
+        proto.eval_envs = std::mem::take(&mut self.eval_envs);
         proto.call_flags = code_flags;
-        proto.set_ics(self.ics);
+        proto.set_ics(ics);
         proto.sync_call_flags();
         proto
+    }
+
+    pub(super) fn finish(mut self, finished: &[FunctionProto]) -> FunctionProto {
+        self.finish_taking(finished)
     }
 }
 

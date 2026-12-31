@@ -3754,13 +3754,12 @@ impl Vm {
         }) else {
             return Ok(());
         };
-        let (src_arc, origin_arc) = self
-            .protos
-            .get(proto_id as usize)
-            .map(|p| (p.source_arc.clone(), p.script_origin.clone()))
-            .unwrap_or((None, None));
-        let (mut compiled, mut nested) =
-            match Compiler::compile_lazy_body(&lazy, src_arc.as_deref()) {
+        let (mut compiled, mut nested) = {
+            let src_arc = self
+                .protos
+                .get(proto_id as usize)
+                .and_then(|p| p.source_arc.as_ref());
+            match Compiler::compile_lazy_body(&lazy, src_arc) {
                 Ok(out) => out,
                 Err(err) => {
                     if let Some(slot) = self.protos.get_mut(proto_id as usize) {
@@ -3769,14 +3768,15 @@ impl Vm {
                     }
                     return Err(err);
                 }
-            };
-        let has_nested = !nested.is_empty();
-        if has_nested {
-            if let Some(src_arc) = src_arc {
-                FunctionProto::attach_source_arc(&mut nested, &src_arc);
             }
-            if let Some(origin_arc) = origin_arc {
-                FunctionProto::attach_origin(&mut nested, &origin_arc);
+        };
+        let has_nested = !nested.is_empty();
+        if has_nested && let Some(slot) = self.protos.get(proto_id as usize) {
+            if let Some(src_arc) = &slot.source_arc {
+                FunctionProto::attach_source_arc(&mut nested, src_arc);
+            }
+            if let Some(origin_arc) = &slot.script_origin {
+                FunctionProto::attach_origin(&mut nested, origin_arc);
             }
         }
         let remap_nested = if has_nested {
@@ -3872,7 +3872,10 @@ impl Vm {
     pub(crate) fn format_caller_eval_origin(&self) -> Option<Arc<str>> {
         let frame = self.frames.last()?;
         let proto = self.protos.get(frame.proto_id as usize)?;
-        let caller_name = proto.name.as_deref().unwrap_or("<anonymous>");
+        let caller_name = match proto.name.as_deref() {
+            None | Some("") | Some("<script>") => "<anonymous>",
+            Some(n) => n,
+        };
         let pc = u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(0);
         let url = proto
             .script_origin
