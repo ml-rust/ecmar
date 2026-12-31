@@ -4911,13 +4911,13 @@ fn arr_to_spliced(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<Js
 }
 
 #[inline(always)]
-fn sort_cmp_is_gt(vm: &Vm, res: JsValue) -> bool {
+fn sort_cmp_is_gt(vm: &mut Vm, res: JsValue) -> EcmaResult<bool> {
     if let Some(i) = res.as_int() {
-        i > 0
+        Ok(i > 0)
     } else if let Some(n) = res.as_f64() {
-        n > 0.0
+        Ok(n > 0.0)
     } else {
-        vm.to_number(res) > 0.0
+        Ok(to_number_checked(vm, res)? > 0.0)
     }
 }
 
@@ -4961,7 +4961,7 @@ fn merge_sort_with_cmp(
                     slice[mid],
                     key,
                 )?;
-                if sort_cmp_is_gt(vm, res) {
+                if sort_cmp_is_gt(vm, res)? {
                     hi = mid;
                 } else {
                     lo = mid + 1;
@@ -5003,7 +5003,7 @@ fn merge_sort_with_cmp(
             slice[i],
             slice[j],
         )?;
-        if sort_cmp_is_gt(vm, res) {
+        if sort_cmp_is_gt(vm, res)? {
             scratch[k] = slice[j];
             j += 1;
         } else {

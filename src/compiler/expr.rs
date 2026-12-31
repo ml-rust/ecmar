@@ -350,10 +350,6 @@ impl Compiler {
     }
 
     pub(super) fn emit_read_ident(&mut self, name: &str, dst: u16) -> EcmaResult<()> {
-        if name == "undefined" {
-            self.cur_mut()?.emit(OpCode::LoadUndef { dst });
-            return Ok(());
-        }
         if let Some(max_depth) = self.with_check_depth(name) {
             let hit_reg = self.alloc_temp()?;
             let obj_reg = self.alloc_temp()?;
@@ -456,6 +452,10 @@ impl Compiler {
                     ic_idx,
                 });
             }
+            return Ok(());
+        }
+        if name == "undefined" {
+            self.cur_mut()?.emit(OpCode::LoadUndef { dst });
             return Ok(());
         }
         let name_idx = self.cur_mut()?.add_string_const(name)?;
@@ -3163,10 +3163,7 @@ impl Compiler {
                     if self.cur()?.rest_forward_param.as_deref() == Some(r.as_str())
             );
         match callee {
-            Expr::Ident(name)
-                if name != "undefined"
-                    && let Some(max_depth) = self.with_check_depth(name) =>
-            {
+            Expr::Ident(name) if let Some(max_depth) = self.with_check_depth(name) => {
                 let hit_reg = self.alloc_temp()?;
                 let this_reg = self.alloc_temp()?;
                 let fn_reg = self.alloc_temp()?;
@@ -4231,7 +4228,6 @@ impl Compiler {
                 self.compile_expr(base, cur_reg)?;
             }
         } else if let Expr::Ident(name) = base
-            && name != "undefined"
             && let Some(max_depth) = self.with_check_depth(name)
             && let Some(Expr::Call { args, optional, .. }) = links.first()
         {

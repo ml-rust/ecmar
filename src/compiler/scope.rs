@@ -273,7 +273,9 @@ pub(super) struct FuncState {
     /// is active inside the current frame.
     pub(super) outer_with_depth: u32,
     /// Index in `object_scopes` of the variables that `eval` declares in this function.
-    eval_scope: Option<usize>,
+    pub(super) eval_scope: Option<usize>,
+    /// Index in `object_scopes` of the body's `EvalVars` scope (distinct from parameter `eval`).
+    pub(super) body_eval_scope: Option<usize>,
     /// True while compiling the parameter list.
     pub(super) in_params: bool,
     /// Direct `eval` calls found in this pass that need an `EvalVars` the plan lacks.
@@ -301,6 +303,8 @@ pub(super) struct FuncState {
     pub(super) eval_in_class_field_init: bool,
     /// True while compiling a class `<static_init>` body executed synchronously during class definition.
     pub(super) is_static_init: bool,
+    /// Whether the parameter list contains expressions (defaults or computed keys).
+    pub(super) has_param_exprs: bool,
     /// Names bound by the parameters, if the parameter list is not simple.
     pub(super) eval_param_names: Vec<String>,
     /// Environment of each direct `eval` call emitted so far, as `(pc, env)`.
@@ -380,6 +384,7 @@ impl FuncState {
             object_scopes: Vec::new(),
             outer_with_depth: 0,
             eval_scope: None,
+            body_eval_scope: None,
             in_params: false,
             found_eval_params: false,
             found_eval_body: false,
@@ -396,6 +401,7 @@ impl FuncState {
             eval_allow_new_target: false,
             eval_in_class_field_init: false,
             is_static_init: false,
+            has_param_exprs: false,
             eval_param_names: Vec::new(),
             eval_envs: Vec::new(),
             eval_env_key: None,
@@ -522,10 +528,19 @@ impl FuncState {
 
     /// Returns the number of object scopes outside the scope of `local`.
     fn local_with_level(&self, local: &Local) -> u32 {
-        // The function's own variables are inside the variables that `eval` declares, even if
-        // their declaration was compiled before those, or inside a `with` statement.
+        // When the parameter list contains expressions, parameters live outside the
+        // body's `EvalVars` scope (but inside any parameter-list `EvalVars` scope), so
+        // only body `eval` declarations shadow them.
         if local.depth == 0 {
-            self.outer_with_depth
+            if self.has_param_exprs
+                && self.eval_param_names.contains(&local.name)
+                && let Some(lvl) = self.body_eval_scope
+                && local.with_level as usize <= lvl
+            {
+                lvl as u32
+            } else {
+                self.outer_with_depth
+            }
         } else {
             local.with_level
         }
@@ -988,8 +1003,13 @@ impl Compiler {
             compiler.predeclare_script_non_deletable(prog_body);
             compiler.init_script_tdz_flags()?;
             if !is_strict {
-                let empty_params = HashSet::new();
-                let (ptrs, names) = collect_annex_b_hoisted_fns(prog_body, &empty_params);
+                let blocked: HashSet<&str> = compiler
+                    .funcs
+                    .last()
+                    .filter(|_| is_eval)
+                    .map(|s| s.eval_conflict_names.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                let (ptrs, names) = collect_annex_b_hoisted_fns(prog_body, &blocked);
                 if let Some(state) = compiler.funcs.last_mut() {
                     if !is_eval {
                         state.script_non_deletable.extend(names.iter().cloned());
@@ -1353,6 +1373,14 @@ impl Compiler {
         }
         self.bump_steps(steps);
         Ok(reg)
+    }
+
+    pub(super) fn mark_local_lexical(&mut self, reg: u16) {
+        if let Some(state) = self.funcs.last_mut()
+            && let Some(local) = state.local_for_reg_mut(reg)
+        {
+            local.lexical = true;
+        }
     }
 
     pub(super) fn set_local_tdz(&mut self, reg: u16, is_tdz: bool) {
@@ -1919,7 +1947,11 @@ impl Compiler {
                 let local = &state.locals[pos];
                 let is_param = frame_idx == caller_idx
                     && local.depth == 0
-                    && state.eval_param_names.contains(&local.name);
+                    && state.eval_param_names.contains(&local.name)
+                    && (state.in_params
+                        || state
+                            .eval_scope
+                            .is_none_or(|lvl| local.with_level as usize <= lvl));
                 // Variables declared in the parameter list are outside the scope of the
                 // parameters and of `arguments`.
                 if frame_idx == caller_idx
@@ -1943,7 +1975,11 @@ impl Compiler {
                         complete = false;
                         continue;
                     }
-                    if !state.in_params && (is_param || !local.lexical) && !local.is_const {
+                    if !state.in_params
+                        && !(is_param && state.has_param_exprs)
+                        && !local.lexical
+                        && !local.is_const
+                    {
                         var_names.push(local.name.clone());
                     }
                 }

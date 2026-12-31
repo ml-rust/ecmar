@@ -4044,78 +4044,6 @@ impl Vm {
         true
     }
 
-    /// Rewrites simple `var x [= init]` statements inside a strict-eval block
-    /// into assignments targeting the hoisted `let x;` bindings.
-    fn rewrite_simple_eval_vars(stmts: &mut [crate::ast::Stmt]) {
-        use crate::ast::{AssignOp, Expr, Pattern, Stmt, VarKind};
-        for stmt in stmts {
-            match stmt {
-                Stmt::VarDecl {
-                    kind: VarKind::Var,
-                    pattern: Pattern::Ident(_),
-                    ..
-                } => {
-                    let prev = std::mem::replace(stmt, Stmt::Empty);
-                    if let Stmt::VarDecl {
-                        pattern: Pattern::Ident(name),
-                        init: Some(value),
-                        ..
-                    } = prev
-                    {
-                        *stmt = Stmt::Expr(Expr::Assign {
-                            op: AssignOp::Assign,
-                            target: Box::new(Expr::Ident(name)),
-                            value,
-                        });
-                    }
-                }
-                Stmt::VarDeclList(decls) | Stmt::Block(decls) => {
-                    Self::rewrite_simple_eval_vars(decls);
-                }
-                Stmt::If {
-                    then_branch,
-                    else_branch,
-                    ..
-                } => {
-                    Self::rewrite_simple_eval_vars(std::slice::from_mut(then_branch.as_mut()));
-                    if let Some(els) = else_branch {
-                        Self::rewrite_simple_eval_vars(std::slice::from_mut(els.as_mut()));
-                    }
-                }
-                Stmt::While { body, .. }
-                | Stmt::DoWhile { body, .. }
-                | Stmt::Labeled { body, .. }
-                | Stmt::With { body, .. } => {
-                    Self::rewrite_simple_eval_vars(std::slice::from_mut(body.as_mut()));
-                }
-                Stmt::For(f) => {
-                    Self::rewrite_simple_eval_vars(std::slice::from_mut(f.body.as_mut()));
-                }
-                Stmt::ForIn(fi) => {
-                    Self::rewrite_simple_eval_vars(std::slice::from_mut(fi.body.as_mut()));
-                }
-                Stmt::ForOf(fo) => {
-                    Self::rewrite_simple_eval_vars(std::slice::from_mut(fo.body.as_mut()));
-                }
-                Stmt::Switch(sw) => {
-                    for case in &mut sw.cases {
-                        Self::rewrite_simple_eval_vars(&mut case.body);
-                    }
-                }
-                Stmt::Try(try_stmt) => {
-                    Self::rewrite_simple_eval_vars(&mut try_stmt.block);
-                    if let Some(catch_body) = &mut try_stmt.catch_body {
-                        Self::rewrite_simple_eval_vars(catch_body);
-                    }
-                    if let Some(finally_body) = &mut try_stmt.finally_body {
-                        Self::rewrite_simple_eval_vars(finally_body);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
     /// Wraps a strict `eval` script body in a fresh block with hoisted `let`
     /// bindings for any simple `var` declarations so neither `var` nor
     /// `function` declarations leak into the caller or global environment.
@@ -4159,7 +4087,6 @@ impl Vm {
         }
         let mut block_body = program.body.split_off(split);
         if !var_names.is_empty() {
-            Self::rewrite_simple_eval_vars(&mut block_body);
             let mut hoisted = Vec::with_capacity(var_names.len() + block_body.len());
             for name in var_names {
                 hoisted.push(Stmt::VarDecl {

@@ -84,6 +84,37 @@ fn stmts_have_hoisted_var_name(stmts: &[Stmt], name: &str) -> bool {
     stmts.iter().any(|s| stmt_has_hoisted_var_name(s, name))
 }
 
+fn stmts_have_hoisted_var_or_fn_name(stmts: &[Stmt], name: &str) -> bool {
+    stmts.iter().any(|s| {
+        matches!(s, Stmt::Function(f) if f.name.as_deref() == Some(name))
+            || stmt_has_hoisted_var_name(s, name)
+    })
+}
+
+fn pattern_has_expr(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Ident(_) => false,
+        Pattern::Array(elems) => elems.iter().any(|elem| {
+            elem.default.is_some() || elem.pattern.as_ref().is_some_and(pattern_has_expr)
+        }),
+        Pattern::Object(props) => props.iter().any(|prop| match prop {
+            crate::ast::ObjectPatProp::Key {
+                computed,
+                pattern,
+                default,
+                ..
+            } => *computed || default.is_some() || pattern_has_expr(pattern),
+            crate::ast::ObjectPatProp::Rest(_) => false,
+        }),
+    }
+}
+
+fn params_have_exprs(params: &[Param]) -> bool {
+    params
+        .iter()
+        .any(|p| p.default.is_some() || p.is_rest || pattern_has_expr(&p.pattern))
+}
+
 fn stmt_has_hoisted_var_name(stmt: &Stmt, name: &str) -> bool {
     match stmt {
         Stmt::VarDecl {
@@ -1973,8 +2004,12 @@ impl Compiler {
         init: Option<&crate::ast::Expr>,
     ) -> EcmaResult<()> {
         if let Pattern::Ident(name) = pattern {
-            let is_script_global =
-                self.cur()?.is_script && (kind == VarKind::Var || self.cur()?.scope_depth == 0);
+            let frame_idx = self.funcs.len().saturating_sub(1);
+            let is_script_global = self.cur()?.is_script
+                && (kind == VarKind::Var || self.cur()?.scope_depth == 0)
+                && !(self.cur()?.is_strict
+                    && kind == VarKind::Var
+                    && self.resolve_local_at(frame_idx, name).is_some());
             if is_script_global {
                 if kind == VarKind::Var && init.is_none() {
                     return Ok(());
@@ -2131,10 +2166,8 @@ impl Compiler {
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 self.emit_sync_local(reg)?;
             }
-            if matches!(
-                kind,
-                VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
-            ) {
+            if is_lexical_kind {
+                self.mark_local_lexical(reg);
                 self.set_local_tdz(reg, false);
             }
             if self.is_module && self.funcs.len() == 1 && self.cur()?.scope_depth == 0 {
@@ -2162,7 +2195,38 @@ impl Compiler {
         }
         bind_res?;
         if is_lexical {
+            let mut names = std::collections::HashSet::new();
+            super::scope::collect_pattern_bound_names_ref(pattern, &mut names);
+            for name in names {
+                if let Some((r, _)) = self.lookup_local_in_scope(name) {
+                    self.mark_local_lexical(r);
+                }
+            }
             self.clear_pattern_tdz(pattern);
+        }
+        Ok(())
+    }
+
+    /// Creates body-scope bindings shadowing any parameter whose name also appears as a
+    /// hoisted body `var` or top-level `function` declaration (ES §10.2.11).
+    fn emit_body_param_shadows(&mut self, params: &[Param], body_stmts: &[Stmt]) -> EcmaResult<()> {
+        let mut param_names = std::collections::HashSet::new();
+        for p in params {
+            super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
+        }
+        for name in param_names {
+            if !stmts_have_hoisted_var_or_fn_name(body_stmts, name) {
+                continue;
+            }
+            if let Some((param_reg, _)) = self.lookup_local_in_scope(name) {
+                let body_reg = self.declare_local(name, false)?;
+                self.emit_load_local(param_reg)?;
+                self.cur_mut()?.emit(OpCode::Move {
+                    dst: body_reg,
+                    src: param_reg,
+                });
+                self.emit_sync_local(body_reg)?;
+            }
         }
         Ok(())
     }
@@ -2876,6 +2940,7 @@ impl Compiler {
             state.eval_allow_new_target = eval_allow_new_target;
             state.eval_in_class_field_init = eval_in_class_field_init;
             state.is_static_init = func.name.as_deref() == Some("<static_init>");
+            state.has_param_exprs = params_have_exprs(&func.params);
             state.eval_param_names = eval_param_names.clone();
             state.outer_with_depth = outer_scopes.len() as u32;
             state.object_scopes.clone_from(&outer_scopes);
@@ -3140,7 +3205,7 @@ impl Compiler {
                 let args_reg = self.declare_local("arguments", false)?;
                 self.cur_mut()?.arguments_reg = Some(args_reg);
                 self.emit_sync_local(args_reg)?;
-                if !is_strict {
+                if !is_strict && !has_param_inits {
                     let param_regs: Vec<u16> = param_inits.iter().map(|&(r, _, _, _)| r).collect();
                     self.emit_mapped_arguments_links(&func.params, &param_regs, args_reg)?;
                 }
@@ -3239,6 +3304,8 @@ impl Compiler {
 
         if self.cur()?.capture_plan.eval_body {
             self.emit_push_eval_scope()?;
+            let lvl = self.cur()?.eval_scope;
+            self.cur_mut()?.body_eval_scope = lvl;
         }
 
         let desugared_body = desugar_using_stmts(&func.body);
@@ -3266,6 +3333,9 @@ impl Compiler {
                 src: param_args_reg,
             });
             self.emit_sync_local(body_args_reg)?;
+        }
+        if self.cur()?.has_param_exprs {
+            self.emit_body_param_shadows(&func.params, body_stmts)?;
         }
         self.predeclare_hoisted_vars(body_stmts)?;
         self.predeclare_bindings(body_stmts)?;
@@ -3659,6 +3729,17 @@ impl Compiler {
             );
             state.param_count = params.iter().filter(|p| !p.is_rest).count() as u16;
             state.has_rest = params.last().is_some_and(|p| p.is_rest);
+            let eval_has_non_simple_params = params.iter().any(|p| {
+                p.default.is_some() || p.is_rest || !matches!(p.pattern, Pattern::Ident(_))
+            });
+            if eval_has_non_simple_params {
+                let mut refs = std::collections::HashSet::new();
+                for p in params {
+                    super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut refs);
+                }
+                state.eval_param_names = refs.into_iter().map(str::to_owned).collect();
+            }
+            state.has_param_exprs = params_have_exprs(params);
             if state.has_rest {
                 let param_shadows_arguments = params
                     .iter()
@@ -3745,7 +3826,7 @@ impl Compiler {
                 let args_reg = self.declare_local("arguments", false)?;
                 self.cur_mut()?.arguments_reg = Some(args_reg);
                 self.emit_sync_local(args_reg)?;
-                if !lazy.is_strict {
+                if !lazy.is_strict && !has_param_inits {
                     let param_regs: Vec<u16> = param_inits.iter().map(|&(r, _, _, _)| r).collect();
                     self.emit_mapped_arguments_links(params, &param_regs, args_reg)?;
                 }
@@ -3756,6 +3837,7 @@ impl Compiler {
             self.emit_push_eval_scope()?;
         }
         if has_param_inits {
+            self.cur_mut()?.in_params = true;
             for &(reg, _, _, _) in &param_inits {
                 self.set_local_tdz(reg, true);
             }
@@ -3769,9 +3851,12 @@ impl Compiler {
                 }
                 self.set_local_tdz(reg, false);
             }
+            self.cur_mut()?.in_params = false;
         }
         if self.cur()?.capture_plan.eval_body {
             self.emit_push_eval_scope()?;
+            let lvl = self.cur()?.eval_scope;
+            self.cur_mut()?.body_eval_scope = lvl;
         }
 
         let desugared_body = desugar_using_stmts(body);
@@ -3813,6 +3898,9 @@ impl Compiler {
                 src: param_args_reg,
             });
             self.emit_sync_local(body_args_reg)?;
+        }
+        if self.cur()?.has_param_exprs {
+            self.emit_body_param_shadows(params, body_stmts)?;
         }
         self.predeclare_hoisted_vars(body_stmts)?;
         self.predeclare_bindings(body_stmts)?;
