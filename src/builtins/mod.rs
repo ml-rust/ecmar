@@ -42,7 +42,10 @@ pub(crate) use date_symbol_regex::{
 };
 #[cfg(feature = "jit")]
 pub(crate) use date_symbol_regex::{regexp_exec, regexp_test};
-pub(crate) use error_builtins::{alloc_error_object, format_error_object};
+pub(crate) use error_builtins::{
+    CapturedFrames, alloc_error_object, alloc_error_object_from_vm_error, capture_stack_frames_now,
+    format_error_object,
+};
 pub(crate) use eval_fn::{body_has_use_strict, global_eval};
 pub(crate) use generator::{gen_next, make_iter_result};
 /// Installs all standard ECMAScript built-in constructors, prototypes, and globals.

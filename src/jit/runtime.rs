@@ -5225,27 +5225,39 @@ pub extern "C" fn jit_resume_child_in_place(
                 })
             });
             if let Some(top) = top_match {
-                let (omit_try_ops, child_used_opt) = vm
+                let (omit_try_ops, child_used_opt, child_is_baseline) = vm
                     .jit_table
                     .get(child_proto_id as usize)
                     .and_then(Option::as_ref)
-                    .and_then(|e| e.compiled.as_ref())
-                    .map_or((false, false), |c| (c.omit_try_ops(), c.used_opt()));
+                    .map_or((false, false, false), |e| {
+                        let (omit, opt) = e
+                            .compiled
+                            .as_ref()
+                            .map_or((false, false), |c| (c.omit_try_ops(), c.used_opt()));
+                        (omit, opt, e.tier == crate::vm::JitCodeTier::Baseline)
+                    });
+                // SAFETY: `ctx` is valid and exclusively accessed.
+                let child_resume_pc = unsafe { (*ctx).resume_pc };
+                let at_pop_try = vm
+                    .protos
+                    .get(child_proto_id as usize)
+                    .and_then(|p| p.code.get(child_resume_pc as usize))
+                    .is_some_and(|op| matches!(op, crate::bytecode::OpCode::PopTry));
+                let throw_pc = if child_is_baseline || (child_used_opt && !at_pop_try) {
+                    child_resume_pc
+                } else {
+                    child_resume_pc.saturating_sub(1)
+                };
+                if let Some(f) = vm.frames.get_mut(top) {
+                    f.ip = throw_pc.saturating_add(1) as usize;
+                }
                 if omit_try_ops {
-                    // SAFETY: `ctx` is valid and exclusively accessed.
-                    let child_resume_pc = unsafe { (*ctx).resume_pc };
-                    let at_pop_try = vm
-                        .protos
-                        .get(child_proto_id as usize)
-                        .and_then(|p| p.code.get(child_resume_pc as usize))
-                        .is_some_and(|op| matches!(op, crate::bytecode::OpCode::PopTry));
-                    let throw_pc = if child_used_opt && !at_pop_try {
-                        child_resume_pc
-                    } else {
-                        child_resume_pc.saturating_sub(1)
-                    };
                     vm.sync_omitted_try_stack(top, child_proto_id, throw_pc);
                 }
+            }
+            // SAFETY: `ctx` is valid and exclusively accessed; capture before `top_match` is released.
+            if let Some(err) = unsafe { (*ctx).pending_error.as_ref() } {
+                vm.record_error_frames_if_needed(err);
             }
             if let Some(top) = top_match
                 && vm
@@ -6818,11 +6830,13 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
 /// call (including re-entrant execution inside `execute_raw`). This holds while
 /// `Vm::jit_ctx_depth > 0` because every site that replaces or drops a
 /// `CompiledNativeFn` pushes the old `Arc` into `Vm::jit_retired_code`.
+pub(crate) type ExecCompiledRawResult = (crate::jit::JitOutcome, u32, u32, Option<Vec<(u32, u32)>>);
+
 #[inline(always)]
 pub(crate) fn exec_compiled_raw(
     compiled_ptr: *const crate::jit::CompiledNativeFn,
     ctx: *mut JitContext,
-) -> (crate::jit::JitOutcome, u32, u32, Option<Vec<u32>>) {
+) -> ExecCompiledRawResult {
     // SAFETY: Caller guarantees `compiled_ptr` stays alive via `Vm::jit_retired_code`
     // while `Vm::jit_ctx_depth > 0` across `execute_raw` and the deopt lookup below.
     let prev_compiled = if ctx.is_null() {
@@ -6858,7 +6872,12 @@ pub(crate) fn exec_compiled_raw(
                 let inlined = if matches!(outcome, crate::jit::JitOutcome::Error { .. })
                     && site.frames.len() > 1
                 {
-                    Some(site.frames[1..].iter().map(|df| df.proto_id).collect())
+                    Some(
+                        site.frames[1..]
+                            .iter()
+                            .map(|df| (df.proto_id, df.resume_pc))
+                            .collect(),
+                    )
                 } else {
                     None
                 };

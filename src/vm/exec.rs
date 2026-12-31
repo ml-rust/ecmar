@@ -7,8 +7,8 @@ use crate::heap::{GeneratorState, HeapObject};
 use crate::tier1::optimize_proto;
 use crate::value::{Handle, HeapKind, JsValue};
 use crate::vm::state::{
-    FRAME_ASYNC, FRAME_DERIVED_CTOR, FRAME_GENERATOR, Frame, FrameExit, NativeCallable, TryHandler,
-    Vm,
+    FRAME_ASYNC, FRAME_DERIVED_CTOR, FRAME_GENERATOR, Frame, FrameExit, NativeCallable,
+    PendingErrorFrames, TryHandler, Vm,
 };
 
 /// Hoisted per-frame dispatch state for `run_frame_loop_inner`.
@@ -3944,6 +3944,7 @@ impl Vm {
                 }
             };
             self.frames[frame_idx].ip = ip;
+            self.record_error_frames_if_needed(&err);
             frame_idx = self.unwind_to_handler(entry_idx, frame_idx, &err)?;
             load_cursor!(frame_idx, return Err(err));
         }
@@ -4121,24 +4122,31 @@ impl Vm {
                     | EcmaError::Host { .. }
             )
         {
+            self.pending_error_frames = PendingErrorFrames::None;
             return Ok(val);
         }
         match err {
-            EcmaError::Thrown(m) => self.heap.alloc_string(m.clone()),
+            EcmaError::Thrown(m) => {
+                self.pending_error_frames = PendingErrorFrames::None;
+                self.heap.alloc_string(m.clone())
+            }
             EcmaError::TypeError(m) => {
-                crate::builtins::alloc_error_object(self, "TypeError", m, None)
+                crate::builtins::alloc_error_object_from_vm_error(self, "TypeError", m)
             }
             EcmaError::ReferenceError(m) => {
-                crate::builtins::alloc_error_object(self, "ReferenceError", m, None)
+                crate::builtins::alloc_error_object_from_vm_error(self, "ReferenceError", m)
             }
             EcmaError::RangeError(m) => {
-                crate::builtins::alloc_error_object(self, "RangeError", m, None)
+                crate::builtins::alloc_error_object_from_vm_error(self, "RangeError", m)
             }
             EcmaError::SyntaxError(m) => {
-                crate::builtins::alloc_error_object(self, "SyntaxError", m, None)
+                crate::builtins::alloc_error_object_from_vm_error(self, "SyntaxError", m)
             }
             EcmaError::Host { name, message } => self.host_error_to_js_value(name, message),
-            other => self.heap.alloc_string(other.to_string()),
+            other => {
+                self.pending_error_frames = PendingErrorFrames::None;
+                self.heap.alloc_string(other.to_string())
+            }
         }
     }
 

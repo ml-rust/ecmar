@@ -3089,6 +3089,16 @@ impl Vm {
                             if let Some(f) = self.frames.get_mut(frame_idx) {
                                 f.ip = effective_pc as usize;
                             }
+                            if let crate::vm::state::PendingErrorFrames::Captured(Some(
+                                ref mut frames,
+                            )) = self.pending_error_frames
+                            {
+                                frames.patch_frame_pc(
+                                    frame_idx as u32,
+                                    effective_pc.saturating_sub(1),
+                                );
+                            }
+                            self.record_error_frames_if_needed(&err);
                             if self.handle_exception(frame_idx, &err)? {
                                 self.run_frame_loop(frame_idx)
                             } else {
@@ -7931,18 +7941,25 @@ impl Vm {
                 }
             }
             crate::jit::JitOutcome::Error { resume_pc } => {
+                let throw_pc = if compiled.used_opt() {
+                    resume_pc
+                } else {
+                    resume_pc.saturating_sub(1)
+                };
                 if compiled.omit_try_ops() {
-                    let throw_pc = if compiled.used_opt() {
-                        resume_pc
-                    } else {
-                        resume_pc.saturating_sub(1)
-                    };
                     self.sync_omitted_try_stack(frame_idx, proto_id, throw_pc);
                 }
-                restore_frame(self, resume_pc);
+                restore_frame(self, throw_pc.saturating_add(1));
                 let err = ctx_pending_error
                     .take()
                     .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
+                if let crate::vm::state::PendingErrorFrames::Captured(Some(ref mut frames)) =
+                    self.pending_error_frames
+                {
+                    frames.patch_frame_pc(frame_idx as u32, throw_pc);
+                }
+                self.record_error_frames_if_needed(&err);
+                restore_frame(self, resume_pc);
                 OsrOutcome::Error(err)
             }
             crate::jit::JitOutcome::Bailout { resume_pc } => {
@@ -10130,25 +10147,38 @@ impl Vm {
         &mut self,
         frame_idx: usize,
         effective_pc: u32,
+        is_legacy_cranelift: bool,
         this_val: JsValue,
-        inlined_protos: Option<Vec<u32>>,
+        inlined_frames: Option<Vec<(u32, u32)>>,
         mut ctx_pending_error: Option<EcmaError>,
     ) -> EcmaResult<JsValue> {
         let err = ctx_pending_error
             .take()
             .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into()));
+        let throw_pc = if is_legacy_cranelift {
+            effective_pc.saturating_sub(1)
+        } else {
+            effective_pc
+        };
         if let Some(frame) = self.frames.get_mut(frame_idx) {
-            frame.ip = effective_pc as usize;
+            frame.ip = throw_pc.saturating_add(1) as usize;
         }
         // Push one record per inlined callee so the error's stack trace lists them.
         let saved_len = self.frames.len();
-        if let Some(protos) = inlined_protos {
-            for inlined_proto_id in protos {
+        if let Some(frames) = inlined_frames {
+            for (inlined_proto_id, inlined_pc) in frames {
                 let mut inlined = Frame::new(inlined_proto_id, self.reg_top, 0, this_val);
                 inlined.flags = crate::vm::FRAME_JIT;
+                inlined.ip = inlined_pc.saturating_add(1) as usize;
                 self.push_raw_frame(inlined);
             }
         }
+        if let crate::vm::state::PendingErrorFrames::Captured(Some(ref mut frames)) =
+            self.pending_error_frames
+        {
+            frames.patch_frame_pc(frame_idx as u32, throw_pc);
+        }
+        self.record_error_frames_if_needed(&err);
         let handled = self.handle_exception(frame_idx, &err);
         while self.frames.len() > saved_len {
             self.frames.pop();
@@ -10512,6 +10542,7 @@ impl Vm {
                 self.handle_jit_error(
                     frame_idx,
                     effective_pc,
+                    !used_opt && entry_tier != crate::vm::JitCodeTier::Baseline,
                     this_val,
                     inlined_protos,
                     ctx_pending_error,
@@ -11011,6 +11042,7 @@ impl Vm {
                 self.handle_jit_error(
                     frame_idx,
                     effective_pc,
+                    !used_opt && entry_tier != crate::vm::JitCodeTier::Baseline,
                     effective_this,
                     inlined_protos,
                     ctx_pending_error,
@@ -11564,6 +11596,7 @@ impl Vm {
                 let res = self.handle_jit_error(
                     frame_idx,
                     effective_pc,
+                    !used_opt,
                     fast.this_arg,
                     inlined_protos,
                     pending,

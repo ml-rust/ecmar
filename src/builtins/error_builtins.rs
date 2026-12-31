@@ -9,9 +9,10 @@ const INLINE_FRAMES: usize = 4;
 
 /// Compact, allocation-free snapshot of one call frame captured at `Error` creation.
 #[derive(Clone, Copy)]
-struct StackFrameRecord {
+pub(crate) struct StackFrameRecord {
     proto_id: u32,
     pc: u32,
+    frame_idx: u32,
     flags: u16,
     /// Per-function lazy eval caller captured from `vm.fn_eval_origins` for `new Function`.
     eval_caller: Option<crate::bytecode::EvalCallerInfo>,
@@ -23,6 +24,7 @@ impl StackFrameRecord {
     const EMPTY: Self = Self {
         proto_id: 0,
         pc: 0,
+        frame_idx: u32::MAX,
         flags: 0,
         eval_caller: None,
         this_val: JsValue::undefined(),
@@ -30,7 +32,7 @@ impl StackFrameRecord {
 }
 
 /// Inline-first buffer avoiding a second heap allocation for shallow stacks.
-enum CapturedFrames {
+pub(crate) enum CapturedFrames {
     Inline {
         len: u8,
         buf: [StackFrameRecord; INLINE_FRAMES],
@@ -77,6 +79,26 @@ impl CapturedFrames {
             Self::Heap(v) => v.as_slice(),
         }
     }
+
+    pub(crate) fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        for rec in self.as_slice() {
+            if rec.this_val.as_handle().is_some() {
+                visitor(rec.this_val);
+            }
+        }
+    }
+
+    pub(crate) fn patch_frame_pc(&mut self, frame_idx: u32, pc: u32) {
+        let slice = match self {
+            Self::Inline { len, buf } => &mut buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_mut_slice(),
+        };
+        for rec in slice {
+            if rec.frame_idx == frame_idx {
+                rec.pc = pc;
+            }
+        }
+    }
 }
 
 /// Lazily formatted stack trace state shared by `Error` objects and `captureStackTrace` targets.
@@ -89,11 +111,7 @@ enum ErrorStack {
 impl ErrorStack {
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         if let Self::Lazy { frames } = self {
-            for rec in frames.as_slice() {
-                if rec.this_val.as_handle().is_some() {
-                    visitor(rec.this_val);
-                }
-            }
+            frames.trace(visitor);
         }
     }
 }
@@ -222,6 +240,10 @@ fn sanitize_receiver(vm: &Vm, this_val: JsValue) -> JsValue {
     }
 }
 
+pub(crate) fn capture_stack_frames_now(vm: &Vm) -> Option<CapturedFrames> {
+    capture_stack_frames(vm, None)
+}
+
 fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<CapturedFrames> {
     let limit = read_stack_trace_limit(vm)?;
     if limit == 0 {
@@ -240,7 +262,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
 
     let mut frames = CapturedFrames::empty();
     let mut skipping = skip_until_callee.is_some();
-    for frame in vm.frames.iter().rev() {
+    for (fidx, frame) in vm.frames.iter().enumerate().rev() {
         if skipping {
             if Some(frame.callee) == skip_until_callee {
                 skipping = false;
@@ -269,6 +291,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                 frames.push(StackFrameRecord {
                     proto_id: df.proto_id,
                     pc: df.resume_pc,
+                    frame_idx: u32::MAX,
                     flags,
                     eval_caller: None,
                     this_val: JsValue::undefined(),
@@ -286,6 +309,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                 frames.push(StackFrameRecord {
                     proto_id: frame.proto_id,
                     pc: site[0].resume_pc,
+                    frame_idx: fidx as u32,
                     flags: frame.flags,
                     eval_caller,
                     this_val: sanitize_receiver(vm, frame.this_val),
@@ -304,6 +328,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
         frames.push(StackFrameRecord {
             proto_id: frame.proto_id,
             pc: u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(0),
+            frame_idx: fidx as u32,
             flags: frame.flags,
             eval_caller,
             this_val: sanitize_receiver(vm, frame.this_val),
@@ -497,7 +522,19 @@ pub(crate) fn alloc_error_object(
     message: &str,
     cause: Option<JsValue>,
 ) -> EcmaResult<JsValue> {
-    alloc_error_object_opt_msg(vm, name, Some(message), cause)
+    alloc_error_object_opt_msg(vm, name, Some(message), cause, None)
+}
+
+/// Allocates an error object for a VM-thrown error, consuming `vm.pending_error_frames`
+/// captured at the throw site when available.
+pub(crate) fn alloc_error_object_from_vm_error(
+    vm: &mut Vm,
+    name: &str,
+    message: &str,
+) -> EcmaResult<JsValue> {
+    let captured = vm.take_pending_error_frames();
+    let msg_val = Some(vm.heap.alloc_string(message)?);
+    alloc_error_object_opt_msg_val(vm, name, msg_val, None, captured)
 }
 
 fn alloc_error_object_opt_msg(
@@ -505,12 +542,13 @@ fn alloc_error_object_opt_msg(
     name: &str,
     message: Option<&str>,
     cause: Option<JsValue>,
+    captured: Option<Option<CapturedFrames>>,
 ) -> EcmaResult<JsValue> {
     let msg_val = match message {
         Some(msg) => Some(vm.heap.alloc_string(msg)?),
         None => None,
     };
-    alloc_error_object_opt_msg_val(vm, name, msg_val, cause)
+    alloc_error_object_opt_msg_val(vm, name, msg_val, cause, captured)
 }
 
 fn alloc_error_object_opt_msg_val(
@@ -518,6 +556,7 @@ fn alloc_error_object_opt_msg_val(
     name: &str,
     message_val: Option<JsValue>,
     cause: Option<JsValue>,
+    captured: Option<Option<CapturedFrames>>,
 ) -> EcmaResult<JsValue> {
     let proto = vm
         .cur_realm
@@ -536,7 +575,11 @@ fn alloc_error_object_opt_msg_val(
     let res = (|| -> EcmaResult<JsValue> {
         let obj = vm.heap.alloc_object(proto)?;
         vm.push_root(JsValue::from_handle(obj));
-        let stack = match capture_stack_frames(vm, None) {
+        let frames_opt = match captured {
+            Some(opt) => opt,
+            None => capture_stack_frames(vm, None),
+        };
+        let stack = match frames_opt {
             Some(frames) => ErrorStack::Lazy { frames },
             None => ErrorStack::None,
         };
@@ -924,7 +967,7 @@ fn make_standard_error(vm: &mut Vm, error_name: &str, args: &[JsValue]) -> EcmaR
         _ => None,
     };
     let cause = extract_cause(vm, args.get(1))?;
-    alloc_error_object_opt_msg_val(vm, error_name, message_val, cause)
+    alloc_error_object_opt_msg_val(vm, error_name, message_val, cause, None)
 }
 
 fn iterable_to_list(vm: &mut Vm, val: JsValue) -> EcmaResult<Vec<JsValue>> {
@@ -1000,7 +1043,7 @@ fn make_aggregate_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
     let errors_val = JsValue::from_handle(vm.heap.alloc_array(items)?);
     vm.restore_roots(root_mark);
     vm.push_root(errors_val);
-    let err_val = alloc_error_object_opt_msg_val(vm, "AggregateError", message_val, cause)?;
+    let err_val = alloc_error_object_opt_msg_val(vm, "AggregateError", message_val, cause, None)?;
     if let Some(h) = err_val.as_handle() {
         let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
         let _ = vm
@@ -1022,22 +1065,24 @@ fn make_suppressed_error(vm: &mut Vm, args: &[JsValue]) -> EcmaResult<JsValue> {
         _ => None,
     };
     let cause = extract_cause(vm, args.get(3))?;
-    alloc_error_object_opt_msg_val(vm, "SuppressedError", message_val, cause).and_then(|err_val| {
-        if let Some(h) = err_val.as_handle() {
-            let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
-            let _ = vm
-                .heap
-                .define_property(h, "error", error_arg, non_enum, &mut vm.shapes)?;
-            let _ = vm.heap.define_property(
-                h,
-                "suppressed",
-                suppressed_arg,
-                non_enum,
-                &mut vm.shapes,
-            )?;
-        }
-        Ok(err_val)
-    })
+    alloc_error_object_opt_msg_val(vm, "SuppressedError", message_val, cause, None).and_then(
+        |err_val| {
+            if let Some(h) = err_val.as_handle() {
+                let non_enum = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+                let _ = vm
+                    .heap
+                    .define_property(h, "error", error_arg, non_enum, &mut vm.shapes)?;
+                let _ = vm.heap.define_property(
+                    h,
+                    "suppressed",
+                    suppressed_arg,
+                    non_enum,
+                    &mut vm.shapes,
+                )?;
+            }
+            Ok(err_val)
+        },
+    )
 }
 
 /// Installs `Error`, `EvalError`, `TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`,

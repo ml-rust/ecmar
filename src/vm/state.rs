@@ -2118,6 +2118,14 @@ pub(crate) fn default_jit_clock_ms() -> u64 {
     u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Captured stack frames saved at throw time before unwinding pops frames.
+#[derive(Default)]
+pub(crate) enum PendingErrorFrames {
+    #[default]
+    None,
+    Captured(Option<crate::builtins::CapturedFrames>),
+}
+
 /// Core ECMAScript execution engine.
 pub struct Vm {
     /// Bounded mark-sweep heap.
@@ -2350,6 +2358,8 @@ pub struct Vm {
     pub(crate) regexp_results_cache: Vec<Option<RegExpResultCacheEntry>>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
     pub(crate) pending_exception: Option<JsValue>,
+    /// Stack frames captured at throw time before unwinding pops frames.
+    pub(crate) pending_error_frames: PendingErrorFrames,
     /// Set only while invoking intrinsic `eval` from a syntactic direct `eval(...)` call site.
     pub(crate) direct_eval_call: bool,
     /// Saved `async` function frames awaiting pending promises.
@@ -2908,6 +2918,7 @@ impl Vm {
             last_regexp_hit: [None; LAST_REGEXP_HIT_CACHE_LEN],
             regexp_results_cache: Vec::new(),
             pending_exception: None,
+            pending_error_frames: PendingErrorFrames::None,
             direct_eval_call: false,
             async_continuations: FxHashMap::default(),
             next_async_id: 1,
@@ -4164,6 +4175,7 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         let (this_val, new_target) = (caller.this_val, caller.new_target);
         self.pending_exception = None;
+        self.pending_error_frames = PendingErrorFrames::None;
         let reg_count = self
             .protos
             .get(entry_id as usize)
@@ -4225,6 +4237,7 @@ impl Vm {
         source: &str,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
+        self.pending_error_frames = PendingErrorFrames::None;
         if let Some((entry_pid, decls, _proto_ids)) =
             self.script_cache
                 .get_and_touch(ScriptCacheKind::IndirectEval, false, None, source)
@@ -4334,6 +4347,7 @@ impl Vm {
             &strict_source
         };
         self.pending_exception = None;
+        self.pending_error_frames = PendingErrorFrames::None;
         let c = direct.as_ref();
         let mut program = Parser::parse_direct_eval_source(
             eval_src,
@@ -4468,6 +4482,7 @@ impl Vm {
         origin: Option<crate::bytecode::ScriptOrigin>,
     ) -> Result<JsValue, (EvalPhase, EcmaError)> {
         self.pending_exception = None;
+        self.pending_error_frames = PendingErrorFrames::None;
         if let Err(err) = self.check_stop_signal() {
             self.acknowledge_stop();
             return Err((EvalPhase::Runtime, err));
@@ -8127,10 +8142,38 @@ impl Vm {
     /// preserving `.name` and `.message` for JS `catch` blocks.
     pub fn throw_value(&mut self, val: JsValue) -> EcmaError {
         self.pending_exception = Some(val);
+        self.pending_error_frames = PendingErrorFrames::None;
         EcmaError::Thrown(
             crate::builtins::format_error_object(self, val)
                 .unwrap_or_else(|| self.format_value(val)),
         )
+    }
+
+    /// Captures stack frames at the throw site before any frame is popped.
+    #[inline]
+    pub(crate) fn record_error_frames_if_needed(&mut self, err: &EcmaError) {
+        if self.pending_exception.is_some()
+            || !matches!(self.pending_error_frames, PendingErrorFrames::None)
+            || matches!(
+                err,
+                EcmaError::OutOfMemory | EcmaError::Timeout | EcmaError::FuelExhausted
+            )
+        {
+            return;
+        }
+        self.pending_error_frames =
+            PendingErrorFrames::Captured(crate::builtins::capture_stack_frames_now(self));
+    }
+
+    /// Consumes throw-site frames if they were captured before unwinding.
+    #[inline]
+    pub(crate) fn take_pending_error_frames(
+        &mut self,
+    ) -> Option<Option<crate::builtins::CapturedFrames>> {
+        match std::mem::take(&mut self.pending_error_frames) {
+            PendingErrorFrames::None => None,
+            PendingErrorFrames::Captured(opt) => Some(opt),
+        }
     }
 
     /// Returns the cached `Object.prototype` handle for this VM.
@@ -8173,8 +8216,11 @@ impl Vm {
         message: &str,
     ) -> EcmaResult<JsValue> {
         match self.host_state::<HostErrorFactoryState>().map(|s| s.0) {
-            Some(factory) => factory(self, name, message),
-            None => crate::builtins::alloc_error_object(self, name, message, None),
+            Some(factory) => {
+                self.pending_error_frames = PendingErrorFrames::None;
+                factory(self, name, message)
+            }
+            None => crate::builtins::alloc_error_object_from_vm_error(self, name, message),
         }
     }
 
@@ -9590,6 +9636,9 @@ impl Vm {
         }
         if let Some(exc) = self.pending_exception {
             f("pending_exception", exc);
+        }
+        if let PendingErrorFrames::Captured(Some(frames)) = &self.pending_error_frames {
+            frames.trace(&mut |v| f("pending_error_frames", v));
         }
         crate::builtins::visit_wait_async_roots(self, |v| f("atomics_wait_async", v));
         for idx in 0..self.frames.len() {
