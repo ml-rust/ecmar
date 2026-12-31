@@ -434,7 +434,7 @@ impl<'a> Parser<'a> {
         params: &[Param],
         body: &[Stmt],
     ) -> EcmaResult<()> {
-        if params.is_empty() || body.is_empty() {
+        if body.is_empty() {
             return Ok(());
         }
         let mut lex_names = Vec::new();
@@ -442,6 +442,10 @@ impl<'a> Parser<'a> {
             collect_top_level_lex_names(stmt, &mut lex_names);
         }
         if lex_names.is_empty() {
+            return Ok(());
+        }
+        validate_script_redeclarations(body)?;
+        if params.is_empty() {
             return Ok(());
         }
         let mut param_names = Vec::new();
@@ -1089,7 +1093,8 @@ impl<'a> Parser<'a> {
         p.in_generator = is_generator;
         p.in_function = true;
         p.in_new_target = true;
-        p.parse_function_body()?;
+        let body = p.parse_function_body()?;
+        validate_script_redeclarations(&body)?;
         p.expect(&TokenKind::Eof)?;
         Ok(())
     }
@@ -4089,7 +4094,10 @@ impl<'p, 'a> Preparser<'p, 'a> {
         }
         match &self.cur.kind {
             TokenKind::Ident(Cow::Borrowed(s)) => {
-                if *s == "eval" || (self.is_strict && is_strict_reserved_ident(s)) {
+                if *s == "eval"
+                    || is_reserved_word(s)
+                    || (self.is_strict && is_strict_reserved_ident(s))
+                {
                     return None;
                 }
                 Some(*s)
@@ -4507,6 +4515,9 @@ impl<'p, 'a> Preparser<'p, 'a> {
             | TokenKind::Void => {
                 self.advance()?;
                 self.parse_unary()?;
+                if matches!(self.cur.kind, TokenKind::StarStar) {
+                    return None;
+                }
                 Some(false)
             }
             TokenKind::PlusPlus | TokenKind::MinusMinus => {
@@ -4690,6 +4701,9 @@ impl<'p, 'a> Preparser<'p, 'a> {
             TokenKind::LBrace => {
                 self.advance()?;
                 while !matches!(self.cur.kind, TokenKind::RBrace | TokenKind::Eof) {
+                    if self.is_strict && self.cur.has_legacy_octal() {
+                        return None;
+                    }
                     match &self.cur.kind {
                         TokenKind::Ident(Cow::Borrowed(k)) if *k != "__proto__" => {
                             self.advance()?;
