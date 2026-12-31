@@ -1030,7 +1030,7 @@ impl Vm {
         if !self.is_constructor_value(sup_v) {
             return Err(EcmaError::TypeError(format!(
                 "Class extends value {} is not a constructor or null",
-                self.format_not_a_function(sup_v)
+                self.format_value(sup_v)
             )));
         }
         let sup_proto_val = if let Some(sup_h) = sup_v.as_handle()
@@ -2428,10 +2428,7 @@ impl Vm {
         new_target: Option<JsValue>,
     ) -> EcmaResult<JsValue> {
         let Some(ch) = ctor.as_handle() else {
-            return Err(EcmaError::TypeError(format!(
-                "Constructor is not callable: {}",
-                self.format_not_a_function(ctor)
-            )));
+            return Err(EcmaError::TypeError(self.format_not_a_constructor(ctor)));
         };
         if ch.kind() == HeapKind::Proxy {
             return crate::builtins::proxy_construct(self, ch, args, new_target.unwrap_or(ctor));
@@ -2474,10 +2471,7 @@ impl Vm {
                 _ => None,
             };
             let Some(proto) = ctor_proto else {
-                return Err(EcmaError::TypeError(format!(
-                    "{} is not a constructor",
-                    self.format_not_a_function(ctor)
-                )));
+                return Err(EcmaError::TypeError(self.format_not_a_constructor(ctor)));
             };
             // ES2024 CreateDynamicFunction, RegExp, and TypedArray read/validate
             // arguments before calling GetPrototypeFromConstructor(newTarget, ...).
@@ -2584,10 +2578,7 @@ impl Vm {
                 func.is_async() || func.is_generator() || self.is_non_ctor_closure(func),
             ),
             _ => {
-                return Err(EcmaError::TypeError(format!(
-                    "Constructor is not callable: {}",
-                    self.format_not_a_function(ctor)
-                )));
+                return Err(EcmaError::TypeError(self.format_not_a_constructor(ctor)));
             }
         };
         if is_non_ctor
@@ -2598,10 +2589,7 @@ impl Vm {
                     || (p.call_flags & crate::bytecode::CALL_FLAG_NON_CONSTRUCTOR) != 0
             })
         {
-            return Err(EcmaError::TypeError(format!(
-                "{} is not a constructor",
-                self.format_not_a_function(ctor)
-            )));
+            return Err(EcmaError::TypeError(self.format_not_a_constructor(ctor)));
         }
         let ctor_proto = self.ensure_fn_prototype(ch)?;
         let explicit_nt = new_target.filter(|nt| !nt.is_nullish());
@@ -4021,7 +4009,10 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         self.ensure_iteration_guard();
         let Some(h) = val.as_handle() else {
-            return Err(EcmaError::TypeError("Value is not iterable".into()));
+            return Err(EcmaError::TypeError(format!(
+                "{} is not iterable",
+                self.format_value(val)
+            )));
         };
         if is_async {
             // `GetIterator(val, async)`: `@@asyncIterator`, else the sync iterator

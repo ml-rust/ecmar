@@ -22,135 +22,6 @@ struct FrameCursor {
     reg_end: usize,
 }
 
-fn opcode_writes_reg(op: &OpCode, reg: u16) -> bool {
-    match *op {
-        OpCode::LoadConst { dst, .. }
-        | OpCode::LoadSmi { dst, .. }
-        | OpCode::LoadUndef { dst }
-        | OpCode::LoadNull { dst }
-        | OpCode::LoadBool { dst, .. }
-        | OpCode::LoadThis { dst }
-        | OpCode::LoadNewTarget { dst }
-        | OpCode::Move { dst, .. }
-        | OpCode::GetGlobal { dst, .. }
-        | OpCode::LoadCtx { dst, .. }
-        | OpCode::LoadCtxChecked { dst, .. }
-        | OpCode::MakeClosure { dst, .. }
-        | OpCode::GetPropIc { dst, .. }
-        | OpCode::GetIndex { dst, .. }
-        | OpCode::NewObject { dst }
-        | OpCode::NewArray { dst, .. }
-        | OpCode::GetTemplateObject { dst, .. }
-        | OpCode::GetArgCount { dst }
-        | OpCode::GetArgIndex { dst, .. }
-        | OpCode::CallApplyArgs { dst, .. }
-        | OpCode::CallSpreadArgs { dst, .. }
-        | OpCode::SliceArgs { dst, .. }
-        | OpCode::ArraySlice { dst, .. }
-        | OpCode::ObjectRest { dst, .. }
-        | OpCode::NewRegExp { dst, .. }
-        | OpCode::GetPrivate { dst, .. }
-        | OpCode::HasPrivate { dst, .. }
-        | OpCode::ObjectKeys { dst, .. }
-        | OpCode::ForInHasKey { dst, .. }
-        | OpCode::Add { dst, .. }
-        | OpCode::AddInt { dst, .. }
-        | OpCode::IncLocal { dst }
-        | OpCode::DecLocal { dst }
-        | OpCode::ToNumeric { dst, .. }
-        | OpCode::Sub { dst, .. }
-        | OpCode::Mul { dst, .. }
-        | OpCode::Div { dst, .. }
-        | OpCode::Mod { dst, .. }
-        | OpCode::Pow { dst, .. }
-        | OpCode::BitAnd { dst, .. }
-        | OpCode::BitOr { dst, .. }
-        | OpCode::BitXor { dst, .. }
-        | OpCode::Shl { dst, .. }
-        | OpCode::Shr { dst, .. }
-        | OpCode::UShr { dst, .. }
-        | OpCode::EqEq { dst, .. }
-        | OpCode::BangEq { dst, .. }
-        | OpCode::StrictEq { dst, .. }
-        | OpCode::StrictNe { dst, .. }
-        | OpCode::Lt { dst, .. }
-        | OpCode::LessInt { dst, .. }
-        | OpCode::LtEq { dst, .. }
-        | OpCode::Gt { dst, .. }
-        | OpCode::GtEq { dst, .. }
-        | OpCode::In { dst, .. }
-        | OpCode::Instanceof { dst, .. }
-        | OpCode::Neg { dst, .. }
-        | OpCode::Pos { dst, .. }
-        | OpCode::Not { dst, .. }
-        | OpCode::BitNot { dst, .. }
-        | OpCode::Typeof { dst, .. }
-        | OpCode::ToString { dst, .. }
-        | OpCode::ConcatN { dst, .. }
-        | OpCode::Call { dst, .. }
-        | OpCode::DirectCall { dst, .. }
-        | OpCode::CallMethod { dst, .. }
-        | OpCode::SuperCall { dst, .. }
-        | OpCode::New { dst, .. }
-        | OpCode::CallSpread { dst, .. }
-        | OpCode::DirectCallSpread { dst, .. }
-        | OpCode::CallMethodSpread { dst, .. }
-        | OpCode::SuperCallSpread { dst, .. }
-        | OpCode::NewSpread { dst, .. }
-        | OpCode::Await { dst, .. }
-        | OpCode::Yield { dst, .. }
-        | OpCode::GetIterator { dst, .. }
-        | OpCode::IteratorNext { dst, .. }
-        | OpCode::GetSuperBase { dst, .. }
-        | OpCode::GetSuperProp { dst, .. }
-        | OpCode::GetSuperPropIc { dst, .. }
-        | OpCode::SetSuperProp { dst, .. }
-        | OpCode::ImportMeta { dst }
-        | OpCode::DynamicImport { dst, .. }
-        | OpCode::DeleteProp { dst, .. } => dst == reg,
-        OpCode::HasWithProp { dst, out_obj, .. } => dst == reg || out_obj == reg,
-        OpCode::BindSuperThis { .. }
-        | OpCode::SetGlobal { .. }
-        | OpCode::StoreCtx { .. }
-        | OpCode::StoreCtxChecked { .. }
-        | OpCode::PushContext { .. }
-        | OpCode::PopContext
-        | OpCode::CopyContext
-        | OpCode::SetPropIc { .. }
-        | OpCode::DefineOwnPropIc { .. }
-        | OpCode::SetIndex { .. }
-        | OpCode::DefineOwnIndex { .. }
-        | OpCode::ArrayPush { .. }
-        | OpCode::ArraySpread { .. }
-        | OpCode::ObjectSpread { .. }
-        | OpCode::SetPrivate { .. }
-        | OpCode::InitPrivate { .. }
-        | OpCode::AttachAccessor { .. }
-        | OpCode::AttachAccessorKey { .. }
-        | OpCode::AttachMethod { .. }
-        | OpCode::AttachMethodKey { .. }
-        | OpCode::InheritClass { .. }
-        | OpCode::Jump { .. }
-        | OpCode::LoopBack { .. }
-        | OpCode::JumpIfFalse { .. }
-        | OpCode::JumpIfTrue { .. }
-        | OpCode::JumpIfNullish { .. }
-        | OpCode::JumpIfUndef { .. }
-        | OpCode::Return { .. }
-        | OpCode::Throw { .. }
-        | OpCode::ThrowTypeError { .. }
-        | OpCode::PrepareIndexKey { .. }
-        | OpCode::PushTry { .. }
-        | OpCode::PopTry
-        | OpCode::PushWith { .. }
-        | OpCode::PopWith
-        | OpCode::EndFinally { .. }
-        | OpCode::DefineObjectProto { .. }
-        | OpCode::DefineObjectAccessor { .. }
-        | OpCode::Nop => false,
-    }
-}
-
 /// Register layout of a callee, read once per call.
 #[derive(Debug, Clone, Copy)]
 struct CallLayout {
@@ -327,10 +198,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn stack_limit_error(&self) -> EcmaError {
-        EcmaError::RangeError(format!(
-            "maximum call stack size exceeded{}",
-            self.format_stack_suffix()
-        ))
+        EcmaError::RangeError("maximum call stack size exceeded".into())
     }
 
     #[cold]
@@ -791,69 +659,76 @@ impl Vm {
         res
     }
 
-    pub(super) fn format_stack_suffix(&self) -> String {
-        let stack: Vec<&str> = self
-            .frames
-            .iter()
-            .rev()
-            .take(4)
-            .filter_map(|f| self.protos.get(f.proto_id as usize))
-            .map(|p| p.name.as_deref().unwrap_or("<script>"))
-            .collect();
-        if stack.is_empty() {
-            String::new()
-        } else {
-            format!(" [{}]", stack.join(" <- "))
-        }
-    }
-
+    #[cold]
+    #[inline(never)]
     pub(super) fn format_not_a_function(&self, callee: JsValue) -> String {
-        let mut hint = String::new();
         if let Some(frame) = self.frames.last()
             && let Some(proto) = self.protos.get(frame.proto_id as usize)
         {
             let call_ip = frame.ip.saturating_sub(1);
-            let callee_reg = match proto.code.get(call_ip) {
-                Some(
-                    OpCode::Call { callee, .. }
-                    | OpCode::DirectCall { callee, .. }
-                    | OpCode::CallMethod { callee, .. }
-                    | OpCode::SuperCall { callee, .. }
-                    | OpCode::CallSpread { callee, .. }
-                    | OpCode::DirectCallSpread { callee, .. }
-                    | OpCode::CallMethodSpread { callee, .. }
-                    | OpCode::SuperCallSpread { callee, .. }
-                    | OpCode::New { callee, .. },
-                ) => Some(*callee),
-                _ => None,
-            };
-            if let Some(reg) = callee_reg {
-                let start = call_ip.saturating_sub(12);
-                for op in proto.code[start..call_ip].iter().rev() {
-                    match *op {
-                        OpCode::GetPropIc { dst, name_idx, .. } if dst == reg => {
-                            let key_arc = self.read_const_str_arc(frame.proto_id, name_idx);
-                            let key = key_arc.as_deref().unwrap_or("");
-                            hint = format!(" (property '{key}')");
-                            break;
-                        }
-                        OpCode::GetGlobal { dst, name_idx } if dst == reg => {
-                            let key_arc = self.read_const_str_arc(frame.proto_id, name_idx);
-                            let key = key_arc.as_deref().unwrap_or("");
-                            hint = format!(" (global '{key}')");
-                            break;
-                        }
-                        _ if opcode_writes_reg(op, reg) => break,
-                        _ => {}
-                    }
-                }
+            if let Some(offset) = proto.byte_offset_for_pc(call_ip as u32)
+                && let Some(src) = proto.source_arc.as_deref().or(proto.source_text.as_deref())
+                && let Some(expr) = extract_callee_expr(src, offset as usize)
+            {
+                return format!("{expr} is not a function");
             }
         }
-        let val_str = self.format_value(callee);
-        format!(
-            "Value '{val_str}'{hint} is not a function{}",
-            self.format_stack_suffix()
-        )
+        format!("{} is not a function", self.format_value(callee))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn format_not_a_constructor(&self, ctor: JsValue) -> String {
+        if let Some(frame) = self.frames.last()
+            && let Some(proto) = self.protos.get(frame.proto_id as usize)
+        {
+            let call_ip = frame.ip.saturating_sub(1);
+            if let Some(offset) = proto.byte_offset_for_pc(call_ip as u32)
+                && let Some(src) = proto.source_arc.as_deref().or(proto.source_text.as_deref())
+                && let Some(expr) = extract_new_target_expr(src, offset as usize)
+            {
+                return format!("{expr} is not a constructor");
+            }
+        }
+        format!("{} is not a constructor", self.format_value(ctor))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_throw_type_error(
+        &self,
+        frame_idx: usize,
+        proto_id: u32,
+        msg_idx: u16,
+    ) -> EcmaError {
+        let msg_arc = self.read_const_str_arc(proto_id, msg_idx);
+        let raw = msg_arc.as_deref().unwrap_or("");
+        if raw.starts_with("Assignment to constant variable") {
+            return EcmaError::TypeError("Assignment to constant variable.".into());
+        }
+        if raw == "Cannot destructure null or undefined"
+            && let Some(proto) = self.protos.get(proto_id as usize)
+            && let Some(frame) = self.frames.get(frame_idx)
+        {
+            let err_ip = frame.ip.saturating_sub(1);
+            let kind = if err_ip >= 2
+                && let Some(OpCode::JumpIfNullish { val, .. }) = proto.code.get(err_ip - 2)
+            {
+                let v = self.read_reg(frame_idx, *val);
+                if v.is_null() { "null" } else { "undefined" }
+            } else {
+                "undefined"
+            };
+            if let Some(offset) = proto.byte_offset_for_pc(err_ip as u32)
+                && let Some(src) = proto.source_arc.as_deref().or(proto.source_text.as_deref())
+                && let Some((prop, target)) = extract_destructure_info(src, offset as usize)
+            {
+                return EcmaError::TypeError(format!(
+                    "Cannot destructure property '{prop}' of '{target}' as it is {kind}."
+                ));
+            }
+        }
+        EcmaError::TypeError(raw.to_owned())
     }
 
     /// Builds the rest array and `arguments` object for a call, as the callee requests.
@@ -1780,10 +1655,7 @@ impl Vm {
         }
         self.consume_fuel()?;
         if self.frames.len() >= self.max_call_depth {
-            return Err(EcmaError::RangeError(format!(
-                "maximum call stack size exceeded{}",
-                self.format_stack_suffix()
-            )));
+            return Err(self.stack_limit_error());
         }
         let callee_realm = self.heap.fn_realm(handle);
         let prev_realm = self.enter_script_realm(callee_realm);
@@ -4590,10 +4462,7 @@ impl Vm {
         self.direct_eval_call = false;
         self.consume_fuel()?;
         if self.frames.len() >= self.max_call_depth {
-            return Err(EcmaError::RangeError(format!(
-                "maximum call stack size exceeded{}",
-                self.format_stack_suffix()
-            )));
+            return Err(self.stack_limit_error());
         }
         #[cfg(not(feature = "jit"))]
         let _ = dst;
@@ -5956,14 +5825,19 @@ impl Vm {
                 return Err(self.op_throw(val));
             }
             OpCode::ThrowTypeError { msg_idx } => {
-                return Err(self.op_throw_type_error(proto_id, msg_idx));
+                return Err(self.exec_throw_type_error(frame_idx, proto_id, msg_idx));
             }
             OpCode::PrepareIndexKey { obj, key } => {
                 let obj_val = self.read_reg(frame_idx, obj);
                 if obj_val.is_null() || obj_val.is_undefined() {
-                    return Err(EcmaError::TypeError(
-                        "Cannot read properties of null or undefined".into(),
-                    ));
+                    let base = if obj_val.is_null() {
+                        "null"
+                    } else {
+                        "undefined"
+                    };
+                    return Err(EcmaError::TypeError(format!(
+                        "Cannot read properties of {base}"
+                    )));
                 }
                 self.coerce_property_key_reg(frame_idx, key)?;
             }
@@ -6788,5 +6662,237 @@ pub(crate) fn f64_to_i32(x: f64) -> i32 {
         0
     } else {
         (x.trunc().rem_euclid(4_294_967_296.0) as u32) as i32
+    }
+}
+
+/// Extracts the callee expression source text starting at `offset` (cold error path only).
+fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
+    let tail = src.get(offset..)?;
+    let bytes = tail.as_bytes();
+    let mut i = 0usize;
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    let start = i;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' => {
+                if paren == 0 && bracket == 0 && brace == 0 && i > start {
+                    break;
+                }
+                paren += 1;
+            }
+            b')' => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            b';' | b',' if paren == 0 && bracket == 0 && brace == 0 => break,
+            b'\n' | b'\r' if paren == 0 && bracket == 0 && brace == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    let raw = tail.get(start..i)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Match V8 pretty-printing: `({}).zz()` -> `{}.zz`.
+    if let Some(rest) = raw.strip_prefix("({")
+        && let Some(close) = rest.find("})")
+        && rest.get(close + 2..).is_some_and(|s| s.starts_with('.'))
+    {
+        let mut out = String::with_capacity(raw.len() - 2);
+        out.push('{');
+        if let Some(inner) = rest.get(..close) {
+            out.push_str(inner);
+        }
+        out.push('}');
+        if let Some(after) = rest.get(close + 2..) {
+            out.push_str(after);
+        }
+        return Some(out);
+    }
+    Some(raw.to_owned())
+}
+
+/// Extracts the constructor expression source text after `new` at `offset` (cold error path only).
+fn extract_new_target_expr(src: &str, offset: usize) -> Option<String> {
+    let tail = src.get(offset..)?;
+    let rest = tail.strip_prefix("new")?;
+    let mut i = 0usize;
+    let bytes = rest.as_bytes();
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    let rest = rest.get(i..)?;
+    let bytes = rest.as_bytes();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut pos = 0usize;
+    while let Some(&b) = bytes.get(pos) {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            pos += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' => {
+                if paren == 0 && bracket == 0 && brace == 0 && pos > 0 {
+                    break;
+                }
+                paren += 1;
+            }
+            b')' => {
+                if paren == 0 {
+                    break;
+                }
+                paren -= 1;
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    pos += 1;
+                    break;
+                }
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    break;
+                }
+                bracket -= 1;
+            }
+            b'{' => brace += 1,
+            b'}' => {
+                if brace == 0 {
+                    break;
+                }
+                brace -= 1;
+            }
+            b';' | b',' | b'\n' | b'\r' if paren == 0 && bracket == 0 && brace == 0 => break,
+            _ => {}
+        }
+        pos += 1;
+    }
+    let raw = rest.get(..pos)?.trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+/// Extracts `(property_name, target_expr)` for a simple object destructuring failure
+/// such as `const {a} = u` (cold error path only).
+fn extract_destructure_info(src: &str, offset: usize) -> Option<(String, String)> {
+    let bytes = src.as_bytes();
+    let clamped = offset.min(bytes.len());
+    let mut start = clamped;
+    while start > 0 {
+        let prev = bytes.get(start - 1).copied()?;
+        if matches!(prev, b';' | b'\n' | b'\r') {
+            break;
+        }
+        start -= 1;
+    }
+    let mut end = clamped;
+    while let Some(&b) = bytes.get(end) {
+        if matches!(b, b';' | b'\n' | b'\r') {
+            break;
+        }
+        end += 1;
+    }
+    let stmt = src.get(start..end)?;
+    let local = clamped.saturating_sub(start).min(stmt.len());
+    let open = stmt.get(..=local)?.rfind('{').or_else(|| stmt.find('{'))?;
+    let close_rel = stmt.get(open + 1..)?.find('}')?;
+    let close = open + 1 + close_rel;
+    let inner = stmt.get(open + 1..close)?.trim();
+    let first_prop = inner.split(',').next()?.trim();
+    let prop = first_prop.split(':').next()?.split('=').next()?.trim();
+    if prop.is_empty()
+        || !prop
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+    {
+        return None;
+    }
+    let after_brace = stmt.get(close + 1..)?;
+    let eq_rel = after_brace.find('=')?;
+    let rhs = after_brace.get(eq_rel + 1..)?.trim_start();
+    let mut target_end = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    for (idx, b) in rhs.bytes().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => {
+                if paren == 0 {
+                    target_end = idx;
+                    break;
+                }
+                paren -= 1;
+            }
+            b'[' => bracket += 1,
+            b']' => {
+                if bracket == 0 {
+                    target_end = idx;
+                    break;
+                }
+                bracket -= 1;
+            }
+            b'}' | b',' | b';' | b'\n' | b'\r' if paren == 0 && bracket == 0 => {
+                target_end = idx;
+                break;
+            }
+            _ => {}
+        }
+        target_end = idx + 1;
+    }
+    let target = rhs.get(..target_end)?.trim();
+    if target.is_empty() {
+        None
+    } else {
+        Some((prop.to_owned(), target.to_owned()))
     }
 }

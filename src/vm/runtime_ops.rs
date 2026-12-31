@@ -477,12 +477,8 @@ impl Vm {
 
     /// Returns the `TypeError` carrying the message at constant `msg_idx`.
     pub(super) fn op_throw_type_error(&mut self, proto_id: u32, msg_idx: u16) -> EcmaError {
-        let msg = self
-            .read_const_str_arc(proto_id, msg_idx)
-            .as_deref()
-            .unwrap_or("")
-            .to_owned();
-        EcmaError::TypeError(msg)
+        let frame_idx = self.frames.len().saturating_sub(1);
+        self.exec_throw_type_error(frame_idx, proto_id, msg_idx)
     }
 
     /// Returns `true` when `proto` and its entire prototype chain contain no proxies
