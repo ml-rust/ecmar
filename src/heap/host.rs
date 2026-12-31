@@ -489,12 +489,18 @@ fn visit_host_data<V: CellEdgeVisitor>(tables: &SideTables, cell: u32, visitor: 
         host_data.trace(&mut |val| {
             visit_js_value(visitor, EdgeDesc::HostData("host_data"), val);
         });
+        host_data.trace_protos(&mut |proto_id| {
+            visitor.record_fn_proto(proto_id);
+        });
     }
     if !tables.host_collections.is_empty()
         && let Some(coll) = tables.host_collections.get(&cell)
     {
         coll.trace(&mut |val| {
             visit_js_value(visitor, EdgeDesc::HostData("host_collection"), val);
+        });
+        coll.trace_protos(&mut |proto_id| {
+            visitor.record_fn_proto(proto_id);
         });
     }
 }

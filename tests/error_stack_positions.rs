@@ -202,17 +202,25 @@ fn async_frame_prefix() {
     let src = "\
 async function step() {
   await Promise.resolve();
-  return new Error('async-boom').stack;
+  throw new Error('async-boom');
 }
 async function run() {
-  console.log(await step());
+  try {
+    await step();
+  } catch (e) {
+    console.log(e.stack);
+  }
 }
 run();
 ";
     let out = assert_all_modes_equal("async_frame", src, ScriptOrigin::new("async.js"), true);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines[0], "Error: async-boom");
-    assert_eq!(lines[1], "    at async step (async.js:3:10)");
+    assert_eq!(lines[1], "    at step (async.js:3:9)");
+    assert!(
+        lines.iter().any(|l| l.starts_with("    at async run (async.js:")),
+        "expected awaited async caller frame:\n{out}"
+    );
 }
 
 #[test]

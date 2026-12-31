@@ -3,9 +3,11 @@
 use crate::error::{EcmaError, EcmaResult};
 use crate::property::{HostData, PropertyAttributes, PropertyDescriptor, PropertyKind};
 use crate::value::{Handle, HeapKind, JsValue};
-use crate::vm::{FRAME_ASYNC, FRAME_CONSTRUCT, Vm};
+use crate::vm::{FRAME_AWAITED, FRAME_CONSTRUCT, Vm};
 
 const INLINE_FRAMES: usize = 4;
+/// Private `StackFrameRecord::flags` bit marking a native/built-in call frame.
+const STACK_FRAME_NATIVE: u16 = 1 << 15;
 
 /// Compact, allocation-free snapshot of one call frame captured at `Error` creation.
 #[derive(Clone, Copy)]
@@ -18,6 +20,8 @@ pub(crate) struct StackFrameRecord {
     eval_caller: Option<crate::bytecode::EvalCallerInfo>,
     /// Receiver value traced by GC via [`HostData::trace`], or `undefined`.
     this_val: JsValue,
+    /// Native/built-in callee handle when `STACK_FRAME_NATIVE` is set; traced by GC.
+    native_callee: JsValue,
 }
 
 impl StackFrameRecord {
@@ -28,7 +32,28 @@ impl StackFrameRecord {
         flags: 0,
         eval_caller: None,
         this_val: JsValue::undefined(),
+        native_callee: JsValue::undefined(),
     };
+
+    #[inline]
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        if self.this_val.as_handle().is_some() {
+            visitor(self.this_val);
+        }
+        if self.native_callee.as_handle().is_some() {
+            visitor(self.native_callee);
+        }
+    }
+
+    #[inline]
+    fn trace_protos(&self, visitor: &mut dyn FnMut(u32)) {
+        if (self.flags & STACK_FRAME_NATIVE) == 0 {
+            visitor(self.proto_id);
+        }
+        if let Some(caller) = self.eval_caller {
+            visitor(caller.proto_id);
+        }
+    }
 }
 
 /// Inline-first buffer avoiding a second heap allocation for shallow stacks.
@@ -82,9 +107,13 @@ impl CapturedFrames {
 
     pub(crate) fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         for rec in self.as_slice() {
-            if rec.this_val.as_handle().is_some() {
-                visitor(rec.this_val);
-            }
+            rec.trace(visitor);
+        }
+    }
+
+    pub(crate) fn trace_protos(&self, visitor: &mut dyn FnMut(u32)) {
+        for rec in self.as_slice() {
+            rec.trace_protos(visitor);
         }
     }
 
@@ -106,12 +135,21 @@ enum ErrorStack {
     None,
     Lazy { frames: CapturedFrames },
     Formatted(String),
+    FormattedValue(JsValue),
 }
 
 impl ErrorStack {
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        match self {
+            Self::Lazy { frames } => frames.trace(visitor),
+            Self::FormattedValue(v) if v.as_handle().is_some() => visitor(*v),
+            _ => {}
+        }
+    }
+
+    fn trace_protos(&self, visitor: &mut dyn FnMut(u32)) {
         if let Self::Lazy { frames } = self {
-            frames.trace(visitor);
+            frames.trace_protos(visitor);
         }
     }
 }
@@ -133,6 +171,10 @@ impl HostData for ErrorBrand {
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         self.stack.trace(visitor);
     }
+
+    fn trace_protos(&self, visitor: &mut dyn FnMut(u32)) {
+        self.stack.trace_protos(visitor);
+    }
 }
 
 /// Non-branded stack storage for `Error.captureStackTrace` on ordinary objects.
@@ -151,6 +193,33 @@ impl HostData for CapturedStack {
 
     fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
         self.stack.trace(visitor);
+    }
+
+    fn trace_protos(&self, visitor: &mut dyn FnMut(u32)) {
+        self.stack.trace_protos(visitor);
+    }
+}
+
+/// Per-frame snapshot exposed to `Error.prepareStackTrace` as a `CallSite` object.
+struct CallSiteData {
+    rec: StackFrameRecord,
+}
+
+impl HostData for CallSiteData {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(JsValue)) {
+        self.rec.trace(visitor);
+    }
+
+    fn trace_protos(&self, visitor: &mut dyn FnMut(u32)) {
+        self.rec.trace_protos(visitor);
     }
 }
 
@@ -240,8 +309,194 @@ fn sanitize_receiver(vm: &Vm, this_val: JsValue) -> JsValue {
     }
 }
 
+fn native_raw_name(vm: &Vm, callee_h: Handle) -> Option<String> {
+    let nid = vm.heap.native_fn(callee_h)?.0;
+    let bag = vm.native_props.get(&nid).copied()?;
+    let val = vm.heap.get_own_property(bag, "name", &vm.shapes)?;
+    vm.heap
+        .as_str(val)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.into_owned())
+}
+
+fn should_skip_native_frame(vm: &Vm, nf: &crate::vm::NativeFrameEntry) -> bool {
+    if vm.cur_realm.error_stack_get == Some(nf.callee_handle)
+        || vm.cur_realm.error_stack_set == Some(nf.callee_handle)
+    {
+        return true;
+    }
+    let Some(name) = native_raw_name(vm, nf.callee_handle) else {
+        return true;
+    };
+    if matches!(
+        name.as_str(),
+        "Error"
+            | "EvalError"
+            | "TypeError"
+            | "RangeError"
+            | "SyntaxError"
+            | "ReferenceError"
+            | "URIError"
+            | "AggregateError"
+            | "SuppressedError"
+            | "captureStackTrace"
+            | "get stack"
+            | "set stack"
+            | "call"
+            | "apply"
+            | "construct"
+    ) {
+        return true;
+    }
+    if nf.is_ctor && name == "Array" {
+        return true;
+    }
+    // Check if the callee is `Error` or an Error subclass constructor even if renamed.
+    if nf.is_ctor
+        && let Some(err_ctor) = vm.cur_realm.globals.get("Error").copied()
+        && err_ctor.as_handle() == Some(nf.callee_handle)
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_native_frame_display(
+    vm: &Vm,
+    callee_val: JsValue,
+    this_val: JsValue,
+    is_ctor: bool,
+) -> Option<String> {
+    let h = callee_val.as_handle()?;
+    let name = native_raw_name(vm, h)?;
+    if is_ctor {
+        return Some(format!("new {name}"));
+    }
+    match name.as_str() {
+        "eval" | "decodeURIComponent" | "decodeURI" | "encodeURIComponent" | "encodeURI" => {
+            return Some(name);
+        }
+        "parse" | "stringify" => {
+            if vm
+                .cur_realm
+                .globals
+                .get("JSON")
+                .is_some_and(|j| *j == this_val)
+            {
+                return Some(format!("JSON.{name}"));
+            }
+        }
+        "next" => {
+            if let Some(gh) = this_val.as_handle()
+                && gh.kind() == HeapKind::Generator
+            {
+                if let Some(g) = vm.heap.generator(gh)
+                    && let Some(p) = vm.protos.get(g.proto_id as usize)
+                    && let Some(gn) = p.name.as_deref().filter(|s| !s.is_empty())
+                {
+                    return Some(format!("{gn}.next"));
+                }
+                return Some("Generator.next".into());
+            }
+        }
+        _ => {}
+    }
+    if let Some(th) = this_val.as_handle() {
+        match th.kind() {
+            HeapKind::Array => return Some(format!("Array.{name}")),
+            HeapKind::String => return Some(format!("String.{name}")),
+            HeapKind::Map => return Some(format!("Map.{name}")),
+            HeapKind::Set => return Some(format!("Set.{name}")),
+            HeapKind::RegExp => return Some(format!("RegExp.{name}")),
+            HeapKind::Promise => return Some(format!("Promise.{name}")),
+            HeapKind::BigInt => return Some(format!("BigInt.{name}")),
+            HeapKind::Symbol => return Some(format!("Symbol.{name}")),
+            HeapKind::TypedArray => return Some(format!("TypedArray.{name}")),
+            _ => {}
+        }
+    } else if this_val.is_number() || this_val.as_int().is_some() {
+        return Some(format!("Number.{name}"));
+    } else if this_val.as_bool().is_some() {
+        return Some(format!("Boolean.{name}"));
+    }
+    if let Some(tn) = resolve_type_name(vm, this_val) {
+        Some(format!("{tn}.{name}"))
+    } else {
+        Some(name)
+    }
+}
+
 pub(crate) fn capture_stack_frames_now(vm: &Vm) -> Option<CapturedFrames> {
     capture_stack_frames(vm, None)
+}
+
+/// Appends an awaited async caller frame to a rejected `Error` object when resuming
+/// a suspended `async` function or `async generator`.
+pub(crate) fn append_awaited_frame(vm: &mut Vm, reason: JsValue, frame_idx: usize) {
+    let Some(h) = reason.as_handle() else {
+        return;
+    };
+    let Some(limit) = read_stack_trace_limit(vm) else {
+        return;
+    };
+    if limit == 0 {
+        return;
+    }
+    let Some(frame) = vm.frames.get(frame_idx) else {
+        return;
+    };
+    let eval_caller = if vm.fn_eval_origins.is_empty() {
+        None
+    } else {
+        frame
+            .callee
+            .as_handle()
+            .and_then(|ch| vm.fn_eval_origins.get(&ch).copied())
+    };
+    let rec = StackFrameRecord {
+        proto_id: frame.proto_id,
+        pc: u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(0),
+        frame_idx: u32::MAX,
+        flags: frame.flags | FRAME_AWAITED,
+        eval_caller,
+        this_val: sanitize_receiver(vm, frame.this_val),
+        native_callee: JsValue::undefined(),
+    };
+    if let Some(brand) = vm.heap.host_data_mut::<ErrorBrand>(h)
+        && let ErrorStack::Lazy { frames } = &mut brand.stack
+        && frames.len() < limit
+    {
+        frames.push(rec);
+    }
+}
+
+fn push_native_frames_above(
+    vm: &Vm,
+    nf_idx: &mut usize,
+    min_depth: usize,
+    skipping: bool,
+    limit: usize,
+    frames: &mut CapturedFrames,
+) {
+    while *nf_idx > 0 && vm.native_frames[*nf_idx - 1].frame_depth > min_depth {
+        *nf_idx -= 1;
+        if skipping || frames.len() >= limit {
+            continue;
+        }
+        let nf = &vm.native_frames[*nf_idx];
+        if should_skip_native_frame(vm, nf) {
+            continue;
+        }
+        frames.push(StackFrameRecord {
+            proto_id: 0,
+            pc: 0,
+            frame_idx: u32::MAX,
+            flags: STACK_FRAME_NATIVE | if nf.is_ctor { FRAME_CONSTRUCT } else { 0 },
+            eval_caller: None,
+            this_val: nf.this_val,
+            native_callee: JsValue::from_handle(nf.callee_handle),
+        });
+    }
 }
 
 fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<CapturedFrames> {
@@ -262,7 +517,11 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
 
     let mut frames = CapturedFrames::empty();
     let mut skipping = skip_until_callee.is_some();
+    let mut nf_idx = vm.native_frames.len();
     for (fidx, frame) in vm.frames.iter().enumerate().rev() {
+        if nf_idx > 0 {
+            push_native_frames_above(vm, &mut nf_idx, fidx, skipping, limit, &mut frames);
+        }
         if skipping {
             if Some(frame.callee) == skip_until_callee {
                 skipping = false;
@@ -295,6 +554,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                     flags,
                     eval_caller: None,
                     this_val: JsValue::undefined(),
+                    native_callee: JsValue::undefined(),
                 });
             }
             if frames.len() < limit {
@@ -313,6 +573,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                     flags: frame.flags,
                     eval_caller,
                     this_val: sanitize_receiver(vm, frame.this_val),
+                    native_callee: JsValue::undefined(),
                 });
             }
             continue;
@@ -332,6 +593,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
             flags: frame.flags,
             eval_caller,
             this_val: sanitize_receiver(vm, frame.this_val),
+            native_callee: JsValue::undefined(),
         });
     }
     Some(frames)
@@ -367,7 +629,71 @@ fn resolve_type_name(vm: &Vm, this_val: JsValue) -> Option<String> {
         .map(|s| s.into_owned())
 }
 
+enum FastPropStr {
+    Found(JsValue),
+    Undefined,
+    Slow,
+}
+
+fn fast_str_data_prop(vm: &Vm, start: Handle, key: &str) -> FastPropStr {
+    if !matches!(start.kind(), HeapKind::Object) {
+        return FastPropStr::Slow;
+    }
+    let mut cur = start;
+    for _ in 0..32 {
+        if let Some((_, desc)) = vm.heap.get_property_descriptor(cur, key, &vm.shapes) {
+            return match desc.kind {
+                PropertyKind::Data => {
+                    if let Some(v) = vm.heap.get_own_property(cur, key, &vm.shapes) {
+                        if v.is_undefined() {
+                            FastPropStr::Undefined
+                        } else if v.as_handle().is_some_and(|h| h.kind() == HeapKind::String) {
+                            FastPropStr::Found(v)
+                        } else {
+                            FastPropStr::Slow
+                        }
+                    } else {
+                        FastPropStr::Slow
+                    }
+                }
+                PropertyKind::Accessor { .. } => FastPropStr::Slow,
+            };
+        }
+        let Some(o) = vm.heap.obj(cur) else {
+            return FastPropStr::Undefined;
+        };
+        let Some(next) = o.proto() else {
+            return FastPropStr::Undefined;
+        };
+        if !matches!(next.kind(), HeapKind::Object) {
+            return FastPropStr::Slow;
+        }
+        cur = next;
+    }
+    FastPropStr::Slow
+}
+
 fn format_header_for_object(vm: &mut Vm, h: Handle) -> EcmaResult<String> {
+    let fast_name = fast_str_data_prop(vm, h, "name");
+    let fast_msg = fast_str_data_prop(vm, h, "message");
+    if !matches!(fast_name, FastPropStr::Slow) && !matches!(fast_msg, FastPropStr::Slow) {
+        let name = match fast_name {
+            FastPropStr::Found(v) => vm.heap.as_str(v).unwrap_or_default().into_owned(),
+            FastPropStr::Undefined => "Error".to_string(),
+            FastPropStr::Slow => String::new(),
+        };
+        let msg = match fast_msg {
+            FastPropStr::Found(v) => vm.heap.as_str(v).unwrap_or_default().into_owned(),
+            FastPropStr::Undefined | FastPropStr::Slow => String::new(),
+        };
+        return if name.is_empty() {
+            Ok(msg)
+        } else if msg.is_empty() {
+            Ok(name)
+        } else {
+            Ok(format!("{name}: {msg}"))
+        };
+    }
     let this = JsValue::from_handle(h);
     let root_mark = vm.save_roots();
     vm.push_root(this);
@@ -442,65 +768,66 @@ fn resolve_eval_origin(
     origin.eval_origin().map(str::to_string)
 }
 
+fn format_call_site_string(vm: &Vm, rec: &StackFrameRecord) -> String {
+    if (rec.flags & STACK_FRAME_NATIVE) != 0 {
+        let is_ctor = (rec.flags & FRAME_CONSTRUCT) != 0;
+        let display = resolve_native_frame_display(vm, rec.native_callee, rec.this_val, is_ctor)
+            .unwrap_or_else(|| "<native>".to_string());
+        return format!("{display} (<anonymous>)");
+    }
+    let proto = vm.protos.get(rec.proto_id as usize);
+    let (line, col) = proto
+        .and_then(|p| p.resolve_line_col(rec.pc))
+        .unwrap_or((1, 1));
+    let origin = proto.and_then(|p| p.script_origin.as_deref());
+    let eval_origin = if let Some(caller) = rec.eval_caller {
+        resolve_eval_origin_from_caller(vm, caller, 0)
+    } else {
+        origin.and_then(|o| resolve_eval_origin(vm, o, 0))
+    };
+    let loc = if let Some(eo) = eval_origin.as_deref() {
+        format!("{eo}, <anonymous>:{line}:{col}")
+    } else if let Some(url) = origin.map(|o| o.url.as_ref()).filter(|u| !u.is_empty()) {
+        format!("{url}:{line}:{col}")
+    } else {
+        format!("<anonymous>:{line}:{col}")
+    };
+    let raw_name = proto.and_then(|p| p.name.as_deref());
+    let is_top = matches!(raw_name, Some("<script>") | Some("<module>"));
+    let is_eval_anon = eval_origin.is_some()
+        && matches!(
+            raw_name,
+            Some("anonymous") | Some("<anonymous>") | Some("<script>") | Some("<module>") | None
+        );
+    let is_ctor = (rec.flags & FRAME_CONSTRUCT) != 0 || proto.is_some_and(|p| p.is_class_ctor);
+    let is_async = (rec.flags & FRAME_AWAITED) != 0;
+    let async_prefix = if is_async && !is_ctor { "async " } else { "" };
+
+    if is_eval_anon {
+        format!("{async_prefix}eval ({loc})")
+    } else if is_top {
+        format!("{async_prefix}{loc}")
+    } else if is_ctor {
+        let cname = raw_name.filter(|s| !s.is_empty()).unwrap_or("<anonymous>");
+        format!("new {cname} ({loc})")
+    } else if let Some(name) = raw_name.filter(|s| !s.is_empty() && *s != "<anonymous>") {
+        if name.starts_with("get ") || name.starts_with("set ") {
+            format!("{async_prefix}{name} ({loc})")
+        } else if let Some(tn) = resolve_type_name(vm, rec.this_val) {
+            format!("{async_prefix}{tn}.{name} ({loc})")
+        } else {
+            format!("{async_prefix}{name} ({loc})")
+        }
+    } else {
+        format!("{async_prefix}{loc}")
+    }
+}
+
 fn format_stack_from_parts(vm: &Vm, header: String, frames: &[StackFrameRecord]) -> String {
     let mut out = header;
     for rec in frames {
-        let proto = vm.protos.get(rec.proto_id as usize);
-        let (line, col) = proto
-            .and_then(|p| p.resolve_line_col(rec.pc))
-            .unwrap_or((1, 1));
-        let origin = proto.and_then(|p| p.script_origin.as_deref());
-        let eval_origin = if let Some(caller) = rec.eval_caller {
-            resolve_eval_origin_from_caller(vm, caller, 0)
-        } else {
-            origin.and_then(|o| resolve_eval_origin(vm, o, 0))
-        };
-        let loc = if let Some(eo) = eval_origin.as_deref() {
-            format!("{eo}, <anonymous>:{line}:{col}")
-        } else if let Some(url) = origin.map(|o| o.url.as_ref()).filter(|u| !u.is_empty()) {
-            format!("{url}:{line}:{col}")
-        } else {
-            format!("<anonymous>:{line}:{col}")
-        };
-        let raw_name = proto.and_then(|p| p.name.as_deref());
-        let is_top = matches!(raw_name, Some("<script>") | Some("<module>"));
-        let is_ctor = (rec.flags & FRAME_CONSTRUCT) != 0 || proto.is_some_and(|p| p.is_class_ctor);
-        let is_async = (rec.flags & FRAME_ASYNC) != 0 || proto.is_some_and(|p| p.is_async);
-        let async_prefix = if is_async && !is_ctor { "async " } else { "" };
-
         out.push_str("\n    at ");
-        if eval_origin.is_some() && is_top {
-            out.push_str(async_prefix);
-            out.push_str("eval (");
-            out.push_str(&loc);
-            out.push(')');
-        } else if is_top {
-            out.push_str(&loc);
-        } else if is_ctor {
-            let cname = raw_name.filter(|s| !s.is_empty()).unwrap_or("<anonymous>");
-            out.push_str("new ");
-            out.push_str(cname);
-            out.push_str(" (");
-            out.push_str(&loc);
-            out.push(')');
-        } else if let Some(name) = raw_name.filter(|s| !s.is_empty() && *s != "<anonymous>") {
-            out.push_str(async_prefix);
-            if name.starts_with("get ") || name.starts_with("set ") {
-                out.push_str(name);
-            } else if let Some(tn) = resolve_type_name(vm, rec.this_val) {
-                out.push_str(&tn);
-                out.push('.');
-                out.push_str(name);
-            } else {
-                out.push_str(name);
-            }
-            out.push_str(" (");
-            out.push_str(&loc);
-            out.push(')');
-        } else {
-            out.push_str(async_prefix);
-            out.push_str(&loc);
-        }
+        out.push_str(&format_call_site_string(vm, rec));
     }
     out
 }
@@ -579,11 +906,25 @@ fn alloc_error_object_opt_msg_val(
             Some(opt) => opt,
             None => capture_stack_frames(vm, None),
         };
+        let has_stack = frames_opt.is_some();
         let stack = match frames_opt {
             Some(frames) => ErrorStack::Lazy { frames },
             None => ErrorStack::None,
         };
         let _ = vm.heap.set_host_data(obj, Box::new(ErrorBrand { stack }));
+
+        if has_stack
+            && let (Some(get_h), Some(set_h)) =
+                (vm.cur_realm.error_stack_get, vm.cur_realm.error_stack_set)
+        {
+            vm.define_accessor(
+                obj,
+                "stack",
+                Some(JsValue::from_handle(get_h)),
+                Some(JsValue::from_handle(set_h)),
+                PropertyAttributes::new(false, false, true),
+            )?;
+        }
 
         let has_proto_name = proto
             .and_then(|p| vm.heap.get_own_property(p, "name", &vm.shapes))
@@ -694,19 +1035,320 @@ fn error_is_error(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<J
     Ok(JsValue::from_bool(is_error_object(vm, val)))
 }
 
+fn call_site_data(vm: &Vm, this: JsValue) -> Option<&CallSiteData> {
+    let h = this.as_handle()?;
+    vm.heap.host_data::<CallSiteData>(h)
+}
+
+fn cs_get_this(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(call_site_data(vm, this)
+        .map(|d| d.rec.this_val)
+        .unwrap_or_else(JsValue::undefined))
+}
+
+fn cs_get_type_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::null());
+    };
+    match resolve_type_name(vm, d.rec.this_val) {
+        Some(tn) => vm.heap.alloc_string(tn),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn cs_get_function(_vm: &mut Vm, _this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    Ok(JsValue::undefined())
+}
+
+fn cs_get_function_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::null());
+    };
+    if (d.rec.flags & STACK_FRAME_NATIVE) != 0 {
+        let Some(h) = d.rec.native_callee.as_handle() else {
+            return Ok(JsValue::null());
+        };
+        return match native_raw_name(vm, h) {
+            Some(n) => vm.heap.alloc_string(n),
+            None => Ok(JsValue::null()),
+        };
+    }
+    let name = vm
+        .protos
+        .get(d.rec.proto_id as usize)
+        .and_then(|p| p.name.as_deref())
+        .filter(|s| !s.is_empty() && !matches!(*s, "<script>" | "<module>" | "<anonymous>"))
+        .map(str::to_string);
+    match name {
+        Some(n) => vm.heap.alloc_string(n),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn cs_get_method_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::null());
+    };
+    if d.rec.this_val.is_undefined() || d.rec.this_val.is_null() {
+        return Ok(JsValue::null());
+    }
+    cs_get_function_name(vm, this, &[])
+}
+
+fn cs_get_file_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::null());
+    };
+    if (d.rec.flags & STACK_FRAME_NATIVE) != 0 {
+        return Ok(JsValue::null());
+    }
+    let url = vm
+        .protos
+        .get(d.rec.proto_id as usize)
+        .and_then(|p| p.script_origin.as_deref())
+        .map(|o| o.url.as_ref())
+        .filter(|u| !u.is_empty())
+        .map(str::to_string);
+    match url {
+        Some(u) => vm.heap.alloc_string(u),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn cs_get_line_number(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::null());
+    };
+    if (d.rec.flags & STACK_FRAME_NATIVE) != 0 {
+        return Ok(JsValue::null());
+    }
+    let line = vm
+        .protos
+        .get(d.rec.proto_id as usize)
+        .and_then(|p| p.resolve_line_col(d.rec.pc))
+        .map(|(l, _)| l);
+    match line {
+        Some(l) => Ok(JsValue::from_int(l as i32)),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn cs_get_column_number(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::null());
+    };
+    if (d.rec.flags & STACK_FRAME_NATIVE) != 0 {
+        return Ok(JsValue::null());
+    }
+    let col = vm
+        .protos
+        .get(d.rec.proto_id as usize)
+        .and_then(|p| p.resolve_line_col(d.rec.pc))
+        .map(|(_, c)| c);
+    match col {
+        Some(c) => Ok(JsValue::from_int(c as i32)),
+        None => Ok(JsValue::null()),
+    }
+}
+
+fn cs_get_eval_origin(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::undefined());
+    };
+    let eval_origin = if let Some(caller) = d.rec.eval_caller {
+        resolve_eval_origin_from_caller(vm, caller, 0)
+    } else {
+        vm.protos
+            .get(d.rec.proto_id as usize)
+            .and_then(|p| p.script_origin.as_deref())
+            .and_then(|o| resolve_eval_origin(vm, o, 0))
+    };
+    match eval_origin {
+        Some(s) => vm.heap.alloc_string(s),
+        None => Ok(JsValue::undefined()),
+    }
+}
+
+fn cs_is_toplevel(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::from_bool(false));
+    };
+    Ok(JsValue::from_bool(d.rec.this_val.is_undefined()))
+}
+
+fn cs_is_eval(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::from_bool(false));
+    };
+    let is_ev = d.rec.eval_caller.is_some()
+        || vm
+            .protos
+            .get(d.rec.proto_id as usize)
+            .and_then(|p| p.script_origin.as_deref())
+            .is_some_and(|o| o.eval_caller.is_some() || o.eval_origin().is_some());
+    Ok(JsValue::from_bool(is_ev))
+}
+
+fn cs_is_native(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::from_bool(false));
+    };
+    Ok(JsValue::from_bool((d.rec.flags & STACK_FRAME_NATIVE) != 0))
+}
+
+fn cs_is_constructor(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::from_bool(false));
+    };
+    Ok(JsValue::from_bool((d.rec.flags & FRAME_CONSTRUCT) != 0))
+}
+
+fn cs_is_async(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return Ok(JsValue::from_bool(false));
+    };
+    Ok(JsValue::from_bool((d.rec.flags & FRAME_AWAITED) != 0))
+}
+
+fn cs_to_string(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+    let Some(d) = call_site_data(vm, this) else {
+        return vm.heap.alloc_string(String::new());
+    };
+    let rec = d.rec;
+    let s = format_call_site_string(vm, &rec);
+    vm.heap.alloc_string(s)
+}
+
+fn ensure_call_site_proto(vm: &mut Vm) -> EcmaResult<Handle> {
+    if let Some(p) = vm.cur_realm.call_site_proto {
+        return Ok(p);
+    }
+    let proto = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
+    let root_mark = vm.save_roots();
+    vm.push_root(JsValue::from_handle(proto));
+    let desc = PropertyDescriptor::data(PropertyAttributes::new(true, false, true));
+    let methods: [(&str, crate::vm::BuiltinFn); 15] = [
+        ("getThis", cs_get_this),
+        ("getTypeName", cs_get_type_name),
+        ("getFunction", cs_get_function),
+        ("getFunctionName", cs_get_function_name),
+        ("getMethodName", cs_get_method_name),
+        ("getFileName", cs_get_file_name),
+        ("getLineNumber", cs_get_line_number),
+        ("getColumnNumber", cs_get_column_number),
+        ("getEvalOrigin", cs_get_eval_origin),
+        ("isToplevel", cs_is_toplevel),
+        ("isEval", cs_is_eval),
+        ("isNative", cs_is_native),
+        ("isConstructor", cs_is_constructor),
+        ("isAsync", cs_is_async),
+        ("toString", cs_to_string),
+    ];
+    let res = (|| -> EcmaResult<()> {
+        for (name, f) in methods {
+            let fn_val = vm.alloc_builtin(f)?;
+            let _ = vm
+                .heap
+                .define_property(proto, name, fn_val, desc, &mut vm.shapes)?;
+        }
+        Ok(())
+    })();
+    vm.restore_roots(root_mark);
+    res?;
+    vm.cur_realm.call_site_proto = Some(proto);
+    Ok(proto)
+}
+
+fn find_prepare_stack_trace(vm: &Vm) -> Option<(JsValue, JsValue)> {
+    if vm.in_prepare_stack_trace {
+        return None;
+    }
+    let err_ctor = vm.cur_realm.globals.get("Error").copied()?;
+    let nid = err_ctor
+        .as_handle()
+        .and_then(|h| vm.heap.native_fn(h))
+        .map(|id| id.0)?;
+    let bag = vm.native_props.get(&nid).copied()?;
+    let prep = vm
+        .heap
+        .get_own_property(bag, "prepareStackTrace", &vm.shapes)?;
+    if Vm::is_callable_value(prep) {
+        Some((err_ctor, prep))
+    } else {
+        None
+    }
+}
+
+fn try_prepare_stack_trace(
+    vm: &mut Vm,
+    this: JsValue,
+    records: &[StackFrameRecord],
+) -> EcmaResult<Option<JsValue>> {
+    let Some((err_ctor, prep)) = find_prepare_stack_trace(vm) else {
+        return Ok(None);
+    };
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(err_ctor);
+    vm.push_root(prep);
+    let sites_res = (|| -> EcmaResult<JsValue> {
+        let proto = ensure_call_site_proto(vm)?;
+        vm.push_root(JsValue::from_handle(proto));
+        let mut items = Vec::with_capacity(records.len());
+        for rec in records {
+            let cs = vm.heap.alloc_object(Some(proto))?;
+            let _ = vm
+                .heap
+                .set_host_data(cs, Box::new(CallSiteData { rec: *rec }));
+            let cs_val = JsValue::from_handle(cs);
+            vm.push_root(cs_val);
+            items.push(cs_val);
+        }
+        vm.heap.alloc_array(items).map(JsValue::from_handle)
+    })();
+    let sites_arr = match sites_res {
+        Ok(arr) => arr,
+        Err(e) => {
+            vm.restore_roots(root_mark);
+            return Err(e);
+        }
+    };
+    vm.push_root(sites_arr);
+    vm.in_prepare_stack_trace = true;
+    let call_res = vm.call_value(prep, err_ctor, &[this, sites_arr]);
+    vm.in_prepare_stack_trace = false;
+    vm.restore_roots(root_mark);
+    call_res.map(Some)
+}
+
 fn error_stack_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = is_object_value(this) else {
         return Err(EcmaError::TypeError(
             "Error.prototype.stack getter called on non-object".into(),
         ));
     };
-    match vm.heap.host_data::<ErrorBrand>(h) {
+    let snapshot: Option<Vec<StackFrameRecord>> = match vm.heap.host_data::<ErrorBrand>(h) {
         Some(brand) => match &brand.stack {
             ErrorStack::None => return Ok(JsValue::undefined()),
             ErrorStack::Formatted(s) => return vm.heap.alloc_string(s.clone()),
-            ErrorStack::Lazy { .. } => {}
+            ErrorStack::FormattedValue(v) => return Ok(*v),
+            ErrorStack::Lazy { frames } => {
+                if find_prepare_stack_trace(vm).is_some() {
+                    Some(frames.as_slice().to_vec())
+                } else {
+                    None
+                }
+            }
         },
         None => return Ok(JsValue::undefined()),
+    };
+    if let Some(records) = snapshot
+        && let Some(val) = try_prepare_stack_trace(vm, this, &records)?
+    {
+        if let Some(brand_mut) = vm.heap.host_data_mut::<ErrorBrand>(h) {
+            brand_mut.stack = ErrorStack::FormattedValue(val);
+        }
+        return Ok(val);
     }
     let root_mark = vm.save_roots();
     vm.push_root(this);
@@ -717,6 +1359,7 @@ fn error_stack_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
         Some(brand) => match &brand.stack {
             ErrorStack::None => return Ok(JsValue::undefined()),
             ErrorStack::Formatted(s) => s.clone(),
+            ErrorStack::FormattedValue(v) => return Ok(*v),
             ErrorStack::Lazy { frames } => {
                 let s = format_stack_from_parts(vm, header, frames.as_slice());
                 if let Some(brand_mut) = vm.heap.host_data_mut::<ErrorBrand>(h) {
@@ -739,13 +1382,28 @@ fn captured_stack_get(
     let Some(h) = is_object_value(this) else {
         return Ok(JsValue::undefined());
     };
-    match vm.heap.host_data::<CapturedStack>(callee) {
+    let snapshot: Option<Vec<StackFrameRecord>> = match vm.heap.host_data::<CapturedStack>(callee) {
         Some(cs) => match &cs.stack {
             ErrorStack::None => return Ok(JsValue::undefined()),
             ErrorStack::Formatted(s) => return vm.heap.alloc_string(s.clone()),
-            ErrorStack::Lazy { .. } => {}
+            ErrorStack::FormattedValue(v) => return Ok(*v),
+            ErrorStack::Lazy { frames } => {
+                if find_prepare_stack_trace(vm).is_some() {
+                    Some(frames.as_slice().to_vec())
+                } else {
+                    None
+                }
+            }
         },
         None => return Ok(JsValue::undefined()),
+    };
+    if let Some(records) = snapshot
+        && let Some(val) = try_prepare_stack_trace(vm, this, &records)?
+    {
+        if let Some(cs_mut) = vm.heap.host_data_mut::<CapturedStack>(callee) {
+            cs_mut.stack = ErrorStack::FormattedValue(val);
+        }
+        return Ok(val);
     }
     let root_mark = vm.save_roots();
     vm.push_root(this);
@@ -757,6 +1415,7 @@ fn captured_stack_get(
         Some(cs) => match &cs.stack {
             ErrorStack::None => return Ok(JsValue::undefined()),
             ErrorStack::Formatted(s) => s.clone(),
+            ErrorStack::FormattedValue(v) => return Ok(*v),
             ErrorStack::Lazy { frames } => {
                 let s = format_stack_from_parts(vm, header, frames.as_slice());
                 if let Some(cs_mut) = vm.heap.host_data_mut::<CapturedStack>(callee) {
@@ -850,110 +1509,28 @@ fn error_capture_stack_trace(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> E
 
 fn error_stack_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(h) = is_object_value(this) else {
-        return Err(EcmaError::TypeError(
-            "Error.prototype.stack setter called on non-object".into(),
-        ));
+        return Ok(JsValue::undefined());
     };
     let v = args.first().copied().unwrap_or_else(JsValue::undefined);
-    if !v.is_string() {
-        return Err(EcmaError::TypeError(
-            "Error.prototype.stack setter value must be a string".into(),
-        ));
-    }
-    if vm.cur_realm.error_proto == Some(h) {
-        return Err(EcmaError::TypeError(
-            "Cannot assign to read only property 'stack' of Error.prototype".into(),
-        ));
-    }
-    if h.kind() == HeapKind::Proxy {
-        let key_val = vm.heap.alloc_string("stack")?;
-        vm.push_root(key_val);
-        let existing = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
-        if existing.is_undefined() {
-            let desc_obj = vm.heap.alloc_object(vm.cur_realm.object_proto)?;
-            vm.push_root(JsValue::from_handle(desc_obj));
-            let def = PropertyDescriptor::data_default();
-            let _ = vm
-                .heap
-                .define_property(desc_obj, "value", v, def, &mut vm.shapes)?;
-            let _ = vm.heap.define_property(
-                desc_obj,
-                "writable",
-                JsValue::from_bool(true),
-                def,
-                &mut vm.shapes,
-            )?;
-            let _ = vm.heap.define_property(
-                desc_obj,
-                "enumerable",
-                JsValue::from_bool(true),
-                def,
-                &mut vm.shapes,
-            )?;
-            let _ = vm.heap.define_property(
-                desc_obj,
-                "configurable",
-                JsValue::from_bool(true),
-                def,
-                &mut vm.shapes,
-            )?;
-            let ok = crate::builtins::proxy_define_property(
-                vm,
-                h,
-                key_val,
-                JsValue::from_handle(desc_obj),
-            )?;
-            if !ok {
-                return Err(EcmaError::TypeError(
-                    "Cannot define property 'stack' on object".into(),
-                ));
-            }
-        } else {
-            let ok = crate::builtins::proxy_set(vm, h, key_val, v, this)?;
-            if !ok {
-                return Err(EcmaError::TypeError(
-                    "Cannot set property 'stack' on object".into(),
-                ));
-            }
-        }
-        return Ok(JsValue::undefined());
-    }
     let bag = vm.resolve_prop_target(h)?;
-    match vm.heap.get_property_descriptor(bag, "stack", &vm.shapes) {
-        None => {
-            if !vm.heap.is_extensible(bag) {
-                return Err(EcmaError::TypeError(
-                    "Cannot add property stack, object is not extensible".into(),
-                ));
-            }
-            let _ = vm.heap.define_property(
-                bag,
-                "stack",
-                v,
-                PropertyDescriptor::data_default(),
-                &mut vm.shapes,
-            )?;
+    if let Some((_, existing)) = vm.heap.get_property_descriptor(bag, "stack", &vm.shapes) {
+        if !existing.attrs.configurable {
+            return Err(EcmaError::TypeError(
+                "Cannot redefine property: stack".into(),
+            ));
         }
-        Some((_, desc)) => match desc.kind {
-            PropertyKind::Accessor { setter, .. } => {
-                if let Some(setter_fn) = setter {
-                    let _ = vm.call_value(setter_fn, this, &[v])?;
-                } else {
-                    return Err(EcmaError::TypeError(
-                        "Cannot set property stack which has only a getter".into(),
-                    ));
-                }
-            }
-            PropertyKind::Data => {
-                if !desc.attrs.writable {
-                    return Err(EcmaError::TypeError(
-                        "Cannot assign to read only property 'stack'".into(),
-                    ));
-                }
-                let _ = vm.heap.set_property(bag, "stack", v, &mut vm.shapes)?;
-            }
-        },
+    } else if !vm.heap.is_extensible(bag) {
+        return Err(EcmaError::TypeError(
+            "Cannot define property stack, object is not extensible".into(),
+        ));
     }
+    let _ = vm.heap.define_property(
+        bag,
+        "stack",
+        v,
+        PropertyDescriptor::data_default(),
+        &mut vm.shapes,
+    )?;
     Ok(JsValue::undefined())
 }
 
@@ -1154,6 +1731,13 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
     {
         set_ctor_meta(vm, to_str_nid, "toString", 0)?;
     }
+    let _ = vm.heap.define_property(
+        error_proto,
+        "constructor",
+        JsValue::from_handle(err_ctor),
+        non_enum,
+        &mut vm.shapes,
+    )?;
     let _ = vm
         .heap
         .define_property(error_proto, "name", err_name, non_enum, &mut vm.shapes)?;
@@ -1164,26 +1748,19 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         .heap
         .define_property(error_proto, "toString", to_str, non_enum, &mut vm.shapes)?;
     let stack_get = vm.alloc_builtin(error_stack_get)?;
-    if let Some(nid) = stack_get
-        .as_handle()
-        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
-    {
-        set_ctor_meta(vm, nid, "get stack", 0)?;
+    if let Some(get_h) = stack_get.as_handle() {
+        if let Some(nid) = vm.heap.native_fn(get_h).map(|id| id.0) {
+            set_ctor_meta(vm, nid, "get stack", 0)?;
+        }
+        vm.cur_realm.error_stack_get = Some(get_h);
     }
     let stack_set = vm.alloc_builtin(error_stack_set)?;
-    if let Some(nid) = stack_set
-        .as_handle()
-        .and_then(|h| vm.heap.native_fn(h).map(|id| id.0))
-    {
-        set_ctor_meta(vm, nid, "set stack", 1)?;
+    if let Some(set_h) = stack_set.as_handle() {
+        if let Some(nid) = vm.heap.native_fn(set_h).map(|id| id.0) {
+            set_ctor_meta(vm, nid, "set stack", 1)?;
+        }
+        vm.cur_realm.error_stack_set = Some(set_h);
     }
-    vm.define_accessor(
-        error_proto,
-        "stack",
-        Some(stack_get),
-        Some(stack_set),
-        PropertyAttributes::new(false, false, true),
-    )?;
 
     let err_nid = vm.heap.native_fn(err_ctor).map(|id| id.0);
     if let Some(nid) = err_nid {
@@ -1217,13 +1794,6 @@ pub(crate) fn install_errors(vm: &mut Vm, object_proto: Handle) -> EcmaResult<()
         set_ctor_proto(vm, nid, error_proto)?;
         set_ctor_meta(vm, nid, "Error", 1)?;
     }
-    let _ = vm.heap.define_property(
-        error_proto,
-        "constructor",
-        JsValue::from_handle(err_ctor),
-        non_enum,
-        &mut vm.shapes,
-    )?;
     vm.cur_realm
         .globals
         .insert("Error".into(), JsValue::from_handle(err_ctor));

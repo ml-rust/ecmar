@@ -3189,6 +3189,7 @@ impl Vm {
                     self.write_reg(frame_idx, cont.dst, value);
                 }
             } else {
+                crate::builtins::append_awaited_frame(self, value, frame_idx);
                 self.pending_exception = Some(value);
                 let err = EcmaError::Thrown(
                     crate::builtins::format_error_object(self, value)

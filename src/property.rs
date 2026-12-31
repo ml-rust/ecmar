@@ -154,6 +154,10 @@ pub trait HostData: 'static {
 
     /// Traces any embedded [`JsValue`] handles so the GC marks them reachable.
     fn trace(&self, _visitor: &mut dyn FnMut(JsValue)) {}
+
+    /// Reports bytecode prototype IDs referenced by this host data so the GC
+    /// keeps their metadata (source, line tables, names) alive.
+    fn trace_protos(&self, _visitor: &mut dyn FnMut(u32)) {}
 }
 
 /// Web IDL legacy platform object interface for indexed and/or named host collections

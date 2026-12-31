@@ -26,6 +26,8 @@ pub const FRAME_JIT: u16 = 1 << 3;
 pub const FRAME_NEW_TARGET_IS_CALLEE: u16 = 1 << 4;
 /// Frame flag: frame invoked via `[[Construct]]` (`new` / `super()` / `Reflect.construct`).
 pub(crate) const FRAME_CONSTRUCT: u16 = 1 << 5;
+/// Frame flag: async frame appended when a rejected promise resumes an `await`.
+pub(crate) const FRAME_AWAITED: u16 = 1 << 6;
 
 /// One activation record on the flat call stack.
 ///

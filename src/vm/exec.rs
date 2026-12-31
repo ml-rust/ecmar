@@ -340,9 +340,11 @@ impl Vm {
     }
 
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn call_builtin_with_realm(
         &mut self,
         f: crate::vm::BuiltinFn,
+        callee_handle: Handle,
         callee_realm: crate::vm::RealmId,
         direct_eval: bool,
         this_val: JsValue,
@@ -362,7 +364,14 @@ impl Vm {
             (!new_target.is_undefined()).then_some(new_target),
         );
         let root_mark = self.save_roots();
+        self.native_frames.push(crate::vm::NativeFrameEntry {
+            frame_depth: self.frames.len(),
+            callee_handle,
+            this_val,
+            is_ctor: !new_target.is_undefined(),
+        });
         let r = f(self, this_val, args);
+        self.native_frames.pop();
         self.restore_roots(root_mark);
         self.active_new_target = prev_nt;
         self.direct_eval_call = false;
@@ -416,12 +425,20 @@ impl Vm {
                         && self.active_new_target.is_none()
                     {
                         let root_mark = self.save_roots();
+                        self.native_frames.push(crate::vm::NativeFrameEntry {
+                            frame_depth: self.frames.len(),
+                            callee_handle: handle,
+                            this_val,
+                            is_ctor: false,
+                        });
                         let r = f(self, this_val, args);
+                        self.native_frames.pop();
                         self.restore_roots(root_mark);
                         return r;
                     }
                     return self.call_builtin_with_realm(
                         f,
+                        handle,
                         callee_realm,
                         direct_eval,
                         this_val,
@@ -457,7 +474,14 @@ impl Vm {
             );
             let root_mark = self.save_roots();
             self.push_root(JsValue::from_handle(proto));
+            self.native_frames.push(crate::vm::NativeFrameEntry {
+                frame_depth: self.frames.len(),
+                callee_handle,
+                this_val,
+                is_ctor: true,
+            });
             let r = ctor(self, this_val, args);
+            self.native_frames.pop();
             self.restore_roots(root_mark);
             self.active_new_target = prev_nt;
             if let Some(prev) = prev_realm {
@@ -592,7 +616,14 @@ impl Vm {
         let res = match &mut callable {
             NativeCallable::Builtin(f, _) => {
                 let root_mark = self.save_roots();
+                self.native_frames.push(crate::vm::NativeFrameEntry {
+                    frame_depth: self.frames.len(),
+                    callee_handle,
+                    this_val,
+                    is_ctor: !new_target.is_undefined(),
+                });
                 let r = f(self, this_val, args);
+                self.native_frames.pop();
                 self.restore_roots(root_mark);
                 r
             }
@@ -640,7 +671,14 @@ impl Vm {
             NativeCallable::BuiltinCtor { ctor, prototype } => {
                 let root_mark = self.save_roots();
                 self.push_root(JsValue::from_handle(*prototype));
+                self.native_frames.push(crate::vm::NativeFrameEntry {
+                    frame_depth: self.frames.len(),
+                    callee_handle,
+                    this_val,
+                    is_ctor: true,
+                });
                 let r = ctor(self, this_val, args);
+                self.native_frames.pop();
                 self.restore_roots(root_mark);
                 r
             }

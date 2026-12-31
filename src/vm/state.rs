@@ -2118,6 +2118,15 @@ pub(crate) fn default_jit_clock_ms() -> u64 {
     u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Lightweight snapshot of an active native/built-in call for stack trace interleaving.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeFrameEntry {
+    pub(crate) frame_depth: usize,
+    pub(crate) callee_handle: Handle,
+    pub(crate) this_val: JsValue,
+    pub(crate) is_ctor: bool,
+}
+
 /// Captured stack frames saved at throw time before unwinding pops frames.
 #[derive(Default)]
 pub(crate) enum PendingErrorFrames {
@@ -2360,6 +2369,10 @@ pub struct Vm {
     pub(crate) pending_exception: Option<JsValue>,
     /// Stack frames captured at throw time before unwinding pops frames.
     pub(crate) pending_error_frames: PendingErrorFrames,
+    /// Active native/built-in call entries interleaved into captured stack traces.
+    pub(crate) native_frames: Vec<NativeFrameEntry>,
+    /// Re-entrancy guard while invoking user-defined `Error.prepareStackTrace`.
+    pub(crate) in_prepare_stack_trace: bool,
     /// Set only while invoking intrinsic `eval` from a syntactic direct `eval(...)` call site.
     pub(crate) direct_eval_call: bool,
     /// Saved `async` function frames awaiting pending promises.
@@ -2919,6 +2932,8 @@ impl Vm {
             regexp_results_cache: Vec::new(),
             pending_exception: None,
             pending_error_frames: PendingErrorFrames::None,
+            native_frames: Vec::new(),
+            in_prepare_stack_trace: false,
             direct_eval_call: false,
             async_continuations: FxHashMap::default(),
             next_async_id: 1,
@@ -9351,6 +9366,15 @@ impl Vm {
             f("reg_stack", v);
         }
         self.frames.visit_roots(&mut f);
+        for nf in &self.native_frames {
+            f("native_frames", JsValue::from_handle(nf.callee_handle));
+            if nf.this_val.as_handle().is_some() {
+                f("native_frames_this", nf.this_val);
+            }
+        }
+        if let PendingErrorFrames::Captured(Some(frames)) = &self.pending_error_frames {
+            frames.trace(&mut |v| f("pending_error_frames", v));
+        }
         #[cfg(feature = "jit")]
         for frame in self.frames.iter() {
             if let Some(proto) = self.protos.get(frame.proto_id as usize)
@@ -12027,6 +12051,7 @@ impl Vm {
         let protos = &self.protos;
         let frames = &self.frames;
         let async_continuations = &self.async_continuations;
+        let pending_error_frames = &self.pending_error_frames;
         let proto_str_cache = &self.proto_str_cache;
         let eval_templates = &self.eval_templates;
         let realms = &self.realms;
@@ -12122,6 +12147,9 @@ impl Vm {
                         }
                     }
                 }
+                if let PendingErrorFrames::Captured(Some(frames)) = pending_error_frames {
+                    frames.trace_protos(&mut |pid| mark_proto(pid));
+                }
                 for &pid in live_fn_protos {
                     mark_proto(pid);
                 }
@@ -12170,7 +12198,7 @@ impl Vm {
                         }
                     }
                 }
-                // Transitive closure over nested `MakeClosure` references in live protos.
+                // Transitive closure over nested `MakeClosure` references and eval callers in live protos.
                 while let Some(pid) = proto_stack.pop() {
                     if let Some(proto) = protos.get(pid as usize) {
                         for &child in proto.child_protos.iter() {
@@ -12180,6 +12208,14 @@ impl Vm {
                                 *flag = true;
                                 proto_stack.push(child);
                             }
+                        }
+                        if let Some(caller) =
+                            proto.script_origin.as_deref().and_then(|o| o.eval_caller)
+                            && let Some(flag) = live_protos.get_mut(caller.proto_id as usize)
+                            && !*flag
+                        {
+                            *flag = true;
+                            proto_stack.push(caller.proto_id);
                         }
                     }
                 }

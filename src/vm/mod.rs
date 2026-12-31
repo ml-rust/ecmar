@@ -18,7 +18,7 @@ pub(crate) use exec::f64_to_i32;
 #[cfg(feature = "jit")]
 pub(crate) use exec_helpers::FastJsComparator;
 pub(crate) use exec_helpers::IterStep;
-pub(crate) use frame::{FRAME_ASYNC, FRAME_CONSTRUCT};
+pub(crate) use frame::{FRAME_AWAITED, FRAME_CONSTRUCT};
 #[cfg(feature = "jit")]
 pub(crate) use frame::{FRAME_DERIVED_CTOR, FRAME_NEW_TARGET_IS_CALLEE, NO_CONTEXT, NO_EXTRAS};
 pub use frame::{FRAME_JIT, Frame, FrameStackRaw};
@@ -43,7 +43,7 @@ pub(crate) use script_cache::{
 pub(crate) use state::lookup_regexp_results_cache_slice;
 pub(crate) use state::{
     ArrayPropBag, AsyncContinuation, BuiltinFn, DirectEvalCtx, LastRegExpMatch, NativeCallable,
-    RegExpMatchMeta, RootedVec, SYMBOL_KEY_PREFIX, format_u64_stack,
+    NativeFrameEntry, RegExpMatchMeta, RootedVec, SYMBOL_KEY_PREFIX, format_u64_stack,
 };
 pub use state::{
     CompiledCodeKind, CompiledFnLifecycle, ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH,

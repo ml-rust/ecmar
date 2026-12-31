@@ -94,6 +94,12 @@ pub(crate) struct RealmState {
     pub(crate) regexp_proto: Option<Handle>,
     /// Cached `Error.prototype` handle.
     pub(crate) error_proto: Option<Handle>,
+    /// Shared getter builtin for own `stack` accessors on `Error` instances.
+    pub(crate) error_stack_get: Option<Handle>,
+    /// Shared setter builtin for own `stack` accessors on `Error` instances.
+    pub(crate) error_stack_set: Option<Handle>,
+    /// Shared prototype for `CallSite` objects passed to `Error.prepareStackTrace`.
+    pub(crate) call_site_proto: Option<Handle>,
     /// Cached `Generator.prototype` handle.
     pub(crate) generator_proto: Option<Handle>,
     /// Cached `GeneratorFunction.prototype` handle.
@@ -224,6 +230,9 @@ impl RealmState {
             typed_array_protos: [None; 12],
             regexp_proto: None,
             error_proto: None,
+            error_stack_get: None,
+            error_stack_set: None,
+            call_site_proto: None,
             generator_proto: None,
             generator_fn_proto: None,
             async_fn_proto: None,
@@ -328,6 +337,9 @@ impl RealmState {
             self.typed_array_proto,
             self.regexp_proto,
             self.error_proto,
+            self.error_stack_get,
+            self.error_stack_set,
+            self.call_site_proto,
             self.generator_proto,
             self.generator_fn_proto,
             self.async_fn_proto,
