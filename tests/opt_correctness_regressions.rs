@@ -443,3 +443,38 @@ console.log(run());
     assert_eq!(out, expected);
     Ok(())
 }
+
+#[test]
+fn sparse_array_length_matches_the_interpreter() -> EcmaResult<()> {
+    let script = r##"
+function len(a) {
+    return a.length;
+}
+function wrong(a, expected) {
+    let n = 0;
+    for (let i = 0; i < 2000; i++) {
+        if (len(a) !== expected) n++;
+    }
+    return n;
+}
+function fill(a) {
+    let i = 0;
+    for (; i < a.length; i++) a[i] = i;
+    return i + ' ' + a.length + ' ' + a[a.length - 1];
+}
+const written = Array(70000);
+written[0] = 1;
+const grown = [];
+grown.length = 70000;
+const far = [];
+far[5000000] = 1;
+console.log(wrong(Array(70000), 70000));
+console.log(wrong(written, 70000));
+console.log(wrong(grown, 70000));
+console.log(wrong(far, 5000001));
+console.log(fill(Array(70000)));
+"##;
+    let out = assert_parity("sparse_array_length", script)?;
+    assert_eq!(out, "0\n0\n0\n0\n70000 70000 69999");
+    Ok(())
+}

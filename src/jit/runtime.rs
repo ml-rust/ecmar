@@ -2749,8 +2749,9 @@ pub extern "C" fn jit_get_prop(
                             .is_some_and(|c| {
                                 matches!(c, crate::bytecode::Constant::String(s) if s.as_ref() == "length")
                             })
-                            && let Some(len) = vm.heap.array_len(h)
                         {
+                            // A sparse array keeps its length in its property bag.
+                            let len = vm.array_logical_len(h);
                             return if let Ok(i) = i32::try_from(len) {
                                 JsValue::from_int(i).to_bits()
                             } else {
