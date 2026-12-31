@@ -94,6 +94,107 @@ pub fn run_case(
     }
 }
 
+/// Compares `Parser::parse_source_no_preparse` and `Parser::parse_source_syntax_only`
+/// on a single Test262 file (accepted vs `SyntaxError`).
+pub fn check_parse_modes_case(
+    test_root: &Path,
+    rel_path: &str,
+    mode: StrictMode,
+    opts: &ExecOptions,
+) -> CaseResult {
+    let start = Instant::now();
+    let key = CaseKey {
+        path: rel_path.to_string(),
+        mode,
+    };
+
+    if mode == StrictMode::Module {
+        return make_result(
+            key,
+            CaseStatus::Skip,
+            start,
+            Some("module mode skipped (parse_source_syntax_only is script-only)".to_string()),
+        );
+    }
+
+    let full_path = test_root.join(rel_path);
+    let source = match fs::read_to_string(&full_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return make_result(
+                key,
+                CaseStatus::Fail,
+                start,
+                Some(format!("read error: {err}")),
+            );
+        }
+    };
+
+    let (fm, body) = match parse_frontmatter(&source) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return make_result(
+                key,
+                CaseStatus::Fail,
+                start,
+                Some(format!("frontmatter error: {err}")),
+            );
+        }
+    };
+
+    if let Some(reason) = should_skip(&fm, opts) {
+        return make_result(key, CaseStatus::Skip, start, Some(reason));
+    }
+
+    let prepared: Cow<'_, str> = match mode {
+        StrictMode::Strict => Cow::Owned(format!("\"use strict\";\n{body}")),
+        StrictMode::Sloppy => Cow::Borrowed(body),
+        StrictMode::Module => {
+            return make_result(
+                key,
+                CaseStatus::Skip,
+                start,
+                Some("module mode skipped (parse_source_syntax_only is script-only)".to_string()),
+            );
+        }
+    };
+
+    let panic_result = catch_unwind(AssertUnwindSafe(|| {
+        let no_preparse = ecmar::parser::Parser::parse_source_no_preparse(&prepared);
+        let syntax_only = ecmar::parser::Parser::parse_source_syntax_only(&prepared);
+        let np_is_err = no_preparse.is_err();
+        let so_is_err = syntax_only.is_err();
+        let np_is_syntax = matches!(no_preparse, Err(EcmaError::SyntaxError(_)));
+        let so_is_syntax = matches!(syntax_only, Err(EcmaError::SyntaxError(_)));
+        if np_is_err == so_is_err && np_is_syntax == so_is_syntax {
+            (CaseStatus::Pass, None)
+        } else {
+            (
+                CaseStatus::Fail,
+                Some(format!(
+                    "parse-mode mismatch: no_preparse={:?}, syntax_only={:?}",
+                    no_preparse.as_ref().map(|_| ()),
+                    syntax_only.as_ref().map(|_| ()),
+                )),
+            )
+        }
+    }));
+
+    match panic_result {
+        Ok((status, detail)) => make_result(key, status, start, detail),
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            make_result(key, CaseStatus::Crash, start, Some(format!("panic: {msg}")))
+        }
+    }
+}
+
 fn should_skip(fm: &Frontmatter, opts: &ExecOptions) -> Option<String> {
     if fm.has_flag("canBlockIsTrue") {
         return Some("flag canBlockIsTrue not supported".to_string());

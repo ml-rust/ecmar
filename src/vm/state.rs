@@ -4272,10 +4272,13 @@ impl Vm {
             let block_body = program.body.split_off(split);
             program.body.push(crate::ast::Stmt::Block(block_body));
         }
-        let (mut new_protos, entry_id) =
-            Compiler::compile_direct_eval(&program, EvalCaller::default())
-                .map_err(|e| (EvalPhase::Parse, e))?;
         let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
+        let (mut new_protos, entry_id) = Compiler::compile_direct_eval(
+            &program,
+            EvalCaller::default(),
+            Some(std::sync::Arc::clone(&src_arc)),
+        )
+        .map_err(|e| (EvalPhase::Parse, e))?;
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
         let count = new_protos.len();
         let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
@@ -4363,8 +4366,9 @@ impl Vm {
             allow_new_target: direct.as_ref().is_some_and(|c| c.allow_new_target),
             in_class_field_init: direct.as_ref().is_some_and(|c| c.in_class_field_init),
         };
-        let (mut new_protos, entry_id) = Compiler::compile_direct_eval(&program, caller)?;
-        let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
+        let src_arc: std::sync::Arc<str> = std::sync::Arc::from(eval_src);
+        let (mut new_protos, entry_id) =
+            Compiler::compile_direct_eval(&program, caller, Some(std::sync::Arc::clone(&src_arc)))?;
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
         let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
         if !program.is_module && !is_strict_eval {
@@ -4471,11 +4475,12 @@ impl Vm {
         }
         self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
         let program = Parser::parse_source(source).map_err(|e| (EvalPhase::Parse, e))?;
-        let (mut new_protos, entry_id) =
-            Compiler::compile(&program).map_err(|e| (EvalPhase::Parse, e))?;
         let src_arc: std::sync::Arc<str> = shared_source
             .map(std::sync::Arc::clone)
             .unwrap_or_else(|| std::sync::Arc::from(source));
+        let (mut new_protos, entry_id) =
+            Compiler::compile_with_source(&program, std::sync::Arc::clone(&src_arc))
+                .map_err(|e| (EvalPhase::Parse, e))?;
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
         let count = new_protos.len();
         let remap = self.rebase_and_load_protos_with_map(&mut new_protos);

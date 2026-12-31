@@ -3,12 +3,18 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::{
-    ArrayElem, AssignOp, BinOp, CallArg, Expr, FuncDecl, ImportPhase, Link, ObjectProp, Param,
-    Pattern, Stmt, UnaryOp,
+    ArrayElem, AssignOp, BinOp, CallArg, Expr, FuncDecl, ImportPhase, Link, ObjectProp,
+    PREPARSE_FLAG_HAS_DIRECT_EVAL, PREPARSE_FLAG_USES_NEW_TARGET, PREPARSE_FLAG_USES_SUPER,
+    PREPARSE_FLAG_USES_THIS, Param, Pattern, Stmt, UnaryOp,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Lexer, TokenKind};
 use crate::parser::Parser;
+use crate::parser::stmt::{
+    SE_ARRAY, SE_ASSIGN_VALID, SE_CALL, SE_IDENT, SE_IDENT_ARGS, SE_IDENT_EVAL, SE_INDEX,
+    SE_MEMBER, SE_OBJECT, SE_OPTIONAL, SE_OTHER, SE_PRIVATE_MEMBER, SE_PRIVATE_OPTIONAL, SE_SUPER,
+    SE_THIS,
+};
 
 static NEXT_TEMPLATE_SITE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -237,6 +243,16 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_sequence_tail(&mut self, first: Expr) -> EcmaResult<Expr> {
+        if self.is_syntax_only() {
+            loop {
+                self.parse_assign_expr()?;
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.syntax_expr_kind = SE_OTHER;
+            return Ok(Expr::Null);
+        }
         let mut exprs = vec![first];
         loop {
             exprs.push(self.parse_assign_expr()?);
@@ -300,6 +316,32 @@ impl<'a> Parser<'a> {
         lhs_start_byte: usize,
         lhs_start_is_lparen: bool,
     ) -> EcmaResult<Expr> {
+        if self.is_syntax_only() {
+            let kind = self.syntax_expr_kind;
+            if matches!(kind, SE_OBJECT | SE_ARRAY) && lhs_start_is_lparen {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid left-hand side in assignment".into(),
+                ));
+            }
+            self.validate_assign_target(&left)?;
+            if matches!(op, AssignOp::And | AssignOp::Or | AssignOp::Nullish) && kind == SE_CALL {
+                return Err(EcmaError::SyntaxError(
+                    "Invalid left-hand side in assignment".into(),
+                ));
+            }
+            if lhs_start_is_lparen || matches!(kind, SE_OBJECT | SE_ARRAY) {
+                let lhs_end_byte = self.current_byte_pos();
+                self.check_lhs_rest_trailing_comma(lhs_start_byte, lhs_end_byte)?;
+            }
+            self.advance();
+            self.parse_assign_expr()?;
+            self.syntax_expr_kind = if kind == SE_CALL {
+                SE_OTHER
+            } else {
+                SE_ASSIGN_VALID
+            };
+            return Ok(Expr::Null);
+        }
         if matches!(&left, Expr::Object(_) | Expr::Array(_)) && lhs_start_is_lparen {
             return Err(EcmaError::SyntaxError(
                 "Invalid left-hand side in assignment".into(),
@@ -409,7 +451,62 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn validate_assign_target(&self, expr: &Expr) -> EcmaResult<()> {
+        if self.is_syntax_only() {
+            return match self.syntax_expr_kind {
+                SE_IDENT | SE_MEMBER | SE_PRIVATE_MEMBER | SE_INDEX => Ok(()),
+                SE_ARRAY | SE_OBJECT => {
+                    if let Some(msg) = self.syntax_pattern_err {
+                        Err(EcmaError::SyntaxError(msg.into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+                SE_CALL => {
+                    if self.is_strict {
+                        Err(EcmaError::SyntaxError(
+                            "Invalid left-hand side in assignment".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                SE_IDENT_EVAL => {
+                    if self.is_strict {
+                        Err(EcmaError::SyntaxError(
+                            "Unexpected 'eval' in strict mode".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                SE_IDENT_ARGS => {
+                    if self.is_strict {
+                        Err(EcmaError::SyntaxError(
+                            "Unexpected 'arguments' in strict mode".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => Err(EcmaError::SyntaxError(
+                    "Invalid left-hand side in assignment".into(),
+                )),
+            };
+        }
         self.validate_assign_target_inner(expr, false)
+    }
+
+    #[inline]
+    fn syntax_pattern_elem_err(&self) -> Option<&'static str> {
+        match self.syntax_expr_kind {
+            SE_IDENT | SE_MEMBER | SE_PRIVATE_MEMBER | SE_INDEX | SE_ASSIGN_VALID => None,
+            SE_ARRAY | SE_OBJECT => self.syntax_pattern_err,
+            SE_IDENT_EVAL => self.is_strict.then_some("Unexpected 'eval' in strict mode"),
+            SE_IDENT_ARGS => self
+                .is_strict
+                .then_some("Unexpected 'arguments' in strict mode"),
+            _ => Some("Invalid left-hand side in assignment"),
+        }
     }
 
     fn validate_assign_target_inner(&self, expr: &Expr, in_pattern: bool) -> EcmaResult<()> {
@@ -454,8 +551,15 @@ impl<'a> Parser<'a> {
                             "Rest element must be last element".into(),
                         ));
                     }
-                    if let ObjectProp::KeyValue { value, .. } | ObjectProp::Spread(value) = prop {
-                        self.validate_assign_target_inner(value, true)?;
+                    match prop {
+                        ObjectProp::KeyValue { value, .. } | ObjectProp::Spread(value) => {
+                            self.validate_assign_target_inner(value, true)?;
+                        }
+                        ObjectProp::Accessor { .. } => {
+                            return Err(EcmaError::SyntaxError(
+                                "Invalid left-hand side in assignment".into(),
+                            ));
+                        }
                     }
                 }
                 Ok(())
@@ -543,23 +647,81 @@ impl<'a> Parser<'a> {
         self.in_async_params = false;
         self.in_generator = false;
         self.in_static_block = false;
+        if enclosing_static_block {
+            self.in_class_field_init = true;
+        }
         self.in_function = true;
         self.loop_depth = 0;
         self.switch_depth = 0;
         self.active_labels.clear();
         let res = (|| {
-            let body = if matches!(self.peek(), TokenKind::LBrace) {
+            let is_block_body = matches!(self.peek(), TokenKind::LBrace);
+            let effective_async = is_async || enclosing_async || enclosing_static_block;
+            if is_block_body {
+                if let Some(pre) = self.try_skip_preparsed_body(true) {
+                    self.validate_params(
+                        &params,
+                        effective_async,
+                        enclosing_generator,
+                        true,
+                        false,
+                        pre.is_strict,
+                    )?;
+                    self.syntax_expr_kind = SE_OTHER;
+                    let src_end = self.last_tok_end_byte_pos();
+                    return Ok(Expr::Function(Box::new(FuncDecl {
+                        name: None,
+                        params: std::sync::Arc::from(params),
+                        body: std::sync::Arc::from([]),
+                        is_async,
+                        is_generator: false,
+                        is_arrow: true,
+                        is_method: false,
+                        source_span: (src_start, src_end),
+                        preparsed: Some(Box::new(pre)),
+                    })));
+                }
+                if self.is_syntax_only() || (!self.eager_functions && self.paren_depth == 0) {
+                    let pre = self.preparse_function_body_unified(
+                        true,
+                        self.is_strict,
+                        None,
+                        &params,
+                        effective_async,
+                        enclosing_generator,
+                        false,
+                    )?;
+                    self.syntax_expr_kind = SE_OTHER;
+                    let src_end = self.last_tok_end_byte_pos();
+                    return Ok(Expr::Function(Box::new(FuncDecl {
+                        name: None,
+                        params: std::sync::Arc::from(params),
+                        body: std::sync::Arc::from([]),
+                        is_async,
+                        is_generator: false,
+                        is_arrow: true,
+                        is_method: false,
+                        source_span: (src_start, src_end),
+                        preparsed: Some(Box::new(pre)),
+                    })));
+                }
+            }
+            let body = if is_block_body {
                 self.parse_function_body()?
             } else {
                 let expr = self.parse_assign_expr()?;
-                vec![Stmt::Return(Some(expr))]
+                if self.is_syntax_only() {
+                    Vec::new()
+                } else {
+                    vec![Stmt::Return(Some(expr))]
+                }
             };
             Self::check_use_strict_params(&params, &body)?;
             Self::check_params_body_lex_duplicates(&params, &body)?;
             let strict = self.is_strict || Self::body_has_use_strict(&body);
             self.validate_params(
                 &params,
-                is_async || enclosing_async || enclosing_static_block,
+                effective_async,
                 enclosing_generator,
                 true,
                 false,
@@ -579,6 +741,9 @@ impl<'a> Parser<'a> {
             })))
         })();
         self.restore_ctx(saved);
+        if res.is_ok() {
+            self.syntax_expr_kind = SE_OTHER;
+        }
         res.map(Some)
     }
 
@@ -595,6 +760,10 @@ impl<'a> Parser<'a> {
         let then_expr = self.with_allow_in(true, |p| p.parse_assign_expr())?;
         self.expect(&TokenKind::Colon)?;
         let else_expr = self.parse_assign_expr()?;
+        if self.is_syntax_only() {
+            self.syntax_expr_kind = SE_OTHER;
+            return Ok(Expr::Null);
+        }
         Ok(Expr::Conditional {
             cond: Box::new(cond),
             then_expr: Box::new(then_expr),
@@ -656,10 +825,19 @@ impl<'a> Parser<'a> {
         };
         // Without an operator the operator loop stays off the stack.
         match Self::binary_bp(self.peek()) {
-            Some((l_bp, _, _)) if l_bp >= min_bp => {
-                self.parse_binary_tail(left, min_bp, left_is_unary)
+            Some((l_bp, _, op)) if l_bp >= min_bp && (op != BinOp::In || self.allow_in) => {
+                let res = self.parse_binary_tail(left, min_bp, left_is_unary);
+                if self.is_syntax_only() {
+                    self.syntax_expr_kind = SE_OTHER;
+                }
+                res
             }
-            _ => Ok(left),
+            _ => {
+                if left_is_unary && self.is_syntax_only() {
+                    self.syntax_expr_kind = SE_OTHER;
+                }
+                Ok(left)
+            }
         }
     }
 
@@ -669,8 +847,12 @@ impl<'a> Parser<'a> {
             return Err(EcmaError::SyntaxError("Expected private name".into()));
         };
         let name = name.as_ref().to_owned();
+        self.record_syntax_private_ref(&name)?;
         self.advance();
         let object = Box::new(self.parse_binary(15)?);
+        if self.is_syntax_only() {
+            self.syntax_expr_kind = SE_OTHER;
+        }
         Ok(Expr::HasPrivate { name, object })
     }
 
@@ -763,6 +945,9 @@ impl<'a> Parser<'a> {
         } else {
             Some(Box::new(self.parse_assign_expr()?))
         };
+        if self.is_syntax_only() {
+            self.syntax_expr_kind = SE_OTHER;
+        }
         Ok(Expr::Yield { arg, delegate })
     }
 
@@ -781,7 +966,11 @@ impl<'a> Parser<'a> {
             _ => false,
         };
         if is_prefix {
-            self.parse_prefix_operator()
+            let res = self.parse_prefix_operator();
+            if self.is_syntax_only() {
+                self.syntax_expr_kind = SE_OTHER;
+            }
+            res
         } else {
             self.parse_postfix()
         }
@@ -865,18 +1054,34 @@ impl<'a> Parser<'a> {
             TokenKind::Delete => {
                 self.advance();
                 let arg = self.parse_unary()?;
-                if self.is_strict && matches!(&arg, Expr::Ident(_)) {
+                let (is_ident, is_private_member) = if self.is_syntax_only() {
+                    (
+                        matches!(
+                            self.syntax_expr_kind,
+                            SE_IDENT | SE_IDENT_EVAL | SE_IDENT_ARGS
+                        ),
+                        matches!(
+                            self.syntax_expr_kind,
+                            SE_PRIVATE_MEMBER | SE_PRIVATE_OPTIONAL
+                        ),
+                    )
+                } else {
+                    (
+                        matches!(&arg, Expr::Ident(_)),
+                        match &arg {
+                            Expr::Member { property, .. } => property.starts_with('#'),
+                            Expr::OptionalChain(inner) => {
+                                matches!(inner.as_ref(), Expr::Member { property, .. } if property.starts_with('#'))
+                            }
+                            _ => false,
+                        },
+                    )
+                };
+                if self.is_strict && is_ident {
                     return Err(EcmaError::SyntaxError(
                         "Delete of an unqualified identifier in strict mode".into(),
                     ));
                 }
-                let is_private_member = match &arg {
-                    Expr::Member { property, .. } => property.starts_with('#'),
-                    Expr::OptionalChain(inner) => {
-                        matches!(inner.as_ref(), Expr::Member { property, .. } if property.starts_with('#'))
-                    }
-                    _ => false,
-                };
                 if is_private_member {
                     return Err(EcmaError::SyntaxError(
                         "Private fields can not be deleted".into(),
@@ -906,6 +1111,7 @@ impl<'a> Parser<'a> {
         if !self.has_newline_before_current() {
             if self.eat(&TokenKind::PlusPlus) {
                 self.validate_assign_target(&expr)?;
+                self.syntax_expr_kind = SE_OTHER;
                 expr = Expr::Update {
                     target: Box::new(expr),
                     increment: true,
@@ -913,6 +1119,7 @@ impl<'a> Parser<'a> {
                 };
             } else if self.eat(&TokenKind::MinusMinus) {
                 self.validate_assign_target(&expr)?;
+                self.syntax_expr_kind = SE_OTHER;
                 expr = Expr::Update {
                     target: Box::new(expr),
                     increment: false,
@@ -938,6 +1145,8 @@ impl<'a> Parser<'a> {
                         "'new.target' expression is not allowed here".into(),
                     ));
                 }
+                self.record_syntax_flag(PREPARSE_FLAG_USES_NEW_TARGET);
+                self.syntax_expr_kind = SE_OTHER;
                 return Ok(Expr::NewTarget);
             }
             if matches!(self.peek(), TokenKind::Import)
@@ -956,6 +1165,7 @@ impl<'a> Parser<'a> {
             } else {
                 Vec::new()
             };
+            self.syntax_expr_kind = SE_OTHER;
             Ok(Expr::New {
                 callee: Link::new(callee),
                 args,
@@ -1002,6 +1212,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let args =
                         Self::build_tagged_template_args(vec![cooked], vec![raw], Vec::new());
+                    self.syntax_expr_kind = SE_OTHER;
                     expr = Expr::Call {
                         callee: Link::new(expr),
                         args,
@@ -1018,6 +1229,7 @@ impl<'a> Parser<'a> {
                     let raw = raw.as_ref().to_owned();
                     let (parts, raw_parts, exprs) = self.parse_template_parts(cooked, raw)?;
                     let args = Self::build_tagged_template_args(parts, raw_parts, exprs);
+                    self.syntax_expr_kind = SE_OTHER;
                     expr = Expr::Call {
                         callee: Link::new(expr),
                         args,
@@ -1026,42 +1238,80 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Dot => {
                     self.advance();
+                    let is_super = matches!(expr, Expr::Super)
+                        || (self.is_syntax_only() && self.syntax_expr_kind == SE_SUPER);
+                    let is_private_prop;
                     let property = match self.peek() {
                         TokenKind::PrivateIdent(s) => {
-                            if matches!(expr, Expr::Super) {
+                            if is_super {
                                 return Err(EcmaError::SyntaxError(
                                     "Private fields cannot be accessed on super".into(),
                                 ));
                             }
+                            is_private_prop = true;
                             let s = s.as_ref().to_owned();
+                            self.record_syntax_private_ref(&s)?;
                             self.advance();
                             s
                         }
-                        _ => self.expect_ident_name()?,
+                        _ => {
+                            is_private_prop = false;
+                            self.expect_ident_name()?
+                        }
                     };
-                    expr = Expr::Member {
-                        object: Link::new(expr),
-                        property,
-                        optional: false,
-                    };
+                    if self.is_syntax_only() {
+                        self.syntax_expr_kind = match (is_optional, is_private_prop) {
+                            (true, true) => SE_PRIVATE_OPTIONAL,
+                            (true, false) => SE_OPTIONAL,
+                            (false, true) => SE_PRIVATE_MEMBER,
+                            (false, false) => SE_MEMBER,
+                        };
+                    } else {
+                        expr = Expr::Member {
+                            object: Link::new(expr),
+                            property,
+                            optional: false,
+                        };
+                    }
                 }
                 TokenKind::LBracket => {
                     self.advance();
                     let index = self.with_allow_in(true, |p| p.parse_expr())?;
                     self.expect(&TokenKind::RBracket)?;
-                    expr = Expr::Index {
-                        object: Link::new(expr),
-                        index: Box::new(index),
-                        optional: false,
-                    };
+                    if self.is_syntax_only() {
+                        self.syntax_expr_kind = if is_optional { SE_OPTIONAL } else { SE_INDEX };
+                    } else {
+                        expr = Expr::Index {
+                            object: Link::new(expr),
+                            index: Box::new(index),
+                            optional: false,
+                        };
+                    }
                 }
                 TokenKind::LParen => {
+                    if !is_optional
+                        && self.is_syntax_only()
+                        && self.syntax_expr_kind == SE_IDENT_EVAL
+                    {
+                        self.record_syntax_flag(PREPARSE_FLAG_HAS_DIRECT_EVAL);
+                    }
+                    let is_super_call = !is_optional && self.syntax_expr_kind == SE_SUPER;
                     let args = self.parse_arg_list()?;
-                    expr = Expr::Call {
-                        callee: Link::new(expr),
-                        args,
-                        optional: false,
-                    };
+                    if self.is_syntax_only() {
+                        self.syntax_expr_kind = if is_optional {
+                            SE_OPTIONAL
+                        } else if is_super_call {
+                            SE_OTHER
+                        } else {
+                            SE_CALL
+                        };
+                    } else {
+                        expr = Expr::Call {
+                            callee: Link::new(expr),
+                            args,
+                            optional: false,
+                        };
+                    }
                 }
                 TokenKind::QuestionDot => {
                     is_optional = true;
@@ -1070,32 +1320,54 @@ impl<'a> Parser<'a> {
                         self.advance();
                         let index = self.with_allow_in(true, |p| p.parse_expr())?;
                         self.expect(&TokenKind::RBracket)?;
-                        expr = Expr::Index {
-                            object: Link::new(expr),
-                            index: Box::new(index),
-                            optional: true,
-                        };
+                        if self.is_syntax_only() {
+                            self.syntax_expr_kind = SE_OPTIONAL;
+                        } else {
+                            expr = Expr::Index {
+                                object: Link::new(expr),
+                                index: Box::new(index),
+                                optional: true,
+                            };
+                        }
                     } else if matches!(self.peek(), TokenKind::LParen) {
                         let args = self.parse_arg_list()?;
-                        expr = Expr::Call {
-                            callee: Link::new(expr),
-                            args,
-                            optional: true,
-                        };
+                        if self.is_syntax_only() {
+                            self.syntax_expr_kind = SE_OPTIONAL;
+                        } else {
+                            expr = Expr::Call {
+                                callee: Link::new(expr),
+                                args,
+                                optional: true,
+                            };
+                        }
                     } else {
+                        let is_private_prop;
                         let property = match self.peek() {
                             TokenKind::PrivateIdent(s) => {
+                                is_private_prop = true;
                                 let s = s.as_ref().to_owned();
+                                self.record_syntax_private_ref(&s)?;
                                 self.advance();
                                 s
                             }
-                            _ => self.expect_ident_name()?,
+                            _ => {
+                                is_private_prop = false;
+                                self.expect_ident_name()?
+                            }
                         };
-                        expr = Expr::Member {
-                            object: Link::new(expr),
-                            property,
-                            optional: true,
-                        };
+                        if self.is_syntax_only() {
+                            self.syntax_expr_kind = if is_private_prop {
+                                SE_PRIVATE_OPTIONAL
+                            } else {
+                                SE_OPTIONAL
+                            };
+                        } else {
+                            expr = Expr::Member {
+                                object: Link::new(expr),
+                                property,
+                                optional: true,
+                            };
+                        }
                     }
                 }
                 _ => break,
@@ -1122,34 +1394,54 @@ impl<'a> Parser<'a> {
             match self.peek() {
                 TokenKind::Dot => {
                     self.advance();
+                    let is_super = matches!(expr, Expr::Super)
+                        || (self.is_syntax_only() && self.syntax_expr_kind == SE_SUPER);
+                    let is_private_prop;
                     let property = match self.peek() {
                         TokenKind::PrivateIdent(s) => {
-                            if matches!(expr, Expr::Super) {
+                            if is_super {
                                 return Err(EcmaError::SyntaxError(
                                     "Private fields cannot be accessed on super".into(),
                                 ));
                             }
+                            is_private_prop = true;
                             let s = s.as_ref().to_owned();
+                            self.record_syntax_private_ref(&s)?;
                             self.advance();
                             s
                         }
-                        _ => self.expect_ident_name()?,
+                        _ => {
+                            is_private_prop = false;
+                            self.expect_ident_name()?
+                        }
                     };
-                    expr = Expr::Member {
-                        object: Link::new(expr),
-                        property,
-                        optional: false,
-                    };
+                    if self.is_syntax_only() {
+                        self.syntax_expr_kind = if is_private_prop {
+                            SE_PRIVATE_MEMBER
+                        } else {
+                            SE_MEMBER
+                        };
+                    } else {
+                        expr = Expr::Member {
+                            object: Link::new(expr),
+                            property,
+                            optional: false,
+                        };
+                    }
                 }
                 TokenKind::LBracket => {
                     self.advance();
                     let index = self.with_allow_in(true, |p| p.parse_expr())?;
                     self.expect(&TokenKind::RBracket)?;
-                    expr = Expr::Index {
-                        object: Link::new(expr),
-                        index: Box::new(index),
-                        optional: false,
-                    };
+                    if self.is_syntax_only() {
+                        self.syntax_expr_kind = SE_INDEX;
+                    } else {
+                        expr = Expr::Index {
+                            object: Link::new(expr),
+                            index: Box::new(index),
+                            optional: false,
+                        };
+                    }
                 }
                 _ => break,
             }
@@ -1159,13 +1451,18 @@ impl<'a> Parser<'a> {
 
     fn parse_arg_list(&mut self) -> EcmaResult<Vec<CallArg>> {
         self.expect(&TokenKind::LParen)?;
+        let syntax_only = self.is_syntax_only();
         let args = self.with_allow_in(true, |p| {
             let mut args = Vec::new();
             while !matches!(p.peek(), TokenKind::RParen | TokenKind::Eof) {
-                if p.eat(&TokenKind::Ellipsis) {
-                    args.push(CallArg::Spread(p.parse_assign_expr()?));
-                } else {
-                    args.push(CallArg::Value(p.parse_assign_expr()?));
+                let is_spread = p.eat(&TokenKind::Ellipsis);
+                let arg = p.parse_assign_expr()?;
+                if !syntax_only {
+                    args.push(if is_spread {
+                        CallArg::Spread(arg)
+                    } else {
+                        CallArg::Value(arg)
+                    });
                 }
                 if !p.eat(&TokenKind::Comma) {
                     break;
@@ -1270,23 +1567,44 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn parse_primary_token(&mut self) -> EcmaResult<Expr> {
         let is_strict = self.is_strict;
+        let syntax_only = self.is_syntax_only();
         match self.peek() {
             TokenKind::Number(n) => {
                 let n = *n;
                 self.advance();
-                Ok(Expr::Number(n))
+                self.syntax_expr_kind = SE_OTHER;
+                if self.is_syntax_only() {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Number(n))
+                }
             }
             TokenKind::BigInt(n) => {
+                if syntax_only {
+                    self.advance();
+                    self.syntax_expr_kind = SE_OTHER;
+                    return Ok(Expr::Null);
+                }
                 let n = n.clone();
                 self.advance();
                 Ok(Expr::BigInt(Box::new(n)))
             }
             TokenKind::String(s) => {
+                if syntax_only {
+                    self.advance();
+                    self.syntax_expr_kind = SE_OTHER;
+                    return Ok(Expr::Null);
+                }
                 let s = s.as_ref().to_owned();
                 self.advance();
                 Ok(Expr::String(s))
             }
             TokenKind::RegExp { pattern, flags } => {
+                if syntax_only {
+                    self.advance();
+                    self.syntax_expr_kind = SE_OTHER;
+                    return Ok(Expr::Null);
+                }
                 let (pattern, flags) = ((*pattern).to_owned(), (*flags).to_owned());
                 self.advance();
                 Ok(Expr::RegExp(Box::new(crate::ast::RegExpLit {
@@ -1295,11 +1613,17 @@ impl<'a> Parser<'a> {
                 })))
             }
             TokenKind::TemplateNoSub { cooked, .. } => {
-                let Some(cooked) = cooked.as_deref().map(str::to_owned) else {
+                if cooked.is_none() {
                     return Err(EcmaError::SyntaxError(
                         "Invalid escape sequence in template literal".into(),
                     ));
-                };
+                }
+                if syntax_only {
+                    self.advance();
+                    self.syntax_expr_kind = SE_OTHER;
+                    return Ok(Expr::Null);
+                }
+                let cooked = cooked.as_deref().map(str::to_owned).unwrap_or_default();
                 self.advance();
                 Ok(Expr::Template(Box::new(crate::ast::TemplateLit {
                     parts: vec![cooked],
@@ -1307,13 +1631,26 @@ impl<'a> Parser<'a> {
                 })))
             }
             TokenKind::TemplateHead { cooked, raw } => {
-                let Some(cooked) = cooked.as_deref().map(str::to_owned) else {
+                if cooked.is_none() {
                     return Err(EcmaError::SyntaxError(
                         "Invalid escape sequence in template literal".into(),
                     ));
+                }
+                let cooked_owned = if syntax_only {
+                    None
+                } else {
+                    cooked.as_deref().map(str::to_owned)
                 };
-                let raw = raw.as_ref().to_owned();
-                let (raw_cooked, _, exprs) = self.parse_template_parts(Some(cooked), raw)?;
+                let raw = if syntax_only {
+                    String::new()
+                } else {
+                    raw.as_ref().to_owned()
+                };
+                let (raw_cooked, _, exprs) = self.parse_template_parts(cooked_owned, raw)?;
+                if self.is_syntax_only() {
+                    self.syntax_expr_kind = SE_OTHER;
+                    return Ok(Expr::Null);
+                }
                 let mut parts = Vec::with_capacity(raw_cooked.len());
                 for p in raw_cooked {
                     let Some(s) = p else {
@@ -1330,18 +1667,23 @@ impl<'a> Parser<'a> {
             }
             TokenKind::True => {
                 self.advance();
+                self.syntax_expr_kind = SE_OTHER;
                 Ok(Expr::Bool(true))
             }
             TokenKind::False => {
                 self.advance();
+                self.syntax_expr_kind = SE_OTHER;
                 Ok(Expr::Bool(false))
             }
             TokenKind::Null => {
                 self.advance();
+                self.syntax_expr_kind = SE_OTHER;
                 Ok(Expr::Null)
             }
             TokenKind::This => {
                 self.advance();
+                self.record_syntax_flag(PREPARSE_FLAG_USES_THIS);
+                self.syntax_expr_kind = SE_THIS;
                 Ok(Expr::This)
             }
             TokenKind::Super => {
@@ -1368,6 +1710,8 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.advance();
+                self.record_syntax_flag(PREPARSE_FLAG_USES_SUPER);
+                self.syntax_expr_kind = SE_SUPER;
                 Ok(Expr::Super)
             }
             TokenKind::Import => {
@@ -1410,6 +1754,28 @@ impl<'a> Parser<'a> {
                     )))
                 }
             }
+            TokenKind::Ident(_) if syntax_only => {
+                self.advance();
+                let kind = if let TokenKind::Ident(s) = &self.last_tok.kind {
+                    let name = s.as_ref();
+                    let kind = if name == "eval" {
+                        SE_IDENT_EVAL
+                    } else if name == "arguments" {
+                        SE_IDENT_ARGS
+                    } else {
+                        SE_IDENT
+                    };
+                    self.validate_ident_ref(name)?;
+                    if let Some(scope) = self.syntax_scopes.last_mut() {
+                        scope.record_ident(name);
+                    }
+                    kind
+                } else {
+                    SE_IDENT
+                };
+                self.syntax_expr_kind = kind;
+                Ok(Expr::Null)
+            }
             TokenKind::Ident(s) => {
                 let s = s.as_ref().to_owned();
                 self.validate_ident_ref(&s)?;
@@ -1418,41 +1784,85 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Await => {
                 self.validate_ident_ref("await")?;
+                self.record_syntax_ident("await");
                 self.advance();
-                Ok(Expr::Ident("await".into()))
+                self.syntax_expr_kind = SE_IDENT;
+                if self.is_syntax_only() {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Ident("await".into()))
+                }
             }
             TokenKind::Yield => {
                 self.validate_ident_ref("yield")?;
+                self.record_syntax_ident("yield");
                 self.advance();
-                Ok(Expr::Ident("yield".into()))
+                self.syntax_expr_kind = SE_IDENT;
+                if self.is_syntax_only() {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Ident("yield".into()))
+                }
             }
             TokenKind::Of => {
+                self.record_syntax_ident("of");
                 self.advance();
-                Ok(Expr::Ident("of".into()))
+                self.syntax_expr_kind = SE_IDENT;
+                if self.is_syntax_only() {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Ident("of".into()))
+                }
             }
             TokenKind::Static => {
                 self.validate_ident_ref("static")?;
+                self.record_syntax_ident("static");
                 self.advance();
-                Ok(Expr::Ident("static".into()))
+                self.syntax_expr_kind = SE_IDENT;
+                if self.is_syntax_only() {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Ident("static".into()))
+                }
             }
             TokenKind::Let if !is_strict => {
+                self.record_syntax_ident("let");
                 self.advance();
-                Ok(Expr::Ident("let".into()))
+                self.syntax_expr_kind = SE_IDENT;
+                if self.is_syntax_only() {
+                    Ok(Expr::Null)
+                } else {
+                    Ok(Expr::Ident("let".into()))
+                }
             }
-            TokenKind::Function => Ok(Expr::Function(Box::new(
-                self.parse_func_decl(false, false)?,
-            ))),
+            TokenKind::Function => {
+                let func = self.parse_func_decl(false, false)?;
+                self.syntax_expr_kind = SE_OTHER;
+                Ok(Expr::Function(Box::new(func)))
+            }
             TokenKind::Async => {
                 if matches!(self.peek_at(1), TokenKind::Function) && !self.has_newline_before_at(1)
                 {
                     self.advance();
-                    Ok(Expr::Function(Box::new(self.parse_func_decl(true, false)?)))
+                    let func = self.parse_func_decl(true, false)?;
+                    self.syntax_expr_kind = SE_OTHER;
+                    Ok(Expr::Function(Box::new(func)))
                 } else {
+                    self.record_syntax_ident("async");
                     self.advance();
-                    Ok(Expr::Ident("async".into()))
+                    self.syntax_expr_kind = SE_IDENT;
+                    if self.is_syntax_only() {
+                        Ok(Expr::Null)
+                    } else {
+                        Ok(Expr::Ident("async".into()))
+                    }
                 }
             }
-            TokenKind::Class => Ok(Expr::Class(Box::new(self.parse_class_decl(false)?))),
+            TokenKind::Class => {
+                let class = self.parse_class_decl(false)?;
+                self.syntax_expr_kind = SE_OTHER;
+                Ok(Expr::Class(Box::new(class)))
+            }
             other => Err(EcmaError::SyntaxError(format!(
                 "Unexpected token in expression: {other:?}"
             ))),
@@ -1466,19 +1876,35 @@ impl<'a> Parser<'a> {
         head_raw: String,
     ) -> EcmaResult<(Vec<Option<String>>, Vec<String>, Vec<Expr>)> {
         self.advance();
-        let mut parts = vec![head_cooked];
-        let mut raw_parts = vec![head_raw];
+        let syntax_only = self.is_syntax_only();
+        let mut parts = if syntax_only {
+            Vec::new()
+        } else {
+            vec![head_cooked]
+        };
+        let mut raw_parts = if syntax_only {
+            Vec::new()
+        } else {
+            vec![head_raw]
+        };
         let mut exprs = Vec::new();
         loop {
-            exprs.push(self.with_allow_in(true, |p| p.parse_expr())?);
+            let expr = self.with_allow_in(true, |p| p.parse_expr())?;
+            if !syntax_only {
+                exprs.push(expr);
+            }
             match self.advance() {
                 TokenKind::TemplateMiddle { cooked, raw } => {
-                    parts.push(cooked.as_deref().map(str::to_owned));
-                    raw_parts.push(raw.as_ref().to_owned());
+                    if !syntax_only {
+                        parts.push(cooked.as_deref().map(str::to_owned));
+                        raw_parts.push(raw.as_ref().to_owned());
+                    }
                 }
                 TokenKind::TemplateTail { cooked, raw } => {
-                    parts.push(cooked.as_deref().map(str::to_owned));
-                    raw_parts.push(raw.as_ref().to_owned());
+                    if !syntax_only {
+                        parts.push(cooked.as_deref().map(str::to_owned));
+                        raw_parts.push(raw.as_ref().to_owned());
+                    }
                     break;
                 }
                 other => {
@@ -1512,25 +1938,45 @@ impl<'a> Parser<'a> {
 
     fn parse_array_literal(&mut self) -> EcmaResult<Expr> {
         self.expect(&TokenKind::LBracket)?;
+        let syntax_only = self.is_syntax_only();
+        let mut my_pat_err: Option<&'static str> = None;
         let elems = self.with_allow_in(true, |p| {
             let mut elems = Vec::new();
             while !matches!(p.peek(), TokenKind::RBracket | TokenKind::Eof) {
                 if p.eat(&TokenKind::Comma) {
-                    elems.push(ArrayElem::Hole);
+                    if !syntax_only {
+                        elems.push(ArrayElem::Hole);
+                    }
                     continue;
                 }
-                if p.eat(&TokenKind::Ellipsis) {
-                    elems.push(ArrayElem::Spread(p.parse_assign_expr()?));
-                } else {
-                    elems.push(ArrayElem::Value(p.parse_assign_expr()?));
+                let is_spread = p.eat(&TokenKind::Ellipsis);
+                let val = p.parse_assign_expr()?;
+                if syntax_only && my_pat_err.is_none() {
+                    my_pat_err = p.syntax_pattern_elem_err();
+                }
+                if !syntax_only {
+                    elems.push(if is_spread {
+                        ArrayElem::Spread(val)
+                    } else {
+                        ArrayElem::Value(val)
+                    });
                 }
                 if !p.eat(&TokenKind::Comma) {
                     break;
+                }
+                if syntax_only
+                    && is_spread
+                    && my_pat_err.is_none()
+                    && !matches!(p.peek(), TokenKind::RBracket | TokenKind::Eof)
+                {
+                    my_pat_err = Some("Rest element must be last element");
                 }
             }
             Ok(elems)
         })?;
         self.expect(&TokenKind::RBracket)?;
+        self.syntax_pattern_err = my_pat_err;
+        self.syntax_expr_kind = SE_ARRAY;
         Ok(Expr::Array(elems))
     }
 
@@ -1538,16 +1984,38 @@ impl<'a> Parser<'a> {
         let lbrace_byte = self.current_byte_pos();
         self.expect(&TokenKind::LBrace)?;
         let mut proto_data_count: u8 = 0;
+        let syntax_only = self.is_syntax_only();
+        let mut my_pat_err: Option<&'static str> = None;
         let props = self.with_allow_in(true, |p| {
             let mut props = Vec::new();
             while !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof) {
-                if p.eat(&TokenKind::Ellipsis) {
-                    props.push(ObjectProp::Spread(p.parse_assign_expr()?));
+                let is_spread = p.eat(&TokenKind::Ellipsis);
+                if is_spread {
+                    let spread = p.parse_assign_expr()?;
+                    if syntax_only && my_pat_err.is_none() {
+                        my_pat_err = p.syntax_pattern_elem_err();
+                    }
+                    if !syntax_only {
+                        props.push(ObjectProp::Spread(spread));
+                    }
                 } else {
-                    props.push(p.parse_object_prop(&mut proto_data_count, lbrace_byte)?);
+                    let prop = p.parse_object_prop(&mut proto_data_count, lbrace_byte)?;
+                    if syntax_only && my_pat_err.is_none() {
+                        my_pat_err = p.syntax_pattern_elem_err();
+                    }
+                    if !syntax_only {
+                        props.push(prop);
+                    }
                 }
                 if !p.eat(&TokenKind::Comma) {
                     break;
+                }
+                if syntax_only
+                    && is_spread
+                    && my_pat_err.is_none()
+                    && !matches!(p.peek(), TokenKind::RBrace | TokenKind::Eof)
+                {
+                    my_pat_err = Some("Rest element must be last element");
                 }
             }
             Ok(props)
@@ -1567,6 +2035,8 @@ impl<'a> Parser<'a> {
                 ));
             }
         }
+        self.syntax_pattern_err = my_pat_err;
+        self.syntax_expr_kind = SE_OBJECT;
         Ok(Expr::Object(props))
     }
 
@@ -1652,15 +2122,32 @@ impl<'a> Parser<'a> {
                         "Setter must have exactly one formal parameter".into(),
                     ));
                 }
+                if let Some(pre) = self.try_skip_preparsed_body(false) {
+                    self.validate_params(&params, false, false, false, true, pre.is_strict)?;
+                    return Ok((params, Vec::new(), Some(Box::new(pre))));
+                }
+                if self.is_syntax_only() || (!self.eager_functions && self.paren_depth == 0) {
+                    let pre = self.preparse_function_body_unified(
+                        false,
+                        self.is_strict,
+                        None,
+                        &params,
+                        false,
+                        false,
+                        true,
+                    )?;
+                    return Ok((params, Vec::new(), Some(Box::new(pre))));
+                }
                 let body = self.parse_function_body()?;
                 Self::check_use_strict_params(&params, &body)?;
                 Self::check_params_body_lex_duplicates(&params, &body)?;
                 let strict = self.is_strict || Self::body_has_use_strict(&body);
                 self.validate_params(&params, false, false, false, true, strict)?;
-                Ok((params, body))
+                Ok((params, body, None))
             })();
             self.restore_ctx(saved);
-            let (params, body) = m_res?;
+            let (params, body, preparsed) = m_res?;
+            self.syntax_expr_kind = SE_OTHER;
             let prefix = if is_setter { "set " } else { "get " };
             let prop_src_end = self.last_tok_end_byte_pos();
             return Ok(ObjectProp::Accessor {
@@ -1675,7 +2162,7 @@ impl<'a> Parser<'a> {
                     is_arrow: false,
                     is_method: true,
                     source_span: (prop_src_start, prop_src_end),
-                    preparsed: None,
+                    preparsed,
                 },
                 is_setter,
             });
@@ -1699,15 +2186,39 @@ impl<'a> Parser<'a> {
             let m_res: EcmaResult<_> = (|| {
                 let params = self.parse_params()?;
                 self.in_async_params = false;
+                if let Some(pre) = self.try_skip_preparsed_body(false) {
+                    self.validate_params(
+                        &params,
+                        is_async,
+                        is_generator,
+                        false,
+                        true,
+                        pre.is_strict,
+                    )?;
+                    return Ok((params, Vec::new(), Some(Box::new(pre))));
+                }
+                if self.is_syntax_only() || (!self.eager_functions && self.paren_depth == 0) {
+                    let pre = self.preparse_function_body_unified(
+                        false,
+                        self.is_strict,
+                        None,
+                        &params,
+                        is_async,
+                        is_generator,
+                        true,
+                    )?;
+                    return Ok((params, Vec::new(), Some(Box::new(pre))));
+                }
                 let body = self.parse_function_body()?;
                 Self::check_use_strict_params(&params, &body)?;
                 Self::check_params_body_lex_duplicates(&params, &body)?;
                 let strict = self.is_strict || Self::body_has_use_strict(&body);
                 self.validate_params(&params, is_async, is_generator, false, true, strict)?;
-                Ok((params, body))
+                Ok((params, body, None))
             })();
             self.restore_ctx(saved);
-            let (params, body) = m_res?;
+            let (params, body, preparsed) = m_res?;
+            self.syntax_expr_kind = SE_OTHER;
             let prop_src_end = self.last_tok_end_byte_pos();
             return Ok(ObjectProp::KeyValue {
                 key,
@@ -1720,7 +2231,7 @@ impl<'a> Parser<'a> {
                     is_arrow: false,
                     is_method: true,
                     source_span: (prop_src_start, prop_src_end),
-                    preparsed: None,
+                    preparsed,
                 })),
                 computed,
                 is_shorthand: false,
@@ -1757,7 +2268,17 @@ impl<'a> Parser<'a> {
             }
             let name = fn_name.unwrap_or_default();
             self.validate_ident_ref(&name)?;
+            self.record_syntax_ident(&name);
             let default = self.parse_assign_expr()?;
+            if self.is_syntax_only() {
+                self.syntax_expr_kind = if name == "eval" {
+                    SE_IDENT_EVAL
+                } else if name == "arguments" {
+                    SE_IDENT_ARGS
+                } else {
+                    SE_IDENT
+                };
+            }
             Ok(ObjectProp::KeyValue {
                 key,
                 value: Expr::Assign {
@@ -1776,6 +2297,16 @@ impl<'a> Parser<'a> {
             }
             let name = fn_name.unwrap_or_default();
             self.validate_ident_ref(&name)?;
+            self.record_syntax_ident(&name);
+            if self.is_syntax_only() {
+                self.syntax_expr_kind = if name == "eval" {
+                    SE_IDENT_EVAL
+                } else if name == "arguments" {
+                    SE_IDENT_ARGS
+                } else {
+                    SE_IDENT
+                };
+            }
             Ok(ObjectProp::KeyValue {
                 key,
                 value: Expr::Ident(name),

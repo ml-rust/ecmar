@@ -767,6 +767,8 @@ pub struct Compiler {
     pub(super) capture_hints: HashMap<(usize, usize, usize, usize), CapturePlan>,
     /// Address of a chain node already compiled into a register, and that register.
     pub(super) precompiled: Option<(usize, u16)>,
+    /// Source text for re-parsing non-deferrable preparsed function bodies.
+    pub(super) source: Option<std::sync::Arc<str>>,
     /// Deterministic compilation work-step counter for scaling tests.
     pub(super) work_steps: Cell<usize>,
 }
@@ -799,15 +801,30 @@ impl Compiler {
     ///
     /// The returned `entry_id` indexes the top-level script prototype.
     pub fn compile(program: &Program) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), None)
+        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), None, None)
+    }
+
+    /// Compiles a [`Program`] with retained source text so non-deferrable preparsed bodies
+    /// can be re-parsed on demand during compilation.
+    pub(crate) fn compile_with_source(
+        program: &Program,
+        source: std::sync::Arc<str>,
+    ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
+        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), None, Some(source))
     }
 
     /// Compiles JavaScript source and returns the deterministic compiler work-step count.
     #[doc(hidden)]
     pub fn compile_source_step_count_for_test(source: &str) -> EcmaResult<usize> {
         let program = crate::parser::Parser::parse_source(source)?;
-        let (_, _, steps) =
-            Self::compile_with_module_env_counted(&program, HashMap::new(), HashMap::new(), None)?;
+        let src_arc: std::sync::Arc<str> = std::sync::Arc::from(source);
+        let (_, _, steps) = Self::compile_with_module_env_counted(
+            &program,
+            HashMap::new(),
+            HashMap::new(),
+            None,
+            Some(src_arc),
+        )?;
         Ok(steps)
     }
 
@@ -817,8 +834,15 @@ impl Compiler {
     pub(crate) fn compile_direct_eval(
         program: &Program,
         caller: EvalCaller<'_>,
+        source: Option<std::sync::Arc<str>>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, HashMap::new(), HashMap::new(), Some(caller))
+        Self::compile_with_module_env(
+            program,
+            HashMap::new(),
+            HashMap::new(),
+            Some(caller),
+            source,
+        )
     }
 
     /// Compiles an ES module [`Program`] using URL-free `mod_ctx` slot indices.
@@ -830,7 +854,7 @@ impl Compiler {
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
-        Self::compile_with_module_env(program, imported_bindings, exported_bindings, None)
+        Self::compile_with_module_env(program, imported_bindings, exported_bindings, None, None)
     }
 
     /// Returns the context depth from the current instruction's active context
@@ -846,12 +870,14 @@ impl Compiler {
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
         eval_caller: Option<EvalCaller<'_>>,
+        source: Option<std::sync::Arc<str>>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32)> {
         let (protos, entry_id, _) = Self::compile_with_module_env_counted(
             program,
             imported_bindings,
             exported_bindings,
             eval_caller,
+            source,
         )?;
         Ok((protos, entry_id))
     }
@@ -861,6 +887,7 @@ impl Compiler {
         imported_bindings: HashMap<String, (u16, String)>,
         exported_bindings: HashMap<String, String>,
         eval_caller: Option<EvalCaller<'_>>,
+        source: Option<std::sync::Arc<str>>,
     ) -> EcmaResult<(Vec<FunctionProto>, u32, usize)> {
         let is_async = program.is_module && has_top_level_await(&program.body);
         let is_strict = program.is_module || has_use_strict_directive(&program.body);
@@ -874,6 +901,7 @@ impl Compiler {
             class_inner_names: Vec::new(),
             capture_hints: HashMap::new(),
             precompiled: None,
+            source,
             work_steps: Cell::new(0),
         };
         let mut plan = CapturePlan::default();
@@ -3304,7 +3332,11 @@ fn expr_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
         }
         Expr::Update { target, .. } => target_mutates_any(target, names),
         Expr::Function(f) => {
-            params_mutate_any(&f.params, names) || stmts_mutate_any(&f.body, names)
+            params_mutate_any(&f.params, names)
+                || stmts_mutate_any(&f.body, names)
+                || f.preparsed
+                    .as_ref()
+                    .is_some_and(|p| p.free_idents.iter().any(|n| names.contains(n.as_str())))
         }
         Expr::Class(c) => class_mutates_any(c, names),
         Expr::Array(elems) => elems.iter().any(|e| match e {
@@ -3629,6 +3661,9 @@ fn stmt_escapes_rest_forward(stmt: &Stmt, name: &str) -> bool {
         Stmt::Function(f) => {
             params_mention_ident_mode(&f.params, name, true)
                 || stmts_mention_ident_mode(&f.body, name, true)
+                || f.preparsed
+                    .as_ref()
+                    .is_some_and(|p| p.free_idents.iter().any(|n| n == name))
         }
         Stmt::Class(c) => class_mentions_ident_mode(c, name, true),
         Stmt::With { object, body } => {
@@ -3817,7 +3852,11 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
         Expr::Function(f) => {
             f.is_arrow
                 && (params_mention_ident(&f.params, "arguments")
-                    || stmts_mention_ident(&f.body, "arguments"))
+                    || stmts_mention_ident(&f.body, "arguments")
+                    || f.preparsed.as_ref().is_some_and(|p| {
+                        (p.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0
+                            || p.free_idents.iter().any(|n| n == "arguments")
+                    }))
         }
         Expr::Class(c) => {
             c.super_class.as_deref().is_some_and(expr_escapes_arguments)
@@ -3989,7 +4028,12 @@ fn stmt_mentions_ident_mode(stmt: &Stmt, name: &str, include_non_arrow: bool) ->
         Stmt::Function(f) => {
             include_non_arrow
                 && (params_mention_ident_mode(&f.params, name, include_non_arrow)
-                    || stmts_mention_ident_mode(&f.body, name, include_non_arrow))
+                    || stmts_mention_ident_mode(&f.body, name, include_non_arrow)
+                    || f.preparsed.as_ref().is_some_and(|p| {
+                        p.free_idents.iter().any(|n| n == name)
+                            || (name == "arguments"
+                                && (p.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0)
+                    }))
         }
         Stmt::Class(c) => class_mentions_ident_mode(c, name, include_non_arrow),
         Stmt::Expr(e) | Stmt::Throw(e) => expr_mentions_ident_mode(e, name, include_non_arrow),
@@ -4100,7 +4144,12 @@ fn node_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) ->
         Expr::Function(f) => {
             (f.is_arrow || include_non_arrow)
                 && (params_mention_ident_mode(&f.params, name, include_non_arrow)
-                    || stmts_mention_ident_mode(&f.body, name, include_non_arrow))
+                    || stmts_mention_ident_mode(&f.body, name, include_non_arrow)
+                    || f.preparsed.as_ref().is_some_and(|p| {
+                        p.free_idents.iter().any(|n| n == name)
+                            || (name == "arguments"
+                                && (p.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0)
+                    }))
         }
         Expr::Class(c) => class_mentions_ident_mode(c, name, include_non_arrow),
         Expr::Number(_)
@@ -4585,9 +4634,32 @@ fn collect_func_free_idents<'a>(
         bind_pattern_names(&param.pattern, bound, &mut added);
     }
     if ok {
-        bind_hoisted_vars_in_stmts(&func.body, bound, &mut added);
-        bind_lexical_decls_in_stmts(&func.body, bound, &mut added);
-        ok = collect_stmts_free_idents(&func.body, bound, seen, out);
+        if let Some(pre) = &func.preparsed {
+            if (pre.flags
+                & (crate::ast::PREPARSE_FLAG_HAS_DIRECT_EVAL | crate::ast::PREPARSE_FLAG_HAS_WITH))
+                != 0
+            {
+                ok = false;
+            } else {
+                for name in pre.free_idents.iter() {
+                    if name == "eval" {
+                        ok = false;
+                        break;
+                    }
+                    push_free_ident(name.as_str(), bound, seen, out);
+                }
+                if ok
+                    && func.is_arrow
+                    && (pre.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0
+                {
+                    push_free_ident("arguments", bound, seen, out);
+                }
+            }
+        } else {
+            bind_hoisted_vars_in_stmts(&func.body, bound, &mut added);
+            bind_lexical_decls_in_stmts(&func.body, bound, &mut added);
+            ok = collect_stmts_free_idents(&func.body, bound, seen, out);
+        }
     }
     unbind_names(bound, added);
     ok

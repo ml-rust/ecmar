@@ -377,103 +377,7 @@ enum ParenKind {
     Other,
 }
 
-const CHECKPOINT_INLINE_STACK: usize = 8;
-
-/// Lightweight copyable snapshot of [`Lexer`] state for zero-allocation backtracking.
-#[derive(Clone, Copy)]
-pub(crate) struct LexerCheckpoint {
-    pos: usize,
-    line: u32,
-    col: u32,
-    template_len: usize,
-    brace_len: usize,
-    paren_len: usize,
-    template_top: [usize; CHECKPOINT_INLINE_STACK],
-    brace_top: [BraceKind; CHECKPOINT_INLINE_STACK],
-    paren_top: [ParenKind; CHECKPOINT_INLINE_STACK],
-    stmt_start: bool,
-    next_brace_is_block: bool,
-    pending_fn_decl: bool,
-    pending_class_decl: bool,
-    pending_stmt_header: Option<ParenKind>,
-    regex_allowed: bool,
-    line_start: bool,
-    after_dot: bool,
-    last_lone_surrogate: bool,
-    last_lone_surrogate_unit: Option<u16>,
-}
-
 impl<'a> Lexer<'a> {
-    /// Captures a zero-allocation checkpoint when all nesting stacks fit inline.
-    ///
-    /// Returns `None` when any stack exceeds [`CHECKPOINT_INLINE_STACK`]; callers
-    /// should fall back to `self.clone()` in that rare case.
-    #[inline]
-    pub(crate) fn checkpoint(&self) -> Option<LexerCheckpoint> {
-        let template_len = self.template_braces.len();
-        let brace_len = self.brace_stack.len();
-        let paren_len = self.paren_stack.len();
-        if template_len > CHECKPOINT_INLINE_STACK
-            || brace_len > CHECKPOINT_INLINE_STACK
-            || paren_len > CHECKPOINT_INLINE_STACK
-        {
-            return None;
-        }
-        let mut template_top = [0usize; CHECKPOINT_INLINE_STACK];
-        template_top[..template_len].copy_from_slice(&self.template_braces);
-        let mut brace_top = [BraceKind::Block; CHECKPOINT_INLINE_STACK];
-        brace_top[..brace_len].copy_from_slice(&self.brace_stack);
-        let mut paren_top = [ParenKind::Other; CHECKPOINT_INLINE_STACK];
-        paren_top[..paren_len].copy_from_slice(&self.paren_stack);
-        Some(LexerCheckpoint {
-            pos: self.pos,
-            line: self.line,
-            col: self.col,
-            template_len,
-            brace_len,
-            paren_len,
-            template_top,
-            brace_top,
-            paren_top,
-            stmt_start: self.stmt_start,
-            next_brace_is_block: self.next_brace_is_block,
-            pending_fn_decl: self.pending_fn_decl,
-            pending_class_decl: self.pending_class_decl,
-            pending_stmt_header: self.pending_stmt_header,
-            regex_allowed: self.regex_allowed,
-            line_start: self.line_start,
-            after_dot: self.after_dot,
-            last_lone_surrogate: self.last_lone_surrogate,
-            last_lone_surrogate_unit: self.last_lone_surrogate_unit,
-        })
-    }
-
-    /// Restores the lexer state captured by [`Self::checkpoint`].
-    #[inline]
-    pub(crate) fn restore(&mut self, cp: LexerCheckpoint) {
-        self.pos = cp.pos;
-        self.line = cp.line;
-        self.col = cp.col;
-        self.template_braces.clear();
-        self.template_braces
-            .extend_from_slice(&cp.template_top[..cp.template_len]);
-        self.brace_stack.clear();
-        self.brace_stack
-            .extend_from_slice(&cp.brace_top[..cp.brace_len]);
-        self.paren_stack.clear();
-        self.paren_stack
-            .extend_from_slice(&cp.paren_top[..cp.paren_len]);
-        self.stmt_start = cp.stmt_start;
-        self.next_brace_is_block = cp.next_brace_is_block;
-        self.pending_fn_decl = cp.pending_fn_decl;
-        self.pending_class_decl = cp.pending_class_decl;
-        self.pending_stmt_header = cp.pending_stmt_header;
-        self.regex_allowed = cp.regex_allowed;
-        self.line_start = cp.line_start;
-        self.after_dot = cp.after_dot;
-        self.last_lone_surrogate = cp.last_lone_surrogate;
-        self.last_lone_surrogate_unit = cp.last_lone_surrogate_unit;
-    }
     /// Creates a new lexer over `src`.
     pub fn new(src: &'a str) -> Self {
         Self {
@@ -515,6 +419,64 @@ impl<'a> Lexer<'a> {
         lexer.regex_allowed = true;
         lexer.line_start = false;
         lexer
+    }
+
+    /// Creates a lexer positioned at `byte_pos` with explicit 1-based `line` and `col`.
+    pub fn new_at_with_pos(
+        src: &'a str,
+        byte_pos: usize,
+        line: u32,
+        col: u32,
+        is_module: bool,
+    ) -> Self {
+        let mut lexer = Self::new(src);
+        lexer.pos = byte_pos;
+        lexer.line = line;
+        lexer.col = col;
+        lexer.is_module = is_module;
+        lexer.line_start = col == 1;
+        lexer
+    }
+
+    /// Advances the lexer directly to the byte offset and position immediately after a skipped `{ ... }` body.
+    ///
+    /// Preserves enclosing `template_braces`, `brace_stack`, and `paren_stack` nesting state.
+    pub(crate) fn seek_after_skipped_body(
+        &mut self,
+        end_byte: usize,
+        line: u32,
+        col: u32,
+        after_expr_brace: bool,
+    ) {
+        self.pos = end_byte;
+        self.line = line;
+        self.col = col;
+        self.stmt_start = !after_expr_brace;
+        self.next_brace_is_block = false;
+        self.pending_fn_decl = false;
+        self.pending_class_decl = false;
+        self.pending_stmt_header = None;
+        self.regex_allowed = !after_expr_brace;
+        self.line_start = col == 1;
+        self.after_dot = false;
+    }
+
+    /// Returns the current byte offset into the source string.
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Returns the current 1-based line number.
+    #[inline]
+    pub fn line(&self) -> u32 {
+        self.line
+    }
+
+    /// Returns the current 1-based column number.
+    #[inline]
+    pub fn col(&self) -> u32 {
+        self.col
     }
 
     #[inline]

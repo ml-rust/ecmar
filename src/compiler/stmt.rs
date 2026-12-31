@@ -13,6 +13,53 @@ use crate::compiler::scope::{
 };
 use crate::error::{EcmaError, EcmaResult};
 
+#[allow(clippy::too_many_arguments)]
+fn reparse_preparsed_body(
+    src: &str,
+    body_start: u32,
+    body_end: u32,
+    body_start_line: u32,
+    body_start_col: u32,
+    inner_functions: &[crate::ast::PreparsedBody],
+    is_strict: bool,
+    is_async: bool,
+    is_generator: bool,
+    allow_super_property: bool,
+    allow_super_call: bool,
+    allow_new_target: bool,
+    in_class_field_init: bool,
+) -> EcmaResult<Vec<Stmt>> {
+    let start = body_start as usize;
+    let end = body_end as usize;
+    let sliced_src = if start <= end && src.is_char_boundary(start) {
+        src.get(..end)
+    } else {
+        None
+    }
+    .ok_or_else(|| EcmaError::SyntaxError("Invalid source range for lazy function body".into()))?;
+    let lexer = crate::lexer::Lexer::new_at_with_pos(
+        sliced_src,
+        start,
+        body_start_line,
+        body_start_col,
+        false,
+    );
+    let mut parser = crate::parser::Parser::from_lexer(lexer);
+    if !inner_functions.is_empty() {
+        parser.set_skip_table(crate::parser::SkipTable::new(inner_functions.into()));
+    }
+    parser.set_strict(is_strict);
+    parser.set_in_function(true);
+    parser.set_body_ctx(
+        is_async,
+        is_generator,
+        allow_super_property,
+        allow_super_call,
+        allow_new_target,
+        in_class_field_init,
+    );
+    parser.parse_function_body()
+}
 fn next_using_name() -> String {
     static NEXT_USING_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let id = NEXT_USING_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -191,6 +238,10 @@ pub(super) fn func_has_super(func: &FuncDecl) -> bool {
         .iter()
         .any(|p| pattern_has_super(&p.pattern) || p.default.as_ref().is_some_and(expr_has_super))
         || func.body.iter().any(stmt_has_super)
+        || func
+            .preparsed
+            .as_ref()
+            .is_some_and(|p| (p.flags & crate::ast::PREPARSE_FLAG_USES_SUPER) != 0)
 }
 
 fn pattern_has_super(pat: &Pattern) -> bool {
@@ -382,6 +433,10 @@ fn func_has_direct_eval_mode(func: &FuncDecl, include_non_arrow: bool) -> bool {
         .body
         .iter()
         .any(|s| stmt_has_direct_eval_mode(s, include_non_arrow))
+        || func
+            .preparsed
+            .as_ref()
+            .is_some_and(|p| (p.flags & crate::ast::PREPARSE_FLAG_HAS_DIRECT_EVAL) != 0)
 }
 
 fn class_has_direct_eval_mode(c: &crate::ast::ClassDecl, include_non_arrow: bool) -> bool {
@@ -2503,7 +2558,9 @@ impl Compiler {
             false
         };
         let parent_strict = self.funcs.last().is_some_and(|f| f.is_strict);
-        let is_strict = parent_strict || super::scope::has_use_strict_directive(&func.body);
+        let is_strict = parent_strict
+            || func.preparsed.as_deref().is_some_and(|pre| pre.is_strict)
+            || super::scope::has_use_strict_directive(&func.body);
         let (
             eval_allow_super_property,
             eval_allow_super_call,
@@ -2547,7 +2604,7 @@ impl Compiler {
         } else {
             Vec::new()
         };
-        let eval_lex_names: Vec<String> = if !is_strict && !func.body.is_empty() {
+        let mut eval_lex_names: Vec<String> = if !is_strict && !func.body.is_empty() {
             let mut lex = std::collections::HashSet::new();
             for stmt in func.body.iter() {
                 super::scope::collect_stmt_lex_names(stmt, false, &mut lex);
@@ -2618,12 +2675,18 @@ impl Compiler {
             if can_defer_base && let Some(pre) = &func.preparsed {
                 let parent_idx = self.funcs.len() - 1;
                 let mut captures: Vec<LazyCapture> = Vec::new();
-                if !pre.free_idents.is_empty() {
-                    let mut seen_captures: crate::fxhash::FxHashSet<&str> =
-                        crate::fxhash::FxHashSet::default();
+                let mut seen_captures: crate::fxhash::FxHashSet<String> =
+                    crate::fxhash::FxHashSet::default();
+                let has_dynamic = (pre.flags
+                    & (crate::ast::PREPARSE_FLAG_HAS_DIRECT_EVAL
+                        | crate::ast::PREPARSE_FLAG_HAS_WITH))
+                    != 0;
+                if has_dynamic {
+                    None
+                } else {
                     for name in pre.free_idents.iter().map(String::as_str) {
                         self.bump_steps(1);
-                        if !seen_captures.insert(name) {
+                        if !seen_captures.insert(name.to_owned()) {
                             continue;
                         }
                         if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
@@ -2634,15 +2697,26 @@ impl Compiler {
                             captures.push(b.into_capture(&tdz_name));
                         }
                     }
+                    if func.is_arrow
+                        && (pre.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0
+                        && seen_captures.insert("arguments".to_owned())
+                        && let Some(b) = self.resolve_closure_capture(parent_idx, "arguments")
+                    {
+                        captures.push(b.into_capture("arguments"));
+                    }
+                    Some((
+                        captures,
+                        crate::bytecode::LazyBodyRepr::Source {
+                            params: std::sync::Arc::clone(&func.params),
+                            body_start: pre.body_start,
+                            body_end: pre.body_end,
+                            body_start_line: pre.body_start_line,
+                            body_start_col: pre.body_start_col,
+                            flags: pre.flags,
+                            inner_functions: pre.inner_functions.clone(),
+                        },
+                    ))
                 }
-                Some((
-                    captures,
-                    crate::bytecode::LazyBodyRepr::Source {
-                        params: std::sync::Arc::clone(&func.params),
-                        body_start: pre.body_start,
-                        body_end: pre.body_end,
-                    },
-                ))
             } else if can_defer_base
                 && func.body.len() >= 3
                 && let Some(candidate_names) =
@@ -2703,7 +2777,12 @@ impl Compiler {
             proto.eval_in_class_field_init = eval_in_class_field_init;
             proto.eval_param_names = eval_param_names;
             proto.eval_lex_names = eval_lex_names;
-            if func.is_arrow && eval_allow_new_target {
+            let arrow_uses_new_target = func.is_arrow
+                && (eval_allow_new_target
+                    || func.preparsed.as_deref().is_some_and(|p| {
+                        (p.flags & crate::ast::PREPARSE_FLAG_USES_NEW_TARGET) != 0
+                    }));
+            if arrow_uses_new_target {
                 proto.call_flags |= crate::bytecode::CALL_FLAG_USES_NEW_TARGET;
             }
             if func.is_method {
@@ -2723,6 +2802,53 @@ impl Compiler {
             }
             return Ok(());
         }
+
+        let reparsed_func: FuncDecl;
+        let func = if func.body.is_empty()
+            && let Some(pre) = &func.preparsed
+        {
+            let src = self.source.as_deref().ok_or_else(|| {
+                EcmaError::SyntaxError(
+                    "Missing source text for non-deferrable preparsed function body".into(),
+                )
+            })?;
+            let body = reparse_preparsed_body(
+                src,
+                pre.body_start,
+                pre.body_end,
+                pre.body_start_line,
+                pre.body_start_col,
+                &pre.inner_functions,
+                is_strict,
+                func.is_async,
+                func.is_generator,
+                eval_allow_super_property,
+                eval_allow_super_call,
+                eval_allow_new_target,
+                eval_in_class_field_init,
+            )?;
+            if !is_strict && !body.is_empty() {
+                let mut lex = std::collections::HashSet::new();
+                for stmt in &body {
+                    super::scope::collect_stmt_lex_names(stmt, false, &mut lex);
+                }
+                eval_lex_names = lex.into_iter().map(str::to_owned).collect();
+            }
+            reparsed_func = FuncDecl {
+                name: func.name.clone(),
+                params: std::sync::Arc::clone(&func.params),
+                body: std::sync::Arc::from(body),
+                is_async: func.is_async,
+                is_generator: func.is_generator,
+                is_arrow: func.is_arrow,
+                is_method: func.is_method,
+                source_span: func.source_span,
+                preparsed: None,
+            };
+            &reparsed_func
+        } else {
+            func
+        };
 
         let outer_scopes = self
             .cur()
@@ -3477,20 +3603,29 @@ impl Compiler {
                 params,
                 body_start,
                 body_end,
+                body_start_line,
+                body_start_col,
+                inner_functions,
+                ..
             } => {
                 let src = source.ok_or_else(|| {
                     EcmaError::SyntaxError("Missing source text for lazy function body".into())
                 })?;
-                let start = *body_start as usize;
-                let end = *body_end as usize;
-                let body_src = src.get(start..end).ok_or_else(|| {
-                    EcmaError::SyntaxError("Invalid source range for lazy function body".into())
-                })?;
-                let mut parser =
-                    crate::parser::Parser::from_lexer(crate::lexer::Lexer::new(body_src));
-                parser.set_strict(lazy.is_strict);
-                parser.set_in_function(true);
-                parsed_body = parser.parse_function_body()?;
+                parsed_body = reparse_preparsed_body(
+                    src,
+                    *body_start,
+                    *body_end,
+                    *body_start_line,
+                    *body_start_col,
+                    inner_functions,
+                    lazy.is_strict,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                )?;
                 (params.as_ref(), parsed_body.as_slice())
             }
         };
@@ -3504,6 +3639,7 @@ impl Compiler {
             class_inner_names: Vec::new(),
             capture_hints: std::collections::HashMap::new(),
             precompiled: None,
+            source: source.map(std::sync::Arc::from),
             work_steps: std::cell::Cell::new(0),
         };
         let mut plan = CapturePlan::default();
@@ -3615,6 +3751,9 @@ impl Compiler {
             }
         }
 
+        if self.cur()?.capture_plan.eval_params {
+            self.emit_push_eval_scope()?;
+        }
         if has_param_inits {
             for &(reg, _, _, _) in &param_inits {
                 self.set_local_tdz(reg, true);
@@ -3629,6 +3768,9 @@ impl Compiler {
                 }
                 self.set_local_tdz(reg, false);
             }
+        }
+        if self.cur()?.capture_plan.eval_body {
+            self.emit_push_eval_scope()?;
         }
 
         let desugared_body = desugar_using_stmts(body);

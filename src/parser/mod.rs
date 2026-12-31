@@ -4,4 +4,4 @@ mod expr;
 mod pattern;
 mod stmt;
 
-pub use stmt::Parser;
+pub use stmt::{ParseMode, Parser, SkipTable};

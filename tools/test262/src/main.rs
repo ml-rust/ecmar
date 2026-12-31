@@ -16,7 +16,7 @@ use std::process::{Command, ExitCode};
 use clap::{Parser, Subcommand};
 
 use config::RunnerConfig;
-use executor::{ExecOptions, run_case};
+use executor::{ExecOptions, check_parse_modes_case, run_case};
 use expectations::{CaseKey, CaseResult, CaseStatus, Expectations};
 use frontmatter::parse_frontmatter;
 use harness::HarnessCache;
@@ -72,6 +72,9 @@ enum Commands {
         /// Run interpreter first, then re-run passing cases with --jit and report divergences.
         #[arg(long)]
         compare_jit: bool,
+        /// Compare Parser::parse_source_no_preparse and Parser::parse_source_syntax_only on each script case.
+        #[arg(long)]
+        check_parse_modes: bool,
 
         /// Path to expectations file for regression diffing.
         #[arg(long)]
@@ -162,6 +165,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             gc_stress,
             jit_threshold,
             compare_jit,
+            check_parse_modes,
             expectations,
             update_expectations,
             json_out,
@@ -300,6 +304,26 @@ fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 Ok(())
             };
 
+            if check_parse_modes {
+                let results: Vec<CaseResult> = cases
+                    .into_iter()
+                    .map(|key| check_parse_modes_case(&test_root, &key.path, key.mode, &opts))
+                    .collect();
+                let summary =
+                    build_summary(&results, Some(cfg.test262_commit.clone()), false);
+                if let Some(json_path) = &json_out {
+                    write_json_report(json_path, &summary, &results)?;
+                }
+                print_summary(&summary, None, max_failures);
+                let has_mismatch = results
+                    .iter()
+                    .any(|r| matches!(r.status, CaseStatus::Fail | CaseStatus::Crash));
+                return Ok(if has_mismatch {
+                    ExitCode::FAILURE
+                } else {
+                    ExitCode::SUCCESS
+                });
+            }
             if compare_jit {
                 let mut interp_opts = opts.clone();
                 interp_opts.jit = false;

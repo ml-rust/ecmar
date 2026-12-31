@@ -1171,6 +1171,14 @@ pub enum LazyBodyRepr {
         body_start: u32,
         /// Byte offset immediately after the closing `}` in the script source.
         body_end: u32,
+        /// 1-based line number of the opening `{` in the script source.
+        body_start_line: u32,
+        /// 1-based column number of the opening `{` in the script source.
+        body_start_col: u32,
+        /// Packed `PREPARSE_FLAG_*` bits summarizing dynamic/lexical features inside the body.
+        flags: u8,
+        /// Direct nested preparsed bodies sorted by `body_start` for O(1) cursor skipping.
+        inner_functions: Box<[crate::ast::PreparsedBody]>,
     },
 }
 
@@ -2392,7 +2400,12 @@ impl FunctionProto {
     /// Attaches a shared script source `Arc` to every prototype with a recorded source span.
     pub fn attach_source_arc(protos: &mut [Self], source: &std::sync::Arc<str>) {
         for proto in protos {
-            if proto.source_end > proto.source_start && proto.source_arc.is_none() {
+            let needs_source = proto.source_end > proto.source_start
+                || proto
+                    .lazy_body
+                    .as_deref()
+                    .is_some_and(|b| matches!(b.repr, LazyBodyRepr::Source { .. }));
+            if needs_source && proto.source_arc.is_none() {
                 proto.source_arc = Some(std::sync::Arc::clone(source));
             }
         }

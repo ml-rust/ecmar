@@ -76,6 +76,19 @@ pub struct Param {
     pub is_rest: bool,
 }
 
+/// Bitflag: function body contains a direct `eval(...)` call.
+pub const PREPARSE_FLAG_HAS_DIRECT_EVAL: u8 = 1 << 0;
+/// Bitflag: function body contains a `with (...)` statement.
+pub const PREPARSE_FLAG_HAS_WITH: u8 = 1 << 1;
+/// Bitflag: function body references `arguments` (or inherits from arrow body).
+pub const PREPARSE_FLAG_USES_ARGUMENTS: u8 = 1 << 2;
+/// Bitflag: function body references `this` (or inherits from arrow body).
+pub const PREPARSE_FLAG_USES_THIS: u8 = 1 << 3;
+/// Bitflag: function body references `super` (or inherits from arrow body).
+pub const PREPARSE_FLAG_USES_SUPER: u8 = 1 << 4;
+/// Bitflag: function body references `new.target` (or inherits from arrow body).
+pub const PREPARSE_FLAG_USES_NEW_TARGET: u8 = 1 << 5;
+
 /// Syntax- and scope-checked function body deferred as a source byte range without an AST.
 #[derive(Debug, Clone)]
 pub struct PreparsedBody {
@@ -83,8 +96,24 @@ pub struct PreparsedBody {
     pub body_start: u32,
     /// Byte offset immediately after the closing `}` in the script source.
     pub body_end: u32,
+    /// 1-based line number of the opening `{` in the script source.
+    pub body_start_line: u32,
+    /// 1-based column number of the opening `{` in the script source.
+    pub body_start_col: u32,
+    /// 1-based line number immediately after the closing `}`.
+    pub body_end_line: u32,
+    /// 1-based column number immediately after the closing `}`.
+    pub body_end_col: u32,
+    /// Whether the function body is strict mode (inherited or via `"use strict"`).
+    pub is_strict: bool,
+    /// Packed `PREPARSE_FLAG_*` bits summarizing dynamic/lexical features inside the body.
+    pub flags: u8,
+    /// Top-level `var`, lexical (`let`/`const`/`class`/`using`), and hoisted `function` names.
+    pub declared_names: Box<[String]>,
     /// Free identifier names referenced inside the body (excluding local `var`/`let`/`const` and params).
     pub free_idents: Box<[String]>,
+    /// Direct nested function bodies inside this body, sorted by `body_start` for O(1) cursor skipping.
+    pub inner_functions: Box<[PreparsedBody]>,
     /// Number of top-level statements inside the body.
     pub stmt_count: u32,
 }
