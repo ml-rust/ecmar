@@ -1624,7 +1624,7 @@ pub fn op_effects(op: &Op) -> Effects {
         Op::StoreField { .. } => Effects::SHAPES,
         Op::StoreCtx { .. } | Op::StoreCtxFrom { checked: false, .. } => Effects::GLOBALS,
         Op::StoreCtxChecked { .. } | Op::StoreCtxFrom { checked: true, .. } => Effects::ALL,
-        Op::SetGlobal { .. } => Effects::ALL,
+        Op::SetGlobal { .. } => Effects::GLOBALS,
         Op::AllocObject { .. }
         | Op::AllocClosure { .. }
         | Op::ArrayNewDense { .. }
@@ -1720,6 +1720,17 @@ pub fn op_reads_effects(op: &Op) -> Effects {
             || *builtin_id == crate::ic::BuiltinId::SetHas.index() as u8 =>
         {
             Effects::ELEMENTS | Effects::CALLS_JS
+        }
+        Op::GetPropPoly {
+            entries,
+            is_call_prop: false,
+            ..
+        } if !entries.is_empty()
+            && entries
+                .iter()
+                .all(|e| matches!(e, PropGetEntry::Own { .. })) =>
+        {
+            Effects::SHAPES
         }
         Op::CmpBoxed { .. }
         | Op::GetProp { .. }
@@ -2434,6 +2445,10 @@ pub struct OptGraph {
     pub needs_virtual_deopt_materialization: bool,
     /// Pure `for..in` loops eligible for preheader-guarded fast enumeration.
     pub pure_for_in_loops: Vec<PureForInLoop>,
+    /// `Op::GetPropPoly` instructions hoisted into a loop preheader (must deopt on miss).
+    pub hoisted_get_prop_poly: HashSet<ValId>,
+    /// `Op::ObjectKeys` instructions hoisted out of an outer loop (must deopt on miss).
+    pub hoisted_object_keys: HashSet<ValId>,
 }
 
 impl OptGraph {
@@ -2454,6 +2469,8 @@ impl OptGraph {
             validity_cells: Vec::new(),
             needs_virtual_deopt_materialization: false,
             pure_for_in_loops: Vec::new(),
+            hoisted_get_prop_poly: HashSet::new(),
+            hoisted_object_keys: HashSet::new(),
         }
     }
 
@@ -3482,12 +3499,10 @@ fn attach_for_in_slots(graph: &mut OptGraph) {
                         && !bb.insts[load_pos + 1..end_pos].iter().any(|mid| {
                             matches!(
                                 mid.op,
-                                Op::GetGlobal { .. }
-                                    | Op::SetGlobal { .. }
-                                    | Op::GenericArith {
-                                        op: ArithOp::Add,
-                                        ..
-                                    }
+                                Op::GenericArith {
+                                    op: ArithOp::Add,
+                                    ..
+                                }
                             )
                         })
                     {
@@ -3508,6 +3523,136 @@ fn attach_for_in_slots(graph: &mut OptGraph) {
         }
     }
     graph.pure_for_in_loops = pure_for_in_loops;
+
+    // Hoist `Op::ObjectKeys` out of outer loops when `obj` is loop-invariant and the loop
+    // contains no shape-mutating, deleting, or JS-calling ops.
+    hoist_outer_object_keys(graph, &dom, &loops);
+}
+
+fn hoist_outer_object_keys(graph: &mut OptGraph, dom: &DomTree, loops: &LoopInfo) {
+    for lp in &loops.loops {
+        let Some(preheader) = lp.preheader else {
+            continue;
+        };
+        let mut loop_defs: HashSet<ValId> = HashSet::new();
+        let mut candidate: Option<(BlockId, usize, ValId, ValId, u32)> = None;
+        for &bb_id in &lp.body {
+            let bb = &graph.blocks[bb_id.idx()];
+            for phi in &bb.phis {
+                loop_defs.insert(phi.id);
+            }
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                loop_defs.insert(inst.id);
+                if let Op::ObjectKeys { obj, frame } = inst.op {
+                    candidate = Some((bb_id, ii, inst.id, obj, frame));
+                }
+            }
+        }
+        let Some((ok_bb, ok_ii, ok_id, ok_obj, ok_frame)) = candidate else {
+            continue;
+        };
+        if loop_defs.contains(&ok_obj) {
+            continue;
+        }
+        // Only hoist if no instruction in the loop can mutate shapes, prototypes, or run user JS.
+        let mut safe = true;
+        for &bb_id in &lp.body {
+            for inst in &graph.blocks[bb_id.idx()].insts {
+                let op = &inst.op;
+                let ok_op = op_effects(op) == Effects::NONE
+                    || matches!(
+                        op,
+                        Op::GetGlobal { .. }
+                            | Op::SetGlobal { .. }
+                            | Op::StoreCtx { .. }
+                            | Op::StoreCtxFrom { checked: false, .. }
+                            | Op::GenericArith {
+                                op: ArithOp::Add,
+                                ..
+                            }
+                    )
+                    || match *op {
+                        Op::ObjectKeys { obj, .. } => obj == ok_obj && inst.id == ok_id,
+                        Op::ForInSnapShape { obj, keys } | Op::ForInSnapPacked { obj, keys } => {
+                            obj == ok_obj && keys == ok_id
+                        }
+                        Op::ForInHasKey {
+                            obj, snap: Some(_), ..
+                        }
+                        | Op::GetIndexKeyed {
+                            obj,
+                            for_in_slot: Some(_),
+                            ..
+                        } => obj == ok_obj,
+                        _ => false,
+                    };
+                if !ok_op {
+                    safe = false;
+                    break;
+                }
+            }
+            if !safe {
+                break;
+            }
+        }
+        if !safe {
+            continue;
+        }
+        let mut header_phi_pre: HashMap<ValId, ValId> = HashMap::new();
+        for phi in &graph.blocks[lp.header.idx()].phis {
+            if let Some(&(_, v)) = phi.args.iter().find(|&&(p, _)| p == preheader) {
+                header_phi_pre.insert(phi.id, v);
+            }
+        }
+        let mut def_block: HashMap<ValId, BlockId> = HashMap::new();
+        for b in &graph.blocks {
+            for phi in &b.phis {
+                def_block.insert(phi.id, b.id);
+            }
+            for inst in &b.insts {
+                def_block.insert(inst.id, b.id);
+            }
+        }
+        let header_frame = graph.blocks[lp.header.idx()]
+            .insts
+            .iter()
+            .find_map(|i| match i.op {
+                Op::CheckInt { frame, .. }
+                | Op::CheckNumber { frame, .. }
+                | Op::CheckBool { frame, .. }
+                | Op::GetGlobal { frame, .. }
+                | Op::LoadCtx { frame, .. }
+                | Op::ForInHasKey { frame, .. }
+                | Op::GetIndexKeyed { frame, .. }
+                | Op::ObjectKeys { frame, .. } => Some(frame),
+                _ => None,
+            })
+            .unwrap_or(ok_frame);
+        let header_start_pc = graph.blocks[lp.header.idx()].start_pc;
+        let Some(new_frame) = licm::remap_frame_for_preheader(
+            graph,
+            header_frame,
+            &loop_defs,
+            &header_phi_pre,
+            &def_block,
+            dom,
+            preheader,
+            Some(header_start_pc),
+            false,
+        ) else {
+            continue;
+        };
+        let mut moved = graph.blocks[ok_bb.idx()].insts[ok_ii].clone();
+        if let Op::ObjectKeys { ref mut frame, .. } = moved.op {
+            *frame = new_frame;
+        }
+        graph.blocks[ok_bb.idx()].insts[ok_ii].op = Op::Nop;
+        graph.blocks[ok_bb.idx()]
+            .insts
+            .retain(|inst| !matches!(inst.op, Op::Nop));
+        graph.blocks[preheader.idx()].insts.push(moved);
+        graph.hoisted_object_keys.insert(ok_id);
+    }
 }
 
 /// Runs optimiser passes 2 → 3 → 4 → 5 → 6 in order on `graph`.

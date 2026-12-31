@@ -8,8 +8,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    BlockId, CmpKind, DomTree, Effects, FrameState, LoopInfo, NaturalLoop, Op, OptGraph,
-    Terminator, ValId, op_effects, op_reads_effects, visit_op_operands,
+    ArithOp, BlockId, CmpKind, DomTree, Effects, Facts, FrameState, Inst, LoopInfo, NaturalLoop,
+    Op, OptGraph, Repr, Terminator, ValId, ValueType, op_effects, op_reads_effects,
+    visit_op_operands,
 };
 
 /// Runs LICM across all natural loops in `graph`.
@@ -48,7 +49,8 @@ pub fn run_licm(graph: &mut OptGraph) {
         }
 
         // Union of all effects executed anywhere inside the loop.
-        let mut loop_effects = Effects::NONE;
+        // Plain `SetGlobal` writes are tracked per `name_idx` so writes to one global
+        // do not block hoisting unrelated globals or object properties.
         let mut loop_defs: HashSet<ValId> = HashSet::new();
         let mut const_i32: HashMap<ValId, i32> = HashMap::new();
         for &bb in &lp.body {
@@ -58,7 +60,6 @@ pub fn run_licm(graph: &mut OptGraph) {
             }
             for inst in &b.insts {
                 loop_defs.insert(inst.id);
-                loop_effects |= op_effects(&inst.op);
                 if let Op::ConstI32(v) = inst.op {
                     const_i32.insert(inst.id, v);
                 }
@@ -108,6 +109,8 @@ pub fn run_licm(graph: &mut OptGraph) {
         }
 
         let mut hoisted_dense_vec_objs: HashSet<ValId> = HashSet::new();
+        let mut guarded_numeric_vals: HashSet<ValId> = HashSet::new();
+        let mut needs_generic_arith_guards = false;
         // Capture a header FrameState before any instruction is hoisted out of `lp.header`.
         let header_frame = graph.blocks[lp.header.idx()]
             .insts
@@ -115,6 +118,73 @@ pub fn run_licm(graph: &mut OptGraph) {
             .find_map(|i| op_frame_idx(&i.op));
 
         loop {
+            let mut loop_effects_no_sg = Effects::NONE;
+            let mut written_globals: HashSet<u16> = HashSet::new();
+            let mut get_global_by_val: HashMap<ValId, u16> = HashMap::new();
+            let mut loop_has_own_gpp = false;
+            let mut loop_has_generic_arith = false;
+            for &bb in &lp.body {
+                for inst in &graph.blocks[bb.idx()].insts {
+                    if let Op::SetGlobal { name_idx, .. } = inst.op {
+                        written_globals.insert(name_idx);
+                    } else if let Op::GetGlobal { name_idx, .. } = inst.op {
+                        get_global_by_val.insert(inst.id, name_idx);
+                    } else if is_hoistable_own_get_prop_poly(&inst.op) {
+                        loop_has_own_gpp = true;
+                    } else if is_hoist_tolerant_generic_arith(&inst.op) {
+                        loop_has_generic_arith = true;
+                    } else {
+                        loop_effects_no_sg |= op_effects(&inst.op);
+                    }
+                }
+            }
+            if loop_has_generic_arith && !loop_has_own_gpp {
+                loop_effects_no_sg |= Effects::ALL;
+            }
+            let mut all_own_gpp_invariant = true;
+            let mut has_own_gpp = false;
+            for &bb in &lp.body {
+                for inst in &graph.blocks[bb.idx()].insts {
+                    if is_hoistable_own_get_prop_poly(&inst.op) {
+                        has_own_gpp = true;
+                        visit_op_operands(&inst.op, |v| {
+                            if loop_defs.contains(&v) {
+                                all_own_gpp_invariant = false;
+                            }
+                        });
+                    }
+                }
+            }
+            let mut all_own_gpp_eventually_invariant = true;
+            if has_own_gpp && !all_own_gpp_invariant {
+                for &bb in &lp.body {
+                    for inst in &graph.blocks[bb.idx()].insts {
+                        if is_hoistable_own_get_prop_poly(&inst.op) {
+                            visit_op_operands(&inst.op, |v| {
+                                if loop_defs.contains(&v)
+                                    && !get_global_by_val
+                                        .get(&v)
+                                        .is_some_and(|g| !written_globals.contains(g))
+                                {
+                                    all_own_gpp_eventually_invariant = false;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            let own_gpp_eff = if has_own_gpp && !all_own_gpp_invariant {
+                Effects::ALL
+            } else {
+                Effects::NONE
+            };
+            let loop_effects_for_reads = loop_effects_no_sg | own_gpp_eff;
+            let all_globals_clobbered = if all_own_gpp_eventually_invariant {
+                loop_effects_no_sg.intersects(Effects::GLOBALS)
+            } else {
+                loop_effects_for_reads.intersects(Effects::GLOBALS)
+            };
+
             let mut moved_any = false;
             for &bb in &body_order {
                 let dom_all_exits = exits.iter().all(|&ex| dom.dominates(bb, ex))
@@ -125,13 +195,32 @@ pub fn run_licm(graph: &mut OptGraph) {
 
                 for ii in 0..inst_count {
                     let op_clone = graph.blocks[bi].insts[ii].op.clone();
-                    if !is_hoistable_kind(&op_clone) {
+                    let is_own_gpp = is_hoistable_own_get_prop_poly(&op_clone);
+                    if !is_hoistable_kind(&op_clone) && !is_own_gpp {
                         continue;
                     }
-                    if !op_effects(&op_clone).is_empty() {
+                    if !is_own_gpp && !op_effects(&op_clone).is_empty() {
                         continue;
                     }
-                    if op_reads_effects(&op_clone).intersects(loop_effects) {
+                    let reads = op_reads_effects(&op_clone);
+                    let reads_blocked = match op_clone {
+                        Op::GetGlobal { name_idx, .. } => {
+                            all_globals_clobbered || written_globals.contains(&name_idx)
+                        }
+                        _ => {
+                            reads.intersects(loop_effects_for_reads)
+                                || (reads.intersects(Effects::GLOBALS)
+                                    && !written_globals.is_empty()
+                                    && !matches!(
+                                        op_clone,
+                                        Op::LoadCtx { .. } | Op::LoadCtxFrom { .. }
+                                    ))
+                        }
+                    };
+                    if reads_blocked {
+                        continue;
+                    }
+                    if is_own_gpp && !all_own_gpp_invariant {
                         continue;
                     }
                     let mut invariant = true;
@@ -143,20 +232,21 @@ pub fn run_licm(graph: &mut OptGraph) {
                     if !invariant {
                         continue;
                     }
-                    // `CheckDenseVecArray` is a pure speculative guard whose preheader deopt
-                    // (resuming at the loop header) is semantically safe even if the loop
-                    // executes 0 times. Its dependent len/data loads may hoist only after the
-                    // guard for the same `obj` has been hoisted into the preheader.
+                    // `CheckDenseVecArray` (and hoisted `own` `GetPropPoly` which deopts on miss)
+                    // are pure speculative guards whose preheader deopt (resuming at the loop
+                    // header) is semantically safe even if the loop executes 0 times.
                     let spec_dense_vec_hoist = match op_clone {
                         Op::CheckDenseVecArray { .. } => true,
                         Op::LoadDenseVecLen { obj, .. } | Op::LoadDenseVecDataPtr { obj, .. } => {
                             hoisted_dense_vec_objs.contains(&obj)
                         }
-                        _ => false,
+                        _ => is_own_gpp,
                     };
                     // Guard/deopt-capable ops and shape-dependent `LoadField` may only hoist
                     // when guaranteed to execute before the loop can exit.
-                    if (is_check_op(&op_clone) || matches!(op_clone, Op::LoadField { .. }))
+                    if (is_check_op(&op_clone)
+                        || is_own_gpp
+                        || matches!(op_clone, Op::LoadField { .. }))
                         && !dom_all_exits
                         && !spec_dense_vec_hoist
                     {
@@ -197,11 +287,15 @@ pub fn run_licm(graph: &mut OptGraph) {
                     };
 
                     let mut moved = graph.blocks[bi].insts[ii].clone();
+                    let moved_pc = moved.pc;
                     if let Some(nf) = new_frame {
                         set_op_frame_idx(&mut moved.op, nf);
                     }
                     if let Op::CheckDenseVecArray { obj, .. } = moved.op {
                         hoisted_dense_vec_objs.insert(obj);
+                    }
+                    if is_own_gpp {
+                        graph.hoisted_get_prop_poly.insert(moved.id);
                     }
                     graph.blocks[bi].insts[ii].op = Op::Nop;
                     loop_defs.remove(&moved.id);
@@ -210,7 +304,32 @@ pub fn run_licm(graph: &mut OptGraph) {
                     }
                     def_block.insert(moved.id, preheader);
                     moved_any = true;
+                    let moved_id = moved.id;
+                    let hoisted_global = matches!(moved.op, Op::GetGlobal { .. });
                     hoisted.push(moved);
+                    if loop_has_generic_arith && loop_has_own_gpp && (is_own_gpp || hoisted_global)
+                    {
+                        needs_generic_arith_guards = true;
+                    }
+                    if is_own_gpp
+                        && loop_has_generic_arith
+                        && let Some(nf) = new_frame
+                        && guarded_numeric_vals.insert(moved_id)
+                    {
+                        let chk_id = ValId(graph.next_val);
+                        graph.next_val += 1;
+                        def_block.insert(chk_id, preheader);
+                        hoisted.push(Inst {
+                            id: chk_id,
+                            op: Op::CheckNumber {
+                                val: moved_id,
+                                frame: nf,
+                            },
+                            repr: Repr::Boxed,
+                            facts: Facts::unknown(),
+                            pc: moved_pc,
+                        });
+                    }
                 }
 
                 if !hoisted.is_empty() {
@@ -222,6 +341,58 @@ pub fn run_licm(graph: &mut OptGraph) {
             }
             if !moved_any {
                 break;
+            }
+        }
+
+        // Guard every operand of `GenericArith` inside loops where we hoisted `own` `GetPropPoly`
+        // across `GenericArith`, preventing `valueOf`/`toString` from mutating the hoisted loads.
+        if needs_generic_arith_guards {
+            let mut known_numeric: HashSet<ValId> = guarded_numeric_vals;
+            for b in &graph.blocks {
+                for phi in &b.phis {
+                    if matches!(phi.facts.ty, ValueType::Int32 | ValueType::Number) {
+                        known_numeric.insert(phi.id);
+                    }
+                }
+                for inst in &b.insts {
+                    if matches!(inst.facts.ty, ValueType::Int32 | ValueType::Number) {
+                        known_numeric.insert(inst.id);
+                    }
+                }
+            }
+            for &bb in &body_order {
+                let bi = bb.idx();
+                let old_insts = std::mem::take(&mut graph.blocks[bi].insts);
+                let mut new_insts = Vec::with_capacity(old_insts.len());
+                for inst in old_insts {
+                    if let Op::GenericArith {
+                        op: ArithOp::Add | ArithOp::Sub | ArithOp::Mul,
+                        lhs,
+                        rhs: Some(rhs),
+                        frame,
+                    } = inst.op
+                    {
+                        for operand in [lhs, rhs] {
+                            if known_numeric.insert(operand) {
+                                let chk_id = ValId(graph.next_val);
+                                graph.next_val += 1;
+                                new_insts.push(Inst {
+                                    id: chk_id,
+                                    op: Op::CheckNumber {
+                                        val: operand,
+                                        frame,
+                                    },
+                                    repr: Repr::Boxed,
+                                    facts: Facts::unknown(),
+                                    pc: inst.pc,
+                                });
+                            }
+                        }
+                        known_numeric.insert(inst.id);
+                    }
+                    new_insts.push(inst);
+                }
+                graph.blocks[bi].insts = new_insts;
             }
         }
     }
@@ -359,6 +530,7 @@ fn op_frame_idx(op: &Op) -> Option<u32> {
         | Op::LoadDenseVecDataPtr { frame, .. }
         | Op::GetGlobal { frame, .. }
         | Op::GetGlobalDirect { frame, .. }
+        | Op::GetPropPoly { frame, .. }
         | Op::LoadCtx { frame, .. }
         | Op::LoadCtxFrom { frame, .. } => Some(*frame),
         _ => None,
@@ -392,6 +564,7 @@ fn set_op_frame_idx(op: &mut Op, new_frame: u32) {
         | Op::LoadDenseVecDataPtr { frame, .. }
         | Op::GetGlobal { frame, .. }
         | Op::GetGlobalDirect { frame, .. }
+        | Op::GetPropPoly { frame, .. }
         | Op::LoadCtx { frame, .. }
         | Op::LoadCtxFrom { frame, .. } => *frame = new_frame,
         _ => {}
@@ -460,7 +633,7 @@ fn remap_frame_state_recursive(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn remap_frame_for_preheader(
+pub(super) fn remap_frame_for_preheader(
     graph: &mut OptGraph,
     frame_idx: u32,
     loop_defs: &HashSet<ValId>,
@@ -526,6 +699,31 @@ fn is_check_op(op: &Op) -> bool {
             | Op::GetGlobalDirect { .. }
             | Op::LoadCtx { checked: true, .. }
             | Op::LoadCtxFrom { checked: true, .. }
+    )
+}
+
+fn is_hoistable_own_get_prop_poly(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::GetPropPoly {
+            entries,
+            is_call_prop: false,
+            ..
+        } if !entries.is_empty()
+            && entries
+                .iter()
+                .all(|e| matches!(e, super::PropGetEntry::Own { .. }))
+    )
+}
+
+fn is_hoist_tolerant_generic_arith(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::GenericArith {
+            op: ArithOp::Add | ArithOp::Sub | ArithOp::Mul,
+            rhs: Some(_),
+            ..
+        }
     )
 }
 

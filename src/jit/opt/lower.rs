@@ -415,18 +415,6 @@ fn lower_to_cranelift_inner(
             .push(cranelift_codegen::ir::AbiParam::new(types::I64));
         builder.import_signature(sig)
     };
-    let set_global_sig = {
-        let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
-        sig.params
-            .push(cranelift_codegen::ir::AbiParam::new(ptr_ty));
-        sig.params
-            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
-        sig.params
-            .push(cranelift_codegen::ir::AbiParam::new(types::I64));
-        sig.returns
-            .push(cranelift_codegen::ir::AbiParam::new(types::I32));
-        builder.import_signature(sig)
-    };
     let str_eq_sig = {
         let mut sig = cranelift_codegen::ir::Signature::new(call_conv);
         sig.params
@@ -995,7 +983,6 @@ fn lower_to_cranelift_inner(
         barrier_cell_sig,
         get_global_sig,
         get_global_3_sig,
-        set_global_sig,
         str_eq_sig,
         bigint_binop_sig,
         array_species_ok_sig,
@@ -1142,15 +1129,37 @@ fn lower_to_cranelift_inner(
         }
 
         // Emit preheader guards for any pure `for..in` loops entering from `bb_id`.
-        if matches!(term, Terminator::Jump(_)) {
+        let mut specialized_jump = false;
+        if let Terminator::Jump(target) = term {
             for lp in &graph.pure_for_in_loops {
                 if lp.preheader == bb_id {
-                    state.emit_pure_for_in_preheader_guard(builder, lp);
+                    if target == lp.header
+                        && !specialized_jump
+                        && state.can_specialize_pure_for_in(lp)
+                        && let Some((pass_blk, fail_blk, hdr)) =
+                            state.emit_pure_for_in_guard_check(builder, lp)
+                    {
+                        state.emit_specialized_pure_for_in_loop(
+                            builder,
+                            lp,
+                            bb_id,
+                            pass_blk,
+                            fail_blk,
+                            hdr,
+                            &dom.rpo,
+                            &has_non_branch_use,
+                        )?;
+                        specialized_jump = true;
+                    } else {
+                        state.emit_pure_for_in_preheader_guard(builder, lp);
+                    }
                 }
             }
         }
 
-        state.lower_terminator(builder, bb_id, term, fused_cmp.as_ref())?;
+        if !specialized_jump {
+            state.lower_terminator(builder, bb_id, term, fused_cmp.as_ref())?;
+        }
     }
 
     // Ensure any unreachable blocks in the graph still have a valid terminator.
@@ -1190,7 +1199,6 @@ struct LowerState<'a> {
     barrier_cell_sig: SigRef,
     get_global_sig: SigRef,
     get_global_3_sig: SigRef,
-    set_global_sig: SigRef,
     str_eq_sig: SigRef,
     bigint_binop_sig: SigRef,
     array_species_ok_sig: SigRef,
@@ -1222,7 +1230,7 @@ struct LowerState<'a> {
     values: HashMap<ValId, (Value, Repr)>,
     known_obj_hdr: HashMap<ValId, (Value, Value)>,
     verified_cells: crate::fxhash::FxHashSet<(usize, u32)>,
-    pure_for_in_by_bb: HashMap<BlockId, (ValId, ValId, ValId, Variable, Value)>,
+    pure_for_in_by_bb: HashMap<BlockId, (ValId, ValId, ValId, Option<Variable>, Value)>,
     pure_for_in_dead_keys: crate::fxhash::FxHashSet<ValId>,
     cur_bb: BlockId,
     cl_blocks: Vec<Block>,
@@ -3748,20 +3756,101 @@ impl<'a> LowerState<'a> {
             .brif(is_err, err_blk, &[], done_blk, &[BlockArg::Value(slow_ret)]);
     }
 
-    /// Emits a preheader guard for a pure `for..in` loop and records `(flag, hdr)`
-    /// for all blocks in the loop body.
-    fn emit_pure_for_in_preheader_guard(
+    /// Returns true if `lp` can emit a branch-free specialized fast loop copy reached from
+    /// `pass_blk`, with `fail_blk` branching to the unspecialized fallback loop.
+    fn can_specialize_pure_for_in(&self, lp: &super::PureForInLoop) -> bool {
+        if lp.body.is_empty() {
+            return false;
+        }
+        let body_set: HashSet<BlockId> = lp.body.iter().copied().collect();
+        // Skip nested pure `for..in` loops.
+        for other in &self.graph.pure_for_in_loops {
+            if other.header != lp.header
+                && (body_set.contains(&other.header) || body_set.contains(&other.preheader))
+            {
+                return false;
+            }
+        }
+        // Only `lp.header` may have predecessors outside `lp.body`, and its only outside
+        // predecessor must be `lp.preheader`.
+        for &bb in &lp.body {
+            for &pred in &self.graph.blocks[bb.idx()].preds {
+                if !body_set.contains(&pred) && (bb != lp.header || pred != lp.preheader) {
+                    return false;
+                }
+            }
+        }
+        // Disallow values defined inside `lp.body` from being directly referenced outside `lp.body`
+        // (phi arguments in exit blocks are handled automatically via Cranelift block params).
+        let mut body_defs: HashSet<ValId> = HashSet::new();
+        for &bb in &lp.body {
+            for phi in &self.graph.blocks[bb.idx()].phis {
+                body_defs.insert(phi.id);
+            }
+            for inst in &self.graph.blocks[bb.idx()].insts {
+                body_defs.insert(inst.id);
+            }
+        }
+        for bb in &self.graph.blocks {
+            if body_set.contains(&bb.id) {
+                continue;
+            }
+            for inst in &bb.insts {
+                let mut leaks = false;
+                super::visit_op_operands(&inst.op, |v| {
+                    if body_defs.contains(&v) {
+                        leaks = true;
+                    }
+                });
+                if leaks {
+                    return false;
+                }
+                if let Some(frame_idx) = super::op_frame(&inst.op)
+                    && self.frame_uses_any(frame_idx, &body_defs)
+                {
+                    return false;
+                }
+            }
+            match bb.term {
+                Terminator::Branch { cond, .. } if body_defs.contains(&cond) => return false,
+                Terminator::Return(v) if body_defs.contains(&v) => return false,
+                Terminator::Deopt { frame } if self.frame_uses_any(frame, &body_defs) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn frame_uses_any(&self, frame_idx: u32, vals: &HashSet<ValId>) -> bool {
+        let mut cur = self.graph.frames.get(frame_idx as usize);
+        while let Some(fs) = cur {
+            if fs.live_regs.iter().any(|&(_, v)| vals.contains(&v)) {
+                return true;
+            }
+            cur = fs.caller.as_deref();
+        }
+        false
+    }
+
+    /// Emits the pure `for..in` preheader guard and returns `(pass_blk, fail_blk, hdr)`.
+    fn emit_pure_for_in_guard_check(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
         lp: &super::PureForInLoop,
-    ) {
+    ) -> Option<(
+        cranelift_codegen::ir::Block,
+        cranelift_codegen::ir::Block,
+        Value,
+    )> {
         let (Some((ov, or)), Some((ssv, ssr)), Some((spv, spr)), Some((kv, kr))) = (
             self.get_val(lp.obj),
             self.get_val(lp.snap_shape),
             self.get_val(lp.snap_packed),
             self.get_val(lp.keys),
         ) else {
-            return;
+            return None;
         };
         let ob = self.box_to_i64(builder, ov, or);
         let snap_shape_b = self.box_to_i64(builder, ssv, ssr);
@@ -3773,9 +3862,6 @@ impl<'a> LowerState<'a> {
         let pass_blk = builder.create_block();
         let fail_blk = builder.create_block();
         builder.set_cold_block(fail_blk);
-        let merge_blk = builder.create_block();
-        let flag_param = builder.append_block_param(merge_blk, types::I8);
-        let hdr_param = builder.append_block_param(merge_blk, self.ptr_ty);
 
         let pfx_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
         let ss_pfx = builder.ins().band(snap_shape_b, pfx_mask);
@@ -3883,6 +3969,23 @@ impl<'a> LowerState<'a> {
         let len_ok = builder.ins().band(len_ok, keys_le_slots);
         builder.ins().brif(len_ok, pass_blk, &[], fail_blk, &[]);
 
+        Some((pass_blk, fail_blk, hdr))
+    }
+
+    /// Emits a preheader guard for a pure `for..in` loop and records `(flag, hdr)`
+    /// for all blocks in the loop body.
+    fn emit_pure_for_in_preheader_guard(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        lp: &super::PureForInLoop,
+    ) {
+        let Some((pass_blk, fail_blk, hdr)) = self.emit_pure_for_in_guard_check(builder, lp) else {
+            return;
+        };
+        let merge_blk = builder.create_block();
+        let flag_param = builder.append_block_param(merge_blk, types::I8);
+        let hdr_param = builder.append_block_param(merge_blk, self.ptr_ty);
+
         builder.switch_to_block(pass_blk);
         let one = builder.ins().iconst(types::I8, 1);
         builder
@@ -3903,7 +4006,13 @@ impl<'a> LowerState<'a> {
         for &bb in &lp.body {
             self.pure_for_in_by_bb.insert(
                 bb,
-                (lp.obj, lp.snap_shape, lp.snap_packed, flag_var, hdr_param),
+                (
+                    lp.obj,
+                    lp.snap_shape,
+                    lp.snap_packed,
+                    Some(flag_var),
+                    hdr_param,
+                ),
             );
         }
         for &dead_id in &lp.dead_key_loads {
@@ -3911,10 +4020,124 @@ impl<'a> LowerState<'a> {
         }
     }
 
+    /// Lowers a branch-free specialized copy of `lp.body` entered from `pass_blk`,
+    /// while `fail_blk` jumps to the unspecialized fallback loop.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_specialized_pure_for_in_loop(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        lp: &super::PureForInLoop,
+        preheader: BlockId,
+        pass_blk: cranelift_codegen::ir::Block,
+        fail_blk: cranelift_codegen::ir::Block,
+        hdr: Value,
+        rpo: &[BlockId],
+        has_non_branch_use: &[bool],
+    ) -> Option<()> {
+        let body_set: HashSet<BlockId> = lp.body.iter().copied().collect();
+        let saved_cl_blocks: Vec<(BlockId, cranelift_codegen::ir::Block)> = lp
+            .body
+            .iter()
+            .map(|&bb| (bb, self.cl_blocks[bb.idx()]))
+            .collect();
+        let saved_vals = self.values.clone();
+        let saved_pure_by_bb = self.pure_for_in_by_bb.clone();
+        let saved_dead_keys = self.pure_for_in_dead_keys.clone();
+        let saved_cur_bb = self.cur_bb;
+        let saved_known_hdr = self.known_obj_hdr.clone();
+        let saved_verified = self.verified_cells.clone();
+
+        let mut fast_phi_vals: Vec<(ValId, Value, Repr)> = Vec::new();
+        for &bb in &lp.body {
+            let fast_blk = builder.create_block();
+            for phi in &self.graph.blocks[bb.idx()].phis {
+                let ty = repr_to_cl_type(phi.repr);
+                let param = builder.append_block_param(fast_blk, ty);
+                fast_phi_vals.push((phi.id, param, phi.repr));
+            }
+            self.cl_blocks[bb.idx()] = fast_blk;
+        }
+        for (vid, param, repr) in fast_phi_vals {
+            self.set_val(vid, param, repr);
+        }
+
+        // Enter the fast loop copy from `pass_blk`.
+        builder.switch_to_block(pass_blk);
+        self.emit_jump_edge(builder, preheader, lp.header)?;
+
+        for &bb in &lp.body {
+            self.pure_for_in_by_bb
+                .insert(bb, (lp.obj, lp.snap_shape, lp.snap_packed, None, hdr));
+        }
+        for &dead_id in &lp.dead_key_loads {
+            self.pure_for_in_dead_keys.insert(dead_id);
+        }
+
+        for &bb_id in rpo {
+            if !body_set.contains(&bb_id) {
+                continue;
+            }
+            self.known_obj_hdr.clear();
+            self.verified_cells.clear();
+            self.cur_bb = bb_id;
+            let bi = bb_id.idx();
+            let cl_blk = self.cl_blocks[bi];
+            builder.switch_to_block(cl_blk);
+
+            let insts = &self.graph.blocks[bi].insts;
+            let term = self.graph.blocks[bi].term;
+            let fused_cmp = match (term, insts.last()) {
+                (Terminator::Branch { cond, .. }, Some(last))
+                    if last.id == cond
+                        && matches!(last.op, Op::CmpI32 { .. })
+                        && !has_non_branch_use
+                            .get(cond.0 as usize)
+                            .copied()
+                            .unwrap_or(true) =>
+                {
+                    Some(last.op.clone())
+                }
+                _ => None,
+            };
+            let end = if fused_cmp.is_some() {
+                insts.len() - 1
+            } else {
+                insts.len()
+            };
+            for inst in &insts[..end] {
+                if !self.lower_inst(builder, inst.id, &inst.op, inst.repr, inst.pc) {
+                    return None;
+                }
+                if super::op_effects(&inst.op)
+                    .intersects(super::Effects::SHAPES.union(super::Effects::CALLS_JS))
+                {
+                    self.verified_cells.clear();
+                }
+            }
+            self.lower_terminator(builder, bb_id, term, fused_cmp.as_ref())?;
+        }
+
+        // Restore state for the unspecialized fallback loop.
+        for (bb, old_blk) in saved_cl_blocks {
+            self.cl_blocks[bb.idx()] = old_blk;
+        }
+        self.values = saved_vals;
+        self.pure_for_in_by_bb = saved_pure_by_bb;
+        self.pure_for_in_dead_keys = saved_dead_keys;
+        self.cur_bb = saved_cur_bb;
+        self.known_obj_hdr = saved_known_hdr;
+        self.verified_cells = saved_verified;
+
+        // Branch `fail_blk` to the unspecialized fallback loop header.
+        builder.switch_to_block(fail_blk);
+        self.emit_jump_edge(builder, preheader, lp.header)?;
+        Some(())
+    }
+
     /// Clears the active pure `for..in` loop fast-path flag when a slow path may run user JS.
     #[inline]
     fn clear_pure_for_in_flag(&mut self, builder: &mut FunctionBuilder<'_>) {
-        if let Some(&(_, _, _, pflag_var, _)) = self.pure_for_in_by_bb.get(&self.cur_bb) {
+        if let Some(&(_, _, _, Some(pflag_var), _)) = self.pure_for_in_by_bb.get(&self.cur_bb) {
             let zero = builder.ins().iconst(types::I8, 0);
             builder.def_var(pflag_var, zero);
         }
@@ -7291,29 +7514,42 @@ impl<'a> LowerState<'a> {
                         .ins()
                         .jump(done_blk, &[BlockArg::Value(leaf_si_res)]);
 
-                    builder.switch_to_block(str_add_slow_blk);
-                    if self.has_fuel_limit {
-                        self.flush_fuel(builder);
+                    if self
+                        .pure_for_in_by_bb
+                        .get(&self.cur_bb)
+                        .is_some_and(|e| e.3.is_none())
+                    {
+                        self.fill_cold_deopt_block_kind(
+                            builder,
+                            str_add_slow_blk,
+                            *frame,
+                            DeoptKind::Other,
+                        );
+                    } else {
+                        builder.switch_to_block(str_add_slow_blk);
+                        if self.has_fuel_limit {
+                            self.flush_fuel(builder);
+                        }
+                        let fn_ptr = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted().with_readonly(),
+                            self.helpers_ptr,
+                            offset_of!(JitHelpers, add_slow) as i32,
+                        );
+                        let call = builder.ins().call_indirect(
+                            self.array_push_one_sig,
+                            fn_ptr,
+                            &[self.ctx_ptr, lb, rb],
+                        );
+                        let ret = builder.inst_results(call)[0];
+                        self.clear_pure_for_in_flag(builder);
+                        self.emit_check_helper_error_to(
+                            builder,
+                            *frame,
+                            done_blk,
+                            &[BlockArg::Value(ret)],
+                        );
                     }
-                    let fn_ptr = builder.ins().load(
-                        self.ptr_ty,
-                        MemFlagsData::trusted().with_readonly(),
-                        self.helpers_ptr,
-                        offset_of!(JitHelpers, add_slow) as i32,
-                    );
-                    let call = builder.ins().call_indirect(
-                        self.array_push_one_sig,
-                        fn_ptr,
-                        &[self.ctx_ptr, lb, rb],
-                    );
-                    let ret = builder.inst_results(call)[0];
-                    self.clear_pure_for_in_flag(builder);
-                    self.emit_check_helper_error_to(
-                        builder,
-                        *frame,
-                        done_blk,
-                        &[BlockArg::Value(ret)],
-                    );
                 } else {
                     let is_inlined = self
                         .graph
@@ -9481,88 +9717,92 @@ impl<'a> LowerState<'a> {
                 builder.ins().jump(done_blk, &[BlockArg::Value(v1)]);
 
                 builder.set_cold_block(deopt_blk);
-                builder.switch_to_block(deopt_blk);
-                if let Some(fs) = self.graph.frames.get(*frame as usize) {
-                    let regs_ptr = builder.ins().load(
-                        self.ptr_ty,
-                        MemFlagsData::trusted(),
-                        self.ctx_ptr,
-                        offset_of!(JitContext, regs_ptr) as i32,
-                    );
-                    let live: Vec<(u16, ValId)> = fs.live_regs.clone();
-                    for (reg, vid) in live {
-                        if let Some((val, repr)) = self.get_val(vid) {
-                            let boxed = self.box_to_i64(builder, val, repr);
-                            builder.ins().store(
-                                MemFlagsData::trusted(),
-                                boxed,
-                                regs_ptr,
-                                (reg as i32) * 8,
-                            );
+                if self.pure_for_in_by_bb.contains_key(&self.cur_bb) {
+                    self.fill_cold_deopt_block_kind(builder, deopt_blk, *frame, DeoptKind::Other);
+                } else {
+                    builder.switch_to_block(deopt_blk);
+                    if let Some(fs) = self.graph.frames.get(*frame as usize) {
+                        let regs_ptr = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted(),
+                            self.ctx_ptr,
+                            offset_of!(JitContext, regs_ptr) as i32,
+                        );
+                        let live: Vec<(u16, ValId)> = fs.live_regs.clone();
+                        for (reg, vid) in live {
+                            if let Some((val, repr)) = self.get_val(vid) {
+                                let boxed = self.box_to_i64(builder, val, repr);
+                                builder.ins().store(
+                                    MemFlagsData::trusted(),
+                                    boxed,
+                                    regs_ptr,
+                                    (reg as i32) * 8,
+                                );
+                            }
                         }
                     }
+                    self.flush_fuel(builder);
+                    let gg_fn = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted().with_readonly(),
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, get_global) as i32,
+                    );
+                    let ni_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
+                    let allow_v = builder
+                        .ins()
+                        .iconst(types::I32, i64::from(*allow_missing_for_typeof));
+                    let old_pid = self.emit_fast_call_save_proto_id(builder);
+                    let gg_call = builder.ins().call_indirect(
+                        self.get_global_3_sig,
+                        gg_fn,
+                        &[self.ctx_ptr, ni_v, allow_v],
+                    );
+                    let gg_val = builder.inst_results(gg_call)[0];
+                    self.emit_fast_call_restore_proto_id(builder, old_pid);
+                    let new_fuel = builder.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        self.ctx_ptr,
+                        offset_of!(JitContext, fuel) as i32,
+                    );
+                    builder.def_var(self.fuel_var, new_fuel);
+                    self.clear_pure_for_in_flag(builder);
+                    let has_err = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        self.ctx_ptr,
+                        offset_of!(JitContext, has_error) as i32,
+                    );
+                    let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
+                    let err_blk = builder.create_block();
+                    builder.set_cold_block(err_blk);
+                    builder
+                        .ins()
+                        .brif(is_err, err_blk, &[], done_blk, &[BlockArg::Value(gg_val)]);
+                    builder.switch_to_block(err_blk);
+                    self.emit_frame_flush(builder, *frame);
+                    let (site_idx, resume_pc) = self.record_deopt_site(*frame, DeoptKind::Other);
+                    let pc_v = builder.ins().iconst(types::I32, i64::from(resume_pc));
+                    builder.ins().store(
+                        MemFlagsData::trusted(),
+                        pc_v,
+                        self.ctx_ptr,
+                        offset_of!(JitContext, resume_pc) as i32,
+                    );
+                    let site_v = builder.ins().iconst(types::I32, i64::from(site_idx));
+                    builder.ins().store(
+                        MemFlagsData::trusted(),
+                        site_v,
+                        self.ctx_ptr,
+                        offset_of!(JitContext, deopt_site_id) as i32,
+                    );
+                    let err_st = builder.ins().iconst(
+                        types::I32,
+                        i64::from(crate::jit::cranelift::JIT_STATUS_ERROR),
+                    );
+                    builder.ins().return_(&[err_st]);
                 }
-                self.flush_fuel(builder);
-                let gg_fn = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted().with_readonly(),
-                    self.helpers_ptr,
-                    offset_of!(JitHelpers, get_global) as i32,
-                );
-                let ni_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
-                let allow_v = builder
-                    .ins()
-                    .iconst(types::I32, i64::from(*allow_missing_for_typeof));
-                let old_pid = self.emit_fast_call_save_proto_id(builder);
-                let gg_call = builder.ins().call_indirect(
-                    self.get_global_3_sig,
-                    gg_fn,
-                    &[self.ctx_ptr, ni_v, allow_v],
-                );
-                let gg_val = builder.inst_results(gg_call)[0];
-                self.emit_fast_call_restore_proto_id(builder, old_pid);
-                let new_fuel = builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, fuel) as i32,
-                );
-                builder.def_var(self.fuel_var, new_fuel);
-                self.clear_pure_for_in_flag(builder);
-                let has_err = builder.ins().load(
-                    types::I32,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, has_error) as i32,
-                );
-                let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
-                let err_blk = builder.create_block();
-                builder.set_cold_block(err_blk);
-                builder
-                    .ins()
-                    .brif(is_err, err_blk, &[], done_blk, &[BlockArg::Value(gg_val)]);
-                builder.switch_to_block(err_blk);
-                self.emit_frame_flush(builder, *frame);
-                let (site_idx, resume_pc) = self.record_deopt_site(*frame, DeoptKind::Other);
-                let pc_v = builder.ins().iconst(types::I32, i64::from(resume_pc));
-                builder.ins().store(
-                    MemFlagsData::trusted(),
-                    pc_v,
-                    self.ctx_ptr,
-                    offset_of!(JitContext, resume_pc) as i32,
-                );
-                let site_v = builder.ins().iconst(types::I32, i64::from(site_idx));
-                builder.ins().store(
-                    MemFlagsData::trusted(),
-                    site_v,
-                    self.ctx_ptr,
-                    offset_of!(JitContext, deopt_site_id) as i32,
-                );
-                let err_st = builder.ins().iconst(
-                    types::I32,
-                    i64::from(crate::jit::cranelift::JIT_STATUS_ERROR),
-                );
-                builder.ins().return_(&[err_st]);
 
                 builder.switch_to_block(done_blk);
                 self.set_val(id, out_param, Repr::Boxed);
@@ -9806,25 +10046,9 @@ impl<'a> LowerState<'a> {
                     .store(MemFlagsData::trusted(), val_bits, var_ptr_param, 0);
                 builder.ins().jump(done_blk, &[]);
 
-                builder.set_cold_block(slow_blk);
-                builder.switch_to_block(slow_blk);
-                self.flush_fuel(builder);
-                let sg_fn = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted().with_readonly(),
-                    self.helpers_ptr,
-                    offset_of!(JitHelpers, set_global) as i32,
-                );
-                let ni_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
-                let old_pid = self.emit_fast_call_save_proto_id(builder);
-                let _ = builder.ins().call_indirect(
-                    self.set_global_sig,
-                    sg_fn,
-                    &[self.ctx_ptr, ni_v, val_bits],
-                );
-                self.emit_fast_call_restore_proto_id(builder, old_pid);
-                self.clear_pure_for_in_flag(builder);
-                self.emit_check_helper_error_to(builder, *frame, done_blk, &[]);
+                // Deopt on slow path so `SetGlobal` never runs user JS (e.g. a `globalThis`
+                // setter) and resumes into code with hoisted `GetGlobal` / `GetPropPoly`.
+                self.fill_cold_deopt_block_kind(builder, slow_blk, *frame, DeoptKind::Other);
 
                 builder.switch_to_block(done_blk);
             }
@@ -10154,6 +10378,30 @@ impl<'a> LowerState<'a> {
                 for_in_slot,
                 frame,
             } => {
+                if let Some((idx_val, s_val, p_val)) = *for_in_slot
+                    && let Some(&(po, ps, pp, None, phdr)) =
+                        self.pure_for_in_by_bb.get(&self.cur_bb)
+                    && po == *obj
+                    && ps == s_val
+                    && pp == p_val
+                    && let Some((iv, ir)) = self.get_val(idx_val)
+                {
+                    let p_idx_i32 = if ir == Repr::I32 {
+                        iv
+                    } else {
+                        let ib = self.box_to_i64(builder, iv, ir);
+                        builder.ins().ireduce(types::I32, ib)
+                    };
+                    let p_idx_ptr = self.idx_to_ptr(builder, p_idx_i32);
+                    let p_byte_off = builder.ins().ishl_imm_s(p_idx_ptr, 3);
+                    let p_addr = builder.ins().iadd(phdr, p_byte_off);
+                    let loaded =
+                        builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), p_addr, 16);
+                    self.set_val(id, loaded, Repr::Boxed);
+                    return true;
+                }
                 let (Some((ov, or)), Some((kv, kr))) = (self.get_val(*obj), self.get_val(*key))
                 else {
                     return false;
@@ -10175,7 +10423,7 @@ impl<'a> LowerState<'a> {
                         self.get_val(snap_packed_val),
                     )
                 {
-                    let pure_next_blk = if let Some(&(po, ps, pp, pflag_var, phdr)) =
+                    let pure_next_blk = if let Some(&(po, ps, pp, Some(pflag_var), phdr)) =
                         self.pure_for_in_by_bb.get(&self.cur_bb)
                         && po == *obj
                         && ps == snap_shape_val
@@ -10695,28 +10943,37 @@ impl<'a> LowerState<'a> {
                     &[],
                 );
 
-                builder.switch_to_block(slow_blk);
-                let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
-                self.flush_fuel(builder);
-                let fn_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted().with_readonly(),
-                    self.helpers_ptr,
-                    offset_of!(JitHelpers, runtime_op) as i32,
-                );
-                let op_v = builder.ins().iconst(
-                    types::I32,
-                    i64::from(crate::vm::RuntimeOp::ObjectKeys as u32),
-                );
-                let imm_v = builder.ins().iconst(types::I32, 0);
-                let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
-                let call = builder.ins().call_indirect(
-                    self.runtime_op_sig,
-                    fn_ptr,
-                    &[self.ctx_ptr, op_v, imm_v, ob, undef_v, pc_v],
-                );
-                let res = builder.inst_results(call)[0];
-                self.emit_check_helper_error_to(builder, *frame, done_blk, &[BlockArg::Value(res)]);
+                if self.graph.hoisted_object_keys.contains(&id) {
+                    self.fill_cold_deopt_block_kind(builder, slow_blk, *frame, DeoptKind::Shape);
+                } else {
+                    builder.switch_to_block(slow_blk);
+                    let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                    self.flush_fuel(builder);
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted().with_readonly(),
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, runtime_op) as i32,
+                    );
+                    let op_v = builder.ins().iconst(
+                        types::I32,
+                        i64::from(crate::vm::RuntimeOp::ObjectKeys as u32),
+                    );
+                    let imm_v = builder.ins().iconst(types::I32, 0);
+                    let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+                    let call = builder.ins().call_indirect(
+                        self.runtime_op_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, op_v, imm_v, ob, undef_v, pc_v],
+                    );
+                    let res = builder.inst_results(call)[0];
+                    self.emit_check_helper_error_to(
+                        builder,
+                        *frame,
+                        done_blk,
+                        &[BlockArg::Value(res)],
+                    );
+                }
 
                 builder.switch_to_block(done_blk);
                 self.set_val(id, out_param, Repr::Boxed);
@@ -10931,13 +11188,23 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let kb = self.box_to_i64(builder, kv, kr);
                 let pc = self.graph.frames.get(*frame as usize).map_or(0, |fs| fs.pc);
+                if let Some((snap_shape, snap_packed)) = *snap
+                    && let Some(&(po, ps, pp, None, _)) = self.pure_for_in_by_bb.get(&self.cur_bb)
+                    && po == *obj
+                    && ps == snap_shape
+                    && pp == snap_packed
+                {
+                    let true_v = builder.ins().iconst(types::I64, TAG_TRUE);
+                    self.set_val(id, true_v, Repr::Boxed);
+                    return true;
+                }
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
                 let slow_blk = builder.create_block();
                 builder.set_cold_block(slow_blk);
 
                 if let Some((snap_shape, snap_packed)) = *snap {
-                    if let Some(&(po, ps, pp, pflag_var, _)) =
+                    if let Some(&(po, ps, pp, Some(pflag_var), _)) =
                         self.pure_for_in_by_bb.get(&self.cur_bb)
                         && po == *obj
                         && ps == snap_shape
@@ -11169,9 +11436,10 @@ impl<'a> LowerState<'a> {
                 if *is_call_prop {
                     self.emit_has_own_prop_call_prop_fast(builder, ob, done_blk);
                 }
+                let deopt_on_miss = self.graph.hoisted_get_prop_poly.contains(&id);
                 let miss_blk = builder.create_block();
                 builder.set_cold_block(miss_blk);
-                let mega_blk = if *name_atom != 0 {
+                let mega_blk = if *name_atom != 0 && !deopt_on_miss {
                     let b = builder.create_block();
                     builder.set_cold_block(b);
                     Some(b)
@@ -11565,25 +11833,34 @@ impl<'a> LowerState<'a> {
                     );
                 }
 
-                builder.switch_to_block(miss_blk);
-                self.flush_fuel(builder);
-                let fn_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted().with_readonly(),
-                    self.helpers_ptr,
-                    offset_of!(JitHelpers, get_prop) as i32,
-                );
-                let n_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
-                let ic_v = builder.ins().iconst(types::I32, i64::from(*ic_idx));
-                let old_pid = self.emit_fast_call_save_proto_id(builder);
-                let call = builder.ins().call_indirect(
-                    self.get_prop_sig,
-                    fn_ptr,
-                    &[self.ctx_ptr, ob, n_v, ic_v],
-                );
-                let res = builder.inst_results(call)[0];
-                self.emit_fast_call_restore_proto_id(builder, old_pid);
-                self.emit_check_helper_error_to(builder, *frame, done_blk, &[BlockArg::Value(res)]);
+                if deopt_on_miss {
+                    self.fill_cold_deopt_block_kind(builder, miss_blk, *frame, DeoptKind::Shape);
+                } else {
+                    builder.switch_to_block(miss_blk);
+                    self.flush_fuel(builder);
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        MemFlagsData::trusted().with_readonly(),
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, get_prop) as i32,
+                    );
+                    let n_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
+                    let ic_v = builder.ins().iconst(types::I32, i64::from(*ic_idx));
+                    let old_pid = self.emit_fast_call_save_proto_id(builder);
+                    let call = builder.ins().call_indirect(
+                        self.get_prop_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, ob, n_v, ic_v],
+                    );
+                    let res = builder.inst_results(call)[0];
+                    self.emit_fast_call_restore_proto_id(builder, old_pid);
+                    self.emit_check_helper_error_to(
+                        builder,
+                        *frame,
+                        done_blk,
+                        &[BlockArg::Value(res)],
+                    );
+                }
 
                 builder.switch_to_block(done_blk);
                 self.set_val(id, out_param, Repr::Boxed);
@@ -13592,8 +13869,13 @@ impl<'a> LowerState<'a> {
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
                 if self.pure_for_in_dead_keys.contains(&id)
-                    && let Some(&(_, _, _, pflag_var, _)) = self.pure_for_in_by_bb.get(&self.cur_bb)
+                    && let Some(&(_, _, _, pflag_opt, _)) = self.pure_for_in_by_bb.get(&self.cur_bb)
                 {
+                    let Some(pflag_var) = pflag_opt else {
+                        let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                        self.set_val(id, undef, Repr::Boxed);
+                        return true;
+                    };
                     let pflag = builder.use_var(pflag_var);
                     let skip_blk = builder.create_block();
                     let load_slow_blk = builder.create_block();

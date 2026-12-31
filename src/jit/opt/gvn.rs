@@ -143,6 +143,42 @@ impl ExprKey {
     }
 }
 
+#[derive(Default)]
+struct GlobalKills {
+    all: bool,
+    slots: Vec<u16>,
+}
+
+impl GlobalKills {
+    fn union_op(&mut self, op: &Op) {
+        if let Op::SetGlobal { name_idx, .. } = *op {
+            if !self.all && !self.slots.contains(&name_idx) {
+                self.slots.push(name_idx);
+            }
+        } else if op_effects(op).intersects(Effects::GLOBALS) {
+            self.all = true;
+            self.slots.clear();
+        }
+    }
+
+    fn kills(&self, key: &ExprKey, reads: Effects) -> bool {
+        if !reads.intersects(Effects::GLOBALS) {
+            return false;
+        }
+        if self.all {
+            return true;
+        }
+        if self.slots.is_empty() {
+            return false;
+        }
+        match key {
+            ExprKey::GetGlobal(name_idx, _) => self.slots.contains(name_idx),
+            ExprKey::LoadCtx(..) | ExprKey::LoadCtxFrom(..) => false,
+            _ => true,
+        }
+    }
+}
+
 enum UndoEntry {
     Inserted(ExprKey),
     Removed(ExprKey, (ValId, Effects)),
@@ -234,6 +270,7 @@ fn visit_block(
         let mut seen = vec![false; graph.blocks.len()];
         let mut stack: Vec<BlockId> = graph.blocks[bi].preds.clone();
         let mut merge_eff = Effects::NONE;
+        let mut merge_globals = GlobalKills::default();
         while let Some(p) = stack.pop() {
             let pi = p.idx();
             if Some(p) == stop || seen[pi] {
@@ -241,9 +278,13 @@ fn visit_block(
             }
             seen[pi] = true;
             for inst in &graph.blocks[pi].insts {
-                merge_eff = merge_eff.union(op_effects(&inst.op));
+                merge_globals.union_op(&inst.op);
+                if !matches!(inst.op, Op::SetGlobal { .. }) {
+                    merge_eff = merge_eff.union(op_effects(&inst.op));
+                }
             }
             if merge_eff == Effects::ALL {
+                merge_globals.all = true;
                 break;
             }
             for &pred in &graph.blocks[pi].preds {
@@ -252,11 +293,11 @@ fn visit_block(
                 }
             }
         }
-        if !merge_eff.is_empty() {
+        if !merge_eff.is_empty() || merge_globals.all || !merge_globals.slots.is_empty() {
             let killed: Vec<ExprKey> = avail
                 .iter()
                 .filter_map(|(&k, &(_, reads))| {
-                    if reads.intersects(merge_eff) {
+                    if reads.intersects(merge_eff) || merge_globals.kills(&k, reads) {
                         Some(k)
                     } else {
                         None
@@ -291,19 +332,41 @@ fn visit_block(
             undo.push(UndoEntry::Inserted(key));
         }
 
-        let eff = op_effects(&inst.op);
-        if !eff.is_empty() {
+        if let Op::SetGlobal { name_idx, .. } = inst.op {
             let killed: Vec<ExprKey> = avail
                 .iter()
-                .filter_map(
-                    |(&k, &(_, reads))| {
-                        if reads.intersects(eff) { Some(k) } else { None }
-                    },
-                )
+                .filter_map(|(&k, &(_, reads))| {
+                    if !reads.intersects(Effects::GLOBALS) {
+                        return None;
+                    }
+                    let hit = match k {
+                        ExprKey::GetGlobal(g, _) => g == name_idx,
+                        ExprKey::LoadCtx(..) | ExprKey::LoadCtxFrom(..) => false,
+                        _ => true,
+                    };
+                    hit.then_some(k)
+                })
                 .collect();
             for k in killed {
                 if let Some(prev) = avail.remove(&k) {
                     undo.push(UndoEntry::Removed(k, prev));
+                }
+            }
+        } else {
+            let eff = op_effects(&inst.op);
+            if !eff.is_empty() {
+                let killed: Vec<ExprKey> = avail
+                    .iter()
+                    .filter_map(
+                        |(&k, &(_, reads))| {
+                            if reads.intersects(eff) { Some(k) } else { None }
+                        },
+                    )
+                    .collect();
+                for k in killed {
+                    if let Some(prev) = avail.remove(&k) {
+                        undo.push(UndoEntry::Removed(k, prev));
+                    }
                 }
             }
         }

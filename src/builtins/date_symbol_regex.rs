@@ -8388,6 +8388,17 @@ fn exec_to_array(
                             .and_then(|s| s.as_bytes().get(a).copied())
                     {
                         vm.get_or_alloc_ascii_char(byte)?
+                    } else if len <= crate::heap::INLINE_STR_MAX_BYTES
+                        && let Some(bytes) = vm
+                            .heap
+                            .string_as_flat_str(sh)
+                            .and_then(|s| s.as_bytes().get(a..b))
+                    {
+                        let mut buf = [0u8; crate::heap::INLINE_STR_MAX_BYTES];
+                        buf[..len].copy_from_slice(bytes);
+                        vm.heap
+                            .alloc_inline_ascii(&buf[..len])
+                            .map(JsValue::from_handle)?
                     } else {
                         vm.heap
                             .alloc_sliced_string(sh, a, b)

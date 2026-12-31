@@ -1986,13 +1986,17 @@ pub(crate) struct LastRegExpMatch {
 /// Byte-span pair for a regex capture group (`None` if unmatched).
 pub(crate) type OptCaptureSpan = Option<(usize, usize)>;
 
-/// Single-slot zero-alloc cache of the most recent regex hit keyed by `(regex_ptr, input, start_byte)`.
+pub(crate) const LAST_REGEXP_HIT_CACHE_LEN: usize = 16;
+
+/// Direct-mapped zero-alloc cache entry for recent regex hits keyed by `(regex_ptr, bytes/input, start_byte)`.
 /// Cleared on every GC cycle (Minor and Major) so `input` is never dangling.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LastRegexpHit {
     pub(crate) regex_ptr: usize,
     pub(crate) input: Handle,
     pub(crate) start_byte: usize,
+    pub(crate) key_len: u8,
+    pub(crate) key_bytes: [u8; 32],
     pub(crate) matched: bool,
     pub(crate) has_spans: bool,
     pub(crate) spans_len: u8,
@@ -2303,6 +2307,8 @@ pub struct Vm {
     pub(crate) array_species_cell: std::sync::Arc<ValidityCell>,
     /// Cached realm-level result for `array_species_ok_inner` gated by `array_species_cell` and shape IDs.
     pub(crate) array_species_cache: std::cell::Cell<ArraySpeciesCache>,
+    /// 1-entry fast cache for the most recent `RegExp.exec` match metadata before spilling to `regexp_match_slots`.
+    pub(crate) last_regexp_match_meta: Option<(Handle, RegExpMatchMeta)>,
     /// Handle-index side-table for lazy `RegExp.exec` match metadata (`{ index, input, groups }`).
     pub(crate) regexp_match_slots: FxHashMap<u32, RegExpMatchMeta>,
     /// Live handles with active entries in `regexp_match_slots` for O(K) GC tracing and sweeping.
@@ -2337,8 +2343,8 @@ pub struct Vm {
             std::sync::Arc<crate::heap::RegExpInfo>,
         ),
     >,
-    /// Single-slot zero-alloc cache of the most recent regex hit keyed by `(regex_ptr, input, start_byte)` (cleared on GC).
-    pub(crate) last_regexp_hit: Option<LastRegexpHit>,
+    /// 16-entry direct-mapped zero-alloc cache of recent regex hits keyed by `(regex_ptr, input bytes/handle, start_byte)` (cleared on GC).
+    pub(crate) last_regexp_hit: [Option<LastRegexpHit>; LAST_REGEXP_HIT_CACHE_LEN],
     /// Lazy 256-slot content-keyed `RegExpResultsCache` (V8-style; empty until first insert).
     pub(crate) regexp_results_cache: Vec<Option<RegExpResultCacheEntry>>,
     /// Active thrown JS value preserved during exception unwinding within a realm.
@@ -2882,6 +2888,7 @@ impl Vm {
             array_props_len: 0,
             array_species_cell,
             array_species_cache: std::cell::Cell::new(ArraySpeciesCache::default()),
+            last_regexp_match_meta: None,
             regexp_match_slots: FxHashMap::default(),
             regexp_match_handles: Vec::new(),
             has_regexp_own_props: false,
@@ -2896,7 +2903,7 @@ impl Vm {
             regexp_match_bag_shape: None,
             iter_result_shape: None,
             regex_cache: FxHashMap::default(),
-            last_regexp_hit: None,
+            last_regexp_hit: [None; LAST_REGEXP_HIT_CACHE_LEN],
             regexp_results_cache: Vec::new(),
             pending_exception: None,
             direct_eval_call: false,
@@ -5682,7 +5689,59 @@ impl Vm {
         });
     }
 
-    /// Looks up the 1-slot zero-alloc regex hit cache for `(regex, input, start_byte)`.
+    #[inline]
+    fn last_regexp_hit_slot_bytes(regex_ptr: usize, bytes: &[u8], start_byte: usize) -> usize {
+        let mut h = (regex_ptr as u64) ^ (start_byte as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h ^= (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        ((h ^ (h >> 32)) as usize) & (LAST_REGEXP_HIT_CACHE_LEN - 1)
+    }
+
+    #[inline]
+    fn last_regexp_hit_slot_handle(regex_ptr: usize, input: Handle, start_byte: usize) -> usize {
+        let h = regex_ptr.rotate_left(17)
+            ^ (input.index() as usize).wrapping_mul(0x9e37_79b9)
+            ^ start_byte.wrapping_mul(0x517c_c1b7);
+        (h ^ (h >> 16)) & (LAST_REGEXP_HIT_CACHE_LEN - 1)
+    }
+
+    /// Looks up the 16-slot direct-mapped zero-alloc regex hit cache entry for
+    /// `(regex_ptr, input, start_byte)`, matching by content bytes for short flat strings.
+    #[inline]
+    pub(crate) fn lookup_last_regexp_hit_entry(
+        &self,
+        regex_ptr: usize,
+        input: Handle,
+        start_byte: usize,
+    ) -> Option<&LastRegexpHit> {
+        if let Some(s) = self.heap.string_as_flat_str(input) {
+            let bytes = s.as_bytes();
+            if bytes.len() <= 32 {
+                let slot = Self::last_regexp_hit_slot_bytes(regex_ptr, bytes, start_byte);
+                if let Some(hit) = self.last_regexp_hit[slot].as_ref()
+                    && hit.regex_ptr == regex_ptr
+                    && hit.start_byte == start_byte
+                    && (hit.input == input
+                        || (hit.key_len as usize == bytes.len()
+                            && &hit.key_bytes[..bytes.len()] == bytes))
+                {
+                    return Some(hit);
+                }
+                return None;
+            }
+        }
+        let slot = Self::last_regexp_hit_slot_handle(regex_ptr, input, start_byte);
+        let hit = self.last_regexp_hit[slot].as_ref()?;
+        if hit.regex_ptr == regex_ptr && hit.input == input && hit.start_byte == start_byte {
+            Some(hit)
+        } else {
+            None
+        }
+    }
+
+    /// Looks up the 16-slot direct-mapped zero-alloc regex hit cache for `(regex, input, start_byte)`.
     #[inline]
     pub(crate) fn lookup_last_regexp_hit(
         &self,
@@ -5690,23 +5749,20 @@ impl Vm {
         input: Handle,
         start_byte: usize,
     ) -> Option<(bool, Option<&[OptCaptureSpan]>)> {
-        let hit = self.last_regexp_hit.as_ref()?;
-        if hit.regex_ptr == std::ptr::from_ref(regex) as usize
-            && hit.input == input
-            && hit.start_byte == start_byte
-        {
-            let spans = if hit.has_spans {
-                Some(&hit.spans[..hit.spans_len as usize])
-            } else {
-                None
-            };
-            Some((hit.matched, spans))
+        let hit = self.lookup_last_regexp_hit_entry(
+            std::ptr::from_ref(regex) as usize,
+            input,
+            start_byte,
+        )?;
+        let spans = if hit.has_spans {
+            Some(&hit.spans[..hit.spans_len as usize])
         } else {
             None
-        }
+        };
+        Some((hit.matched, spans))
     }
 
-    /// Stores a regex result in the 1-slot zero-alloc cache when `spans` fits in 8 slots.
+    /// Stores a regex result in the 16-slot direct-mapped zero-alloc cache when `spans` fits in 8 slots.
     /// Never downgrades an existing `Some(spans)` entry to `None` for the same key.
     #[inline]
     #[allow(clippy::too_many_arguments)]
@@ -5720,20 +5776,40 @@ impl Vm {
         spans_len: u8,
         spans: [OptCaptureSpan; 8],
     ) {
+        let mut key_bytes = [0u8; 32];
+        let (slot, key_len) = match self.heap.string_as_flat_str(input) {
+            Some(s) if s.len() <= 32 => {
+                let bytes = s.as_bytes();
+                key_bytes[..bytes.len()].copy_from_slice(bytes);
+                (
+                    Self::last_regexp_hit_slot_bytes(regex_ptr, bytes, start_byte),
+                    bytes.len() as u8,
+                )
+            }
+            _ => (
+                Self::last_regexp_hit_slot_handle(regex_ptr, input, start_byte),
+                u8::MAX,
+            ),
+        };
         if !has_spans
-            && self.last_regexp_hit.as_ref().is_some_and(|prev| {
+            && self.last_regexp_hit[slot].as_ref().is_some_and(|prev| {
                 prev.regex_ptr == regex_ptr
-                    && prev.input == input
                     && prev.start_byte == start_byte
                     && prev.has_spans
+                    && (prev.input == input
+                        || (key_len != u8::MAX
+                            && prev.key_len == key_len
+                            && prev.key_bytes[..key_len as usize] == key_bytes[..key_len as usize]))
             })
         {
             return;
         }
-        self.last_regexp_hit = Some(LastRegexpHit {
+        self.last_regexp_hit[slot] = Some(LastRegexpHit {
             regex_ptr,
             input,
             start_byte,
+            key_len,
+            key_bytes,
             matched,
             has_spans,
             spans_len,
@@ -9925,6 +10001,15 @@ impl Vm {
             }
         }
 
+        let merged_regexp_match_slots;
+        let regexp_match_slots_ref = if let Some((h, meta)) = self.last_regexp_match_meta {
+            let mut m = self.regexp_match_slots.clone();
+            m.insert(h.index(), meta);
+            merged_regexp_match_slots = m;
+            &merged_regexp_match_slots
+        } else {
+            &self.regexp_match_slots
+        };
         let arena = self.heap.arena();
         let tables = self.heap.side_tables();
         let native_tables = crate::heap::NativeGcTables {
@@ -9933,7 +10018,7 @@ impl Vm {
             native_protos: &self.native_protos,
             instance_protos: &self.instance_protos,
             async_continuations: &self.async_continuations,
-            regexp_match_slots: &self.regexp_match_slots,
+            regexp_match_slots: regexp_match_slots_ref,
         };
 
         let mut parents: FxHashMap<u32, ParentEntry> = FxHashMap::default();
@@ -10375,7 +10460,18 @@ impl Vm {
         default
     }
 
-    /// Stores lazy `RegExp.exec` match metadata for `handle` in the O(1) side-table.
+    #[inline]
+    fn flush_last_regexp_match_meta(&mut self) {
+        if let Some((prev_h, prev_meta)) = self.last_regexp_match_meta.take() {
+            let prev = self.regexp_match_slots.insert(prev_h.index(), prev_meta);
+            if prev.is_none() {
+                self.regexp_match_handles.push(prev_h);
+            }
+        }
+    }
+
+    /// Stores lazy `RegExp.exec` match metadata for `handle` in a 1-entry fast cache,
+    /// spilling any previous unconsumed handle to the O(1) side-table.
     #[inline]
     pub(crate) fn set_regexp_match(
         &mut self,
@@ -10384,22 +10480,29 @@ impl Vm {
         input: JsValue,
         groups: JsValue,
     ) {
-        let prev = self.regexp_match_slots.insert(
-            handle.index(),
-            RegExpMatchMeta {
-                index,
-                input,
-                groups,
-            },
-        );
-        if prev.is_none() {
-            self.regexp_match_handles.push(handle);
+        let meta = RegExpMatchMeta {
+            index,
+            input,
+            groups,
+        };
+        if let Some((prev_h, prev_meta)) = self.last_regexp_match_meta.replace((handle, meta))
+            && prev_h != handle
+        {
+            let prev = self.regexp_match_slots.insert(prev_h.index(), prev_meta);
+            if prev.is_none() {
+                self.regexp_match_handles.push(prev_h);
+            }
         }
     }
 
     /// Reads lazy `RegExp.exec` match metadata for `handle` in O(1).
     #[inline]
     pub(crate) fn get_regexp_match(&self, handle: Handle) -> Option<RegExpMatchMeta> {
+        if let Some((h, meta)) = self.last_regexp_match_meta
+            && h == handle
+        {
+            return Some(meta);
+        }
         if self.regexp_match_slots.is_empty() {
             return None;
         }
@@ -10409,6 +10512,12 @@ impl Vm {
     /// Removes and returns lazy `RegExp.exec` match metadata for `handle`.
     #[inline]
     pub(crate) fn take_regexp_match(&mut self, handle: Handle) -> Option<RegExpMatchMeta> {
+        if let Some((h, meta)) = self.last_regexp_match_meta
+            && h == handle
+        {
+            self.last_regexp_match_meta = None;
+            return Some(meta);
+        }
         if self.regexp_match_slots.is_empty() {
             return None;
         }
@@ -10416,7 +10525,7 @@ impl Vm {
     }
 
     fn finish_gc_sweep(&mut self, pending_finalizers: Vec<(JsValue, JsValue)>, is_minor: bool) {
-        self.last_regexp_hit = None;
+        self.last_regexp_hit = [None; LAST_REGEXP_HIT_CACHE_LEN];
         self.array_props.retain(|arr, _| self.heap.is_live(*arr));
         self.array_props_len = self.array_props.len() as u64;
         if !self.regexp_match_handles.is_empty() {
@@ -11791,6 +11900,7 @@ impl Vm {
                 live_continuations.insert(*continuation_id);
             }
         }
+        self.flush_last_regexp_match_meta();
         let protos = &self.protos;
         let frames = &self.frames;
         let async_continuations = &self.async_continuations;
@@ -12080,6 +12190,7 @@ impl Vm {
             let start = std::time::Instant::now();
             let mut roots = std::mem::take(&mut self.gc_roots_scratch);
             self.gather_gc_roots(&mut roots, true);
+            self.flush_last_regexp_match_meta();
             self.sync_and_clear_fast_array_iters();
             let reclaimed = self.heap.collect_minor_garbage(
                 &roots,
@@ -12132,6 +12243,7 @@ impl Vm {
         let t1 = std::time::Instant::now();
         self.bump_global_struct_epoch();
         self.remember_root_global_this();
+        self.flush_last_regexp_match_meta();
         self.sync_and_clear_fast_array_iters();
         let reclaimed = self.heap.collect_minor_garbage(
             &roots,

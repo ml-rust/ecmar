@@ -6094,11 +6094,7 @@ pub extern "C" fn jit_regexp_exec(ctx: *mut JitContext, re_bits: u64, arg_bits: 
             && let Some(Ok(regex)) = re.shared.compiled.get()
         {
             let regex_ptr = std::ptr::from_ref(regex.as_ref()) as usize;
-            if let Some(hit) = vm.last_regexp_hit
-                && hit.regex_ptr == regex_ptr
-                && hit.input == arg_h
-                && hit.start_byte == 0
-            {
+            if let Some(hit) = vm.lookup_last_regexp_hit_entry(regex_ptr, arg_h, 0) {
                 if !hit.matched {
                     return JsValue::null().to_bits();
                 }
@@ -6347,11 +6343,7 @@ pub extern "C" fn jit_string_replace(
             && let Some(Ok(regex)) = re.shared.compiled.get()
         {
             let regex_ptr = std::ptr::from_ref(regex.as_ref()) as usize;
-            if let Some(hit) = vm.last_regexp_hit.as_ref()
-                && hit.regex_ptr == regex_ptr
-                && hit.input == str_h
-                && hit.start_byte == 0
-            {
+            if let Some(hit) = vm.lookup_last_regexp_hit_entry(regex_ptr, str_h, 0) {
                 if !hit.matched {
                     return str_bits;
                 }
