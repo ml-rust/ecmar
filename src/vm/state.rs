@@ -2189,6 +2189,8 @@ pub struct Vm {
     pub(crate) accounted_script_cache_bytes: usize,
     /// Next monotonic evaluation ID for per-evaluation tagged template object identity.
     pub(crate) next_script_eval_id: u64,
+    /// Per-function lazy eval caller origins for `new Function` instances sharing cached bytecode.
+    pub(crate) fn_eval_origins: FxHashMap<Handle, crate::bytecode::EvalCallerInfo>,
     /// Weak map from prototype handle to its validity cell and direct dependants.
     pub(crate) proto_cells: FxHashMap<Handle, ProtoCellNode>,
     /// Cached property key string for `Symbol.replace`.
@@ -2819,6 +2821,7 @@ impl Vm {
             max_script_cache_bytes: config.max_script_cache_bytes,
             accounted_script_cache_bytes: 0,
             next_script_eval_id: 1,
+            fn_eval_origins: FxHashMap::default(),
             proto_cells: FxHashMap::default(),
             symbol_replace_key: None,
             symbol_has_instance_key: None,
@@ -3867,33 +3870,16 @@ impl Vm {
         .map_err(|(_, e)| e)
     }
 
-    /// Formats a V8-style eval origin header for the current top call frame,
-    /// e.g. `"eval at foo (app.js:10:5)"` or `"eval at <anonymous> (app.js:1:1)"`.
-    pub(crate) fn format_caller_eval_origin(&self) -> Option<Arc<str>> {
+    /// Captures a compact, allocation-free reference to the current top call frame
+    /// for lazy formatting of `eval` / `new Function` stack origins.
+    #[inline]
+    pub(crate) fn capture_caller_eval_info(&self) -> Option<crate::bytecode::EvalCallerInfo> {
         let frame = self.frames.last()?;
-        let proto = self.protos.get(frame.proto_id as usize)?;
-        let caller_name = match proto.name.as_deref() {
-            None | Some("") | Some("<script>") => "<anonymous>",
-            Some(n) => n,
-        };
         let pc = u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(0);
-        let url = proto
-            .script_origin
-            .as_deref()
-            .map(|o| o.url.as_ref())
-            .filter(|u| !u.is_empty())
-            .unwrap_or("<anonymous>");
-        let loc = match proto.resolve_line_col(pc) {
-            Some((line, col)) => format!("{url}:{line}:{col}"),
-            None => url.to_string(),
-        };
-        let header =
-            if let Some(parent) = proto.script_origin.as_deref().and_then(|o| o.eval_origin()) {
-                format!("eval at {caller_name} ({loc}), {parent}")
-            } else {
-                format!("eval at {caller_name} ({loc})")
-            };
-        Some(Arc::from(header))
+        Some(crate::bytecode::EvalCallerInfo {
+            proto_id: frame.proto_id,
+            pc,
+        })
     }
 
     /// Returns `true` when an `eval` script has top-level `let`/`const`/`class`
@@ -4241,9 +4227,23 @@ impl Vm {
         self.pending_exception = None;
         if let Some((entry_pid, decls, _proto_ids)) =
             self.script_cache
-                .get_and_touch(ScriptCacheKind::IndirectEval, false, source)
+                .get_and_touch(ScriptCacheKind::IndirectEval, false, None, source)
         {
             self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
+            let caller = self.capture_caller_eval_info();
+            if let Some(proto) = self.protos.get_mut(entry_pid as usize) {
+                let needs_update = proto
+                    .script_origin
+                    .as_deref()
+                    .map_or(caller.is_some(), |o| o.eval_caller != caller);
+                if needs_update {
+                    let new_origin = proto.script_origin.as_deref().map_or_else(
+                        || crate::bytecode::ScriptOrigin::for_eval_caller(caller),
+                        |o| o.with_eval_caller(caller),
+                    );
+                    proto.script_origin = Some(std::sync::Arc::new(new_origin));
+                }
+            }
             if !decls.is_module && !decls.is_strict_eval {
                 self.predeclare_script_decls(&decls, false)
                     .map_err(|e| (EvalPhase::Runtime, e))?;
@@ -4280,8 +4280,8 @@ impl Vm {
         )
         .map_err(|e| (EvalPhase::Parse, e))?;
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
-        let eval_origin = std::sync::Arc::new(crate::bytecode::ScriptOrigin::for_eval(
-            self.format_caller_eval_origin(),
+        let eval_origin = std::sync::Arc::new(crate::bytecode::ScriptOrigin::for_eval_caller(
+            self.capture_caller_eval_info(),
         ));
         FunctionProto::attach_origin(&mut new_protos, &eval_origin);
         let count = new_protos.len();
@@ -4293,6 +4293,7 @@ impl Vm {
             self.script_cache.insert(
                 ScriptCacheKind::IndirectEval,
                 false,
+                None,
                 source,
                 entry_pid,
                 proto_ids,
@@ -4376,8 +4377,8 @@ impl Vm {
         let (mut new_protos, entry_id) =
             Compiler::compile_direct_eval(&program, caller, Some(std::sync::Arc::clone(&src_arc)))?;
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
-        let eval_origin = std::sync::Arc::new(crate::bytecode::ScriptOrigin::for_eval(
-            self.format_caller_eval_origin(),
+        let eval_origin = std::sync::Arc::new(crate::bytecode::ScriptOrigin::for_eval_caller(
+            self.capture_caller_eval_info(),
         ));
         FunctionProto::attach_origin(&mut new_protos, &eval_origin);
         let entry_pid = self.rebase_and_load_protos(&mut new_protos, entry_id);
@@ -4471,28 +4472,29 @@ impl Vm {
             self.acknowledge_stop();
             return Err((EvalPhase::Runtime, err));
         }
+        let cache_origin_key = match kind {
+            ScriptCacheKind::Script => origin
+                .as_ref()
+                .filter(|o| !o.url.is_empty() || o.start_line != 1 || o.start_column != 1)
+                .map(|o| (o.url.as_ref(), o.start_line.max(1), o.start_column.max(1))),
+            _ => None,
+        };
         if let Some((entry_pid, decls, _proto_ids)) =
-            self.script_cache.get_and_touch(kind, false, source)
+            self.script_cache
+                .get_and_touch(kind, false, cache_origin_key, source)
         {
-            let origin_matches = self
-                .protos
-                .get(entry_pid as usize)
-                .and_then(|p| p.script_origin.as_deref())
-                == origin.as_ref();
-            if origin_matches {
-                self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
-                if !decls.is_module {
-                    self.predeclare_script_decls(&decls, true)
-                        .map_err(|e| (EvalPhase::Runtime, e))?;
-                }
-                let res = self
-                    .run_script(entry_pid, source.as_bytes().contains(&b'`'))
-                    .map_err(|e| (EvalPhase::Runtime, e));
-                if matches!(res, Err((_, EcmaError::Timeout))) {
-                    self.acknowledge_stop();
-                }
-                return res;
+            self.stats.script_cache_hits = self.stats.script_cache_hits.saturating_add(1);
+            if !decls.is_module {
+                self.predeclare_script_decls(&decls, true)
+                    .map_err(|e| (EvalPhase::Runtime, e))?;
             }
+            let res = self
+                .run_script(entry_pid, source.as_bytes().contains(&b'`'))
+                .map_err(|e| (EvalPhase::Runtime, e));
+            if matches!(res, Err((_, EcmaError::Timeout))) {
+                self.acknowledge_stop();
+            }
+            return res;
         }
         self.stats.script_cache_misses = self.stats.script_cache_misses.saturating_add(1);
         let program = Parser::parse_source(source).map_err(|e| (EvalPhase::Parse, e))?;
@@ -4503,28 +4505,48 @@ impl Vm {
             Compiler::compile_with_source(&program, std::sync::Arc::clone(&src_arc))
                 .map_err(|e| (EvalPhase::Parse, e))?;
         FunctionProto::attach_source_arc(&mut new_protos, &src_arc);
-        if let Some(origin) = origin.as_ref() {
-            let origin_arc = std::sync::Arc::new(origin.clone());
-            FunctionProto::attach_origin(&mut new_protos, &origin_arc);
-        }
+        let origin_arc = std::sync::Arc::new(origin.unwrap_or_default());
+        FunctionProto::attach_origin(&mut new_protos, &origin_arc);
         let count = new_protos.len();
         let remap = self.rebase_and_load_protos_with_map(&mut new_protos);
         let entry_pid = remap.map(entry_id);
         let proto_ids = remap.into_proto_ids(count);
         let decls = Self::extract_script_decl_meta(&program, false);
-        if self.script_cache_cap() > 0 && origin.is_none() {
+        if self.script_cache_cap() > 0 {
+            let owned_origin_key = match kind {
+                ScriptCacheKind::Script
+                    if !origin_arc.url.is_empty()
+                        || origin_arc.start_line != 1
+                        || origin_arc.start_column != 1 =>
+                {
+                    Some((
+                        Arc::clone(&origin_arc.url),
+                        origin_arc.start_line.max(1),
+                        origin_arc.start_column.max(1),
+                    ))
+                }
+                _ => None,
+            };
             if let Some(shared) = shared_source {
                 self.script_cache.insert_shared(
                     kind,
                     false,
+                    owned_origin_key,
                     Arc::clone(shared),
                     entry_pid,
                     proto_ids,
                     decls.clone(),
                 );
             } else {
-                self.script_cache
-                    .insert(kind, false, source, entry_pid, proto_ids, decls.clone());
+                self.script_cache.insert(
+                    kind,
+                    false,
+                    owned_origin_key,
+                    source,
+                    entry_pid,
+                    proto_ids,
+                    decls.clone(),
+                );
             }
             self.sync_script_cache_bytes();
             self.evict_script_cache_over_cap();
@@ -10594,6 +10616,7 @@ impl Vm {
         self.instance_protos.retain(|h, _| self.heap.is_live(*h));
         self.private_bags.retain(|h, _| self.heap.is_live(*h));
         self.symbol_cells.retain(|_, h| self.heap.is_live(*h));
+        self.fn_eval_origins.retain(|h, _| self.heap.is_live(*h));
         #[cfg(feature = "jit")]
         let jit_active = self.jit_code_active();
         let mut ic_young = std::mem::take(&mut self.ic_young_protos);

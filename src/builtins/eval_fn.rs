@@ -428,21 +428,23 @@ pub(crate) fn create_dynamic_function(
     };
     let source = format!("({prefix}({params}\n) {{\n{body}\n}})");
     let to_string_src = format!("{prefix} anonymous({params}\n) {{\n{body}\n}}");
-    let eval_origin = crate::bytecode::ScriptOrigin::for_eval(vm.format_caller_eval_origin());
+    let caller_info = vm.capture_caller_eval_info();
+    let eval_origin = crate::bytecode::ScriptOrigin::for_eval_caller(None);
     let func = vm.eval_source_with_kind_and_origin(
         &source,
         crate::vm::ScriptCacheKind::NewFunction,
-        eval_origin.clone(),
+        eval_origin,
     )?;
     vm.push_root(func);
     if let Some(fh) = func.as_handle() {
         if let Some(pid) = vm.heap.func(fh).map(|f| f.proto_id())
             && let Some(proto) = vm.protos.get_mut(pid as usize)
+            && proto.source_text.is_none()
         {
             proto.source_text = Some(to_string_src.into_boxed_str());
-            if proto.script_origin.is_none() {
-                proto.script_origin = Some(std::sync::Arc::new(eval_origin));
-            }
+        }
+        if let Some(info) = caller_info {
+            vm.fn_eval_origins.insert(fh, info);
         }
         let bag = vm.resolve_prop_target(fh)?;
         let name_val = vm.heap.alloc_string("anonymous")?;

@@ -13,6 +13,8 @@ struct StackFrameRecord {
     proto_id: u32,
     pc: u32,
     flags: u16,
+    /// Per-function lazy eval caller captured from `vm.fn_eval_origins` for `new Function`.
+    eval_caller: Option<crate::bytecode::EvalCallerInfo>,
     /// Receiver value traced by GC via [`HostData::trace`], or `undefined`.
     this_val: JsValue,
 }
@@ -22,6 +24,7 @@ impl StackFrameRecord {
         proto_id: 0,
         pc: 0,
         flags: 0,
+        eval_caller: None,
         this_val: JsValue::undefined(),
     };
 }
@@ -194,13 +197,13 @@ fn read_stack_trace_limit(vm: &Vm) -> Option<usize> {
     let Some(bag) = vm.native_props.get(&nid).copied() else {
         return Some(10);
     };
-    let val = vm.heap.get_own_property(bag, "stackTraceLimit", &vm.shapes)?;
+    let val = vm
+        .heap
+        .get_own_property(bag, "stackTraceLimit", &vm.shapes)?;
     let n = if let Some(i) = val.as_int() {
         f64::from(i)
-    } else if let Some(f) = val.as_number() {
-        f
     } else {
-        return None;
+        val.as_number()?
     };
     if n.is_nan() || n <= 0.0 {
         Some(0)
@@ -267,23 +270,42 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                     proto_id: df.proto_id,
                     pc: df.resume_pc,
                     flags,
+                    eval_caller: None,
                     this_val: JsValue::undefined(),
                 });
             }
             if frames.len() < limit {
+                let eval_caller = if vm.fn_eval_origins.is_empty() {
+                    None
+                } else {
+                    frame
+                        .callee
+                        .as_handle()
+                        .and_then(|h| vm.fn_eval_origins.get(&h).copied())
+                };
                 frames.push(StackFrameRecord {
                     proto_id: frame.proto_id,
                     pc: site[0].resume_pc,
                     flags: frame.flags,
+                    eval_caller,
                     this_val: sanitize_receiver(vm, frame.this_val),
                 });
             }
             continue;
         }
+        let eval_caller = if vm.fn_eval_origins.is_empty() {
+            None
+        } else {
+            frame
+                .callee
+                .as_handle()
+                .and_then(|h| vm.fn_eval_origins.get(&h).copied())
+        };
         frames.push(StackFrameRecord {
             proto_id: frame.proto_id,
             pc: u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(0),
             flags: frame.flags,
+            eval_caller,
             this_val: sanitize_receiver(vm, frame.this_val),
         });
     }
@@ -352,6 +374,49 @@ fn format_header_for_object(vm: &mut Vm, h: Handle) -> EcmaResult<String> {
     res
 }
 
+const MAX_EVAL_ORIGIN_DEPTH: usize = 16;
+
+fn resolve_eval_origin_from_caller(
+    vm: &Vm,
+    caller: crate::bytecode::EvalCallerInfo,
+    depth: usize,
+) -> Option<String> {
+    if depth >= MAX_EVAL_ORIGIN_DEPTH {
+        return None;
+    }
+    let proto = vm.protos.get(caller.proto_id as usize)?;
+    let caller_name = match proto.name.as_deref() {
+        None | Some("") | Some("<script>") => "<anonymous>",
+        Some(n) => n,
+    };
+    let origin = proto.script_origin.as_deref();
+    let url = origin
+        .map(|o| o.url.as_ref())
+        .filter(|u| !u.is_empty())
+        .unwrap_or("<anonymous>");
+    let loc = match proto.resolve_line_col(caller.pc) {
+        Some((line, col)) => format!("{url}:{line}:{col}"),
+        None => url.to_string(),
+    };
+    let parent = origin.and_then(|o| resolve_eval_origin(vm, o, depth + 1));
+    if let Some(p) = parent {
+        Some(format!("eval at {caller_name} ({loc}), {p}"))
+    } else {
+        Some(format!("eval at {caller_name} ({loc})"))
+    }
+}
+
+fn resolve_eval_origin(
+    vm: &Vm,
+    origin: &crate::bytecode::ScriptOrigin,
+    depth: usize,
+) -> Option<String> {
+    if let Some(caller) = origin.eval_caller {
+        return resolve_eval_origin_from_caller(vm, caller, depth);
+    }
+    origin.eval_origin().map(str::to_string)
+}
+
 fn format_stack_from_parts(vm: &Vm, header: String, frames: &[StackFrameRecord]) -> String {
     let mut out = header;
     for rec in frames {
@@ -360,8 +425,12 @@ fn format_stack_from_parts(vm: &Vm, header: String, frames: &[StackFrameRecord])
             .and_then(|p| p.resolve_line_col(rec.pc))
             .unwrap_or((1, 1));
         let origin = proto.and_then(|p| p.script_origin.as_deref());
-        let eval_origin = origin.and_then(|o| o.eval_origin());
-        let loc = if let Some(eo) = eval_origin {
+        let eval_origin = if let Some(caller) = rec.eval_caller {
+            resolve_eval_origin_from_caller(vm, caller, 0)
+        } else {
+            origin.and_then(|o| resolve_eval_origin(vm, o, 0))
+        };
+        let loc = if let Some(eo) = eval_origin.as_deref() {
             format!("{eo}, <anonymous>:{line}:{col}")
         } else if let Some(url) = origin.map(|o| o.url.as_ref()).filter(|u| !u.is_empty()) {
             format!("{url}:{line}:{col}")

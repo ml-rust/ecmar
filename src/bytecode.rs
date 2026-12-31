@@ -1322,8 +1322,58 @@ const CALL_FLAG_CODE_MASK: u32 = CALL_FLAG_USES_NEW_TARGET
     | CALL_FLAG_NON_CONSTRUCTOR
     | CALL_FLAG_UNESCAPED_ARGS;
 
+/// Compact, allocation-free reference to the call site that invoked `eval` or `new Function`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EvalCallerInfo {
+    pub(crate) proto_id: u32,
+    pub(crate) pc: u32,
+}
+
+/// Builds a sorted table of byte offsets where each line in `src` starts.
+///
+/// Handles `\r\n`, `\n`, `\r`, `\u{2028}` (`E2 80 A8`), and `\u{2029}` (`E2 80 A9`).
+pub(crate) fn build_line_starts(src: &str) -> Box<[u32]> {
+    let bytes = src.as_bytes();
+    let mut starts: Vec<u32> = Vec::with_capacity(bytes.len() / 32 + 1);
+    starts.push(0);
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i < len {
+        match bytes[i] {
+            b'\n' => {
+                i += 1;
+                if let Ok(off) = u32::try_from(i) {
+                    starts.push(off);
+                }
+            }
+            b'\r' => {
+                i += 1;
+                if i < len && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                if let Ok(off) = u32::try_from(i) {
+                    starts.push(off);
+                }
+            }
+            0xE2 if i + 2 < len
+                && bytes[i + 1] == 0x80
+                && (bytes[i + 2] == 0xA8 || bytes[i + 2] == 0xA9) =>
+            {
+                i += 3;
+                if let Ok(off) = u32::try_from(i) {
+                    starts.push(off);
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    starts.into_boxed_slice()
+}
+
 /// Source URL and 1-based starting line/column for a script or module.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ScriptOrigin {
     /// Script URL or filename (empty for anonymous scripts).
     pub url: std::sync::Arc<str>,
@@ -1333,7 +1383,22 @@ pub struct ScriptOrigin {
     pub start_column: u32,
     /// Optional V8-style eval origin header, e.g. `"eval at foo (app.js:10:5)"`.
     pub(crate) eval_origin: Option<std::sync::Arc<str>>,
+    /// Optional lazy caller reference for `eval` / `new Function` origins.
+    pub(crate) eval_caller: Option<EvalCallerInfo>,
+    /// Shared lazily initialized line-start byte offsets for this script.
+    line_starts: std::sync::Arc<std::sync::OnceLock<Box<[u32]>>>,
 }
+
+impl PartialEq for ScriptOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url
+            && self.start_line == other.start_line
+            && self.start_column == other.start_column
+            && self.eval_origin == other.eval_origin
+    }
+}
+
+impl Eq for ScriptOrigin {}
 
 impl Default for ScriptOrigin {
     fn default() -> Self {
@@ -1342,6 +1407,8 @@ impl Default for ScriptOrigin {
             start_line: 1,
             start_column: 1,
             eval_origin: None,
+            eval_caller: None,
+            line_starts: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 }
@@ -1354,6 +1421,8 @@ impl ScriptOrigin {
             start_line: 1,
             start_column: 1,
             eval_origin: None,
+            eval_caller: None,
+            line_starts: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -1365,13 +1434,46 @@ impl ScriptOrigin {
     }
 
     /// Creates an eval origin pointing to `<anonymous>` with an optional caller header.
+    #[allow(dead_code)]
     pub(crate) fn for_eval(eval_origin: Option<std::sync::Arc<str>>) -> Self {
         Self {
             url: std::sync::Arc::from("<anonymous>"),
             start_line: 1,
             start_column: 1,
             eval_origin,
+            eval_caller: None,
+            line_starts: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Creates an eval origin pointing to `<anonymous>` with a lazy caller reference.
+    pub(crate) fn for_eval_caller(eval_caller: Option<EvalCallerInfo>) -> Self {
+        Self {
+            url: std::sync::Arc::from("<anonymous>"),
+            start_line: 1,
+            start_column: 1,
+            eval_origin: None,
+            eval_caller,
+            line_starts: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
+    /// Clones this origin with a new `eval_caller`, sharing the existing `line_starts` cache.
+    pub(crate) fn with_eval_caller(&self, eval_caller: Option<EvalCallerInfo>) -> Self {
+        Self {
+            url: std::sync::Arc::clone(&self.url),
+            start_line: self.start_line,
+            start_column: self.start_column,
+            eval_origin: self.eval_origin.clone(),
+            eval_caller,
+            line_starts: std::sync::Arc::clone(&self.line_starts),
+        }
+    }
+
+    /// Returns the shared lazily initialized line-start byte offsets for `src`.
+    #[inline]
+    pub(crate) fn line_starts(&self, src: &str) -> &[u32] {
+        self.line_starts.get_or_init(|| build_line_starts(src))
     }
 
     /// Returns the optional V8-style eval origin header, if this script came from `eval` or `Function`.
@@ -2478,27 +2580,29 @@ impl FunctionProto {
             .script_origin
             .as_deref()
             .map_or((1, 1), |o| (o.start_line.max(1), o.start_column.max(1)));
-        let mut line = start_line;
-        let mut col = start_col;
-        let mut iter = src[..end].char_indices().peekable();
-        while let Some((_, ch)) = iter.next() {
-            match ch {
-                '\r' => {
-                    if let Some(&(_, '\n')) = iter.peek() {
-                        iter.next();
-                    }
-                    line = line.saturating_add(1);
-                    col = 1;
-                }
-                '\n' | '\u{2028}' | '\u{2029}' => {
-                    line = line.saturating_add(1);
-                    col = 1;
-                }
-                _ => {
-                    col = col.saturating_add(ch.len_utf16() as u32);
-                }
-            }
-        }
+        let local_starts;
+        let line_starts: &[u32] = if let Some(origin) = self.script_origin.as_deref() {
+            origin.line_starts(src)
+        } else {
+            local_starts = build_line_starts(src);
+            &local_starts
+        };
+        let line_idx = line_starts
+            .partition_point(|&s| (s as usize) <= end)
+            .saturating_sub(1);
+        let line_start = (line_starts[line_idx] as usize).min(end);
+        let line_slice = &src[line_start..end];
+        let col_units: u32 = if line_slice.is_ascii() {
+            line_slice.len() as u32
+        } else {
+            line_slice.encode_utf16().count() as u32
+        };
+        let line = start_line.saturating_add(line_idx as u32);
+        let col = if line_idx == 0 {
+            start_col.saturating_add(col_units)
+        } else {
+            1u32.saturating_add(col_units)
+        };
         Some((line, col))
     }
 

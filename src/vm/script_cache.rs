@@ -206,6 +206,7 @@ pub(crate) struct CachedScript {
     pub(crate) kind: ScriptCacheKind,
     pub(crate) strict: bool,
     pub(crate) import_type: Option<Arc<str>>,
+    pub(crate) origin_key: Option<(Arc<str>, u32, u32)>,
     pub(crate) hash: u64,
     pub(crate) source: Arc<str>,
     pub(crate) entry_id: u32,
@@ -224,6 +225,7 @@ impl CachedScript {
     fn compute_metadata_bytes(
         source: &Arc<str>,
         import_type: &Option<Arc<str>>,
+        origin_key: &Option<(Arc<str>, u32, u32)>,
         proto_ids: &[u32],
         decls: &ScriptDeclMeta,
         module_meta: &Option<Arc<ModuleStaticMeta>>,
@@ -231,6 +233,7 @@ impl CachedScript {
         source
             .len()
             .saturating_add(import_type.as_ref().map_or(0, |s| s.len()))
+            .saturating_add(origin_key.as_ref().map_or(0, |(u, _, _)| u.len()))
             .saturating_add(proto_ids.len().saturating_mul(std::mem::size_of::<u32>()))
             .saturating_add(decls.heap_bytes())
             .saturating_add(module_meta.as_ref().map_or(0, |m| m.heap_bytes()))
@@ -275,12 +278,14 @@ impl ScriptCache {
         kind: ScriptCacheKind,
         strict: bool,
         import_type: Option<&str>,
+        origin_key: Option<(&str, u32, u32)>,
         source: &str,
     ) -> u64 {
         let mut hasher = FxHasher::default();
         kind.hash(&mut hasher);
         strict.hash(&mut hasher);
         import_type.hash(&mut hasher);
+        origin_key.hash(&mut hasher);
         source.hash(&mut hasher);
         hasher.finish()
     }
@@ -291,18 +296,24 @@ impl ScriptCache {
         kind: ScriptCacheKind,
         strict: bool,
         import_type: Option<&str>,
+        origin_key: Option<(&str, u32, u32)>,
         source: &str,
     ) -> Option<(u64, u64)> {
         if self.entries.is_empty() {
             return None;
         }
-        let hash = Self::hash_key(kind, strict, import_type, source);
+        let hash = Self::hash_key(kind, strict, import_type, origin_key, source);
         let bucket = self.buckets.get(&(hash, source.len()))?;
         for &id in bucket {
             if let Some(entry) = self.entries.get(&id)
                 && entry.kind == kind
                 && entry.strict == strict
                 && entry.import_type.as_deref() == import_type
+                && entry
+                    .origin_key
+                    .as_ref()
+                    .map(|(u, l, c)| (u.as_ref(), *l, *c))
+                    == origin_key
                 && entry.source.as_ref() == source
             {
                 return Some((id, hash));
@@ -311,15 +322,16 @@ impl ScriptCache {
         None
     }
 
-    /// Looks up a cached script without allocating, comparing `(kind, strict, source)` exactly.
+    /// Looks up a cached script without allocating, comparing `(kind, strict, origin_key, source)` exactly.
     /// On hit, updates `use_count` and `last_used` and returns `(entry_id, decls_snapshot, proto_ids)`.
     pub(crate) fn get_and_touch(
         &mut self,
         kind: ScriptCacheKind,
         strict: bool,
+        origin_key: Option<(&str, u32, u32)>,
         source: &str,
     ) -> Option<(u32, ScriptDeclMeta, Vec<u32>)> {
-        let (id, _) = self.find_entry_id(kind, strict, None, source)?;
+        let (id, _) = self.find_entry_id(kind, strict, None, origin_key, source)?;
         self.clock = self.clock.wrapping_add(1);
         let clock = self.clock;
         let entry = self.entries.get_mut(&id)?;
@@ -335,7 +347,8 @@ impl ScriptCache {
         source: &str,
         import_type: Option<&str>,
     ) -> Option<(u32, Arc<ModuleStaticMeta>, Vec<u32>)> {
-        let (id, _) = self.find_entry_id(ScriptCacheKind::Module, true, import_type, source)?;
+        let (id, _) =
+            self.find_entry_id(ScriptCacheKind::Module, true, import_type, None, source)?;
         self.clock = self.clock.wrapping_add(1);
         let clock = self.clock;
         let entry = self.entries.get_mut(&id)?;
@@ -351,27 +364,35 @@ impl ScriptCache {
         source: &str,
         import_type: Option<&str>,
     ) -> Option<Arc<ModuleStaticMeta>> {
-        let (id, _) = self.find_entry_id(ScriptCacheKind::Module, true, import_type, source)?;
+        let (id, _) =
+            self.find_entry_id(ScriptCacheKind::Module, true, import_type, None, source)?;
         self.entries.get(&id)?.module_meta.clone()
     }
 
     /// Inserts a newly compiled script into the cache.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &mut self,
         kind: ScriptCacheKind,
         strict: bool,
+        origin_key: Option<(Arc<str>, u32, u32)>,
         source: &str,
         entry_id: u32,
         proto_ids: Vec<u32>,
         decls: ScriptDeclMeta,
     ) {
-        if self.find_entry_id(kind, strict, None, source).is_some() {
+        let key_ref = origin_key.as_ref().map(|(u, l, c)| (u.as_ref(), *l, *c));
+        if self
+            .find_entry_id(kind, strict, None, key_ref, source)
+            .is_some()
+        {
             return;
         }
         self.insert_inner(
             kind,
             strict,
             None,
+            origin_key,
             Arc::from(source),
             entry_id,
             proto_ids,
@@ -382,16 +403,20 @@ impl ScriptCache {
 
     /// Inserts a newly compiled script into the cache, retaining the caller's `Arc<str>`
     /// allocation without copying the source text.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_shared(
         &mut self,
         kind: ScriptCacheKind,
         strict: bool,
+        origin_key: Option<(Arc<str>, u32, u32)>,
         source: Arc<str>,
         entry_id: u32,
         proto_ids: Vec<u32>,
         decls: ScriptDeclMeta,
     ) {
-        self.insert_inner(kind, strict, None, source, entry_id, proto_ids, decls, None);
+        self.insert_inner(
+            kind, strict, None, origin_key, source, entry_id, proto_ids, decls, None,
+        );
     }
 
     /// Inserts a newly compiled ES module into the cache.
@@ -404,7 +429,7 @@ impl ScriptCache {
         module_meta: Arc<ModuleStaticMeta>,
     ) {
         if self
-            .find_entry_id(ScriptCacheKind::Module, true, import_type, source)
+            .find_entry_id(ScriptCacheKind::Module, true, import_type, None, source)
             .is_some()
         {
             return;
@@ -418,6 +443,7 @@ impl ScriptCache {
             ScriptCacheKind::Module,
             true,
             import_type,
+            None,
             Arc::from(source),
             entry_id,
             proto_ids,
@@ -445,6 +471,7 @@ impl ScriptCache {
             ScriptCacheKind::Module,
             true,
             import_type,
+            None,
             source,
             entry_id,
             proto_ids,
@@ -459,19 +486,21 @@ impl ScriptCache {
         kind: ScriptCacheKind,
         strict: bool,
         import_type: Option<&str>,
+        origin_key: Option<(Arc<str>, u32, u32)>,
         source: Arc<str>,
         entry_id: u32,
         proto_ids: Vec<u32>,
         decls: ScriptDeclMeta,
         module_meta: Option<Arc<ModuleStaticMeta>>,
     ) {
+        let key_ref = origin_key.as_ref().map(|(u, l, c)| (u.as_ref(), *l, *c));
         if self
-            .find_entry_id(kind, strict, import_type, &source)
+            .find_entry_id(kind, strict, import_type, key_ref, &source)
             .is_some()
         {
             return;
         }
-        let hash = Self::hash_key(kind, strict, import_type, &source);
+        let hash = Self::hash_key(kind, strict, import_type, key_ref, &source);
         let len = source.len();
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -480,6 +509,7 @@ impl ScriptCache {
         let metadata_bytes = CachedScript::compute_metadata_bytes(
             &source,
             &import_type_arc,
+            &origin_key,
             &proto_ids,
             &decls,
             &module_meta,
@@ -491,6 +521,7 @@ impl ScriptCache {
             kind,
             strict,
             import_type: import_type_arc,
+            origin_key,
             hash,
             source,
             entry_id,
