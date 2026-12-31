@@ -1470,6 +1470,19 @@ fn convert_case(vm: &mut Vm, this: JsValue, upper: bool) -> EcmaResult<JsValue> 
         && !vm.heap.string_has_lone_surrogate(this_h)
     {
         let bytes = s.as_bytes();
+        if bytes.len() == 1 {
+            let b = bytes[0];
+            let conv = if upper {
+                b.to_ascii_uppercase()
+            } else {
+                b.to_ascii_lowercase()
+            };
+            return if conv == b {
+                Ok(this)
+            } else {
+                vm.get_or_alloc_ascii_char(conv)
+            };
+        }
         let needs_convert = if upper {
             bytes.iter().any(|&b| b.is_ascii_lowercase())
         } else {

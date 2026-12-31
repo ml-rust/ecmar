@@ -2449,6 +2449,25 @@ pub struct OptGraph {
     pub hoisted_get_prop_poly: HashSet<ValId>,
     /// `Op::ObjectKeys` instructions hoisted out of an outer loop (must deopt on miss).
     pub hoisted_object_keys: HashSet<ValId>,
+    /// Loops eligible for loop-carried numeric global promotion.
+    pub promoted_global_loops: Vec<PromotedGlobalLoop>,
+}
+
+/// A natural loop where one or more numeric global variables are promoted to unboxed
+/// `f64` Cranelift variables for the duration of the loop, guarded once in the preheader
+/// and written back on every exit/deopt/return.
+#[derive(Debug, Clone)]
+pub struct PromotedGlobalLoop {
+    /// Unique preheader block dominating the loop.
+    pub preheader: BlockId,
+    /// Loop header block.
+    pub header: BlockId,
+    /// All blocks in the loop body.
+    pub body: Vec<BlockId>,
+    /// Preheader-safe deoptimization frame state index for the preheader guard.
+    pub preheader_frame: u32,
+    /// Constant-pool name indices of promoted globals (read and written in the loop).
+    pub name_idxs: Vec<u16>,
 }
 
 impl OptGraph {
@@ -2471,6 +2490,7 @@ impl OptGraph {
             pure_for_in_loops: Vec::new(),
             hoisted_get_prop_poly: HashSet::new(),
             hoisted_object_keys: HashSet::new(),
+            promoted_global_loops: Vec::new(),
         }
     }
 
@@ -3655,6 +3675,206 @@ fn hoist_outer_object_keys(graph: &mut OptGraph, dom: &DomTree, loops: &LoopInfo
     }
 }
 
+/// Identifies natural loops (outermost-first) where numeric globals are read and written
+/// with no JS calls or opaque bytecode ops, eligible for loop-carried `f64` promotion.
+fn find_promoted_global_loops(graph: &mut OptGraph) {
+    const MAX_PROMOTED_PER_LOOP: usize = 4;
+
+    let dom = DomTree::compute(graph);
+    let loops = LoopInfo::find_loops(graph, &dom);
+    if loops.loops.is_empty() {
+        return;
+    }
+
+    let mut def_block: HashMap<ValId, BlockId> = HashMap::new();
+    for b in &graph.blocks {
+        for phi in &b.phis {
+            def_block.insert(phi.id, b.id);
+        }
+        for inst in &b.insts {
+            def_block.insert(inst.id, b.id);
+        }
+    }
+
+    let mut covered_globals: HashMap<BlockId, HashSet<u16>> = HashMap::new();
+    let mut result = Vec::new();
+
+    // Outermost-first so nested loops (e.g. `for (i) for (q in o) sink += o[q]`)
+    // hoist and flush `sink` once around the outer loop.
+    for lp in loops.loops.iter().rev() {
+        let Some(preheader) = lp.preheader else {
+            continue;
+        };
+        if !matches!(
+            graph.blocks[preheader.idx()].term,
+            Terminator::Jump(t) if t == lp.header
+        ) {
+            continue;
+        }
+        if graph
+            .deopted_pcs
+            .contains(&graph.blocks[lp.header.idx()].start_pc)
+        {
+            continue;
+        }
+
+        let mut get_globals: HashSet<u16> = HashSet::new();
+        let mut set_globals: HashSet<u16> = HashSet::new();
+        let mut ok = true;
+        let mut candidate_frame: Option<u32> = None;
+        let mut header_frame: Option<u32> = None;
+
+        for &bb_id in &lp.body {
+            let block = &graph.blocks[bb_id.idx()];
+            for inst in &block.insts {
+                if matches!(
+                    inst.op,
+                    Op::BytecodeOp { .. }
+                        | Op::GetGlobalDirect { .. }
+                        | Op::Call { .. }
+                        | Op::DirectNativeCall { .. }
+                        | Op::GenericCall { .. }
+                        | Op::SetProp { .. }
+                ) {
+                    ok = false;
+                    break;
+                }
+                // `GetGlobal`, `SetGlobal`, `GenericArith`, `GetIndex`, `GetProp`,
+                // `GetPropPoly`, `ObjectKeys`, etc. are conservatively marked `CALLS_JS`
+                // in `op_effects`; `lower.rs` flushes and reloads promoted globals around
+                // their slow paths so fast paths stay completely in registers.
+                if op_effects(&inst.op).intersects(Effects::CALLS_JS)
+                    && !matches!(
+                        inst.op,
+                        Op::GetGlobal { .. }
+                            | Op::SetGlobal { .. }
+                            | Op::GenericArith { .. }
+                            | Op::GetIndexKeyed { .. }
+                            | Op::GetIndexSlow { .. }
+                            | Op::ObjectKeys { .. }
+                            | Op::GetProp { .. }
+                            | Op::GetPropPoly { .. }
+                            | Op::LoadField { .. }
+                    )
+                {
+                    ok = false;
+                    break;
+                }
+                let fidx = licm::op_frame_idx(&inst.op).or(match inst.op {
+                    Op::SetGlobal { frame, .. } | Op::GenericArith { frame, .. } => Some(frame),
+                    _ => None,
+                });
+                if let Some(fi) = fidx {
+                    if let Some(fs) = graph.frames.get(fi as usize)
+                        && graph.deopted_pcs.contains(&fs.pc)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if bb_id == lp.header && header_frame.is_none() {
+                        header_frame = Some(fi);
+                    }
+                    if candidate_frame.is_none() {
+                        candidate_frame = Some(fi);
+                    }
+                }
+                match inst.op {
+                    Op::GetGlobal {
+                        name_idx,
+                        allow_missing_for_typeof: false,
+                        ..
+                    } => {
+                        get_globals.insert(name_idx);
+                    }
+                    Op::SetGlobal { name_idx, .. } => {
+                        set_globals.insert(name_idx);
+                    }
+                    _ => {}
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+
+        let mut name_idxs: Vec<u16> = get_globals
+            .into_iter()
+            .filter(|g| {
+                set_globals.contains(g)
+                    && !lp
+                        .body
+                        .iter()
+                        .any(|bb| covered_globals.get(bb).is_some_and(|s| s.contains(g)))
+            })
+            .collect();
+        if name_idxs.is_empty() {
+            continue;
+        }
+        name_idxs.sort_unstable();
+        name_idxs.truncate(MAX_PROMOTED_PER_LOOP);
+
+        let Some(base_frame_idx) = header_frame.or(candidate_frame) else {
+            continue;
+        };
+        let Some(base_fs) = graph.frames.get(base_frame_idx as usize).cloned() else {
+            continue;
+        };
+
+        let mut loop_defs: HashSet<ValId> = HashSet::new();
+        for &bb in &lp.body {
+            let b = &graph.blocks[bb.idx()];
+            for phi in &b.phis {
+                loop_defs.insert(phi.id);
+            }
+            for inst in &b.insts {
+                loop_defs.insert(inst.id);
+            }
+        }
+        let mut header_phi_pre: HashMap<ValId, ValId> = HashMap::new();
+        for phi in &graph.blocks[lp.header.idx()].phis {
+            if let Some(&(_, v)) = phi.args.iter().find(|&&(p, _)| p == preheader) {
+                header_phi_pre.insert(phi.id, v);
+            }
+        }
+        let drop_loop_temps = header_frame.is_none();
+        let Some((mut remapped_fs, _)) = licm::remap_frame_state_recursive(
+            &base_fs,
+            &loop_defs,
+            &header_phi_pre,
+            &def_block,
+            &dom,
+            preheader,
+            drop_loop_temps,
+        ) else {
+            continue;
+        };
+        if header_frame.is_none() {
+            remapped_fs.pc = graph.blocks[lp.header.idx()].start_pc;
+        }
+        let preheader_frame = graph.frames.len() as u32;
+        graph.frames.push(remapped_fs);
+
+        for &bb in &lp.body {
+            let set = covered_globals.entry(bb).or_default();
+            for &g in &name_idxs {
+                set.insert(g);
+            }
+        }
+        result.push(PromotedGlobalLoop {
+            preheader,
+            header: lp.header,
+            body: lp.body.clone(),
+            preheader_frame,
+            name_idxs,
+        });
+    }
+
+    graph.promoted_global_loops = result;
+}
+
 /// Runs optimiser passes 2 → 3 → 4 → 5 → 6 in order on `graph`.
 pub fn optimize(graph: &mut OptGraph) {
     types::run_types(graph);
@@ -3663,6 +3883,7 @@ pub fn optimize(graph: &mut OptGraph) {
     bce::run_bce(graph);
     attach_for_in_slots(graph);
     escape::run_escape(graph);
+    find_promoted_global_loops(graph);
 }
 
 /// Reason why [`try_build_ir`] declined to compile a function through the typed SSA pipeline.
@@ -3835,6 +4056,9 @@ fn op_is_general_form(
                             | OpCode::New { .. }
                             | OpCode::NewRegExp { .. }
                             | OpCode::ConcatN { .. }
+                            | OpCode::PushContext { .. }
+                            | OpCode::PopContext
+                            | OpCode::MakeClosure { .. }
                     )
                 )
         }

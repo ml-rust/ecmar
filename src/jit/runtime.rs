@@ -2749,6 +2749,23 @@ pub extern "C" fn jit_get_prop(
                 if vm.needs_gc_safepoint() {
                     vm.gc_safepoint()?;
                 }
+                if !vm.jit_stats_enabled
+                    && let Some(h) = obj.as_handle()
+                    && h.kind() == HeapKind::Proxy
+                {
+                    let key = vm.const_key(proto_id, name_idx as u16);
+                    if let crate::atom::PropertyKey::String(atom) = key
+                        && atom.0 != u32::MAX
+                    {
+                        let key_val = vm.get_or_alloc_atom_str(key)?;
+                        let val = if let Some(kh) = key_val.as_handle() {
+                            crate::builtins::proxy_get_with_handle(vm, h, kh, obj)?
+                        } else {
+                            crate::builtins::proxy_get(vm, h, key_val, obj)?
+                        };
+                        return Ok(val.to_bits());
+                    }
+                }
                 let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
                 let name = name_arc.as_deref().unwrap_or("");
                 let key = vm.const_key(proto_id, name_idx as u16);

@@ -51,12 +51,15 @@ impl ShapeId {
     /// Some slot is non-enumerable, an accessor, a private name, a symbol key, or an array-index key.
     /// When unset, `enum_keys[i]` maps 1-to-1 to own data slot `i`.
     pub const FLAG_NON_PACKED_ENUM: u32 = 1 << 28;
+    /// Some public slot is non-configurable (`[[Configurable]] == false`).
+    pub const FLAG_NON_CONFIGURABLE: u32 = 1 << 29;
     /// All summary flag bits.
     pub const FLAG_MASK: u32 = Self::FLAG_ACCESSOR
         | Self::FLAG_READONLY
         | Self::FLAG_NON_DEFAULT
         | Self::FLAG_PRIVATE
-        | Self::FLAG_NON_PACKED_ENUM;
+        | Self::FLAG_NON_PACKED_ENUM
+        | Self::FLAG_NON_CONFIGURABLE;
 
     /// Returns the shape table index.
     #[inline]
@@ -101,6 +104,12 @@ impl ShapeId {
     #[inline]
     pub const fn is_packed_enum(self) -> bool {
         self.0 & Self::FLAG_NON_PACKED_ENUM == 0
+    }
+
+    /// Returns `true` when some public slot is non-configurable.
+    #[inline]
+    pub const fn has_non_configurable(self) -> bool {
+        self.0 & Self::FLAG_NON_CONFIGURABLE != 0
     }
 }
 
@@ -222,6 +231,9 @@ const fn slot_flags(key: PropertyKey, attrs: SlotAttrs) -> u32 {
     let mut flags = 0;
     if attrs.0 != SlotAttrs::DEFAULT.0 {
         flags |= ShapeId::FLAG_NON_DEFAULT;
+    }
+    if !attrs.configurable() {
+        flags |= ShapeId::FLAG_NON_CONFIGURABLE;
     }
     if attrs.is_accessor() {
         flags |= ShapeId::FLAG_ACCESSOR | ShapeId::FLAG_NON_PACKED_ENUM;

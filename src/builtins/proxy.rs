@@ -265,25 +265,67 @@ fn get_proxy_trap_key(
     let Some(h) = handler.as_handle() else {
         return Ok(None);
     };
-    if h.kind() == HeapKind::Object
-        && let Some(o) = vm.heap.obj(h)
-        && !o.is_dict()
-        && let Some(slot) = vm.shapes.lookup_key(o.shape(), key)
-        && vm.shapes.slot_attrs(o.shape(), slot) == crate::shape::SlotAttrs::DEFAULT
-    {
-        let trap = vm
-            .heap
-            .get_object_slot(h, slot)
-            .unwrap_or_else(JsValue::undefined);
-        if trap.is_nullish() {
-            return Ok(None);
+    let handler_shape = if h.kind() == HeapKind::Object {
+        vm.heap.obj(h).filter(|o| !o.is_dict()).map(|o| o.shape())
+    } else {
+        None
+    };
+    if let Some(shape) = handler_shape {
+        #[cfg(feature = "jit")]
+        if let PropertyKey::String(atom) = key
+            && atom.0 != u32::MAX
+            && !vm.heap.is_host_collection(h)
+        {
+            let atom_plus_one = atom.0 + 1;
+            let idx = crate::vm::mega_prop_hash(shape.0, atom_plus_one);
+            if let Some(entry) = vm.mega_prop_cache.get(idx)
+                && entry.shape_id == shape.0
+                && entry.atom_plus_one == atom_plus_one
+            {
+                let flags = entry.slot_and_flags >> crate::vm::MegaPropEntry::FLAGS_SHIFT;
+                if (flags & crate::vm::MegaPropEntry::FLAG_OWN_DATA) != 0 {
+                    let slot = entry.slot_and_flags & crate::vm::MegaPropEntry::SLOT_MASK;
+                    let trap = vm
+                        .heap
+                        .get_object_slot(h, slot)
+                        .unwrap_or_else(JsValue::undefined);
+                    if trap.is_nullish() {
+                        return Ok(None);
+                    }
+                    if !is_callable(trap) {
+                        return Err(EcmaError::TypeError(format!(
+                            "Proxy trap '{trap_name}' is not a function"
+                        )));
+                    }
+                    return Ok(Some(trap));
+                }
+            }
         }
-        if !is_callable(trap) {
-            return Err(EcmaError::TypeError(format!(
-                "Proxy trap '{trap_name}' is not a function"
-            )));
+        if let Some(slot) = vm.shapes.lookup_key(shape, key)
+            && !vm.shapes.slot_attrs(shape, slot).is_accessor()
+        {
+            #[cfg(feature = "jit")]
+            if let PropertyKey::String(atom) = key
+                && atom.0 != u32::MAX
+                && !vm.heap.is_host_collection(h)
+                && vm.realm_of_global_this(h).is_none()
+            {
+                vm.record_mega_prop_own(shape, atom, slot, false);
+            }
+            let trap = vm
+                .heap
+                .get_object_slot(h, slot)
+                .unwrap_or_else(JsValue::undefined);
+            if trap.is_nullish() {
+                return Ok(None);
+            }
+            if !is_callable(trap) {
+                return Err(EcmaError::TypeError(format!(
+                    "Proxy trap '{trap_name}' is not a function"
+                )));
+            }
+            return Ok(Some(trap));
         }
-        return Ok(Some(trap));
     }
     get_proxy_trap_slow(vm, handler, trap_name)
 }
@@ -452,16 +494,19 @@ fn same_value(vm: &Vm, a: JsValue, b: JsValue) -> bool {
     vm.same_value(a, b)
 }
 
-/// Returns `true` for an unfrozen shape-mode ordinary object with default attributes on
-/// every property. Such a target has no non-configurable property, so no `get` or `set`
-/// invariant can fail. `Object.freeze` sets a header flag and leaves the shape unchanged.
+/// Returns `true` for an unfrozen shape-mode ordinary object whose shape contains no
+/// non-configurable property. By ES §10.5.8/§10.5.9, `get`/`set` invariants only apply
+/// when the own target descriptor exists and has `[[Configurable]]: false`.
+/// `Object.freeze` sets a header flag and leaves the shape unchanged.
 #[inline]
 fn has_only_configurable_properties(vm: &Vm, target: JsValue) -> bool {
     target
         .as_handle()
-        .filter(|h| h.kind() == HeapKind::Object)
+        .filter(|h| h.kind() == HeapKind::Object && !vm.heap.is_host_collection(*h))
         .and_then(|h| vm.heap.obj(h))
-        .is_some_and(|o| !o.is_dict() && !o.frozen() && o.shape().is_plain())
+        .is_some_and(|o| {
+            !o.is_dict() && !o.frozen() && !o.has_host_data() && !o.shape().has_non_configurable()
+        })
 }
 
 fn check_get_invariants(

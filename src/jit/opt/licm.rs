@@ -503,7 +503,7 @@ fn guaranteed_entry_bb(
     (start < limit).then_some(then_bb)
 }
 
-fn op_frame_idx(op: &Op) -> Option<u32> {
+pub(super) fn op_frame_idx(op: &Op) -> Option<u32> {
     match op {
         Op::CheckInt { frame, .. }
         | Op::CheckNumber { frame, .. }
@@ -571,7 +571,7 @@ fn set_op_frame_idx(op: &mut Op, new_frame: u32) {
     }
 }
 
-fn remap_frame_state_recursive(
+pub(super) fn remap_frame_state_recursive(
     fs: &FrameState,
     loop_defs: &HashSet<ValId>,
     header_phi_pre: &HashMap<ValId, ValId>,
