@@ -114,6 +114,9 @@ pub struct PreparsedBody {
     pub free_idents: Box<[String]>,
     /// Direct nested function bodies inside this body, sorted by `body_start` for O(1) cursor skipping.
     pub inner_functions: Box<[PreparsedBody]>,
+    /// Private identifier names referenced inside the body (or nested functions) that were not
+    /// declared by an inner class inside this body.
+    pub private_refs: Box<[String]>,
     /// Number of top-level statements inside the body.
     pub stmt_count: u32,
 }

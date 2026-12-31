@@ -782,7 +782,6 @@ staging/sm/extensions/reviver-mutates-holder-array-nonnative.js	sloppy	FAIL
 staging/sm/extensions/reviver-mutates-holder-array-nonnative.js	strict	FAIL
 staging/sm/extensions/reviver-mutates-holder-object-nonnative.js	sloppy	FAIL
 staging/sm/extensions/reviver-mutates-holder-object-nonnative.js	strict	FAIL
-staging/sm/extensions/string-literal-getter-setter-decompilation.js	strict	FAIL
 staging/sm/fields/init-order.js	sloppy	FAIL
 staging/sm/fields/init-order.js	strict	FAIL
 staging/sm/generators/create-function-parse-before-getprototype.js	sloppy	FAIL

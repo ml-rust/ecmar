@@ -115,6 +115,8 @@ pub(super) struct SyntaxScope {
     pub(super) stmt_count: u32,
     /// Direct nested function metadata inside this body, sorted by `body_start`.
     pub(super) inner_functions: Vec<PreparsedBody>,
+    /// Unresolved private identifier names referenced inside this body (or nested functions).
+    pub(super) private_refs: Vec<String>,
     /// Whether directive prologue is still active for the function body.
     pub(super) in_directive_prologue: bool,
     /// Whether an unescaped `"use strict"` directive was seen in the prologue.
@@ -140,6 +142,7 @@ impl SyntaxScope {
             flags: 0,
             stmt_count: 0,
             inner_functions: Vec::new(),
+            private_refs: Vec::new(),
             in_directive_prologue: true,
             saw_use_strict: false,
             track_idents: true,
@@ -280,8 +283,13 @@ impl<'a> Parser<'a> {
             refs.push(name.to_owned());
             Ok(())
         } else if self.class_depth > 0 {
-            // Inside an EmitAst class whose method body is being preparsed;
-            // the enclosing class validates private names at compile/AST time.
+            // Inside an EmitAst class whose method body or field-init function
+            // is being preparsed; record so validate_private_names_func checks it.
+            if let Some(scope) = self.syntax_scopes.last_mut()
+                && !scope.private_refs.iter().any(|r| r == name)
+            {
+                scope.private_refs.push(name.to_owned());
+            }
             Ok(())
         } else {
             Err(EcmaError::SyntaxError(format!(
@@ -584,7 +592,8 @@ impl<'a> Parser<'a> {
         }
         let byte_pos = u32::try_from(lbrace_tok.byte_pos).unwrap_or(u32::MAX);
         let entry = self.skip_table.as_mut()?.take_at(byte_pos)?;
-        // Discard any buffered tokens from the window and seek the lexer directly to `entry.body_end`.
+        // Unwind lexer nesting state for buffered tokens inside the skipped body, then seek.
+        self.lexer.unwind_discarded_tokens(self.window.iter());
         self.window.clear();
         self.lex_eof = false;
         self.pending_lex_error = None;
@@ -670,6 +679,7 @@ impl<'a> Parser<'a> {
                 declared_names: Box::new([]),
                 free_idents: Box::new([]),
                 inner_functions: Box::new([]),
+                private_refs: Box::new([]),
                 stmt_count: 0,
             });
         }
@@ -714,12 +724,18 @@ impl<'a> Parser<'a> {
             declared_names: declared_names.into_boxed_slice(),
             free_idents: free_idents.into_boxed_slice(),
             inner_functions: scope.inner_functions.into_boxed_slice(),
+            private_refs: scope.private_refs.into_boxed_slice(),
             stmt_count: scope.stmt_count,
         };
         // Propagate captures and dynamic flags into parent SyntaxScope when nested inside SyntaxOnly.
         if let Some(parent) = self.syntax_scopes.last_mut() {
             for ident in preparsed.free_idents.iter() {
                 parent.record_ident(ident);
+            }
+            for name in preparsed.private_refs.iter() {
+                if !parent.private_refs.iter().any(|r| r == name) {
+                    parent.private_refs.push(name.clone());
+                }
             }
             let prop_mask = if is_arrow {
                 PREPARSE_FLAG_HAS_DIRECT_EVAL
@@ -995,6 +1011,15 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn validate_ident_ref(&self, name: &str) -> EcmaResult<()> {
+        if (self.in_class_field_init || self.in_static_block) && name == "arguments" {
+            return Err(EcmaError::SyntaxError(
+                "'arguments' is not allowed in class field initializer or static block".into(),
+            ));
+        }
+        self.validate_label_ident(name)
+    }
+
+    pub(super) fn validate_label_ident(&self, name: &str) -> EcmaResult<()> {
         if is_reserved_word(name) {
             return Err(EcmaError::SyntaxError(format!(
                 "Unexpected reserved word '{name}'"
@@ -1010,11 +1035,6 @@ impl<'a> Parser<'a> {
             return Err(EcmaError::SyntaxError(
                 "Identifier 'yield' may not be used as an identifier reference in this context"
                     .into(),
-            ));
-        }
-        if (self.in_class_field_init || self.in_static_block) && name == "arguments" {
-            return Err(EcmaError::SyntaxError(
-                "'arguments' is not allowed in class field initializer or static block".into(),
             ));
         }
         if self.is_strict && is_strict_mode_reserved_word(name) {
@@ -1955,7 +1975,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Await => "await".into(),
                 _ => "yield".into(),
             };
-            self.validate_ident_ref(&label)?;
+            self.validate_label_ident(&label)?;
             if self.active_labels.iter().any(|(l, _)| l == &label) {
                 return Err(EcmaError::SyntaxError(format!(
                     "Label '{label}' has already been declared"
@@ -2033,7 +2053,7 @@ impl<'a> Parser<'a> {
                     && !self.has_newline_before_current()
                 {
                     let name = self.expect_ident()?;
-                    self.validate_ident_ref(&name)?;
+                    self.validate_label_ident(&name)?;
                     Some(name)
                 } else {
                     None
@@ -2061,7 +2081,7 @@ impl<'a> Parser<'a> {
                     && !self.has_newline_before_current()
                 {
                     let name = self.expect_ident()?;
-                    self.validate_ident_ref(&name)?;
+                    self.validate_label_ident(&name)?;
                     Some(name)
                 } else {
                     None
@@ -2811,6 +2831,12 @@ impl<'a> Parser<'a> {
                     if !declared.contains(&r) {
                         if let Some((_, parent_refs)) = self.syntax_private_scopes.last_mut() {
                             parent_refs.push(r);
+                        } else if class_saved.class_depth > 0
+                            && let Some(scope) = self.syntax_scopes.last_mut()
+                        {
+                            if !scope.private_refs.iter().any(|existing| existing == &r) {
+                                scope.private_refs.push(r);
+                            }
                         } else {
                             return Err(EcmaError::SyntaxError(format!(
                                 "Private field '{r}' must be declared in an enclosing class"
@@ -4752,6 +4778,11 @@ fn validate_private_names_func<'a>(
         validate_private_names_pat(&p.pattern, scopes)?;
         if let Some(d) = &p.default {
             validate_private_names_expr(d, scopes)?;
+        }
+    }
+    if let Some(pre) = &f.preparsed {
+        for name in pre.private_refs.iter() {
+            check_private_name_in_scope(name, scopes)?;
         }
     }
     validate_private_names_stmts(&f.body, scopes)

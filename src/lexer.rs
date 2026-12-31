@@ -461,6 +461,53 @@ impl<'a> Lexer<'a> {
         self.after_dot = false;
     }
 
+    /// Unwinds lexer nesting stacks (`brace_stack`, `template_braces`, `paren_stack`)
+    /// for buffered tokens discarded by `try_skip_preparsed_body`.
+    pub(crate) fn unwind_discarded_tokens<'t>(
+        &mut self,
+        tokens: impl DoubleEndedIterator<Item = &'t Token<'a>>,
+    ) where
+        'a: 't,
+    {
+        let mut rbraces = 0usize;
+        let mut rparens = 0usize;
+        let mut tmpl_tails = 0usize;
+        for tok in tokens.rev() {
+            match tok.kind {
+                TokenKind::RBrace => rbraces += 1,
+                TokenKind::LBrace => {
+                    if rbraces > 0 {
+                        rbraces -= 1;
+                    } else {
+                        self.brace_stack.pop();
+                        if let Some(depth) = self.template_braces.last_mut()
+                            && *depth > 0
+                        {
+                            *depth -= 1;
+                        }
+                    }
+                }
+                TokenKind::RParen => rparens += 1,
+                TokenKind::LParen => {
+                    if rparens > 0 {
+                        rparens -= 1;
+                    } else {
+                        self.paren_stack.pop();
+                    }
+                }
+                TokenKind::TemplateTail { .. } => tmpl_tails += 1,
+                TokenKind::TemplateHead { .. } => {
+                    if tmpl_tails > 0 {
+                        tmpl_tails -= 1;
+                    } else {
+                        self.template_braces.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Returns the current byte offset into the source string.
     #[inline]
     pub fn pos(&self) -> usize {
