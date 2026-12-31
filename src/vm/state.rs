@@ -6502,19 +6502,26 @@ impl Vm {
     ) -> EcmaResult<JsValue> {
         let id = self.alloc_native(NativeCallable::HostWithData(f))?;
         let handle = self.heap.alloc(HeapObject::NativeFn(id))?;
-        self.heap.set_host_data(handle, data)?;
-        let bag = self.resolve_prop_target(handle)?;
-        let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
-        let name_val = self.heap.alloc_string(name)?;
-        self.heap
-            .define_property(bag, "name", name_val, desc, &mut self.shapes)?;
-        self.heap.define_property(
-            bag,
-            "length",
-            JsValue::from_f64(length as f64),
-            desc,
-            &mut self.shapes,
-        )?;
+        let root_mark = self.save_roots();
+        self.push_root(JsValue::from_handle(handle));
+        let res = (|| -> EcmaResult<()> {
+            self.heap.set_host_data(handle, data)?;
+            let bag = self.resolve_prop_target(handle)?;
+            let desc = PropertyDescriptor::data(PropertyAttributes::new(false, false, true));
+            let name_val = self.heap.alloc_string(name)?;
+            self.heap
+                .define_property(bag, "name", name_val, desc, &mut self.shapes)?;
+            self.heap.define_property(
+                bag,
+                "length",
+                JsValue::from_f64(length as f64),
+                desc,
+                &mut self.shapes,
+            )?;
+            Ok(())
+        })();
+        self.restore_roots(root_mark);
+        res?;
         Ok(JsValue::from_handle(handle))
     }
 

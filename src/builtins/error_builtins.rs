@@ -78,6 +78,7 @@ impl CapturedFrames {
 
 /// Lazily formatted stack trace state shared by `Error` objects and `captureStackTrace` targets.
 enum ErrorStack {
+    None,
     Lazy { frames: CapturedFrames },
     Formatted(String),
 }
@@ -179,36 +180,34 @@ pub(crate) fn format_error_object(vm: &Vm, val: JsValue) -> Option<String> {
     }
 }
 
-fn read_stack_trace_limit(vm: &Vm) -> usize {
+fn read_stack_trace_limit(vm: &Vm) -> Option<usize> {
     let Some(err_ctor) = vm.cur_realm.globals.get("Error").copied() else {
-        return 10;
+        return Some(10);
     };
     let Some(nid) = err_ctor
         .as_handle()
         .and_then(|h| vm.heap.native_fn(h))
         .map(|id| id.0)
     else {
-        return 10;
+        return Some(10);
     };
     let Some(bag) = vm.native_props.get(&nid).copied() else {
-        return 10;
+        return Some(10);
     };
-    let Some(val) = vm.heap.get_own_property(bag, "stackTraceLimit", &vm.shapes) else {
-        return 0;
-    };
+    let val = vm.heap.get_own_property(bag, "stackTraceLimit", &vm.shapes)?;
     let n = if let Some(i) = val.as_int() {
         f64::from(i)
     } else if let Some(f) = val.as_number() {
         f
     } else {
-        return 0;
+        return None;
     };
     if n.is_nan() || n <= 0.0 {
-        0
+        Some(0)
     } else if n.is_infinite() {
-        usize::MAX
+        Some(usize::MAX)
     } else {
-        n as usize
+        Some(n as usize)
     }
 }
 
@@ -220,10 +219,10 @@ fn sanitize_receiver(vm: &Vm, this_val: JsValue) -> JsValue {
     }
 }
 
-fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> CapturedFrames {
-    let limit = read_stack_trace_limit(vm);
+fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<CapturedFrames> {
+    let limit = read_stack_trace_limit(vm)?;
     if limit == 0 {
-        return CapturedFrames::empty();
+        return Some(CapturedFrames::empty());
     }
     #[cfg(feature = "jit")]
     let mut inline_site: Option<&[crate::jit::DeoptFrame]> =
@@ -257,7 +256,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Captured
             let last_idx = site.len() - 1;
             for (i, df) in site[1..].iter().enumerate().rev() {
                 if frames.len() >= limit {
-                    return frames;
+                    return Some(frames);
                 }
                 let flags = if i + 1 == last_idx {
                     frame.flags & !crate::vm::FRAME_JIT
@@ -288,7 +287,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Captured
             this_val: sanitize_receiver(vm, frame.this_val),
         });
     }
-    frames
+    Some(frames)
 }
 
 fn resolve_type_name(vm: &Vm, this_val: JsValue) -> Option<String> {
@@ -321,24 +320,36 @@ fn resolve_type_name(vm: &Vm, this_val: JsValue) -> Option<String> {
         .map(|s| s.into_owned())
 }
 
-fn format_header_for_object(vm: &Vm, h: Handle, is_branded: bool) -> String {
-    let name_val = get_prop_proto_chain(vm, h, "name");
-    let msg_val = get_prop_proto_chain(vm, h, "message");
-    let name = name_val.map(|v| vm.format_value(v)).unwrap_or_else(|| {
-        if is_branded {
-            "Error".into()
+fn format_header_for_object(vm: &mut Vm, h: Handle) -> EcmaResult<String> {
+    let this = JsValue::from_handle(h);
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    let res = (|| -> EcmaResult<String> {
+        let name_val = vm.get_property(this, "name")?;
+        let name_js = if name_val.is_undefined() {
+            vm.heap.alloc_string("Error")?
         } else {
-            String::new()
+            vm.to_js_string_value(name_val)?
+        };
+        vm.push_root(name_js);
+        let msg_val = vm.get_property(this, "message")?;
+        let msg_js = if msg_val.is_undefined() {
+            None
+        } else {
+            Some(vm.to_js_string_value(msg_val)?)
+        };
+        let name = vm.format_value(name_js);
+        let msg = msg_js.map(|v| vm.format_value(v)).unwrap_or_default();
+        if name.is_empty() {
+            Ok(msg)
+        } else if msg.is_empty() {
+            Ok(name)
+        } else {
+            Ok(format!("{name}: {msg}"))
         }
-    });
-    let msg = msg_val.map(|v| vm.format_value(v)).unwrap_or_default();
-    if name.is_empty() {
-        msg
-    } else if msg.is_empty() {
-        name
-    } else {
-        format!("{name}: {msg}")
-    }
+    })();
+    vm.restore_roots(root_mark);
+    res
 }
 
 fn format_stack_from_parts(vm: &Vm, header: String, frames: &[StackFrameRecord]) -> String {
@@ -456,13 +467,11 @@ fn alloc_error_object_opt_msg_val(
     let res = (|| -> EcmaResult<JsValue> {
         let obj = vm.heap.alloc_object(proto)?;
         vm.push_root(JsValue::from_handle(obj));
-        let frames = capture_stack_frames(vm, None);
-        let _ = vm.heap.set_host_data(
-            obj,
-            Box::new(ErrorBrand {
-                stack: ErrorStack::Lazy { frames },
-            }),
-        );
+        let stack = match capture_stack_frames(vm, None) {
+            Some(frames) => ErrorStack::Lazy { frames },
+            None => ErrorStack::None,
+        };
+        let _ = vm.heap.set_host_data(obj, Box::new(ErrorBrand { stack }));
 
         let has_proto_name = proto
             .and_then(|p| vm.heap.get_own_property(p, "name", &vm.shapes))
@@ -579,11 +588,24 @@ fn error_stack_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
             "Error.prototype.stack getter called on non-object".into(),
         ));
     };
+    match vm.heap.host_data::<ErrorBrand>(h) {
+        Some(brand) => match &brand.stack {
+            ErrorStack::None => return Ok(JsValue::undefined()),
+            ErrorStack::Formatted(s) => return vm.heap.alloc_string(s.clone()),
+            ErrorStack::Lazy { .. } => {}
+        },
+        None => return Ok(JsValue::undefined()),
+    }
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    let header_res = format_header_for_object(vm, h);
+    vm.restore_roots(root_mark);
+    let header = header_res?;
     let formatted = match vm.heap.host_data::<ErrorBrand>(h) {
         Some(brand) => match &brand.stack {
+            ErrorStack::None => return Ok(JsValue::undefined()),
             ErrorStack::Formatted(s) => s.clone(),
             ErrorStack::Lazy { frames } => {
-                let header = format_header_for_object(vm, h, true);
                 let s = format_stack_from_parts(vm, header, frames.as_slice());
                 if let Some(brand_mut) = vm.heap.host_data_mut::<ErrorBrand>(h) {
                     brand_mut.stack = ErrorStack::Formatted(s.clone());
@@ -596,17 +618,36 @@ fn error_stack_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<
     vm.heap.alloc_string(formatted)
 }
 
-fn captured_stack_get(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResult<JsValue> {
+fn captured_stack_get(
+    vm: &mut Vm,
+    callee: Handle,
+    this: JsValue,
+    _args: &[JsValue],
+) -> EcmaResult<JsValue> {
     let Some(h) = is_object_value(this) else {
         return Ok(JsValue::undefined());
     };
-    let formatted = match vm.heap.host_data::<CapturedStack>(h) {
+    match vm.heap.host_data::<CapturedStack>(callee) {
         Some(cs) => match &cs.stack {
+            ErrorStack::None => return Ok(JsValue::undefined()),
+            ErrorStack::Formatted(s) => return vm.heap.alloc_string(s.clone()),
+            ErrorStack::Lazy { .. } => {}
+        },
+        None => return Ok(JsValue::undefined()),
+    }
+    let root_mark = vm.save_roots();
+    vm.push_root(this);
+    vm.push_root(JsValue::from_handle(callee));
+    let header_res = format_header_for_object(vm, h);
+    vm.restore_roots(root_mark);
+    let header = header_res?;
+    let formatted = match vm.heap.host_data::<CapturedStack>(callee) {
+        Some(cs) => match &cs.stack {
+            ErrorStack::None => return Ok(JsValue::undefined()),
             ErrorStack::Formatted(s) => s.clone(),
             ErrorStack::Lazy { frames } => {
-                let header = format_header_for_object(vm, h, false);
                 let s = format_stack_from_parts(vm, header, frames.as_slice());
-                if let Some(cs_mut) = vm.heap.host_data_mut::<CapturedStack>(h) {
+                if let Some(cs_mut) = vm.heap.host_data_mut::<CapturedStack>(callee) {
                     cs_mut.stack = ErrorStack::Formatted(s.clone());
                 }
                 s
@@ -636,29 +677,49 @@ fn captured_stack_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResul
 fn error_capture_stack_trace(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let target = args.first().copied().unwrap_or_else(JsValue::undefined);
     let Some(target_h) = is_object_value(target) else {
-        return Err(EcmaError::TypeError(
-            "Error.captureStackTrace target must be an object".into(),
-        ));
+        return Err(EcmaError::TypeError("invalid_argument".into()));
     };
+    if target_h.kind() == HeapKind::Proxy {
+        return Err(EcmaError::TypeError("invalid_argument".into()));
+    }
     let ctor_opt = args.get(1).copied().filter(|v| {
         v.as_handle()
             .is_some_and(|h| matches!(h.kind(), HeapKind::Function | HeapKind::NativeFn))
     });
-    let frames = capture_stack_frames(vm, ctor_opt);
+    let frames_opt = capture_stack_frames(vm, ctor_opt);
     if let Some(brand) = vm.heap.host_data_mut::<ErrorBrand>(target_h) {
-        brand.stack = ErrorStack::Lazy { frames };
+        brand.stack = match frames_opt {
+            Some(frames) => ErrorStack::Lazy { frames },
+            None => ErrorStack::None,
+        };
         return Ok(JsValue::undefined());
     }
-    vm.heap.set_host_data(
-        target_h,
-        Box::new(CapturedStack {
-            stack: ErrorStack::Lazy { frames },
-        }),
-    )?;
+    let bag = vm.resolve_prop_target(target_h)?;
+    if let Some((_, existing)) = vm.heap.get_property_descriptor(bag, "stack", &vm.shapes) {
+        if !existing.attrs.configurable {
+            return Err(EcmaError::TypeError(
+                "Cannot redefine property: stack".into(),
+            ));
+        }
+    } else if !vm.heap.is_extensible(bag) {
+        return Err(EcmaError::TypeError(
+            "Cannot define property stack, object is not extensible".into(),
+        ));
+    }
+    let Some(frames) = frames_opt else {
+        return Ok(JsValue::undefined());
+    };
     let root_mark = vm.save_roots();
     vm.push_root(target);
     let res = (|| -> EcmaResult<()> {
-        let get_fn = vm.alloc_builtin(captured_stack_get)?;
+        let get_fn = vm.alloc_host_fn_with_data(
+            captured_stack_get,
+            Box::new(CapturedStack {
+                stack: ErrorStack::Lazy { frames },
+            }),
+            "get stack",
+            0,
+        )?;
         vm.push_root(get_fn);
         let set_fn = vm.alloc_builtin(captured_stack_set)?;
         vm.push_root(set_fn);
