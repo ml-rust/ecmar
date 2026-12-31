@@ -821,13 +821,14 @@ impl Compiler {
                     is_shorthand,
                 } => {
                     if !computed && let Expr::String(name) = key {
+                        let is_method = matches!(value, Expr::Function(func) if func.is_method);
+                        let is_proto_setter = name == "__proto__" && !is_shorthand && !is_method;
                         let val_reg = self.alloc_temp()?;
                         if let Some(super_ctx) = &home_super_ctx
                             && let Expr::Function(func) = value
                             && !func.is_arrow
                         {
-                            if name != "__proto__" && func.name.as_deref().is_none_or(str::is_empty)
-                            {
+                            if !is_proto_setter && func.name.as_deref().is_none_or(str::is_empty) {
                                 let mut named = func.clone();
                                 named.name = Some(name.to_owned());
                                 self.compile_func_value_with_super(
@@ -842,12 +843,12 @@ impl Compiler {
                                     Some(super_ctx.clone()),
                                 )?;
                             }
-                        } else if name != "__proto__" {
+                        } else if !is_proto_setter {
                             self.compile_expr_named(value, val_reg, name)?;
                         } else {
                             self.compile_expr(value, val_reg)?;
                         }
-                        if name == "__proto__" && !is_shorthand {
+                        if is_proto_setter {
                             self.cur_mut()?.emit(OpCode::DefineObjectProto {
                                 obj: dst,
                                 proto: val_reg,

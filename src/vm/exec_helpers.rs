@@ -4547,16 +4547,13 @@ impl Vm {
         };
         let target = if proto_v.is_null() {
             None
-        } else if let Some(ph) = proto_v.as_handle()
-            && ph.kind() == HeapKind::Object
-        {
+        } else if let Some(ph) = proto_v.as_handle().filter(|&h| is_object_like_handle(h)) {
             Some(ph)
         } else {
             return;
         };
-        if let Some(p) = target {
-            self.mark_proto_chain_as_prototype(p);
-        }
+        let old_proto = self.heap.obj(oh).and_then(|o| o.proto());
+        self.on_set_prototype_of(oh, old_proto, target);
         if let Some(mut o) = self.heap.obj_mut(oh) {
             o.set_proto(target);
         }
