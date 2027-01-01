@@ -253,6 +253,7 @@ pub(super) struct FuncState {
     pub(super) cur_byte_offset: u32,
     /// Sorted `(pc, byte_offset)` pairs mapping bytecode positions to source byte offsets.
     pub(super) pc_offsets: Vec<(u32, u32)>,
+    pub(super) field_init_pc_ranges: Vec<(u32, u32, u32)>,
     pub(super) locals: Vec<Local>,
     /// Latest local index in `locals` for each register, or `u32::MAX` if none.
     reg_to_local: Vec<u32>,
@@ -370,6 +371,7 @@ impl FuncState {
             template_sites: Vec::new(),
             cur_byte_offset: u32::MAX,
             pc_offsets: Vec::new(),
+            field_init_pc_ranges: Vec::new(),
             locals: Vec::new(),
             reg_to_local: Vec::new(),
             prebound: Vec::new(),
@@ -735,6 +737,7 @@ impl FuncState {
         self.template_sites.clear();
         self.cur_byte_offset = u32::MAX;
         self.pc_offsets.clear();
+        self.field_init_pc_ranges.clear();
         self.locals.clear();
         self.reg_to_local.clear();
         self.prebound.clear();
@@ -842,6 +845,11 @@ impl FuncState {
         } else {
             std::mem::take(&mut self.pc_offsets).into_boxed_slice()
         };
+        let field_init_pc_ranges = if self.field_init_pc_ranges.is_empty() {
+            Box::new([]) as Box<[(u32, u32, u32)]>
+        } else {
+            std::mem::take(&mut self.field_init_pc_ranges).into_boxed_slice()
+        };
         code.shrink_to_fit();
         constants.shrink_to_fit();
         ics.shrink_to_fit();
@@ -863,6 +871,7 @@ impl FuncState {
         proto.call_ics = call_ics;
         proto.template_sites = template_sites;
         proto.pc_offsets = pc_offsets;
+        proto.field_init_pc_ranges = field_init_pc_ranges;
         proto.has_loop = has_loop;
         proto.eval_allow_super_property = self.eval_allow_super_property;
         proto.eval_allow_super_call = self.eval_allow_super_call;
@@ -921,9 +930,6 @@ pub struct Compiler {
     pub(super) source: Option<std::sync::Arc<str>>,
     /// Deterministic compilation work-step counter for scaling tests.
     pub(super) work_steps: Cell<usize>,
-    /// Temporary `(local_name, class_offset)` while compiling a base class constructor
-    /// whose instance fields live in `<instance_members_initializer>`.
-    pub(super) pending_ctor_field_init: Option<(String, u32)>,
 }
 
 /// Builds the capture-hint cache key for a function AST node.
@@ -1057,7 +1063,6 @@ impl Compiler {
             precompiled: None,
             source,
             work_steps: Cell::new(0),
-            pending_ctor_field_init: None,
         };
         let mut plan = CapturePlan::default();
         for _ in 0..MAX_CAPTURE_PASSES {

@@ -1394,13 +1394,13 @@ impl<'a> LowerState<'a> {
         let h2 = builder.ins().bxor(h1, atom_plus_one);
         let idx_i32 = builder
             .ins()
-            .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK));
+            .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK >> 1));
         let idx_ptr = if self.ptr_ty == types::I32 {
             idx_i32
         } else {
             builder.ins().uextend(self.ptr_ty, idx_i32)
         };
-        let byte_off = builder.ins().ishl_imm_s(idx_ptr, 5);
+        let byte_off = builder.ins().ishl_imm_s(idx_ptr, 6);
         let entry_ptr = builder.ins().iadd(base_ptr, byte_off);
 
         let cached_shape = builder
@@ -1412,18 +1412,50 @@ impl<'a> LowerState<'a> {
         let slot_and_flags = builder
             .ins()
             .load(types::I32, MemFlagsData::trusted(), entry_ptr, 8);
-        let flags = builder.ins().ushr_imm_u(
-            slot_and_flags,
-            i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
-        );
 
         let sh_ok = builder.ins().icmp(IntCC::Equal, cached_shape, obj_shape);
         let at_ok = builder.ins().icmp(IntCC::Equal, cached_atom, atom_plus_one);
         let key_ok = builder.ins().band(sh_ok, at_ok);
+        let way1_blk = builder.create_block();
         let classify_blk = builder.create_block();
-        builder.ins().brif(key_ok, classify_blk, &[], miss_blk, &[]);
+        let hit_slot_and_flags = builder.append_block_param(classify_blk, types::I32);
+        builder.ins().brif(
+            key_ok,
+            classify_blk,
+            &[BlockArg::Value(slot_and_flags)],
+            way1_blk,
+            &[],
+        );
+
+        builder.switch_to_block(way1_blk);
+        let cached_shape1 = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), entry_ptr, 32);
+        let cached_atom1 = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), entry_ptr, 36);
+        let slot_and_flags1 =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), entry_ptr, 40);
+        let sh_ok1 = builder.ins().icmp(IntCC::Equal, cached_shape1, obj_shape);
+        let at_ok1 = builder
+            .ins()
+            .icmp(IntCC::Equal, cached_atom1, atom_plus_one);
+        let key_ok1 = builder.ins().band(sh_ok1, at_ok1);
+        builder.ins().brif(
+            key_ok1,
+            classify_blk,
+            &[BlockArg::Value(slot_and_flags1)],
+            miss_blk,
+            &[],
+        );
 
         builder.switch_to_block(classify_blk);
+        let flags = builder.ins().ushr_imm_u(
+            hit_slot_and_flags,
+            i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
+        );
         let own_bit = builder
             .ins()
             .band_imm_s(flags, i64::from(crate::vm::MegaPropEntry::FLAG_OWN_DATA));
@@ -1601,13 +1633,13 @@ impl<'a> LowerState<'a> {
         let h2 = builder.ins().bxor(h1, atom_plus_one);
         let idx_i32 = builder
             .ins()
-            .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK));
+            .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK >> 1));
         let idx_ptr = if self.ptr_ty == types::I32 {
             idx_i32
         } else {
             builder.ins().uextend(self.ptr_ty, idx_i32)
         };
-        let byte_off = builder.ins().ishl_imm_s(idx_ptr, 5);
+        let byte_off = builder.ins().ishl_imm_s(idx_ptr, 6);
         let entry_ptr = builder.ins().iadd(base_ptr, byte_off);
 
         let cached_shape = builder
@@ -1619,19 +1651,14 @@ impl<'a> LowerState<'a> {
         let slot_and_flags = builder
             .ins()
             .load(types::I32, MemFlagsData::trusted(), entry_ptr, 8);
-        let slot_idx = builder.ins().band_imm_s(
-            slot_and_flags,
-            i64::from(crate::vm::MegaPropEntry::SLOT_MASK),
-        );
-        let entry_flags = builder.ins().ushr_imm_u(
-            slot_and_flags,
-            i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
-        );
 
         let sh_ok = builder.ins().icmp(IntCC::Equal, cached_shape, obj_shape);
-        self.branch_if_false(builder, sh_ok, miss_blk);
         let at_ok = builder.ins().icmp(IntCC::Equal, cached_atom, atom_plus_one);
+        let way0_ok = builder.ins().band(sh_ok, at_ok);
+        let way1_blk = builder.create_block();
         let flag_chk_blk = builder.create_block();
+        let hit_entry_ptr = builder.append_block_param(flag_chk_blk, self.ptr_ty);
+        let hit_slot_and_flags = builder.append_block_param(flag_chk_blk, types::I32);
         let proto_chk_blk = builder.create_block();
         let absent_chk_blk = builder.create_block();
         let absent_ver_blk = builder.create_block();
@@ -1639,9 +1666,51 @@ impl<'a> LowerState<'a> {
         let proto_hdr_blk = builder.create_block();
         let load_blk = builder.create_block();
         let target_hdr = builder.append_block_param(load_blk, self.ptr_ty);
-        builder.ins().brif(at_ok, flag_chk_blk, &[], miss_blk, &[]);
+        builder.ins().brif(
+            way0_ok,
+            flag_chk_blk,
+            &[BlockArg::Value(entry_ptr), BlockArg::Value(slot_and_flags)],
+            way1_blk,
+            &[],
+        );
+
+        builder.switch_to_block(way1_blk);
+        let entry1_ptr = builder.ins().iadd_imm_s(entry_ptr, 32);
+        let cached_shape1 = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), entry1_ptr, 0);
+        let cached_atom1 = builder
+            .ins()
+            .load(types::I32, MemFlagsData::trusted(), entry1_ptr, 4);
+        let slot_and_flags1 =
+            builder
+                .ins()
+                .load(types::I32, MemFlagsData::trusted(), entry1_ptr, 8);
+        let sh_ok1 = builder.ins().icmp(IntCC::Equal, cached_shape1, obj_shape);
+        let at_ok1 = builder
+            .ins()
+            .icmp(IntCC::Equal, cached_atom1, atom_plus_one);
+        let way1_ok = builder.ins().band(sh_ok1, at_ok1);
+        builder.ins().brif(
+            way1_ok,
+            flag_chk_blk,
+            &[
+                BlockArg::Value(entry1_ptr),
+                BlockArg::Value(slot_and_flags1),
+            ],
+            miss_blk,
+            &[],
+        );
 
         builder.switch_to_block(flag_chk_blk);
+        let slot_idx = builder.ins().band_imm_s(
+            hit_slot_and_flags,
+            i64::from(crate::vm::MegaPropEntry::SLOT_MASK),
+        );
+        let entry_flags = builder.ins().ushr_imm_u(
+            hit_slot_and_flags,
+            i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
+        );
         let own_bit = builder.ins().band_imm_s(
             entry_flags,
             i64::from(crate::vm::MegaPropEntry::FLAG_OWN_DATA),
@@ -1664,13 +1733,13 @@ impl<'a> LowerState<'a> {
         let holder_cell = builder.ins().load(
             types::I32,
             MemFlagsData::trusted(),
-            entry_ptr,
+            hit_entry_ptr,
             offset_of!(crate::vm::MegaPropEntry, holder_cell) as i32,
         );
         let entry_epoch = builder.ins().load(
             types::I32,
             MemFlagsData::trusted(),
-            entry_ptr,
+            hit_entry_ptr,
             offset_of!(crate::vm::MegaPropEntry, proto_epoch) as i32,
         );
         let ver_ptr = builder.ins().load(
@@ -13307,13 +13376,13 @@ impl<'a> LowerState<'a> {
                 let h2 = builder.ins().bxor(h1, atom_plus_one_i32);
                 let idx_i32 = builder
                     .ins()
-                    .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK));
+                    .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK >> 1));
                 let idx_ptr = if self.ptr_ty == types::I32 {
                     idx_i32
                 } else {
                     builder.ins().uextend(self.ptr_ty, idx_i32)
                 };
-                let byte_off = builder.ins().ishl_imm_s(idx_ptr, 5);
+                let byte_off = builder.ins().ishl_imm_s(idx_ptr, 6);
                 let entry_ptr = builder.ins().iadd(base_ptr, byte_off);
 
                 let cached_shape =
@@ -13328,18 +13397,10 @@ impl<'a> LowerState<'a> {
                     builder
                         .ins()
                         .load(types::I32, MemFlagsData::trusted(), entry_ptr, 8);
-                let new_shape_id =
+                let new_shape_id_0 =
                     builder
                         .ins()
                         .load(types::I32, MemFlagsData::trusted(), entry_ptr, 12);
-                let slot_idx = builder.ins().band_imm_s(
-                    slot_and_flags,
-                    i64::from(crate::vm::MegaPropEntry::SLOT_MASK),
-                );
-                let flags = builder.ins().ushr_imm_u(
-                    slot_and_flags,
-                    i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
-                );
 
                 let sh_ok = builder.ins().icmp(IntCC::Equal, cached_shape, shape_i32);
                 let at_ok = builder
@@ -13347,14 +13408,67 @@ impl<'a> LowerState<'a> {
                     .icmp(IntCC::Equal, cached_atom, atom_plus_one_i32);
                 let key_ok = builder.ins().band(sh_ok, at_ok);
 
+                let way1_blk = builder.create_block();
                 let flag_chk_blk = builder.create_block();
+                let hit_slot_and_flags = builder.append_block_param(flag_chk_blk, types::I32);
+                let new_shape_id = builder.append_block_param(flag_chk_blk, types::I32);
                 let trans_chk_blk = builder.create_block();
                 let store_blk = builder.create_block();
                 let store_new_shape = builder.append_block_param(store_blk, types::I32);
-                builder.ins().brif(key_ok, flag_chk_blk, &[], miss_blk, &[]);
+                builder.ins().brif(
+                    key_ok,
+                    flag_chk_blk,
+                    &[
+                        BlockArg::Value(slot_and_flags),
+                        BlockArg::Value(new_shape_id_0),
+                    ],
+                    way1_blk,
+                    &[],
+                );
+
+                builder.switch_to_block(way1_blk);
+                let cached_shape1 =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 32);
+                let cached_atom1 =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 36);
+                let slot_and_flags1 =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 40);
+                let new_shape_id_1 =
+                    builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 44);
+                let sh_ok1 = builder.ins().icmp(IntCC::Equal, cached_shape1, shape_i32);
+                let at_ok1 = builder
+                    .ins()
+                    .icmp(IntCC::Equal, cached_atom1, atom_plus_one_i32);
+                let key_ok1 = builder.ins().band(sh_ok1, at_ok1);
+                builder.ins().brif(
+                    key_ok1,
+                    flag_chk_blk,
+                    &[
+                        BlockArg::Value(slot_and_flags1),
+                        BlockArg::Value(new_shape_id_1),
+                    ],
+                    miss_blk,
+                    &[],
+                );
 
                 // Fast path A: existing writable own data property.
                 builder.switch_to_block(flag_chk_blk);
+                let slot_idx = builder.ins().band_imm_s(
+                    hit_slot_and_flags,
+                    i64::from(crate::vm::MegaPropEntry::SLOT_MASK),
+                );
+                let flags = builder.ins().ushr_imm_u(
+                    hit_slot_and_flags,
+                    i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
+                );
                 let want_flags = crate::vm::MegaPropEntry::FLAG_OWN_DATA
                     | crate::vm::MegaPropEntry::FLAG_WRITABLE;
                 let fl_bits = builder.ins().band_imm_s(flags, i64::from(want_flags));

@@ -2703,10 +2703,11 @@ pub extern "C" fn jit_get_prop(
                         {
                             let shape = o.shape();
                             let atom_plus_one = atom.0 + 1;
-                            let idx = crate::vm::mega_prop_hash(shape.0, atom_plus_one);
-                            if let Some(entry) = vm.mega_prop_cache.get(idx)
-                                && entry.shape_id == shape.0
-                                && entry.atom_plus_one == atom_plus_one
+                            let base = crate::vm::mega_prop_set_base(shape.0, atom_plus_one);
+                            if let Some(set) = vm.mega_prop_cache.get(base..base + 2)
+                                && let Some(entry) = set.iter().find(|e| {
+                                    e.shape_id == shape.0 && e.atom_plus_one == atom_plus_one
+                                })
                             {
                                 let flags =
                                     entry.slot_and_flags >> crate::vm::MegaPropEntry::FLAGS_SHIFT;
@@ -3199,10 +3200,11 @@ pub extern "C" fn jit_get_index(ctx: *mut JitContext, obj_bits: u64, key_bits: u
                         let shape = o.shape();
                         let allow_writable = !o.frozen() && !o.is_prototype();
                         let atom_plus_one = atom.0 + 1;
-                        let idx = crate::vm::mega_prop_hash(shape.0, atom_plus_one);
-                        if let Some(entry) = vm.mega_prop_cache.get(idx)
-                            && entry.shape_id == shape.0
-                            && entry.atom_plus_one == atom_plus_one
+                        let base = crate::vm::mega_prop_set_base(shape.0, atom_plus_one);
+                        if let Some(set) = vm.mega_prop_cache.get(base..base + 2)
+                            && let Some(entry) = set
+                                .iter()
+                                .find(|e| e.shape_id == shape.0 && e.atom_plus_one == atom_plus_one)
                         {
                             let flags =
                                 entry.slot_and_flags >> crate::vm::MegaPropEntry::FLAGS_SHIFT;
@@ -6734,6 +6736,7 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
             op,
             crate::bytecode::OpCode::SuperCall { .. }
                 | crate::bytecode::OpCode::SuperCallSpread { .. }
+                | crate::bytecode::OpCode::SuperCallForward { .. }
         ) {
             vm.stats.jit_slow_super_call += 1;
             vm.stats.jit_exit_construct_slow += 1;

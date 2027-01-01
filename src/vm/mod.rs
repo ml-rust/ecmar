@@ -32,7 +32,7 @@ pub(crate) use runtime_ops::RuntimeOp;
 pub(crate) use runtime_ops::js_pow;
 #[cfg(feature = "jit")]
 pub(crate) use state::{
-    FrameExit, GlobalVarSlot, JitCodeTier, SMALL_INT_STR_CACHE_LEN, mega_prop_hash,
+    FrameExit, GlobalVarSlot, JitCodeTier, SMALL_INT_STR_CACHE_LEN, mega_prop_set_base,
 };
 
 pub(crate) use realm_state::{RealmSlot, RealmState};
@@ -54,7 +54,9 @@ pub use state::{
     UncompiledCallStat, Vm, VmConfig, VmStats,
 };
 #[cfg(feature = "jit")]
-pub(crate) use state::{GcReason, MEGA_PROP_CACHE_MASK, MEGA_PROP_HASH_MUL, MegaPropEntry};
+pub(crate) use state::{
+    GcReason, MEGA_PROP_CACHE_MASK, MEGA_PROP_HASH_MUL, MEGA_PROP_SET_MASK, MegaPropEntry,
+};
 pub use validity::{
     VALIDITY_CELL_BYTES, ValidityCell, ValidityCellGuard, invalid_cell_version_ptr,
 };

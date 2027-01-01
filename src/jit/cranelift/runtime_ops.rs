@@ -2599,6 +2599,28 @@ pub(super) fn emit_super_call(
     base: u16,
     argc: u16,
 ) -> Option<bool> {
+    emit_super_call_impl(builder, state, pc, dst, Some((base, argc)))
+}
+
+/// Lowers `OpCode::SuperCallForward` by forwarding the current frame's raw argument slice
+/// (`cur_args_base`, `cur_argc`) through the monomorphic `ConstructIc` direct-call fast path.
+pub(super) fn emit_super_call_forward(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+) -> Option<bool> {
+    emit_super_call_impl(builder, state, pc, dst, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_super_call_impl(
+    builder: &mut FunctionBuilder<'_>,
+    state: &IrState<'_>,
+    pc: u32,
+    dst: u16,
+    static_args: Option<(u16, u16)>,
+) -> Option<bool> {
     use crate::jit::runtime::{DirectCallTarget, JitFrame, SINGLE_OP_BAILOUT, SINGLE_OP_RETURN};
     use crate::vm::{FRAME_NEW_TARGET_IS_CALLEE, FrameStackRaw, NO_EXTRAS};
 
@@ -2619,10 +2641,19 @@ pub(super) fn emit_super_call(
     let Some(guard) = ic.cell.as_ref() else {
         return super::emit_single_op_fallback(builder, state, pc, Some(dst));
     };
+    if static_args.is_none()
+        && (state.lookup_callee)(ic.proto_id)
+            .is_some_and(|v| (v.proto.call_flags & crate::bytecode::CALL_FLAG_UNESCAPED_ARGS) != 0)
+    {
+        return super::emit_single_op_fallback(builder, state, pc, Some(dst));
+    }
 
-    let mut arg_vals = Vec::with_capacity(argc as usize);
-    for i in 0..argc {
-        arg_vals.push(state.read_reg(builder, base + i, pc)?);
+    let mut arg_vals = Vec::new();
+    if let Some((base, argc)) = static_args {
+        arg_vals.reserve(argc as usize);
+        for i in 0..argc {
+            arg_vals.push(state.read_reg(builder, base + i, pc)?);
+        }
     }
 
     crate::jit::record_embedded_proto_id(&mut state.embedded_proto_ids.borrow_mut(), ic.proto_id);
@@ -2804,6 +2835,26 @@ pub(super) fn emit_super_call(
         &[],
         slow_blk,
     )?;
+    let dyn_args = if static_args.is_none() {
+        let rs_base = load_ctx_word(
+            builder,
+            state,
+            state.ptr_ty,
+            offset_of!(JitContext, reg_stack_base_ptr),
+        );
+        let args_base = load_ctx_word(
+            builder,
+            state,
+            state.ptr_ty,
+            offset_of!(JitContext, cur_args_base),
+        );
+        let cur_argc = load_ctx_word(builder, state, types::I32, offset_of!(JitContext, cur_argc));
+        let args_off = builder.ins().ishl_imm_s(args_base, 3);
+        let src_args_ptr = builder.ins().iadd(rs_base, args_off);
+        Some((src_args_ptr, cur_argc))
+    } else {
+        None
+    };
     let parent_ctor_v = builder.ins().iconst(types::I64, ic.callee_bits as i64);
     super::emit_direct_call_sequence_ext(
         builder,
@@ -2812,7 +2863,7 @@ pub(super) fn emit_super_call(
         parent_ctor_v,
         inst_val,
         &arg_vals,
-        None,
+        dyn_args,
         Some(ic.proto_id),
         true,
         true,

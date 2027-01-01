@@ -2472,22 +2472,15 @@ impl Compiler {
     /// constructor body itself, but in an arrow function, a parameter or a direct `eval`.
     pub(super) fn emit_call_instance_init(&mut self, home: &str) -> EcmaResult<()> {
         let name = instance_init_name(home);
-        self.emit_call_instance_init_by_name(&name, u32::MAX)
-    }
-
-    fn emit_call_instance_init_by_name(&mut self, name: &str, offset: u32) -> EcmaResult<()> {
-        let Some(b) = self.resolve_outer_binding(self.funcs.len() - 1, name) else {
+        let Some(b) = self.resolve_outer_binding(self.funcs.len() - 1, &name) else {
             return Ok(());
         };
         self.with_saved_regs(|c| {
             let callee = c.alloc_temp()?;
-            c.emit_load_ctx_ref(b, callee, name)?;
+            c.emit_load_ctx_ref(b, callee, &name)?;
             let this_reg = c.alloc_temp()?;
             c.emit_load_this(this_reg)?;
             let call_ic_idx = c.cur_mut()?.alloc_call_ic();
-            if offset != u32::MAX {
-                c.cur_mut()?.record_offset(offset);
-            }
             c.cur_mut()?.emit(OpCode::CallMethod {
                 dst: callee,
                 this_reg,
@@ -2743,7 +2736,6 @@ impl Compiler {
         };
 
         let is_simple_empty = func.preparsed.is_none()
-            && self.pending_ctor_field_init.is_none()
             && func.body.is_empty()
             && !func.is_async
             && !func.is_generator
@@ -2788,8 +2780,7 @@ impl Compiler {
             return Ok(());
         }
 
-        let can_defer_base = self.pending_ctor_field_init.is_none()
-            && !func.is_async
+        let can_defer_base = !func.is_async
             && !func.is_generator
             && !self.is_module
             && fields.is_empty()
@@ -3353,9 +3344,6 @@ impl Compiler {
                 }
             }
         } else {
-            if let Some((init_name, init_offset)) = self.pending_ctor_field_init.take() {
-                self.emit_call_instance_init_by_name(&init_name, init_offset)?;
-            }
             if !fields.is_empty() || !private_methods.is_empty() {
                 let fields_vec = fields.to_vec();
                 let pm_vec: Vec<ClassMethod> =
@@ -3363,7 +3351,14 @@ impl Compiler {
                 if is_derived_ctor_return {
                     self.cur_mut()?.pending_instance_inits = Some((fields_vec, pm_vec));
                 } else {
+                    let init_start = self.cur()?.code.len() as u32;
                     self.emit_instance_inits(&fields_vec, &pm_vec, is_derived_ctor)?;
+                    let init_end = self.cur()?.code.len() as u32;
+                    if init_end > init_start {
+                        self.cur_mut()?
+                            .field_init_pc_ranges
+                            .push((init_start, init_end, u32::MAX));
+                    }
                 }
             }
 
@@ -3802,7 +3797,6 @@ impl Compiler {
                         precompiled: None,
                         source: None,
                         work_steps: std::cell::Cell::new(0),
-                        pending_ctor_field_init: None,
                     },
                     FuncState::new(None, false, false, false, lazy.is_arrow, lazy.is_strict),
                 )
@@ -3818,7 +3812,6 @@ impl Compiler {
         compiler.precompiled = None;
         compiler.source = source.cloned();
         compiler.work_steps.set(0);
-        compiler.pending_ctor_field_init = None;
 
         let has_param_exprs = params_have_exprs(params);
         let param_count = params.iter().filter(|p| !p.is_rest).count() as u16;
@@ -4278,16 +4271,12 @@ impl Compiler {
                 if class.super_class.is_some() {
                     FuncDecl {
                         name: class.name.clone(),
-                        params: std::sync::Arc::from([Param {
-                            pattern: Pattern::Ident("__ecmar_super_args".into()),
-                            default: None,
-                            is_rest: true,
-                        }]),
+                        params: std::sync::Arc::from([]),
                         body: std::sync::Arc::from([Stmt::Expr(
                             Expr::Call {
                                 callee: Link::new(Expr::Super),
                                 args: vec![CallArg::Spread(Expr::Ident(
-                                    "__ecmar_super_args".into(),
+                                    "\0ecmar_super_args".into(),
                                 ))],
                                 optional: false,
                                 offset: class.source_span.0,
@@ -4470,43 +4459,17 @@ impl Compiler {
             }
             instance_init_reg = Some(self.declare_local(&instance_init_name(home), true)?);
         }
-        // For base classes with instance fields, compile field initializers into a
-        // dedicated `<instance_members_initializer>` helper so stack traces match V8.
-        let use_field_init_fn = super_binding.is_none() && !inst_fields.is_empty();
-        let field_init_name = if use_field_init_fn {
-            if !pushed_super_scope {
-                self.push_scope()?;
-                pushed_super_scope = true;
-            }
-            let nm = format!("\0inst_init_base_{}", self.finished.len());
-            instance_init_reg = Some(self.declare_local(&nm, true)?);
-            Some(nm)
-        } else {
-            None
-        };
-        let ctor_fields: &[ClassField] = if use_field_init_fn { &[] } else { &inst_fields };
-        let ctor_pm: &[&ClassMethod] = if use_field_init_fn {
-            &[]
-        } else {
-            &inst_private_methods
-        };
-        let saved_field_init = self.pending_ctor_field_init.take();
-        if let Some(nm) = &field_init_name {
-            self.pending_ctor_field_init = Some((nm.clone(), class.source_span.0));
-        }
-        let ctor_res = self.compile_func_value_with_inits(
+        self.compile_func_value_with_inits(
             &ctor_decl,
             dst,
-            ctor_fields,
-            ctor_pm,
+            &inst_fields,
+            &inst_private_methods,
             &[],
             &[],
             None,
             inst_super_ctx.clone(),
             super_binding.is_some(),
-        );
-        self.pending_ctor_field_init = saved_field_init;
-        ctor_res?;
+        )?;
         if let Some(proto) = self.finished.last_mut() {
             proto.is_class_ctor = true;
             proto.call_flags |= crate::bytecode::CALL_FLAG_CLASS_CTOR;
@@ -4518,9 +4481,7 @@ impl Compiler {
             }
         }
         // Most constructors initialize the members inline and never read this function.
-        if let Some(reg) =
-            instance_init_reg.filter(|&reg| use_field_init_fn || self.is_local_captured(reg))
-        {
+        if let Some(reg) = instance_init_reg.filter(|&reg| self.is_local_captured(reg)) {
             let init_fn_decl = FuncDecl {
                 name: Some("<instance_members_initializer>".into()),
                 params: std::sync::Arc::from([]),

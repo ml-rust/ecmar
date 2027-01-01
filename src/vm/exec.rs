@@ -3833,6 +3833,7 @@ impl Vm {
                     | OpCode::New { .. }
                     | OpCode::DirectCallSpread { .. }
                     | OpCode::SuperCallSpread { .. }
+                    | OpCode::SuperCallForward { .. }
                     | OpCode::NewSpread { .. } => {
                         if let Err(err) = self.interp_safepoint(
                             &mut safepoint_ticks,
@@ -4731,6 +4732,43 @@ impl Vm {
                         res?
                     }
                     _ => self.call_value(f, this_val, &[])?,
+                };
+                self.write_reg(frame_idx, dst, out);
+            }
+            OpCode::SuperCallForward { dst } => {
+                let (cur_this, caller_proto_id, pc, args_base, argc) = self
+                    .frames
+                    .get(frame_idx)
+                    .map_or((JsValue::undefined(), 0, 0, 0, 0), |fr| {
+                        (
+                            fr.this_val,
+                            fr.proto_id,
+                            fr.ip.saturating_sub(1) as u32,
+                            fr.reg_base + fr.reg_count,
+                            usize::from(fr.argc),
+                        )
+                    });
+                if !cur_this.is_empty() {
+                    return Err(EcmaError::ReferenceError(
+                        "Super constructor may only be called once".into(),
+                    ));
+                }
+                let f = self.resolve_super_ctor(frame_idx)?;
+                let nt = self.frames.new_target(frame_idx);
+                let out = if argc <= INLINE_ARGS_CAP {
+                    let mut buf = [JsValue::undefined(); INLINE_ARGS_CAP];
+                    let end = args_base.saturating_add(argc).min(self.reg_stack.len());
+                    let n = end.saturating_sub(args_base);
+                    buf[..n].copy_from_slice(&self.reg_stack[args_base..end]);
+                    self.exec_super_call_at_site(caller_proto_id, pc, f, nt, &buf[..argc])?
+                } else {
+                    let mut args = self.arg_pool.pop().unwrap_or_default();
+                    let end = args_base.saturating_add(argc).min(self.reg_stack.len());
+                    args.extend_from_slice(&self.reg_stack[args_base..end]);
+                    args.resize(argc, JsValue::undefined());
+                    let res = self.exec_super_call_at_site(caller_proto_id, pc, f, nt, &args);
+                    self.give_args(args);
+                    res?
                 };
                 self.write_reg(frame_idx, dst, out);
             }
@@ -5844,6 +5882,7 @@ impl Vm {
             | OpCode::DirectCallSpread { .. }
             | OpCode::CallMethodSpread { .. }
             | OpCode::SuperCallSpread { .. }
+            | OpCode::SuperCallForward { .. }
             | OpCode::NewSpread { .. } => {
                 self.exec_call_op(frame_idx, op)?;
             }

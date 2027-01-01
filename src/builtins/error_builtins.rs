@@ -8,6 +8,11 @@ use crate::vm::{FRAME_AWAITED, FRAME_CONSTRUCT, Vm};
 const INLINE_FRAMES: usize = 4;
 /// Private `StackFrameRecord::flags` bit marking a native/built-in call frame.
 const STACK_FRAME_NATIVE: u16 = 1 << 15;
+/// Private `StackFrameRecord::flags` bit marking a synthetic `<instance_members_initializer>` frame.
+const STACK_FRAME_FIELD_INIT: u16 = 1 << 14;
+/// Private `StackFrameRecord::flags` bit marking a frame whose `pc` is a source byte offset
+/// (`proto.source_start`) rather than a bytecode PC.
+const STACK_FRAME_PC_IS_OFFSET: u16 = 1 << 13;
 
 /// Compact, allocation-free snapshot of one call frame captured at `Error` creation.
 #[derive(Clone, Copy)]
@@ -788,6 +793,47 @@ fn resolve_eval_origin(
     origin.eval_origin().map(str::to_string)
 }
 
+#[inline]
+fn resolve_rec_line_col(
+    proto: &crate::bytecode::FunctionProto,
+    rec: &StackFrameRecord,
+) -> Option<(u32, u32)> {
+    if (rec.flags & STACK_FRAME_PC_IS_OFFSET) != 0 {
+        proto.resolve_offset_line_col(rec.pc)
+    } else {
+        proto.resolve_line_col(rec.pc)
+    }
+}
+
+fn expand_field_init_record(
+    vm: &Vm,
+    rec: &StackFrameRecord,
+) -> Option<(StackFrameRecord, StackFrameRecord)> {
+    if (rec.flags & (STACK_FRAME_NATIVE | STACK_FRAME_FIELD_INIT | STACK_FRAME_PC_IS_OFFSET)) != 0 {
+        return None;
+    }
+    let proto = vm.protos.get(rec.proto_id as usize)?;
+    let ctor_pc = proto.field_init_ctor_pc(rec.pc)?;
+    let init_rec = StackFrameRecord {
+        flags: (rec.flags & !FRAME_CONSTRUCT) | STACK_FRAME_FIELD_INIT,
+        ..*rec
+    };
+    let ctor_rec = if ctor_pc == u32::MAX {
+        StackFrameRecord {
+            pc: proto.source_start,
+            flags: rec.flags | FRAME_CONSTRUCT | STACK_FRAME_PC_IS_OFFSET,
+            ..*rec
+        }
+    } else {
+        StackFrameRecord {
+            pc: ctor_pc,
+            flags: rec.flags | FRAME_CONSTRUCT,
+            ..*rec
+        }
+    };
+    Some((init_rec, ctor_rec))
+}
+
 fn format_call_site_string(vm: &Vm, rec: &StackFrameRecord) -> String {
     if (rec.flags & STACK_FRAME_NATIVE) != 0 {
         let is_ctor = (rec.flags & FRAME_CONSTRUCT) != 0;
@@ -797,7 +843,7 @@ fn format_call_site_string(vm: &Vm, rec: &StackFrameRecord) -> String {
     }
     let proto = vm.protos.get(rec.proto_id as usize);
     let (line, col) = proto
-        .and_then(|p| p.resolve_line_col(rec.pc))
+        .and_then(|p| resolve_rec_line_col(p, rec))
         .unwrap_or((1, 1));
     let origin = proto.and_then(|p| p.script_origin.as_deref());
     let eval_origin = if let Some(caller) = rec.eval_caller {
@@ -812,6 +858,9 @@ fn format_call_site_string(vm: &Vm, rec: &StackFrameRecord) -> String {
     } else {
         format!("<anonymous>:{line}:{col}")
     };
+    if (rec.flags & STACK_FRAME_FIELD_INIT) != 0 {
+        return format!("<instance_members_initializer> ({loc})");
+    }
     let static_name = proto
         .and_then(|p| p.name.as_deref())
         .filter(|s| !s.is_empty());
@@ -880,9 +929,27 @@ fn format_call_site_string(vm: &Vm, rec: &StackFrameRecord) -> String {
 
 fn format_stack_from_parts(vm: &Vm, header: String, frames: &[StackFrameRecord]) -> String {
     let mut out = header;
+    let limit = read_stack_trace_limit(vm);
+    let mut emitted = 0usize;
     for rec in frames {
-        out.push_str("\n    at ");
-        out.push_str(&format_call_site_string(vm, rec));
+        if limit.is_some_and(|l| emitted >= l) {
+            break;
+        }
+        if let Some((init_rec, ctor_rec)) = expand_field_init_record(vm, rec) {
+            out.push_str("\n    at ");
+            out.push_str(&format_call_site_string(vm, &init_rec));
+            emitted += 1;
+            if limit.is_some_and(|l| emitted >= l) {
+                break;
+            }
+            out.push_str("\n    at ");
+            out.push_str(&format_call_site_string(vm, &ctor_rec));
+            emitted += 1;
+        } else {
+            out.push_str("\n    at ");
+            out.push_str(&format_call_site_string(vm, rec));
+            emitted += 1;
+        }
     }
     out
 }
@@ -1128,6 +1195,9 @@ fn cs_get_function_name(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
             None => Ok(JsValue::null()),
         };
     }
+    if (d.rec.flags & STACK_FRAME_FIELD_INIT) != 0 {
+        return vm.heap.alloc_string("<instance_members_initializer>");
+    }
     let name = vm
         .protos
         .get(d.rec.proto_id as usize)
@@ -1180,7 +1250,7 @@ fn cs_get_line_number(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaResu
     let line = vm
         .protos
         .get(d.rec.proto_id as usize)
-        .and_then(|p| p.resolve_line_col(d.rec.pc))
+        .and_then(|p| resolve_rec_line_col(p, &d.rec))
         .map(|(l, _)| l);
     match line {
         Some(l) => Ok(JsValue::from_int(l as i32)),
@@ -1198,7 +1268,7 @@ fn cs_get_column_number(vm: &mut Vm, this: JsValue, _args: &[JsValue]) -> EcmaRe
     let col = vm
         .protos
         .get(d.rec.proto_id as usize)
-        .and_then(|p| p.resolve_line_col(d.rec.pc))
+        .and_then(|p| resolve_rec_line_col(p, &d.rec))
         .map(|(_, c)| c);
     match col {
         Some(c) => Ok(JsValue::from_int(c as i32)),
@@ -1349,15 +1419,32 @@ fn try_prepare_stack_trace(
     let sites_res = (|| -> EcmaResult<JsValue> {
         let proto = ensure_call_site_proto(vm)?;
         vm.push_root(JsValue::from_handle(proto));
+        let limit = read_stack_trace_limit(vm);
         let mut items = Vec::with_capacity(records.len());
         for rec in records {
-            let cs = vm.heap.alloc_object(Some(proto))?;
-            let _ = vm
-                .heap
-                .set_host_data(cs, Box::new(CallSiteData { rec: *rec }));
-            let cs_val = JsValue::from_handle(cs);
-            vm.push_root(cs_val);
-            items.push(cs_val);
+            if limit.is_some_and(|l| items.len() >= l) {
+                break;
+            }
+            if let Some((init_rec, ctor_rec)) = expand_field_init_record(vm, rec) {
+                for r in [init_rec, ctor_rec] {
+                    if limit.is_some_and(|l| items.len() >= l) {
+                        break;
+                    }
+                    let cs = vm.heap.alloc_object(Some(proto))?;
+                    let _ = vm.heap.set_host_data(cs, Box::new(CallSiteData { rec: r }));
+                    let cs_val = JsValue::from_handle(cs);
+                    vm.push_root(cs_val);
+                    items.push(cs_val);
+                }
+            } else {
+                let cs = vm.heap.alloc_object(Some(proto))?;
+                let _ = vm
+                    .heap
+                    .set_host_data(cs, Box::new(CallSiteData { rec: *rec }));
+                let cs_val = JsValue::from_handle(cs);
+                vm.push_root(cs_val);
+                items.push(cs_val);
+            }
         }
         vm.heap.alloc_array(items).map(JsValue::from_handle)
     })();

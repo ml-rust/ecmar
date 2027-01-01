@@ -866,6 +866,12 @@ pub enum OpCode {
         /// Array register holding call arguments.
         args_arr: u16,
     },
+    /// Calls `super(...)` forwarding the current frame's raw argument list and `new.target`
+    /// without allocating a rest array (default derived constructor).
+    SuperCallForward {
+        /// Destination register receiving return value.
+        dst: u16,
+    },
     /// Loads `[[GetPrototypeOf]](home)` for `super` property access without reading globals.
     GetSuperBase {
         /// Destination register receiving the prototype object (or `null`).
@@ -1580,6 +1586,9 @@ pub struct FunctionProto {
     pub script_origin: Option<std::sync::Arc<ScriptOrigin>>,
     /// Sorted `(pc, byte_offset)` pairs into `source_arc` (or `source_text`).
     pub pc_offsets: Box<[(u32, u32)]>,
+    /// `(start_pc, end_pc, ctor_pc)` ranges for inlined instance-field initializers inside
+    /// constructors (`ctor_pc == u32::MAX` uses `self.source_start`).
+    pub field_init_pc_ranges: Box<[(u32, u32, u32)]>,
     /// Cached child `proto_id`s referenced by `OpCode::MakeClosure` in `code`.
     pub child_protos: Box<[u32]>,
     /// Pre-allocated NaN-boxed `JsValue` bits for `Constant::String` entries, parallel to `constants`.
@@ -1640,6 +1649,7 @@ impl Default for FunctionProto {
             source_end: 0,
             script_origin: None,
             pc_offsets: Box::new([]),
+            field_init_pc_ranges: Box::new([]),
             child_protos: Box::new([]),
             const_str_bits: Vec::new(),
         }
@@ -2024,6 +2034,7 @@ impl FunctionProto {
             live_proto_ics: Box::new([]),
             call_ics,
             template_sites: Vec::new(),
+            field_init_pc_ranges: Box::default(),
             tier: self.tier,
             hotness: self.hotness,
             compile_countdown: 0,
@@ -2250,6 +2261,7 @@ impl FunctionProto {
                     | OpCode::MakeClosure { .. }
                     | OpCode::SuperCall { .. }
                     | OpCode::SuperCallSpread { .. }
+                    | OpCode::SuperCallForward { .. }
                     | OpCode::DirectCall { .. }
                     | OpCode::DirectCallSpread { .. }
             )
@@ -2285,6 +2297,9 @@ impl FunctionProto {
                 | OpCode::SuperCallSpread { .. }
                 | OpCode::BindSuperThis { .. } => {
                     flags |= CALL_FLAG_USES_SUPER_CALL;
+                }
+                OpCode::SuperCallForward { .. } => {
+                    flags |= CALL_FLAG_USES_SUPER_CALL | CALL_FLAG_UNESCAPED_ARGS;
                 }
                 OpCode::PushTry { .. }
                 | OpCode::PopTry
@@ -2336,6 +2351,7 @@ impl FunctionProto {
         self.source_start = 0;
         self.source_end = 0;
         self.pc_offsets = Box::new([]);
+        self.field_init_pc_ranges = Box::new([]);
         self.script_origin = None;
         self.child_protos = Box::new([]);
         self.const_str_bits = Vec::new();
@@ -2571,15 +2587,30 @@ impl FunctionProto {
         idx.checked_sub(1).map(|i| self.pc_offsets[i].1)
     }
 
+    /// Returns `Some(ctor_pc)` when `pc` falls inside an inlined instance-field initializer
+    /// region (`ctor_pc == u32::MAX` means use `self.source_start`).
+    #[inline]
+    pub fn field_init_ctor_pc(&self, pc: u32) -> Option<u32> {
+        self.field_init_pc_ranges
+            .iter()
+            .find(|&&(start, end, _)| start <= pc && pc < end)
+            .map(|&(_, _, ctor_pc)| ctor_pc)
+    }
+
     /// Resolves bytecode index `pc` to a 1-based `(line, utf16_col)` position in the script source.
     ///
     /// Computes line/column lazily from `source_arc` (or `source_text`), `pc_offsets`, and
     /// `script_origin`'s starting line/column. Handles `\r\n`, `\n`, `\r`, `\u{2028}`, and
     /// `\u{2029}` as line terminators, counting columns in UTF-16 code units.
     pub fn resolve_line_col(&self, pc: u32) -> Option<(u32, u32)> {
-        let offset = self.byte_offset_for_pc(pc)? as usize;
+        let offset = self.byte_offset_for_pc(pc)?;
+        self.resolve_offset_line_col(offset)
+    }
+
+    /// Resolves a source byte offset to a 1-based `(line, utf16_col)` position in the script source.
+    pub fn resolve_offset_line_col(&self, offset: u32) -> Option<(u32, u32)> {
         let src = self.source_arc.as_deref().or(self.source_text.as_deref())?;
-        let end = offset.min(src.len());
+        let end = (offset as usize).min(src.len());
         let (start_line, start_col) = self
             .script_origin
             .as_deref()

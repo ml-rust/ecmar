@@ -2047,6 +2047,7 @@ pub fn analyze(
                 | OpCode::CallMethod { dst, .. }
                 | OpCode::SuperCall { dst, .. }
                 | OpCode::SuperCallSpread { dst, .. }
+                | OpCode::SuperCallForward { dst }
                 | OpCode::ConcatN { dst, .. } => Some(dst),
                 _ => None,
             }) {

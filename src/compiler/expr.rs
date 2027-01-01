@@ -3463,50 +3463,64 @@ impl Compiler {
             }
             Expr::Super if !optional => {
                 if let Some(super_ctx) = self.cur()?.super_ctx.clone() {
-                    let fn_reg = self.alloc_temp()?;
-                    self.emit_read_ident(&super_ctx.0, fn_reg)?;
-                    let this_reg = self.alloc_temp()?;
-                    self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
-                    if has_spread {
-                        let args_arr = self.alloc_temp()?;
-                        if let [CallArg::Spread(Expr::Ident(name))] = args
-                            && name == "__ecmar_super_args"
-                        {
-                            // ES2024 §15.7.14: default derived constructor forwards its
-                            // argument list directly without invoking @@iterator.
-                            self.emit_read_ident(name, args_arr)?;
-                        } else {
-                            self.compile_call_args_array(args, args_arr, offset)?;
-                        }
+                    let is_default_forward = matches!(
+                        args,
+                        [CallArg::Spread(Expr::Ident(name))] if name == "\0ecmar_super_args"
+                    );
+                    let super_pc;
+                    if is_default_forward {
+                        // ES2024 §15.7.14: default derived constructor forwards its raw
+                        // argument list directly without allocating a rest array or invoking @@iterator.
                         self.cur_mut()?.record_offset(offset);
-                        self.cur_mut()?.emit(OpCode::SuperCallSpread {
-                            dst,
-                            this_reg,
-                            callee: fn_reg,
-                            args_arr,
-                        });
+                        super_pc = self.cur()?.code.len() as u32;
+                        self.cur_mut()?.emit(OpCode::SuperCallForward { dst });
                     } else {
-                        let base = self.cur()?.next_reg;
-                        for arg in args {
-                            let r = self.alloc_temp()?;
-                            if let CallArg::Value(expr) = arg {
-                                self.compile_expr(expr, r)?;
+                        let fn_reg = self.alloc_temp()?;
+                        self.emit_read_ident(&super_ctx.0, fn_reg)?;
+                        let this_reg = self.alloc_temp()?;
+                        self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
+                        if has_spread {
+                            let args_arr = self.alloc_temp()?;
+                            self.compile_call_args_array(args, args_arr, offset)?;
+                            self.cur_mut()?.record_offset(offset);
+                            super_pc = self.cur()?.code.len() as u32;
+                            self.cur_mut()?.emit(OpCode::SuperCallSpread {
+                                dst,
+                                this_reg,
+                                callee: fn_reg,
+                                args_arr,
+                            });
+                        } else {
+                            let base = self.cur()?.next_reg;
+                            for arg in args {
+                                let r = self.alloc_temp()?;
+                                if let CallArg::Value(expr) = arg {
+                                    self.compile_expr(expr, r)?;
+                                }
                             }
+                            self.cur_mut()?.record_offset(offset);
+                            super_pc = self.cur()?.code.len() as u32;
+                            self.cur_mut()?.emit(OpCode::SuperCall {
+                                dst,
+                                this_reg,
+                                callee: fn_reg,
+                                base,
+                                argc: args.len() as u16,
+                            });
+                            self.cur_mut()?.restore_regs(base);
                         }
-                        self.cur_mut()?.record_offset(offset);
-                        self.cur_mut()?.emit(OpCode::SuperCall {
-                            dst,
-                            this_reg,
-                            callee: fn_reg,
-                            base,
-                            argc: args.len() as u16,
-                        });
-                        self.cur_mut()?.restore_regs(base);
                     }
                     self.emit_store_super_this(dst)?;
                     if let Some((fields, priv_methods)) = self.cur()?.pending_instance_inits.clone()
                     {
+                        let init_start = self.cur()?.code.len() as u32;
                         self.emit_instance_inits(&fields, &priv_methods, true)?;
+                        let init_end = self.cur()?.code.len() as u32;
+                        if init_end > init_start {
+                            self.cur_mut()?
+                                .field_init_pc_ranges
+                                .push((init_start, init_end, super_pc));
+                        }
                     } else {
                         self.emit_call_instance_init(&super_ctx.0)?;
                     }

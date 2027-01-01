@@ -1110,6 +1110,9 @@ impl Default for ArraySpeciesCache {
 /// Bitmask for indexing [`Vm::mega_prop_cache`].
 #[cfg(feature = "jit")]
 pub(crate) const MEGA_PROP_CACHE_MASK: u32 = (MEGA_PROP_CACHE_LEN as u32) - 1;
+/// Set mask for the 2-way set-associative [`Vm::mega_prop_cache`] (2048 sets × 2 ways).
+#[cfg(feature = "jit")]
+pub(crate) const MEGA_PROP_SET_MASK: u32 = ((MEGA_PROP_CACHE_LEN / 2) as u32) - 1;
 /// Multiplicative hash constant shared between Rust and Cranelift.
 #[cfg(feature = "jit")]
 pub(crate) const MEGA_PROP_HASH_MUL: u32 = 0x9e37_79b9;
@@ -1157,12 +1160,13 @@ impl MegaPropEntry {
 #[cfg(feature = "jit")]
 const _: () = assert!(std::mem::size_of::<MegaPropEntry>() == 32);
 
-/// Computes the direct-mapped cache index for `(shape_id, atom_plus_one)`.
+/// Computes the base slot index (`set * 2`) of the 2-way set for `(shape_id, atom_plus_one)`.
 #[cfg(feature = "jit")]
 #[inline]
-pub(crate) const fn mega_prop_hash(shape_id: u32, atom_plus_one: u32) -> usize {
-    ((shape_id.wrapping_mul(MEGA_PROP_HASH_MUL)) ^ atom_plus_one) as usize
-        & (MEGA_PROP_CACHE_MASK as usize)
+pub(crate) const fn mega_prop_set_base(shape_id: u32, atom_plus_one: u32) -> usize {
+    (((shape_id.wrapping_mul(MEGA_PROP_HASH_MUL)) ^ atom_plus_one) as usize
+        & (MEGA_PROP_SET_MASK as usize))
+        << 1
 }
 
 /// Runtime telemetry reported by the VM.
@@ -13149,6 +13153,35 @@ impl Vm {
         Cow::Owned(self.format_value(key))
     }
 
+    /// Selects the slot in the 2-way set for `(shape_id, atom_plus_one)`: reuses a matching
+    /// way or an empty way (`atom_plus_one == 0`), otherwise shifts way 0 to way 1 and
+    /// returns way 0 (2-way LRU).
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn mega_prop_insert_slot(
+        &mut self,
+        shape_id: u32,
+        atom_plus_one: u32,
+    ) -> Option<&mut MegaPropEntry> {
+        let base = mega_prop_set_base(shape_id, atom_plus_one);
+        let (w0, w1) = self
+            .mega_prop_cache
+            .get_mut(base..base + 2)?
+            .split_at_mut(1);
+        let e0 = &mut w0[0];
+        let e1 = &mut w1[0];
+        if (e0.shape_id == shape_id && e0.atom_plus_one == atom_plus_one) || e0.atom_plus_one == 0 {
+            Some(e0)
+        } else if (e1.shape_id == shape_id && e1.atom_plus_one == atom_plus_one)
+            || e1.atom_plus_one == 0
+        {
+            Some(e1)
+        } else {
+            *e1 = *e0;
+            Some(e0)
+        }
+    }
+
     /// Records an own data property on a non-dict `HeapKind::Object` in `mega_prop_cache`.
     #[cfg(feature = "jit")]
     #[inline]
@@ -13173,8 +13206,7 @@ impl Vm {
             } else {
                 0
             };
-        let idx = mega_prop_hash(shape.0, atom_plus_one);
-        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+        if let Some(entry) = self.mega_prop_insert_slot(shape.0, atom_plus_one) {
             *entry = MegaPropEntry {
                 shape_id: shape.0,
                 atom_plus_one,
@@ -13207,8 +13239,7 @@ impl Vm {
             return;
         }
         let atom_plus_one = atom.0 + 1;
-        let idx = mega_prop_hash(recv_shape.0, atom_plus_one);
-        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+        if let Some(entry) = self.mega_prop_insert_slot(recv_shape.0, atom_plus_one) {
             *entry = MegaPropEntry {
                 shape_id: recv_shape.0,
                 atom_plus_one,
@@ -13241,8 +13272,7 @@ impl Vm {
             return;
         }
         let atom_plus_one = atom.0 + 1;
-        let idx = mega_prop_hash(old_shape.0, atom_plus_one);
-        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+        if let Some(entry) = self.mega_prop_insert_slot(old_shape.0, atom_plus_one) {
             *entry = MegaPropEntry {
                 shape_id: old_shape.0,
                 atom_plus_one,
@@ -13265,8 +13295,7 @@ impl Vm {
             return;
         }
         let atom_plus_one = atom.0 + 1;
-        let idx = mega_prop_hash(shape.0, atom_plus_one);
-        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+        if let Some(entry) = self.mega_prop_insert_slot(shape.0, atom_plus_one) {
             if entry.shape_id == shape.0 && entry.atom_plus_one == atom_plus_one {
                 let existing_flags = entry.slot_and_flags >> MegaPropEntry::FLAGS_SHIFT;
                 if existing_flags & (MegaPropEntry::FLAG_TRANSITION | MegaPropEntry::FLAG_OWN_DATA)
@@ -13301,8 +13330,8 @@ impl Vm {
             return;
         }
         let atom_plus_one = atom.0 + 1;
-        let idx = mega_prop_hash(shape.0, atom_plus_one);
-        if let Some(entry) = self.mega_prop_cache.get_mut(idx) {
+        let proto_epoch = self.cur_realm.for_in_proto_ver;
+        if let Some(entry) = self.mega_prop_insert_slot(shape.0, atom_plus_one) {
             if entry.shape_id == shape.0 && entry.atom_plus_one == atom_plus_one {
                 let existing_flags = entry.slot_and_flags >> MegaPropEntry::FLAGS_SHIFT;
                 if existing_flags & (MegaPropEntry::FLAG_TRANSITION | MegaPropEntry::FLAG_OWN_DATA)
@@ -13318,7 +13347,7 @@ impl Vm {
                 slot_and_flags: flags << MegaPropEntry::FLAGS_SHIFT,
                 new_shape_id: 0,
                 holder_cell: proto_cell,
-                proto_epoch: self.cur_realm.for_in_proto_ver,
+                proto_epoch,
                 _pad: [0; 2],
             };
         }

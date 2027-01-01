@@ -1416,15 +1416,37 @@ mod x86_64_impl {
         a.test_rr32(Reg::Rax, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::E));
 
-        // Hash `((shape_id.wrapping_mul(MEGA_PROP_HASH_MUL)) ^ atom_plus_one) & 0xfff`, scaled by 32.
+        // Hash `((shape_id.wrapping_mul(MEGA_PROP_HASH_MUL)) ^ atom_plus_one) & 0x7ff`, scaled by 64
+        // (2 ways × 32 bytes per 64-byte L1 cache line).
         a.mov_ri32(Reg::R9, crate::vm::MEGA_PROP_HASH_MUL);
         a.imul_rr32(Reg::R9, Reg::Rax);
         a.xor_rr32(Reg::R9, Reg::R8);
-        a.shl_ri8(Reg::R9, 64 - 12);
-        a.shr_ri8(Reg::R9, 64 - 12 - 5);
+        a.shl_ri8(Reg::R9, 64 - 11);
+        a.shr_ri8(Reg::R9, 64 - 11 - 6);
         a.add_rr(Reg::R10, Reg::R9);
 
-        // Check exact `(shape_id, atom_plus_one)` match.
+        // Probe way 0 at offset 0.
+        a.mov_rm32(
+            Reg::R9,
+            Reg::R10,
+            offset_of!(crate::vm::MegaPropEntry, shape_id) as i32,
+        );
+        a.cmp_rr32(Reg::R9, Reg::Rax);
+        let j_w1_a = a.jcc_rel32(Cond::Ne);
+        a.mov_rm32(
+            Reg::R9,
+            Reg::R10,
+            offset_of!(crate::vm::MegaPropEntry, atom_plus_one) as i32,
+        );
+        a.cmp_rr32(Reg::R9, Reg::R8);
+        let j_w1_b = a.jcc_rel32(Cond::Ne);
+        let j_hit = a.jmp_rel32();
+
+        // Probe way 1 at offset 32 (same 64-byte cache line).
+        let try_w1_pos = a.pos();
+        a.patch_rel32(j_w1_a, try_w1_pos);
+        a.patch_rel32(j_w1_b, try_w1_pos);
+        a.add_ri64(Reg::R10, 32);
         a.mov_rm32(
             Reg::R9,
             Reg::R10,
@@ -1439,6 +1461,9 @@ mod x86_64_impl {
         );
         a.cmp_rr32(Reg::R9, Reg::R8);
         miss.push(a.jcc_rel32(Cond::Ne));
+
+        let hit_tag_pos = a.pos();
+        a.patch_rel32(j_hit, hit_tag_pos);
 
         // Require `FLAG_OWN_DATA` and `slot_idx < INLINE_PROP_SLOTS` and `slot_idx < slot_len`.
         a.mov_rm32(

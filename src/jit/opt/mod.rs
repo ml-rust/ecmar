@@ -3935,6 +3935,7 @@ fn general_form_name(op: &Op, code: &[crate::bytecode::OpCode]) -> &'static str 
             Some(OpCode::SliceArgs { .. }) => "SliceArgs",
             Some(OpCode::SuperCall { .. }) => "SuperCall",
             Some(OpCode::SuperCallSpread { .. }) => "SuperCallSpread",
+            Some(OpCode::SuperCallForward { .. }) => "SuperCallForward",
             Some(OpCode::GetSuperBase { .. }) => "GetSuperBase",
             Some(OpCode::GetSuperProp { .. }) => "GetSuperProp",
             Some(OpCode::GetSuperPropIc { .. }) => "GetSuperPropIc",
@@ -4043,6 +4044,7 @@ fn op_is_general_form(
     inst_pc: u32,
     proto: &crate::bytecode::FunctionProto,
     in_loop: bool,
+    has_loop: bool,
     _omit_try_ops: bool,
 ) -> bool {
     use crate::bytecode::OpCode;
@@ -4057,7 +4059,15 @@ fn op_is_general_form(
                             | OpCode::NewRegExp { .. }
                             | OpCode::ConcatN { .. }
                     )
-                )
+                ) && !(has_loop
+                    && matches!(
+                        proto.code.get(*pc as usize),
+                        Some(
+                            OpCode::PushContext { .. }
+                                | OpCode::PopContext
+                                | OpCode::MakeClosure { .. }
+                        )
+                    ))
         }
         Op::Call {
             expected_proto: None,
@@ -4184,7 +4194,14 @@ pub fn try_build_ir<'a>(
             if matches!(inst.op, Op::Nop) {
                 continue;
             }
-            let is_general = op_is_general_form(&inst.op, inst.pc, proto, in_loop, omit_try_ops);
+            let is_general = op_is_general_form(
+                &inst.op,
+                inst.pc,
+                proto,
+                in_loop,
+                !loop_blocks.is_empty(),
+                omit_try_ops,
+            );
             if in_loop {
                 if is_general {
                     return Err(OptRefusalReason::GeneralForm {

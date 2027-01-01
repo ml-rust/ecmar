@@ -277,10 +277,11 @@ fn get_proxy_trap_key(
             && !vm.heap.is_host_collection(h)
         {
             let atom_plus_one = atom.0 + 1;
-            let idx = crate::vm::mega_prop_hash(shape.0, atom_plus_one);
-            if let Some(entry) = vm.mega_prop_cache.get(idx)
-                && entry.shape_id == shape.0
-                && entry.atom_plus_one == atom_plus_one
+            let base = crate::vm::mega_prop_set_base(shape.0, atom_plus_one);
+            if let Some(set) = vm.mega_prop_cache.get(base..base + 2)
+                && let Some(entry) = set
+                    .iter()
+                    .find(|e| e.shape_id == shape.0 && e.atom_plus_one == atom_plus_one)
             {
                 let flags = entry.slot_and_flags >> crate::vm::MegaPropEntry::FLAGS_SHIFT;
                 if (flags & crate::vm::MegaPropEntry::FLAG_OWN_DATA) != 0 {

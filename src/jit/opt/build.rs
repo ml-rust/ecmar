@@ -2296,6 +2296,7 @@ pub(super) fn op_dst_reg(op: &OpCode) -> Option<u16> {
         | OpCode::CallMethod { dst, .. }
         | OpCode::SuperCall { dst, .. }
         | OpCode::SuperCallSpread { dst, .. }
+        | OpCode::SuperCallForward { dst }
         | OpCode::GetSuperBase { dst, .. }
         | OpCode::GetSuperProp { dst, .. }
         | OpCode::GetSuperPropIc { dst, .. }

@@ -2611,6 +2611,8 @@ fn collect(
     rx: Handle,
     pat: &Pattern,
     s_val: JsValue,
+    s_total_len: usize,
+    ascii: bool,
     encoded: Option<&str>,
     pua_surrogates: bool,
     spans: &mut Vec<Span>,
@@ -2619,8 +2621,7 @@ fn collect(
     let subject = s_val
         .as_handle()
         .ok_or_else(|| EcmaError::TypeError("Expected string receiver".into()))?;
-    let (s, ascii) = text_and_ascii(vm, s_val)?;
-    let len = encoded.map_or(s.len(), str::len);
+    let len = encoded.map_or(s_total_len, str::len);
     let mut pos = 0;
     let mut in_range = true;
     if pat.sticky && !pat.global {
@@ -2629,6 +2630,7 @@ fn collect(
             in_range = pat.last_index <= max_u16;
             pos = pua_utf16_to_byte(enc, pat.last_index, pat.unicode, pua_surrogates);
         } else {
+            let s = text(vm, s_val)?;
             in_range = pat.last_index <= byte_to_utf16_offset(&s, ascii, len);
             pos = if ascii {
                 pat.last_index.min(len)
@@ -2681,6 +2683,17 @@ fn collect(
                     spans,
                 )?
             }
+        } else if let Some(s) = vm.heap.string_as_flat_str(subject) {
+            match_into(
+                &pat.shared,
+                anchored.as_deref(),
+                s,
+                pos,
+                pat.sticky,
+                true,
+                false,
+                spans,
+            )?
         } else {
             let s = text(vm, s_val)?;
             match_into(
@@ -2714,6 +2727,8 @@ fn collect(
             break;
         } else if let Some(enc) = encoded {
             ceil_char_boundary(enc, end + 1)
+        } else if ascii {
+            end + 1
         } else {
             ceil_char_boundary(&text(vm, s_val)?, end + 1)
         };
@@ -2877,11 +2892,17 @@ pub(crate) fn replace(
     functional: bool,
 ) -> EcmaResult<Option<JsValue>> {
     vm.check_native_stack()?;
-    if text(vm, s_val)?.len() > MAX_INPUT_BYTES {
+    let (s_total_len, ascii) = {
+        let (s, ascii) = text_and_ascii(vm, s_val)?;
+        (s.len(), ascii)
+    };
+    if s_total_len > MAX_INPUT_BYTES {
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let (encoded, pua_surrogates) = {
+    let (encoded, pua_surrogates) = if ascii {
+        (None, false)
+    } else {
         let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
         match encode_subject_if_needed(vm, s_val, pat.unicode, src) {
             Some((s, pua)) => (Some(s), pua),
@@ -2895,6 +2916,8 @@ pub(crate) fn replace(
         rx,
         &pat,
         s_val,
+        s_total_len,
+        ascii,
         encoded.as_deref(),
         pua_surrogates,
         &mut spans,
@@ -2913,6 +2936,8 @@ pub(crate) fn replace(
                 pat.unicode,
                 pua_surrogates,
                 s_val,
+                s_total_len,
+                ascii,
                 encoded.as_deref(),
                 replacement,
                 &spans,
@@ -3067,6 +3092,7 @@ fn call_replace_cb(
     vm.call_compiled_direct(cb, JsValue::undefined(), args)
 }
 
+/// Expects caller (`replace`) to have checked native stack and rooted `s_val` and `function`.
 #[allow(clippy::too_many_arguments)]
 fn replace_with_function(
     vm: &mut Vm,
@@ -3074,21 +3100,21 @@ fn replace_with_function(
     unicode: bool,
     pua_surrogates: bool,
     s_val: JsValue,
+    s_total_len: usize,
+    ascii: bool,
     encoded: Option<&str>,
     function: JsValue,
     spans: &[Span],
     stride: usize,
 ) -> EcmaResult<JsValue> {
-    vm.check_native_stack()?;
     let match_count = spans.len().checked_div(stride).unwrap_or(0);
     if match_count == 0 {
         return Ok(s_val);
     }
     let max_len = vm.heap.max_heap_bytes();
-    let (_, ascii) = text_and_ascii(vm, s_val)?;
     let arg_count = stride + 2 + usize::from(names.is_some());
     let simple_match = stride == 1 && names.is_none();
-    vm.with_temp_roots(&[s_val, function], |vm| {
+    {
         #[cfg(feature = "jit")]
         let mut fast_cb = if match_count >= 16 {
             vm.prepare_fast_callback(function, JsValue::undefined(), arg_count, match_count)
@@ -3221,7 +3247,6 @@ fn replace_with_function(
             } else {
                 None
             };
-            let s_total_len = text(vm, s_val)?.len();
             let mut use_stack_out = ascii && s_total_len <= 64;
             let mut stack_out = [0u8; 64];
             let mut stack_len = 0usize;
@@ -3414,10 +3439,20 @@ fn replace_with_function(
                 }
             }
             if use_stack_out {
-                let fits = {
+                let fits = if let Some(sh) = s_handle_ascii
+                    && let Some(tail_str) = vm.heap.string_as_flat_str(sh)
+                {
+                    let rem = &tail_str.as_bytes()[copied..];
+                    if stack_len + rem.len() <= stack_out.len() {
+                        stack_out[stack_len..stack_len + rem.len()].copy_from_slice(rem);
+                        stack_len += rem.len();
+                        true
+                    } else {
+                        false
+                    }
+                } else {
                     let tail_str = text(vm, s_val)?;
-                    let tail = tail_str.as_bytes();
-                    let rem = &tail[copied..];
+                    let rem = &tail_str.as_bytes()[copied..];
                     if stack_len + rem.len() <= stack_out.len() {
                         stack_out[stack_len..stack_len + rem.len()].copy_from_slice(rem);
                         stack_len += rem.len();
@@ -3453,16 +3488,22 @@ fn replace_with_function(
             vm.finish_fast_callback(fast);
         }
         res
-    })
+    }
 }
 
 /// Global `RegExp.prototype[Symbol.match]` for an [`unmodified`] regex.
 pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResult<Option<JsValue>> {
-    if text(vm, s_val)?.len() > MAX_INPUT_BYTES {
+    let (s_total_len, ascii) = {
+        let (s, ascii) = text_and_ascii(vm, s_val)?;
+        (s.len(), ascii)
+    };
+    if s_total_len > MAX_INPUT_BYTES {
         return Ok(None);
     }
     let pat = pattern(vm, rx)?;
-    let (encoded, pua_surrogates) = {
+    let (encoded, pua_surrogates) = if ascii {
+        (None, false)
+    } else {
         let src = vm.heap.regexp(rx).map_or("", |re| re.source.as_str());
         match encode_subject_if_needed(vm, s_val, pat.unicode, src) {
             Some((s, pua)) => (Some(s), pua),
@@ -3476,6 +3517,8 @@ pub(crate) fn match_global(vm: &mut Vm, rx: Handle, s_val: JsValue) -> EcmaResul
         rx,
         &pat,
         s_val,
+        s_total_len,
+        ascii,
         encoded.as_deref(),
         pua_surrogates,
         &mut spans,

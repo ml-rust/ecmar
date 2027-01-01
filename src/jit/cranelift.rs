@@ -1423,6 +1423,7 @@ fn is_single_op_fallback(op: OpCode) -> bool {
             | OpCode::SetSuperProp { .. }
             | OpCode::SuperCall { .. }
             | OpCode::SuperCallSpread { .. }
+            | OpCode::SuperCallForward { .. }
             | OpCode::BindSuperThis { .. }
             | OpCode::EndFinally { .. }
     )
@@ -1674,6 +1675,7 @@ fn is_op_supported(op: OpCode, proto: &FunctionProto, reg_count: usize, code_len
             callee,
             args_arr,
         } => valid_reg(dst) && valid_reg(this_reg) && valid_reg(callee) && valid_reg(args_arr),
+        OpCode::SuperCallForward { dst } => valid_reg(dst),
         OpCode::BindSuperThis { src } => valid_reg(src),
         OpCode::GetSuperBase { dst, home } => valid_reg(dst) && valid_reg(home),
         OpCode::GetSuperProp {
@@ -4477,6 +4479,9 @@ fn op_use_def(op: OpCode, all_mask: &RegSet, uses: &mut RegSet, defs: &mut RegSe
             uses.insert(args_arr as usize);
             defs.insert(dst as usize);
         }
+        OpCode::SuperCallForward { dst } => {
+            defs.insert(dst as usize);
+        }
 
         OpCode::PushTry { .. } | OpCode::EndFinally { .. } | OpCode::HasWithProp { .. } => {
             let _ = uses.union_with(all_mask);
@@ -6571,6 +6576,9 @@ fn emit_op(
             base,
             argc,
         } => runtime_ops::emit_super_call(builder, state, pc, dst, base, argc),
+        OpCode::SuperCallForward { dst } => {
+            runtime_ops::emit_super_call_forward(builder, state, pc, dst)
+        }
         OpCode::SuperCallSpread { dst, .. } => {
             emit_single_op_fallback(builder, state, pc, Some(dst))
         }
@@ -9093,13 +9101,13 @@ fn emit_mega_prop_get(
     let h2 = builder.ins().bxor(h1, atom_plus_one_i32);
     let idx_i32 = builder
         .ins()
-        .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK));
+        .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_SET_MASK));
     let idx_ptr = if state.ptr_ty == types::I32 {
         idx_i32
     } else {
         builder.ins().uextend(state.ptr_ty, idx_i32)
     };
-    let byte_off = builder.ins().ishl_imm_s(idx_ptr, 5);
+    let byte_off = builder.ins().ishl_imm_s(idx_ptr, 6);
     let entry_ptr = builder.ins().iadd(base_ptr, byte_off);
 
     let cached_shape = builder
@@ -9111,14 +9119,6 @@ fn emit_mega_prop_get(
     let slot_and_flags = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), entry_ptr, 8);
-    let slot_idx = builder.ins().band_imm_s(
-        slot_and_flags,
-        i64::from(crate::vm::MegaPropEntry::SLOT_MASK),
-    );
-    let flags = builder.ins().ushr_imm_u(
-        slot_and_flags,
-        i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
-    );
 
     let sh_ok = builder.ins().icmp(IntCC::Equal, cached_shape, shape_i32);
     let at_ok = builder
@@ -9126,7 +9126,10 @@ fn emit_mega_prop_get(
         .icmp(IntCC::Equal, cached_atom, atom_plus_one_i32);
     let key_ok = builder.ins().band(sh_ok, at_ok);
 
+    let way1_blk = builder.create_block();
     let flag_chk_blk = builder.create_block();
+    let hit_entry_ptr = builder.append_block_param(flag_chk_blk, state.ptr_ty);
+    let hit_slot_and_flags = builder.append_block_param(flag_chk_blk, types::I32);
     let proto_chk_blk = builder.create_block();
     let absent_chk_blk = builder.create_block();
     let absent_ver_blk = builder.create_block();
@@ -9136,11 +9139,50 @@ fn emit_mega_prop_get(
     let target_hdr = builder.append_block_param(load_blk, state.ptr_ty);
     let join_blk = builder.create_block();
     let loaded_param = builder.append_block_param(join_blk, types::I64);
-    builder
+    builder.ins().brif(
+        key_ok,
+        flag_chk_blk,
+        &[BlockArg::Value(entry_ptr), BlockArg::Value(slot_and_flags)],
+        way1_blk,
+        &[],
+    );
+
+    builder.switch_to_block(way1_blk);
+    let entry1_ptr = builder.ins().iadd_imm_s(entry_ptr, 32);
+    let cached_shape1 = builder
         .ins()
-        .brif(key_ok, flag_chk_blk, &[], slow_block, &[]);
+        .load(types::I32, MemFlagsData::trusted(), entry1_ptr, 0);
+    let cached_atom1 = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry1_ptr, 4);
+    let slot_and_flags1 = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry1_ptr, 8);
+    let sh_ok1 = builder.ins().icmp(IntCC::Equal, cached_shape1, shape_i32);
+    let at_ok1 = builder
+        .ins()
+        .icmp(IntCC::Equal, cached_atom1, atom_plus_one_i32);
+    let key_ok1 = builder.ins().band(sh_ok1, at_ok1);
+    builder.ins().brif(
+        key_ok1,
+        flag_chk_blk,
+        &[
+            BlockArg::Value(entry1_ptr),
+            BlockArg::Value(slot_and_flags1),
+        ],
+        slow_block,
+        &[],
+    );
 
     builder.switch_to_block(flag_chk_blk);
+    let slot_idx = builder.ins().band_imm_s(
+        hit_slot_and_flags,
+        i64::from(crate::vm::MegaPropEntry::SLOT_MASK),
+    );
+    let flags = builder.ins().ushr_imm_u(
+        hit_slot_and_flags,
+        i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
+    );
     let own_bit = builder
         .ins()
         .band_imm_s(flags, i64::from(crate::vm::MegaPropEntry::FLAG_OWN_DATA));
@@ -9161,13 +9203,13 @@ fn emit_mega_prop_get(
     let holder_cell = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
-        entry_ptr,
+        hit_entry_ptr,
         offset_of!(crate::vm::MegaPropEntry, holder_cell) as i32,
     );
     let entry_epoch = builder.ins().load(
         types::I32,
         MemFlagsData::trusted(),
-        entry_ptr,
+        hit_entry_ptr,
         offset_of!(crate::vm::MegaPropEntry, proto_epoch) as i32,
     );
     let ver_ptr = builder.ins().load(
@@ -9357,13 +9399,13 @@ fn emit_mega_prop_set(
     let h2 = builder.ins().bxor(h1, atom_plus_one_i32);
     let idx_i32 = builder
         .ins()
-        .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK));
+        .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_SET_MASK));
     let idx_ptr = if state.ptr_ty == types::I32 {
         idx_i32
     } else {
         builder.ins().uextend(state.ptr_ty, idx_i32)
     };
-    let byte_off = builder.ins().ishl_imm_s(idx_ptr, 5);
+    let byte_off = builder.ins().ishl_imm_s(idx_ptr, 6);
     let entry_ptr = builder.ins().iadd(base_ptr, byte_off);
 
     let cached_shape = builder
@@ -9375,17 +9417,9 @@ fn emit_mega_prop_set(
     let slot_and_flags = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), entry_ptr, 8);
-    let new_shape_id = builder
+    let new_shape_id_0 = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), entry_ptr, 12);
-    let slot_idx = builder.ins().band_imm_s(
-        slot_and_flags,
-        i64::from(crate::vm::MegaPropEntry::SLOT_MASK),
-    );
-    let flags = builder.ins().ushr_imm_u(
-        slot_and_flags,
-        i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
-    );
 
     let sh_ok = builder.ins().icmp(IntCC::Equal, cached_shape, shape_i32);
     let at_ok = builder
@@ -9393,16 +9427,63 @@ fn emit_mega_prop_set(
         .icmp(IntCC::Equal, cached_atom, atom_plus_one_i32);
     let key_ok = builder.ins().band(sh_ok, at_ok);
 
+    let way1_blk = builder.create_block();
     let flag_chk_blk = builder.create_block();
+    let hit_slot_and_flags = builder.append_block_param(flag_chk_blk, types::I32);
+    let new_shape_id = builder.append_block_param(flag_chk_blk, types::I32);
     let trans_chk_blk = builder.create_block();
     let store_blk = builder.create_block();
     let store_new_shape = builder.append_block_param(store_blk, types::I32);
-    builder
+    builder.ins().brif(
+        key_ok,
+        flag_chk_blk,
+        &[
+            BlockArg::Value(slot_and_flags),
+            BlockArg::Value(new_shape_id_0),
+        ],
+        way1_blk,
+        &[],
+    );
+
+    builder.switch_to_block(way1_blk);
+    let cached_shape1 = builder
         .ins()
-        .brif(key_ok, flag_chk_blk, &[], slow_block, &[]);
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 32);
+    let cached_atom1 = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 36);
+    let slot_and_flags1 = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 40);
+    let new_shape_id_1 = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 44);
+    let sh_ok1 = builder.ins().icmp(IntCC::Equal, cached_shape1, shape_i32);
+    let at_ok1 = builder
+        .ins()
+        .icmp(IntCC::Equal, cached_atom1, atom_plus_one_i32);
+    let key_ok1 = builder.ins().band(sh_ok1, at_ok1);
+    builder.ins().brif(
+        key_ok1,
+        flag_chk_blk,
+        &[
+            BlockArg::Value(slot_and_flags1),
+            BlockArg::Value(new_shape_id_1),
+        ],
+        slow_block,
+        &[],
+    );
 
     // Fast path A: existing writable own data property.
     builder.switch_to_block(flag_chk_blk);
+    let slot_idx = builder.ins().band_imm_s(
+        hit_slot_and_flags,
+        i64::from(crate::vm::MegaPropEntry::SLOT_MASK),
+    );
+    let flags = builder.ins().ushr_imm_u(
+        hit_slot_and_flags,
+        i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
+    );
     let want_flags =
         crate::vm::MegaPropEntry::FLAG_OWN_DATA | crate::vm::MegaPropEntry::FLAG_WRITABLE;
     let fl_bits = builder.ins().band_imm_s(flags, i64::from(want_flags));
@@ -9628,13 +9709,13 @@ fn emit_mega_has_own_prop(
     let h2 = builder.ins().bxor(h1, atom_plus_one);
     let idx_i32 = builder
         .ins()
-        .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_CACHE_MASK));
+        .band_imm_s(h2, i64::from(crate::vm::MEGA_PROP_SET_MASK));
     let idx_ptr = if state.ptr_ty == types::I32 {
         idx_i32
     } else {
         builder.ins().uextend(state.ptr_ty, idx_i32)
     };
-    let byte_off = builder.ins().ishl_imm_s(idx_ptr, 5);
+    let byte_off = builder.ins().ishl_imm_s(idx_ptr, 6);
     let entry_ptr = builder.ins().iadd(base_ptr, byte_off);
 
     let cached_shape = builder
@@ -9646,18 +9727,49 @@ fn emit_mega_has_own_prop(
     let slot_and_flags = builder
         .ins()
         .load(types::I32, MemFlagsData::trusted(), entry_ptr, 8);
-    let flags = builder.ins().ushr_imm_u(
-        slot_and_flags,
-        i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
-    );
 
     let sh_ok = builder.ins().icmp(IntCC::Equal, cached_shape, obj_shape);
     let at_ok = builder.ins().icmp(IntCC::Equal, cached_atom, atom_plus_one);
     let key_ok = builder.ins().band(sh_ok, at_ok);
+    let way1_blk = builder.create_block();
     let classify_blk = builder.create_block();
-    builder.ins().brif(key_ok, classify_blk, &[], slow_blk, &[]);
+    let hit_slot_and_flags = builder.append_block_param(classify_blk, types::I32);
+    builder.ins().brif(
+        key_ok,
+        classify_blk,
+        &[BlockArg::Value(slot_and_flags)],
+        way1_blk,
+        &[],
+    );
+
+    builder.switch_to_block(way1_blk);
+    let cached_shape1 = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 32);
+    let cached_atom1 = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 36);
+    let slot_and_flags1 = builder
+        .ins()
+        .load(types::I32, MemFlagsData::trusted(), entry_ptr, 40);
+    let sh_ok1 = builder.ins().icmp(IntCC::Equal, cached_shape1, obj_shape);
+    let at_ok1 = builder
+        .ins()
+        .icmp(IntCC::Equal, cached_atom1, atom_plus_one);
+    let key_ok1 = builder.ins().band(sh_ok1, at_ok1);
+    builder.ins().brif(
+        key_ok1,
+        classify_blk,
+        &[BlockArg::Value(slot_and_flags1)],
+        slow_blk,
+        &[],
+    );
 
     builder.switch_to_block(classify_blk);
+    let flags = builder.ins().ushr_imm_u(
+        hit_slot_and_flags,
+        i64::from(crate::vm::MegaPropEntry::FLAGS_SHIFT),
+    );
     let own_bit = builder
         .ins()
         .band_imm_s(flags, i64::from(crate::vm::MegaPropEntry::FLAG_OWN_DATA));
@@ -17869,6 +17981,7 @@ fn scan_block_max_const_ta_idx(
             | OpCode::CallMethod { .. }
             | OpCode::New { .. }
             | OpCode::SuperCall { .. }
+            | OpCode::SuperCallForward { .. }
             | OpCode::GetSuperBase { .. }
             | OpCode::GetSuperProp { .. }
             | OpCode::GetSuperPropIc { .. }
