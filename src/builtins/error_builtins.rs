@@ -324,14 +324,15 @@ fn sanitize_receiver(vm: &Vm, this_val: JsValue) -> JsValue {
     }
 }
 
-fn native_raw_name(vm: &Vm, callee_h: Handle) -> Option<String> {
+fn native_raw_name_cow(vm: &Vm, callee_h: Handle) -> Option<std::borrow::Cow<'_, str>> {
     let nid = vm.heap.native_fn(callee_h)?.0;
     let bag = vm.native_props.get(&nid).copied()?;
     let val = vm.heap.get_own_property(bag, "name", &vm.shapes)?;
-    vm.heap
-        .as_str(val)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.into_owned())
+    vm.heap.as_str(val).filter(|s| !s.is_empty())
+}
+
+fn native_raw_name(vm: &Vm, callee_h: Handle) -> Option<String> {
+    native_raw_name_cow(vm, callee_h).map(std::borrow::Cow::into_owned)
 }
 
 fn should_skip_native_frame(vm: &Vm, nf: &crate::vm::NativeFrameEntry) -> bool {
@@ -340,11 +341,11 @@ fn should_skip_native_frame(vm: &Vm, nf: &crate::vm::NativeFrameEntry) -> bool {
     {
         return true;
     }
-    let Some(name) = native_raw_name(vm, nf.callee_handle) else {
+    let Some(name) = native_raw_name_cow(vm, nf.callee_handle) else {
         return true;
     };
     if matches!(
-        name.as_str(),
+        name.as_ref(),
         "Error"
             | "EvalError"
             | "TypeError"
@@ -363,7 +364,7 @@ fn should_skip_native_frame(vm: &Vm, nf: &crate::vm::NativeFrameEntry) -> bool {
     ) {
         return true;
     }
-    if nf.is_ctor && name == "Array" {
+    if nf.is_ctor && name.as_ref() == "Array" {
         return true;
     }
     // Check if the callee is `Error` or an Error subclass constructor even if renamed.
@@ -971,7 +972,16 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
         collect_jit_frame_positions(vm, min_fidx, top_needed)
     };
 
-    let mut frames = CapturedFrames::empty();
+    let est_frames = vm
+        .frames
+        .len()
+        .saturating_add(vm.native_frames.len())
+        .min(limit);
+    let mut frames = if est_frames > INLINE_FRAMES {
+        CapturedFrames::Heap(Vec::with_capacity(est_frames))
+    } else {
+        CapturedFrames::empty()
+    };
     let mut skipping = skip_until_callee.is_some();
     let mut nf_idx = vm.native_frames.len();
     for (fidx, frame) in vm.frames.iter().enumerate().rev() {

@@ -955,6 +955,7 @@ impl JitCompiler {
     #[allow(clippy::too_many_arguments)]
     fn compile_opt_fast_call<'a>(
         proto: &FunctionProto,
+        live_global_ics: &[GlobalIcSlot],
         caller_proto_id: u32,
         deopted_pcs: &crate::fxhash::FxHashSet<u32>,
         index_feedback: &crate::fxhash::FxHashMap<u32, crate::jit::IndexFeedback>,
@@ -1009,6 +1010,16 @@ impl JitCompiler {
         sig.params.push(AbiParam::new(types::I64)); // a3
         sig.returns.push(AbiParam::new(types::I64));
         fast_ctx.func.signature = sig;
+        // `proto_global_ic[proto_id]` is only ever grown to at least `proto.constants.len()`
+        // and cleared only when the proto is dead (simultaneously retiring this JIT code).
+        // Never dereference `live_global_ics` here: background compilation passes target-VM
+        // slice metadata without reading through it.
+        let (live_global_ics_base, live_global_ics_len) =
+            if !live_global_ics.is_empty() && live_global_ics.len() >= proto.constants.len() {
+                (live_global_ics.as_ptr() as usize, live_global_ics.len())
+            } else {
+                (0, 0)
+            };
         let lowered = {
             let mut builder = FunctionBuilder::new(&mut fast_ctx.func, &mut fast_fb_ctx);
             let res = crate::jit::opt::lower::lower_to_cranelift_fast_call(
@@ -1018,6 +1029,8 @@ impl JitCompiler {
                 call_conv,
                 has_fuel_limit,
                 omit_try_ops,
+                live_global_ics_base,
+                live_global_ics_len,
             );
             if res.is_some() {
                 builder.seal_all_blocks();
@@ -1509,6 +1522,7 @@ impl JitCompiler {
                             && proto_fast_call_eligible(main.proto)
                             && let Some((fast_bytes, fast_sites)) = Self::compile_opt_fast_call(
                                 main.proto,
+                                main.live_global_ics,
                                 caller_proto_id,
                                 deopted_pcs,
                                 index_feedback,

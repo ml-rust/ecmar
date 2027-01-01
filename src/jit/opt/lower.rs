@@ -399,11 +399,14 @@ pub fn lower_to_cranelift(
         has_fuel_limit,
         omit_try_ops,
         false,
+        0,
+        0,
     )
 }
 
 /// Lowers a typed SSA [`OptGraph`] into Cranelift IR using the register-passing
 /// fast direct call ABI: `(ctx: ptr_ty, this: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64`.
+#[allow(clippy::too_many_arguments)]
 pub fn lower_to_cranelift_fast_call(
     builder: &mut FunctionBuilder<'_>,
     graph: &OptGraph,
@@ -411,6 +414,8 @@ pub fn lower_to_cranelift_fast_call(
     call_conv: CallConv,
     has_fuel_limit: bool,
     omit_try_ops: bool,
+    live_global_ics_base: usize,
+    live_global_ics_len: usize,
 ) -> Option<(Vec<DeoptSite>, OptSrcLocs)> {
     if !is_graph_fast_call_eligible(graph) {
         return None;
@@ -423,9 +428,12 @@ pub fn lower_to_cranelift_fast_call(
         has_fuel_limit,
         omit_try_ops,
         true,
+        live_global_ics_base,
+        live_global_ics_len,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_to_cranelift_inner(
     builder: &mut FunctionBuilder<'_>,
     graph: &OptGraph,
@@ -434,6 +442,8 @@ fn lower_to_cranelift_inner(
     has_fuel_limit: bool,
     omit_try_ops: bool,
     fast_call_abi: bool,
+    live_global_ics_base: usize,
+    live_global_ics_len: usize,
 ) -> Option<(Vec<DeoptSite>, OptSrcLocs)> {
     if !graph_supported_for_lowering(graph) {
         return None;
@@ -1209,6 +1219,8 @@ fn lower_to_cranelift_inner(
         fast_call_non_leaf,
         lazy_jit_fp,
         fast_call_params,
+        live_global_ics_base,
+        live_global_ics_len,
         self_func_ref,
         bb_dt_entry_cache: None,
         bb_last_global: None,
@@ -1460,9 +1472,11 @@ struct LowerState<'a> {
     fast_call_non_leaf: bool,
     lazy_jit_fp: bool,
     fast_call_params: [Option<Value>; 4],
+    live_global_ics_base: usize,
+    live_global_ics_len: usize,
     self_func_ref: Option<cranelift_codegen::ir::FuncRef>,
     bb_dt_entry_cache: Option<(u32, Value)>,
-    bb_last_global: Option<(ValId, u32, Value, Value)>,
+    bb_last_global: Option<(ValId, u32, Value, Value, Option<Value>)>,
     bb_self_global_cache: Option<(u32, Value, Value, Value)>,
     opt_fail_seed: Option<u64>,
     opt_fail_site_idx: u32,
@@ -5419,6 +5433,26 @@ impl<'a> LowerState<'a> {
         let done_blk = builder.create_block();
         let result_param = builder.append_block_param(done_blk, types::I64);
 
+        // When a preceding `Op::GetGlobal` already hit `bb_self_global_cache` (so the
+        // callee handle, proto_id, direct flag, realm, and non-bound state were all
+        // verified in this block at the matching `global_epoch`), jump straight to
+        // `call self_fref` without re-checking the arena header or function metadata.
+        let is_self_fast = self.self_func_ref.is_some()
+            && callee_pid == self.graph.proto_id
+            && arg_vals.len() <= 4;
+        let verified_blk = if is_self_fast
+            && let Some((g_vid, _, _, _, Some(verified_i8))) = self.bb_last_global
+            && g_vid == callee
+        {
+            let vblk = builder.create_block();
+            let guard_blk = builder.create_block();
+            builder.ins().brif(verified_i8, vblk, &[], guard_blk, &[]);
+            builder.switch_to_block(guard_blk);
+            Some(vblk)
+        } else {
+            None
+        };
+
         // 1. Guard arena_base != 0, callee is Function handle with cell_off != 0.
         let arena_ok = builder
             .ins()
@@ -5482,10 +5516,14 @@ impl<'a> LowerState<'a> {
             && callee_pid == self.graph.proto_id
             && arg_vals.len() <= 4
         {
-            if let Some((g_vid, g_name, g_epoch, g_is_var)) = self.bb_last_global
+            if let Some((g_vid, g_name, g_epoch, g_is_var, _)) = self.bb_last_global
                 && g_vid == callee
             {
                 self.bb_self_global_cache = Some((g_name, callee_v, g_epoch, g_is_var));
+            }
+            if let Some(vblk) = verified_blk {
+                builder.ins().jump(vblk, &[]);
+                builder.switch_to_block(vblk);
             }
             let shared_call_err_blk = builder.create_block();
             builder.set_cold_block(shared_call_err_blk);
@@ -10676,9 +10714,7 @@ impl<'a> LowerState<'a> {
                 let deopt_blk = builder.create_block();
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
-                let check_lex_blk = builder.create_block();
                 let lex_probe_blk = builder.create_block();
-                let lex_slot_blk = builder.create_block();
                 let lex_cell_blk = builder.create_block();
                 let lex_hit_blk = builder.create_block();
                 let check_var_blk = builder.create_block();
@@ -10706,7 +10742,17 @@ impl<'a> LowerState<'a> {
                 let inlined_global = op_proto_id != self.graph.proto_id;
                 let track_self_global =
                     self.fast_call_abi && !inlined_global && self.self_func_ref.is_some();
+                let has_self_cache = track_self_global
+                    && matches!(
+                        self.bb_self_global_cache,
+                        Some((cached_name, _, _, _)) if cached_name == u32::from(*name_idx)
+                    );
                 let is_var_param = if track_self_global {
+                    Some(builder.append_block_param(done_blk, types::I8))
+                } else {
+                    None
+                };
+                let verified_param = if has_self_cache {
                     Some(builder.append_block_param(done_blk, types::I8))
                 } else {
                     None
@@ -10736,9 +10782,16 @@ impl<'a> LowerState<'a> {
                         let ep_eq = builder.ins().icmp(IntCC::Equal, cur_ep, cached_epoch);
                         let hit_ok = builder.ins().band(ep_eq, cached_is_var);
                         let miss_blk = builder.create_block();
-                        let hit_args = match one_i8 {
-                            Some(o) => vec![BlockArg::Value(cached_val), BlockArg::Value(o)],
-                            None => vec![BlockArg::Value(cached_val)],
+                        let hit_args = match (one_i8, verified_param) {
+                            (Some(o), Some(_)) => vec![
+                                BlockArg::Value(cached_val),
+                                BlockArg::Value(o),
+                                BlockArg::Value(o),
+                            ],
+                            (Some(o), None) => {
+                                vec![BlockArg::Value(cached_val), BlockArg::Value(o)]
+                            }
+                            _ => vec![BlockArg::Value(cached_val)],
                         };
                         builder
                             .ins()
@@ -10749,76 +10802,88 @@ impl<'a> LowerState<'a> {
                 } else {
                     None
                 };
-                let (ics_ptr, ics_len) = if self.fast_call_abi || inlined_global {
-                    let dt_len = builder.ins().load(
-                        self.ptr_ty,
-                        MemFlagsData::trusted(),
-                        self.ctx_ptr,
-                        offset_of!(JitContext, direct_targets_len) as i32,
-                    );
-                    let pid_c = builder.ins().iconst(self.ptr_ty, i64::from(op_proto_id));
-                    let dt_ok = builder.ins().icmp(IntCC::UnsignedLessThan, pid_c, dt_len);
-                    let load_dt_blk = builder.create_block();
-                    builder.ins().brif(dt_ok, load_dt_blk, &[], deopt_blk, &[]);
-                    builder.switch_to_block(load_dt_blk);
-                    let dt_ptr = builder.ins().load(
-                        self.ptr_ty,
-                        MemFlagsData::trusted(),
-                        self.ctx_ptr,
-                        offset_of!(JitContext, direct_targets_ptr) as i32,
-                    );
-                    let dt_stride = builder
-                        .ins()
-                        .iconst(self.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
-                    let dt_off = builder.ins().imul(pid_c, dt_stride);
-                    let dt_entry = builder.ins().iadd(dt_ptr, dt_off);
-                    if !inlined_global {
-                        self.bb_dt_entry_cache = Some((self.graph.proto_id, dt_entry));
-                    }
-                    let len = builder.ins().load(
-                        self.ptr_ty,
-                        MemFlagsData::trusted(),
-                        dt_entry,
-                        offset_of!(DirectCallTarget, global_ics_len) as i32,
-                    );
-                    let ptr = builder.ins().load(
-                        self.ptr_ty,
-                        MemFlagsData::trusted(),
-                        dt_entry,
-                        offset_of!(DirectCallTarget, global_ics_ptr) as i32,
-                    );
-                    (ptr, len)
+                let slot_ptr = if !inlined_global
+                    && self.fast_call_abi
+                    && self.live_global_ics_base != 0
+                    && usize::from(*name_idx) < self.live_global_ics_len
+                {
+                    let slot_addr = self.live_global_ics_base
+                        + usize::from(*name_idx) * std::mem::size_of::<GlobalIcSlot>();
+                    builder.ins().iconst(self.ptr_ty, slot_addr as i64)
                 } else {
-                    let len = builder.ins().load(
+                    let check_lex_blk = builder.create_block();
+                    let lex_slot_blk = builder.create_block();
+                    let (ics_ptr, ics_len) = if self.fast_call_abi || inlined_global {
+                        let dt_len = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted(),
+                            self.ctx_ptr,
+                            offset_of!(JitContext, direct_targets_len) as i32,
+                        );
+                        let pid_c = builder.ins().iconst(self.ptr_ty, i64::from(op_proto_id));
+                        let dt_ok = builder.ins().icmp(IntCC::UnsignedLessThan, pid_c, dt_len);
+                        let load_dt_blk = builder.create_block();
+                        builder.ins().brif(dt_ok, load_dt_blk, &[], deopt_blk, &[]);
+                        builder.switch_to_block(load_dt_blk);
+                        let dt_ptr = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted(),
+                            self.ctx_ptr,
+                            offset_of!(JitContext, direct_targets_ptr) as i32,
+                        );
+                        let dt_stride = builder
+                            .ins()
+                            .iconst(self.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
+                        let dt_off = builder.ins().imul(pid_c, dt_stride);
+                        let dt_entry = builder.ins().iadd(dt_ptr, dt_off);
+                        if !inlined_global {
+                            self.bb_dt_entry_cache = Some((self.graph.proto_id, dt_entry));
+                        }
+                        let len = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted(),
+                            dt_entry,
+                            offset_of!(DirectCallTarget, global_ics_len) as i32,
+                        );
+                        let ptr = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted(),
+                            dt_entry,
+                            offset_of!(DirectCallTarget, global_ics_ptr) as i32,
+                        );
+                        (ptr, len)
+                    } else {
+                        let len = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted(),
+                            self.ctx_ptr,
+                            offset_of!(JitContext, global_ics_len) as i32,
+                        );
+                        let ptr = builder.ins().load(
+                            self.ptr_ty,
+                            MemFlagsData::trusted(),
+                            self.ctx_ptr,
+                            offset_of!(JitContext, global_ics_ptr) as i32,
+                        );
+                        (ptr, len)
+                    };
+                    let idx_c = builder.ins().iconst(self.ptr_ty, i64::from(*name_idx));
+                    let in_b = builder.ins().icmp(IntCC::UnsignedLessThan, idx_c, ics_len);
+                    builder.ins().brif(in_b, check_lex_blk, &[], deopt_blk, &[]);
+
+                    builder.switch_to_block(check_lex_blk);
+                    let ics_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, ics_ptr, 0);
+                    builder
+                        .ins()
+                        .brif(ics_ok, lex_slot_blk, &[], deopt_blk, &[]);
+
+                    builder.switch_to_block(lex_slot_blk);
+                    let byte_off = builder.ins().iconst(
                         self.ptr_ty,
-                        MemFlagsData::trusted(),
-                        self.ctx_ptr,
-                        offset_of!(JitContext, global_ics_len) as i32,
+                        (usize::from(*name_idx) * std::mem::size_of::<GlobalIcSlot>()) as i64,
                     );
-                    let ptr = builder.ins().load(
-                        self.ptr_ty,
-                        MemFlagsData::trusted(),
-                        self.ctx_ptr,
-                        offset_of!(JitContext, global_ics_ptr) as i32,
-                    );
-                    (ptr, len)
+                    builder.ins().iadd(ics_ptr, byte_off)
                 };
-                let idx_c = builder.ins().iconst(self.ptr_ty, i64::from(*name_idx));
-                let in_b = builder.ins().icmp(IntCC::UnsignedLessThan, idx_c, ics_len);
-                builder.ins().brif(in_b, check_lex_blk, &[], deopt_blk, &[]);
-
-                builder.switch_to_block(check_lex_blk);
-                let ics_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, ics_ptr, 0);
-                builder
-                    .ins()
-                    .brif(ics_ok, lex_slot_blk, &[], deopt_blk, &[]);
-
-                builder.switch_to_block(lex_slot_blk);
-                let byte_off = builder.ins().iconst(
-                    self.ptr_ty,
-                    (usize::from(*name_idx) * std::mem::size_of::<GlobalIcSlot>()) as i64,
-                );
-                let slot_ptr = builder.ins().iadd(ics_ptr, byte_off);
                 let lex_slot = builder.ins().load(
                     types::I32,
                     MemFlagsData::trusted(),
@@ -10885,12 +10950,25 @@ impl<'a> LowerState<'a> {
                     cell_ptr,
                     offset_of!(GlobalLexCell, value_bits) as i32,
                 );
-                if let Some(z) = zero_i8 {
-                    builder
-                        .ins()
-                        .jump(done_blk, &[BlockArg::Value(lex_val), BlockArg::Value(z)]);
-                } else {
-                    builder.ins().jump(done_blk, &[BlockArg::Value(lex_val)]);
+                match (zero_i8, verified_param) {
+                    (Some(z), Some(_)) => {
+                        builder.ins().jump(
+                            done_blk,
+                            &[
+                                BlockArg::Value(lex_val),
+                                BlockArg::Value(z),
+                                BlockArg::Value(z),
+                            ],
+                        );
+                    }
+                    (Some(z), None) => {
+                        builder
+                            .ins()
+                            .jump(done_blk, &[BlockArg::Value(lex_val), BlockArg::Value(z)]);
+                    }
+                    _ => {
+                        builder.ins().jump(done_blk, &[BlockArg::Value(lex_val)]);
+                    }
                 }
 
                 builder.switch_to_block(check_var_blk);
@@ -10997,12 +11075,25 @@ impl<'a> LowerState<'a> {
                     let undef_v = builder
                         .ins()
                         .iconst(types::I64, JsValue::undefined().to_bits() as i64);
-                    if let Some(z) = zero_i8 {
-                        builder
-                            .ins()
-                            .jump(done_blk, &[BlockArg::Value(undef_v), BlockArg::Value(z)]);
-                    } else {
-                        builder.ins().jump(done_blk, &[BlockArg::Value(undef_v)]);
+                    match (zero_i8, verified_param) {
+                        (Some(z), Some(_)) => {
+                            builder.ins().jump(
+                                done_blk,
+                                &[
+                                    BlockArg::Value(undef_v),
+                                    BlockArg::Value(z),
+                                    BlockArg::Value(z),
+                                ],
+                            );
+                        }
+                        (Some(z), None) => {
+                            builder
+                                .ins()
+                                .jump(done_blk, &[BlockArg::Value(undef_v), BlockArg::Value(z)]);
+                        }
+                        _ => {
+                            builder.ins().jump(done_blk, &[BlockArg::Value(undef_v)]);
+                        }
                     }
 
                     builder.switch_to_block(dict_check_blk);
@@ -11039,12 +11130,25 @@ impl<'a> LowerState<'a> {
                     builder
                         .ins()
                         .load(types::I64, MemFlagsData::trusted(), var_ptr_param, 0);
-                if let Some(o) = one_i8 {
-                    builder
-                        .ins()
-                        .jump(done_blk, &[BlockArg::Value(var_val), BlockArg::Value(o)]);
-                } else {
-                    builder.ins().jump(done_blk, &[BlockArg::Value(var_val)]);
+                match (one_i8, zero_i8, verified_param) {
+                    (Some(o), Some(z), Some(_)) => {
+                        builder.ins().jump(
+                            done_blk,
+                            &[
+                                BlockArg::Value(var_val),
+                                BlockArg::Value(o),
+                                BlockArg::Value(z),
+                            ],
+                        );
+                    }
+                    (Some(o), _, None) => {
+                        builder
+                            .ins()
+                            .jump(done_blk, &[BlockArg::Value(var_val), BlockArg::Value(o)]);
+                    }
+                    _ => {
+                        builder.ins().jump(done_blk, &[BlockArg::Value(var_val)]);
+                    }
                 }
 
                 builder.switch_to_block(check_epoch_blk);
@@ -11090,12 +11194,21 @@ impl<'a> LowerState<'a> {
                     (offset_of!(GlobalIcSlot, e0) + offset_of!(crate::vm::GlobalIcEntry, value))
                         as i32,
                 );
-                if let Some(o) = one_i8 {
-                    builder
-                        .ins()
-                        .jump(done_blk, &[BlockArg::Value(v0), BlockArg::Value(o)]);
-                } else {
-                    builder.ins().jump(done_blk, &[BlockArg::Value(v0)]);
+                match (one_i8, zero_i8, verified_param) {
+                    (Some(o), Some(z), Some(_)) => {
+                        builder.ins().jump(
+                            done_blk,
+                            &[BlockArg::Value(v0), BlockArg::Value(o), BlockArg::Value(z)],
+                        );
+                    }
+                    (Some(o), _, None) => {
+                        builder
+                            .ins()
+                            .jump(done_blk, &[BlockArg::Value(v0), BlockArg::Value(o)]);
+                    }
+                    _ => {
+                        builder.ins().jump(done_blk, &[BlockArg::Value(v0)]);
+                    }
                 }
 
                 builder.switch_to_block(hit1_blk);
@@ -11106,12 +11219,21 @@ impl<'a> LowerState<'a> {
                     (offset_of!(GlobalIcSlot, e1) + offset_of!(crate::vm::GlobalIcEntry, value))
                         as i32,
                 );
-                if let Some(o) = one_i8 {
-                    builder
-                        .ins()
-                        .jump(done_blk, &[BlockArg::Value(v1), BlockArg::Value(o)]);
-                } else {
-                    builder.ins().jump(done_blk, &[BlockArg::Value(v1)]);
+                match (one_i8, zero_i8, verified_param) {
+                    (Some(o), Some(z), Some(_)) => {
+                        builder.ins().jump(
+                            done_blk,
+                            &[BlockArg::Value(v1), BlockArg::Value(o), BlockArg::Value(z)],
+                        );
+                    }
+                    (Some(o), _, None) => {
+                        builder
+                            .ins()
+                            .jump(done_blk, &[BlockArg::Value(v1), BlockArg::Value(o)]);
+                    }
+                    _ => {
+                        builder.ins().jump(done_blk, &[BlockArg::Value(v1)]);
+                    }
                 }
 
                 builder.set_cold_block(deopt_blk);
@@ -11222,7 +11344,8 @@ impl<'a> LowerState<'a> {
 
                 builder.switch_to_block(done_blk);
                 if let (Some(ep), Some(is_var_p)) = (self_load_epoch, is_var_param) {
-                    self.bb_last_global = Some((id, u32::from(*name_idx), ep, is_var_p));
+                    self.bb_last_global =
+                        Some((id, u32::from(*name_idx), ep, is_var_p, verified_param));
                 }
                 self.set_val(id, out_param, Repr::Boxed);
             }
