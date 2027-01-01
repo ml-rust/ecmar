@@ -57,7 +57,6 @@ pub mod ic;
 pub mod jit;
 pub mod lexer;
 pub mod modules;
-pub mod name;
 pub mod parser;
 pub mod property;
 pub mod runtime;

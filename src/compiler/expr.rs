@@ -138,7 +138,7 @@ impl Compiler {
                     .emit(OpCode::GetGlobal { dst, name_idx: idx });
                 Ok(())
             }
-            Expr::Ident(id) => self.emit_read_ident_id(*id, dst),
+            Expr::Ident(name) => self.emit_read_ident(name, dst),
             Expr::Array(elems) => self.compile_array(elems, dst),
             Expr::Object(props) => self.compile_object(props, dst),
             Expr::Template(tpl) => self.compile_template(&tpl.parts, &tpl.exprs, dst),
@@ -154,9 +154,9 @@ impl Compiler {
                 Ok(())
             }
             Expr::Function(func) => {
-                if let Some(id) = func.name.filter(|&id| id != crate::name::NameId::EMPTY) {
+                if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) {
                     self.push_scope()?;
-                    let sreg = self.declare_local_id(id, true)?;
+                    let sreg = self.declare_local(name, true)?;
                     self.set_local_strict_only_const(sreg, true);
                     self.cur_mut()?.emit(OpCode::LoadUndef { dst: sreg });
                     self.compile_func_value(func, sreg)?;
@@ -220,7 +220,7 @@ impl Compiler {
                 property,
                 optional,
                 offset,
-            } => self.compile_member_id(object, *property, *optional, *offset, dst),
+            } => self.compile_member(object, property, *optional, *offset, dst),
             Expr::Index {
                 object,
                 index,
@@ -571,11 +571,10 @@ impl Compiler {
             if let Some((reg, _)) = self.resolve_local_at(idx, name) {
                 return self.is_local_tdz(idx, reg);
             }
-            if let Some(id) = self.names.lookup(name)
-                && self
-                    .funcs
-                    .get(idx)
-                    .is_some_and(|state| state.is_script && state.script_tdz.contains(&id))
+            if self
+                .funcs
+                .get(idx)
+                .is_some_and(|state| state.is_script && state.script_tdz.contains(name))
             {
                 return true;
             }
@@ -865,11 +864,9 @@ impl Compiler {
                             && let Expr::Function(func) = value
                             && !func.is_arrow
                         {
-                            if !is_proto_setter
-                                && func.name.is_none_or(|id| id == crate::name::NameId::EMPTY)
-                            {
+                            if !is_proto_setter && func.name.as_deref().is_none_or(str::is_empty) {
                                 let mut named = func.clone();
-                                named.name = Some(self.names.intern(name));
+                                named.name = Some(name.to_owned());
                                 self.compile_func_value_with_super(
                                     &named,
                                     val_reg,
@@ -930,9 +927,7 @@ impl Compiler {
                             self.compile_expr(value, val_reg)?;
                         }
                         let is_anon = match value {
-                            Expr::Function(func) => {
-                                func.name.is_none_or(|id| id == crate::name::NameId::EMPTY)
-                            }
+                            Expr::Function(func) => func.name.as_deref().is_none_or(str::is_empty),
                             Expr::Class(class) => {
                                 class.name.as_deref().is_none_or(str::is_empty)
                                     && !class.methods.iter().any(|m| {
@@ -980,11 +975,10 @@ impl Compiler {
                     let prefix = if *is_setter { "set " } else { "get " };
                     if !*computed
                         && let Expr::String(name) = key
-                        && func.name.is_none_or(|id| id == crate::name::NameId::EMPTY)
+                        && func.name.as_deref().is_none_or(str::is_empty)
                     {
                         let mut named = func.clone();
-                        let s = format!("{prefix}{name}");
-                        named.name = Some(self.names.intern(&s));
+                        named.name = Some(format!("{prefix}{name}"));
                         self.compile_func_value_with_super(&named, fn_reg, acc_super)?;
                     } else {
                         self.compile_func_value_with_super(func, fn_reg, acc_super)?;
@@ -1126,25 +1120,24 @@ impl Compiler {
         dst: u16,
     ) -> EcmaResult<()> {
         if op == UnaryOp::Typeof
-            && let Expr::Ident(id) = arg
+            && let Expr::Ident(name) = arg
         {
-            let name = self.names.resolve(*id).to_owned();
-            if self.should_check_with(&name) {
+            if self.should_check_with(name) {
                 let tmp = self.alloc_temp()?;
-                self.emit_read_ident(&name, tmp)?;
+                self.emit_read_ident(name, tmp)?;
                 self.cur_mut()?.emit(OpCode::Typeof { dst, src: tmp });
                 return Ok(());
             }
             let frame_idx = self.funcs.len() - 1;
-            if self.resolve_local_at_id(frame_idx, *id).is_none()
-                && self.resolve_outer_binding(frame_idx, &name).is_none()
-                && !self.imported_bindings.contains_key(&name)
+            if self.resolve_local_at(frame_idx, name).is_none()
+                && self.resolve_outer_binding(frame_idx, name).is_none()
+                && !self.imported_bindings.contains_key(name)
             {
-                if self.is_script_tdz_id(*id) {
-                    return self.emit_throw_tdz(&name);
+                if self.is_script_tdz(name) {
+                    return self.emit_throw_tdz(name);
                 }
                 let tmp = self.alloc_temp()?;
-                let name_idx = self.cur_mut()?.add_string_const(&name)?;
+                let name_idx = self.cur_mut()?.add_string_const(name)?;
                 self.cur_mut()?
                     .emit(OpCode::GetGlobal { dst: tmp, name_idx });
                 self.cur_mut()?.emit(OpCode::Typeof { dst, src: tmp });
@@ -1153,13 +1146,10 @@ impl Compiler {
         }
         if op == UnaryOp::Delete {
             match arg {
-                Expr::Ident(id)
-                    if let Some(max_depth) = self.with_check_depth(self.names.resolve(*id)) =>
-                {
-                    let name = self.names.resolve(*id).to_owned();
+                Expr::Ident(name) if let Some(max_depth) = self.with_check_depth(name) => {
                     let hit_reg = self.alloc_temp()?;
                     let obj_reg = self.alloc_temp()?;
-                    let name_idx = self.cur_mut()?.add_string_const(&name)?;
+                    let name_idx = self.cur_mut()?.add_string_const(name)?;
                     self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
                     let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                         cond: hit_reg,
@@ -1178,21 +1168,20 @@ impl Compiler {
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                     let miss_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_miss, miss_pc);
-                    if self.is_ident_non_deletable(&name) {
+                    if self.is_ident_non_deletable(name) {
                         self.cur_mut()?.emit(OpCode::LoadBool { dst, val: false });
                     } else {
-                        self.emit_delete_global_ident(&name, dst)?;
+                        self.emit_delete_global_ident(name, dst)?;
                     }
                     let end_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_end, end_pc);
                     return Ok(());
                 }
-                Expr::Ident(id) => {
-                    let name = self.names.resolve(*id).to_owned();
-                    if self.is_ident_non_deletable(&name) {
+                Expr::Ident(name) => {
+                    if self.is_ident_non_deletable(name) {
                         self.cur_mut()?.emit(OpCode::LoadBool { dst, val: false });
                     } else {
-                        self.emit_delete_global_ident(&name, dst)?;
+                        self.emit_delete_global_ident(name, dst)?;
                     }
                     return Ok(());
                 }
@@ -1214,7 +1203,7 @@ impl Compiler {
                     let obj_reg = self.alloc_temp()?;
                     self.compile_expr(object, obj_reg)?;
                     let key_reg = self.alloc_temp()?;
-                    let key_idx = self.add_string_const_id(*property)?;
+                    let key_idx = self.cur_mut()?.add_string_const(property)?;
                     self.cur_mut()?.emit(OpCode::LoadConst {
                         dst: key_reg,
                         idx: key_idx,
@@ -1358,15 +1347,14 @@ impl Compiler {
                 };
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
-                let prop = self.names.resolve(*property).to_owned();
-                if prop.starts_with('#') {
+                if property.starts_with('#') {
                     self.cur_mut()?.record_offset(rec_off);
-                    self.emit_get_private(old, obj_reg, &prop)?;
+                    self.emit_get_private(old, obj_reg, property)?;
                     let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
                     self.cur_mut()?.record_offset(rec_off);
-                    self.emit_set_private(obj_reg, &prop, updated)?;
+                    self.emit_set_private(obj_reg, property, updated)?;
                 } else {
-                    let name_idx = self.cur_mut()?.add_string_const(&prop)?;
+                    let name_idx = self.cur_mut()?.add_string_const(property)?;
                     let get_ic = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.record_offset(rec_off);
                     self.cur_mut()?.emit(OpCode::GetPropIc {
@@ -1419,27 +1407,24 @@ impl Compiler {
                 Ok(())
             }
             // The binding is resolved once, so a getter that deletes it does not move the write.
-            Expr::Ident(id)
-                if let Some(max_depth) = self.with_check_depth(self.names.resolve(*id)) =>
-            {
-                let name = self.names.resolve(*id).to_owned();
+            Expr::Ident(name) if let Some(max_depth) = self.with_check_depth(name) => {
                 let hit_reg = self.alloc_temp()?;
                 let obj_reg = self.alloc_temp()?;
-                let name_idx = self.cur_mut()?.add_string_const(&name)?;
+                let name_idx = self.cur_mut()?.add_string_const(name)?;
                 self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
                 let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: hit_reg,
                     target: 0,
                 });
-                self.emit_with_get(old, obj_reg, name_idx, &name)?;
+                self.emit_with_get(old, obj_reg, name_idx, name)?;
                 let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
-                self.emit_with_set(obj_reg, name_idx, updated, &name)?;
+                self.emit_with_set(obj_reg, name_idx, updated, name)?;
                 let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let miss_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_miss, miss_pc);
-                self.emit_read_ident_lexical(&name, old)?;
+                self.emit_read_ident_lexical(name, old)?;
                 let updated = self.emit_update_numeric(old, increment, prefix, dst)?;
-                self.emit_assign_ident_lexical(&name, updated)?;
+                self.emit_assign_ident_lexical(name, updated)?;
                 let end_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_end, end_pc);
                 Ok(())
@@ -1613,34 +1598,33 @@ impl Compiler {
         // ECMA-262 13.15.2: evaluate LeftHandSideExpression reference (object / key)
         // before evaluating AssignmentExpression (RHS).
         match target {
-            Expr::Ident(id) => {
-                let name = self.names.resolve(*id).to_owned();
-                if let Some(max_depth) = self.with_check_depth(&name) {
+            Expr::Ident(name) => {
+                if let Some(max_depth) = self.with_check_depth(name) {
                     let saved_regs = self.cur()?.next_reg;
                     let hit_reg = self.alloc_temp()?;
                     let obj_reg = self.alloc_temp()?;
-                    let name_idx = self.cur_mut()?.add_string_const(&name)?;
+                    let name_idx = self.cur_mut()?.add_string_const(name)?;
                     self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
-                    self.compile_expr_named(value, dst, &name)?;
+                    self.compile_expr_named(value, dst, name)?;
                     let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                         cond: hit_reg,
                         target: 0,
                     });
                     self.cur_mut()?.record_offset(assign_offset);
-                    self.emit_with_set(obj_reg, name_idx, dst, &name)?;
+                    self.emit_with_set(obj_reg, name_idx, dst, name)?;
                     let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                     let miss_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_miss, miss_pc);
                     self.cur_mut()?.record_offset(assign_offset);
-                    self.emit_assign_ident_lexical(&name, dst)?;
+                    self.emit_assign_ident_lexical(name, dst)?;
                     let end_pc = self.cur()?.code.len() as u32;
                     self.cur_mut()?.patch_jump(j_end, end_pc);
                     self.cur_mut()?.restore_regs(saved_regs);
                     return Ok(());
                 }
-                self.compile_expr_named(value, dst, &name)?;
+                self.compile_expr_named(value, dst, name)?;
                 self.cur_mut()?.record_offset(assign_offset);
-                self.emit_assign_ident(&name, dst)
+                self.emit_assign_ident(name, dst)
             }
             Expr::Member {
                 object,
@@ -1653,7 +1637,6 @@ impl Compiler {
                 } else {
                     *offset
                 };
-                let prop = self.names.resolve(*property).to_owned();
                 let saved_regs = self.cur()?.next_reg;
                 if matches!(object.as_ref(), Expr::Super)
                     && let Some(super_ctx) = self.cur()?.super_ctx.clone()
@@ -1663,7 +1646,7 @@ impl Compiler {
                     let base_reg = self.alloc_temp()?;
                     self.emit_super_base(&super_ctx, base_reg)?;
                     let key_reg = self.alloc_temp()?;
-                    let name_idx = self.cur_mut()?.add_string_const(&prop)?;
+                    let name_idx = self.cur_mut()?.add_string_const(property)?;
                     self.cur_mut()?.emit(OpCode::LoadConst {
                         dst: key_reg,
                         idx: name_idx,
@@ -1677,21 +1660,19 @@ impl Compiler {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
                 self.compile_expr(value, dst)?;
-                if !prop.starts_with('#')
+                if !property.starts_with('#')
                     && matches!(value, Expr::Function(f) if f.name.is_none())
                     && let Some(proto) = self.finished.last_mut()
                     && proto.display_name.is_none()
                 {
                     let disp = match object.as_ref() {
-                        Expr::Ident(base) => Some(format!("{}.{prop}", self.names.resolve(*base))),
+                        Expr::Ident(base) => Some(format!("{base}.{property}")),
                         Expr::Member {
                             object: base,
                             property: p,
                             ..
-                        } if *p == crate::name::NameId::PROTOTYPE => match base.as_ref() {
-                            Expr::Ident(ctor) => {
-                                Some(format!("{}.{prop}", self.names.resolve(*ctor)))
-                            }
+                        } if p == "prototype" => match base.as_ref() {
+                            Expr::Ident(ctor) => Some(format!("{ctor}.{property}")),
                             _ => None,
                         },
                         _ => None,
@@ -1700,11 +1681,11 @@ impl Compiler {
                         proto.display_name = Some(d);
                     }
                 }
-                if prop.starts_with('#') {
+                if property.starts_with('#') {
                     self.cur_mut()?.record_offset(rec_off);
-                    self.emit_set_private(obj_reg, &prop, dst)?;
+                    self.emit_set_private(obj_reg, property, dst)?;
                 } else {
-                    let name_idx = self.cur_mut()?.add_string_const(&prop)?;
+                    let name_idx = self.cur_mut()?.add_string_const(property)?;
                     let ic_idx = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.record_offset(rec_off);
                     self.cur_mut()?.emit(OpCode::SetPropIc {
@@ -1842,7 +1823,7 @@ impl Compiler {
                         } => {
                             let obj_reg = self.alloc_temp()?;
                             self.compile_expr(object, obj_reg)?;
-                            Some((obj_reg, self.names.resolve(*property).to_owned()))
+                            Some((obj_reg, property.as_str()))
                         }
                         _ => None,
                     };
@@ -1907,9 +1888,9 @@ impl Compiler {
                     self.cur_mut()?.patch_jump(j_done, rest_done);
                     if let Some((obj_reg, property)) = pre_member {
                         if property.starts_with('#') {
-                            self.emit_set_private(obj_reg, &property, rest_reg)?;
+                            self.emit_set_private(obj_reg, property, rest_reg)?;
                         } else {
-                            let name_idx = self.cur_mut()?.add_string_const(&property)?;
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::SetPropIc {
                                 obj: obj_reg,
@@ -1978,7 +1959,7 @@ impl Compiler {
                         } => {
                             let obj_reg = self.alloc_temp()?;
                             self.compile_expr(object, obj_reg)?;
-                            Some((obj_reg, self.names.resolve(*property).to_owned()))
+                            Some((obj_reg, property.as_str()))
                         }
                         _ => None,
                     };
@@ -2030,18 +2011,18 @@ impl Compiler {
                     self.cur_mut()?.patch_jump(j_skip, step_end);
                     self.cur_mut()?.patch_jump(j_done, step_end);
                     if let Some(default) = default_opt {
-                        let inferred = if let Expr::Ident(id) = target_expr {
-                            Some(self.names.resolve(*id).to_owned())
+                        let inferred = if let Expr::Ident(name) = target_expr {
+                            Some(name.as_str())
                         } else {
                             None
                         };
-                        self.emit_default_if_undef_named(elem_reg, default, inferred.as_deref())?;
+                        self.emit_default_if_undef_named(elem_reg, default, inferred)?;
                     }
                     if let Some((obj_reg, property)) = pre_member {
                         if property.starts_with('#') {
-                            self.emit_set_private(obj_reg, &property, elem_reg)?;
+                            self.emit_set_private(obj_reg, property, elem_reg)?;
                         } else {
-                            let name_idx = self.cur_mut()?.add_string_const(&property)?;
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::SetPropIc {
                                 obj: obj_reg,
@@ -2333,12 +2314,12 @@ impl Compiler {
                         ..
                     } = value
                     {
-                        let inferred = if let Expr::Ident(id) = target.as_ref() {
-                            Some(self.names.resolve(*id).to_owned())
+                        let inferred = if let Expr::Ident(name) = target.as_ref() {
+                            Some(name.as_str())
                         } else {
                             None
                         };
-                        self.emit_default_if_undef_named(val_reg, default, inferred.as_deref())?;
+                        self.emit_default_if_undef_named(val_reg, default, inferred)?;
                         self.emit_write_target(target, val_reg)?;
                     } else {
                         self.emit_write_target(value, val_reg)?;
@@ -2491,55 +2472,52 @@ impl Compiler {
         // exactly once before reading, evaluating RHS, and writing back.
         match target {
             Expr::Call { .. } if !is_logical => return self.emit_call_assign_target(target),
-            Expr::Ident(id)
-                if let Some(max_depth) = self.with_check_depth(self.names.resolve(*id)) =>
-            {
-                let name = self.names.resolve(*id).to_owned();
+            Expr::Ident(name) if let Some(max_depth) = self.with_check_depth(name) => {
                 let saved_regs = self.cur()?.next_reg;
                 let hit_reg = self.alloc_temp()?;
                 let obj_reg = self.alloc_temp()?;
-                let name_idx = self.cur_mut()?.add_string_const(&name)?;
+                let name_idx = self.cur_mut()?.add_string_const(name)?;
                 self.emit_has_with(hit_reg, name_idx, obj_reg, max_depth)?;
                 let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: hit_reg,
                     target: 0,
                 });
                 if is_logical {
-                    self.emit_with_get(dst, obj_reg, name_idx, &name)?;
+                    self.emit_with_get(dst, obj_reg, name_idx, name)?;
                     if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
-                        self.compile_expr_named(value, dst, &name)?;
-                        self.emit_with_set(obj_reg, name_idx, dst, &name)?;
+                        self.compile_expr_named(value, dst, name)?;
+                        self.emit_with_set(obj_reg, name_idx, dst, name)?;
                         let end_hit = self.cur()?.code.len() as u32;
                         self.cur_mut()?.patch_jump(j_skip, end_hit);
                     }
                 } else {
                     let old = self.alloc_temp()?;
-                    self.emit_with_get(old, obj_reg, name_idx, &name)?;
+                    self.emit_with_get(old, obj_reg, name_idx, name)?;
                     let rhs = self.alloc_temp()?;
                     self.compile_expr(value, rhs)?;
                     let inst = Self::compound_assign_op(op, dst, old, rhs);
                     self.cur_mut()?.emit(inst);
-                    self.emit_with_set(obj_reg, name_idx, dst, &name)?;
+                    self.emit_with_set(obj_reg, name_idx, dst, name)?;
                 }
                 let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let miss_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_miss, miss_pc);
                 if is_logical {
-                    self.emit_read_ident_lexical(&name, dst)?;
+                    self.emit_read_ident_lexical(name, dst)?;
                     if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
-                        self.compile_expr_named(value, dst, &name)?;
-                        self.emit_assign_ident_lexical(&name, dst)?;
+                        self.compile_expr_named(value, dst, name)?;
+                        self.emit_assign_ident_lexical(name, dst)?;
                         let end_miss = self.cur()?.code.len() as u32;
                         self.cur_mut()?.patch_jump(j_skip, end_miss);
                     }
                 } else {
                     let old = self.alloc_temp()?;
-                    self.emit_read_ident_lexical(&name, old)?;
+                    self.emit_read_ident_lexical(name, old)?;
                     let rhs = self.alloc_temp()?;
                     self.compile_expr(value, rhs)?;
                     let inst = Self::compound_assign_op(op, dst, old, rhs);
                     self.cur_mut()?.emit(inst);
-                    self.emit_assign_ident_lexical(&name, dst)?;
+                    self.emit_assign_ident_lexical(name, dst)?;
                 }
                 let end_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_end, end_pc);
@@ -2552,7 +2530,6 @@ impl Compiler {
                 offset,
                 ..
             } => {
-                let prop = self.names.resolve(*property).to_owned();
                 let saved_regs = self.cur()?.next_reg;
                 if matches!(object.as_ref(), Expr::Super)
                     && let Some(super_ctx) = self.cur()?.super_ctx.clone()
@@ -2562,7 +2539,7 @@ impl Compiler {
                     let base_reg = self.alloc_temp()?;
                     self.emit_super_base(&super_ctx, base_reg)?;
                     let key_reg = self.alloc_temp()?;
-                    let name_idx = self.cur_mut()?.add_string_const(&prop)?;
+                    let name_idx = self.cur_mut()?.add_string_const(property)?;
                     self.cur_mut()?.emit(OpCode::LoadConst {
                         dst: key_reg,
                         idx: name_idx,
@@ -2593,13 +2570,13 @@ impl Compiler {
                 }
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
-                let is_private = prop.starts_with('#');
+                let is_private = property.starts_with('#');
                 if is_logical {
                     if is_private {
                         self.cur_mut()?.record_offset(*offset);
-                        self.emit_get_private(dst, obj_reg, &prop)?;
+                        self.emit_get_private(dst, obj_reg, property)?;
                     } else {
-                        let name_idx = self.cur_mut()?.add_string_const(&prop)?;
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
                         self.cur_mut()?.record_offset(*offset);
                         self.cur_mut()?.emit(OpCode::GetPropIc {
@@ -2613,9 +2590,9 @@ impl Compiler {
                         self.compile_expr(value, dst)?;
                         if is_private {
                             self.cur_mut()?.record_offset(*offset);
-                            self.emit_set_private(obj_reg, &prop, dst)?;
+                            self.emit_set_private(obj_reg, property, dst)?;
                         } else {
-                            let name_idx = self.cur_mut()?.add_string_const(&prop)?;
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.record_offset(*offset);
                             self.cur_mut()?.emit(OpCode::SetPropIc {
@@ -2637,9 +2614,9 @@ impl Compiler {
                     let old = self.alloc_temp()?;
                     if is_private {
                         self.cur_mut()?.record_offset(rec_off);
-                        self.emit_get_private(old, obj_reg, &prop)?;
+                        self.emit_get_private(old, obj_reg, property)?;
                     } else {
-                        let name_idx = self.cur_mut()?.add_string_const(&prop)?;
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
                         self.cur_mut()?.record_offset(rec_off);
                         self.cur_mut()?.emit(OpCode::GetPropIc {
@@ -2655,9 +2632,9 @@ impl Compiler {
                     self.cur_mut()?.emit(inst);
                     if is_private {
                         self.cur_mut()?.record_offset(rec_off);
-                        self.emit_set_private(obj_reg, &prop, dst)?;
+                        self.emit_set_private(obj_reg, property, dst)?;
                     } else {
-                        let name_idx = self.cur_mut()?.add_string_const(&prop)?;
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
                         self.cur_mut()?.record_offset(rec_off);
                         self.cur_mut()?.emit(OpCode::SetPropIc {
@@ -2779,9 +2756,8 @@ impl Compiler {
         if is_logical {
             self.compile_expr(target, dst)?;
             if let Some(j_skip) = self.emit_logical_assign_skip(op, dst)? {
-                if let Expr::Ident(id) = target {
-                    let name = self.names.resolve(*id).to_owned();
-                    self.compile_expr_named(value, dst, &name)?;
+                if let Expr::Ident(name) = target {
+                    self.compile_expr_named(value, dst, name)?;
                 } else {
                     self.compile_expr(value, dst)?;
                 }
@@ -2795,9 +2771,9 @@ impl Compiler {
         // Special-case `x += 1` on local variable to emit peephole-friendly `LoadSmi 1; Add`.
         if op == AssignOp::Add
             && self.cur()?.with_depth() == 0
-            && let (Expr::Ident(id), Expr::Number(n)) = (target, value)
+            && let (Expr::Ident(name), Expr::Number(n)) = (target, value)
             && *n == 1.0
-            && let Some((reg, is_const)) = self.resolve_local_at_id(self.funcs.len() - 1, *id)
+            && let Some((reg, is_const)) = self.resolve_local_at(self.funcs.len() - 1, name)
             && !is_const
             && !self.is_local_tdz(self.funcs.len() - 1, reg)
             && !self.is_local_runtime_tdz(self.funcs.len() - 1, reg)
@@ -3029,10 +3005,7 @@ impl Compiler {
 
     fn emit_write_target(&mut self, target: &Expr, val_reg: u16) -> EcmaResult<()> {
         match target {
-            Expr::Ident(id) => {
-                let name = self.names.resolve(*id).to_owned();
-                self.emit_assign_ident(&name, val_reg)
-            }
+            Expr::Ident(name) => self.emit_assign_ident(name, val_reg),
             Expr::Member {
                 object,
                 property,
@@ -3041,12 +3014,11 @@ impl Compiler {
             } => {
                 let obj_reg = self.alloc_temp()?;
                 self.compile_expr(object, obj_reg)?;
-                let prop = self.names.resolve(*property).to_owned();
-                if prop.starts_with('#') {
+                if property.starts_with('#') {
                     self.cur_mut()?.record_offset(*offset);
-                    return self.emit_set_private(obj_reg, &prop, val_reg);
+                    return self.emit_set_private(obj_reg, property, val_reg);
                 }
-                let name_idx = self.cur_mut()?.add_string_const(&prop)?;
+                let name_idx = self.cur_mut()?.add_string_const(property)?;
                 let ic_idx = self.cur_mut()?.add_ic()?;
                 self.cur_mut()?.record_offset(*offset);
                 self.cur_mut()?.emit(OpCode::SetPropIc {
@@ -3081,59 +3053,6 @@ impl Compiler {
         }
     }
 
-    #[inline]
-    fn compile_member_id(
-        &mut self,
-        object: &Expr,
-        property: crate::name::NameId,
-        optional: bool,
-        offset: u32,
-        dst: u16,
-    ) -> EcmaResult<()> {
-        if !optional
-            && property == crate::name::NameId::LENGTH
-            && matches!(object, Expr::Ident(id) if *id == crate::name::NameId::ARGUMENTS)
-            && self.cur()?.unescaped_arguments
-        {
-            self.cur_mut()?.emit(OpCode::GetArgCount { dst });
-            return Ok(());
-        }
-        if matches!(object, Expr::Super) || self.names.resolve(property).starts_with('#') {
-            let prop = self.names.resolve(property).to_owned();
-            return self.compile_member(object, &prop, optional, offset, dst);
-        }
-        let saved_regs = self.cur()?.next_reg;
-        let obj_reg = self.alloc_temp()?;
-        self.compile_expr(object, obj_reg)?;
-        let j_null = if optional {
-            Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
-                val: obj_reg,
-                target: 0,
-            }))
-        } else {
-            None
-        };
-        self.cur_mut()?.record_offset(offset);
-        let name_idx = self.add_string_const_id(property)?;
-        let ic_idx = self.cur_mut()?.add_ic()?;
-        self.cur_mut()?.emit(OpCode::GetPropIc {
-            dst,
-            obj: obj_reg,
-            name_idx,
-            ic_idx,
-        });
-        if let Some(j) = j_null {
-            let j_end = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
-            let null_target = self.cur()?.code.len() as u32;
-            self.cur_mut()?.patch_jump(j, null_target);
-            self.cur_mut()?.emit(OpCode::LoadUndef { dst });
-            let end = self.cur()?.code.len() as u32;
-            self.cur_mut()?.patch_jump(j_end, end);
-        }
-        self.cur_mut()?.restore_regs(saved_regs);
-        Ok(())
-    }
-
     fn compile_member(
         &mut self,
         object: &Expr,
@@ -3144,7 +3063,7 @@ impl Compiler {
     ) -> EcmaResult<()> {
         if !optional
             && property == "length"
-            && matches!(object, Expr::Ident(id) if *id == crate::name::NameId::ARGUMENTS)
+            && matches!(object, Expr::Ident(n) if n == "arguments")
             && self.cur()?.unescaped_arguments
         {
             self.cur_mut()?.emit(OpCode::GetArgCount { dst });
@@ -3216,7 +3135,7 @@ impl Compiler {
         dst: u16,
     ) -> EcmaResult<()> {
         if !optional
-            && matches!(object, Expr::Ident(id) if *id == crate::name::NameId::ARGUMENTS)
+            && matches!(object, Expr::Ident(n) if n == "arguments")
             && self.cur()?.unescaped_arguments
         {
             let saved_regs = self.cur()?.next_reg;
@@ -3352,8 +3271,8 @@ impl Compiler {
                 CallArg::Value(this_arg),
                 CallArg::Value(second_arg),
             ) = (callee, &args[0], &args[1])
-            && self.names.resolve(*property) == "apply"
-            && matches!(second_arg, Expr::Ident(id) if *id == crate::name::NameId::ARGUMENTS)
+            && property == "apply"
+            && matches!(second_arg, Expr::Ident(n) if n == "arguments")
         {
             let saved_regs = self.cur()?.next_reg;
             let callee_reg = self.alloc_temp()?;
@@ -3373,8 +3292,7 @@ impl Compiler {
         }
         let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
         if self.cur()?.unescaped_arguments
-            && let Some(extra) =
-                super::scope::match_slice_call_arguments(callee, args, optional, &self.names)
+            && let Some(extra) = super::scope::match_slice_call_arguments(callee, args, optional)
             && extra.iter().all(|a| match a {
                 CallArg::Value(Expr::Number(_) | Expr::String(_) | Expr::Bool(_) | Expr::Null) => {
                     true
@@ -3416,28 +3334,25 @@ impl Compiler {
             && matches!(
                 &args[0],
                 CallArg::Spread(Expr::Ident(r))
-                    if self.cur()?.rest_forward_param.as_deref() == Some(self.names.resolve(*r))
+                    if self.cur()?.rest_forward_param.as_deref() == Some(r.as_str())
             );
         match callee {
-            Expr::Ident(id)
-                if let Some(max_depth) = self.with_check_depth(self.names.resolve(*id)) =>
-            {
-                let name = self.names.resolve(*id).to_owned();
+            Expr::Ident(name) if let Some(max_depth) = self.with_check_depth(name) => {
                 let hit_reg = self.alloc_temp()?;
                 let this_reg = self.alloc_temp()?;
                 let fn_reg = self.alloc_temp()?;
-                let name_idx = self.cur_mut()?.add_string_const(&name)?;
+                let name_idx = self.cur_mut()?.add_string_const(name)?;
                 self.emit_has_with(hit_reg, name_idx, this_reg, max_depth)?;
                 let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                     cond: hit_reg,
                     target: 0,
                 });
-                self.emit_with_get(fn_reg, this_reg, name_idx, &name)?;
+                self.emit_with_get(fn_reg, this_reg, name_idx, name)?;
                 self.emit_with_call_this(hit_reg, this_reg)?;
                 let j_resolved = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
                 let miss_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_miss, miss_pc);
-                self.emit_read_ident_lexical(&name, fn_reg)?;
+                self.emit_read_ident_lexical(name, fn_reg)?;
                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
                 let resolved_pc = self.cur()?.code.len() as u32;
                 self.cur_mut()?.patch_jump(j_resolved, resolved_pc);
@@ -3538,8 +3453,7 @@ impl Compiler {
                 if let Some(super_ctx) = self.cur()?.super_ctx.clone() {
                     let is_default_forward = matches!(
                         args,
-                        [CallArg::Spread(Expr::Ident(id))]
-                            if self.names.resolve(*id) == "\0ecmar_super_args"
+                        [CallArg::Spread(Expr::Ident(name))] if name == "\0ecmar_super_args"
                     );
                     let super_pc;
                     if is_default_forward {
@@ -3849,7 +3763,6 @@ impl Compiler {
                 offset: mem_offset,
                 ..
             } => {
-                let property = self.names.resolve(*property).to_owned();
                 let this_reg = self.alloc_temp()?;
                 let super_static_home = if matches!(object.as_ref(), Expr::Super)
                     && !property.starts_with('#')
@@ -3866,7 +3779,7 @@ impl Compiler {
                 };
                 let (j_null, fn_reg) = if let Some(home_reg) = super_static_home {
                     let fn_reg = self.alloc_temp()?;
-                    let key_idx = self.cur_mut()?.add_string_const(&property)?;
+                    let key_idx = self.cur_mut()?.add_string_const(property)?;
                     let ic_idx = self.cur_mut()?.add_ic()?;
                     self.cur_mut()?.record_offset(*mem_offset);
                     self.cur_mut()?.emit(OpCode::GetSuperPropIc {
@@ -3900,9 +3813,9 @@ impl Compiler {
                     let fn_reg = self.alloc_temp()?;
                     self.cur_mut()?.record_offset(*mem_offset);
                     if property.starts_with('#') {
-                        self.emit_get_private(fn_reg, lookup_reg, &property)?;
+                        self.emit_get_private(fn_reg, lookup_reg, property)?;
                     } else {
-                        let name_idx = self.cur_mut()?.add_string_const(&property)?;
+                        let name_idx = self.cur_mut()?.add_string_const(property)?;
                         let ic_idx = self.cur_mut()?.add_ic()?;
                         self.cur_mut()?.emit(OpCode::GetPropIc {
                             dst: fn_reg,
@@ -3999,11 +3912,10 @@ impl Compiler {
                             }));
                         }
                         self.cur_mut()?.record_offset(*mem_offset);
-                        let property = self.names.resolve(*property).to_owned();
                         if property.starts_with('#') {
-                            self.emit_get_private(fn_reg, this_reg, &property)?;
+                            self.emit_get_private(fn_reg, this_reg, property)?;
                         } else {
-                            let name_idx = self.cur_mut()?.add_string_const(&property)?;
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::GetPropIc {
                                 dst: fn_reg,
@@ -4074,7 +3986,7 @@ impl Compiler {
             && matches!(
                 &args[0],
                 CallArg::Spread(Expr::Ident(r))
-                    if self.cur()?.rest_forward_param.as_deref() == Some(self.names.resolve(*r))
+                    if self.cur()?.rest_forward_param.as_deref() == Some(r.as_str())
             );
         let fn_reg = self.alloc_temp()?;
         self.compile_expr(callee, fn_reg)?;
@@ -4086,8 +3998,7 @@ impl Compiler {
         } else {
             None
         };
-        let is_direct_eval =
-            !optional && matches!(callee, Expr::Ident(id) if *id == crate::name::NameId::EVAL);
+        let is_direct_eval = !optional && matches!(callee, Expr::Ident(name) if name == "eval");
         if is_rest_forward && !is_direct_eval {
             let this_reg = self.alloc_temp()?;
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
@@ -4278,7 +4189,7 @@ impl Compiler {
                         }));
                     }
                     let key_reg = self.alloc_temp()?;
-                    let key_idx = self.add_string_const_id(*property)?;
+                    let key_idx = self.cur_mut()?.add_string_const(property)?;
                     self.cur_mut()?.emit(OpCode::LoadConst {
                         dst: key_reg,
                         idx: key_idx,
@@ -4389,7 +4300,7 @@ impl Compiler {
                                 let fn_reg = self.alloc_temp()?;
                                 self.emit_super_base(&super_ctx, base_reg)?;
                                 self.emit_load_this(this_reg)?;
-                                let name_idx = self.add_string_const_id(*property)?;
+                                let name_idx = self.cur_mut()?.add_string_const(property)?;
                                 let ic_idx = self.cur_mut()?.add_ic()?;
                                 self.cur_mut()?.record_offset(*offset);
                                 self.cur_mut()?.emit(OpCode::GetPropIc {
@@ -4413,8 +4324,7 @@ impl Compiler {
                         }
                         i = 2;
                     } else {
-                        let prop = self.names.resolve(*property).to_owned();
-                        self.compile_member(base, &prop, false, *offset, cur_reg)?;
+                        self.compile_member(base, property, false, *offset, cur_reg)?;
                         i = 1;
                     }
                 }
@@ -4496,11 +4406,10 @@ impl Compiler {
                             }));
                         }
                         self.cur_mut()?.record_offset(*mem_offset);
-                        let property = self.names.resolve(*property).to_owned();
                         if property.starts_with('#') {
-                            self.emit_get_private(fn_reg, this_reg, &property)?;
+                            self.emit_get_private(fn_reg, this_reg, property)?;
                         } else {
-                            let name_idx = self.cur_mut()?.add_string_const(&property)?;
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::GetPropIc {
                                 dst: fn_reg,
@@ -4542,8 +4451,8 @@ impl Compiler {
                 self.cur_mut()?.restore_regs(link_regs);
                 self.compile_expr(base, cur_reg)?;
             }
-        } else if let Expr::Ident(id) = base
-            && let Some(max_depth) = self.with_check_depth(self.names.resolve(*id))
+        } else if let Expr::Ident(name) = base
+            && let Some(max_depth) = self.with_check_depth(name)
             && let Some(Expr::Call {
                 args,
                 optional,
@@ -4551,23 +4460,22 @@ impl Compiler {
                 ..
             }) = links.first()
         {
-            let name = self.names.resolve(*id).to_owned();
             let link_regs = self.cur()?.next_reg;
             let hit_reg = self.alloc_temp()?;
             let this_reg = self.alloc_temp()?;
             let fn_reg = self.alloc_temp()?;
-            let name_idx = self.cur_mut()?.add_string_const(&name)?;
+            let name_idx = self.cur_mut()?.add_string_const(name)?;
             self.emit_has_with(hit_reg, name_idx, this_reg, max_depth)?;
             let j_miss = self.cur_mut()?.emit(OpCode::JumpIfFalse {
                 cond: hit_reg,
                 target: 0,
             });
-            self.emit_with_get(fn_reg, this_reg, name_idx, &name)?;
+            self.emit_with_get(fn_reg, this_reg, name_idx, name)?;
             self.emit_with_call_this(hit_reg, this_reg)?;
             let j_resolved = self.cur_mut()?.emit(OpCode::Jump { target: 0 });
             let miss_pc = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_miss, miss_pc);
-            self.emit_read_ident_lexical(&name, fn_reg)?;
+            self.emit_read_ident_lexical(name, fn_reg)?;
             self.cur_mut()?.emit(OpCode::LoadUndef { dst: this_reg });
             let resolved_pc = self.cur()?.code.len() as u32;
             self.cur_mut()?.patch_jump(j_resolved, resolved_pc);
@@ -4666,12 +4574,11 @@ impl Compiler {
                         ..
                     }) = links.get(i + 1)
                     {
-                        let property = self.names.resolve(*property).to_owned();
                         let fn_reg = self.alloc_temp()?;
                         if property.starts_with('#') {
-                            self.emit_get_private(fn_reg, cur_reg, &property)?;
+                            self.emit_get_private(fn_reg, cur_reg, property)?;
                         } else {
-                            let name_idx = self.cur_mut()?.add_string_const(&property)?;
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::GetPropIc {
                                 dst: fn_reg,
@@ -4689,11 +4596,10 @@ impl Compiler {
                         self.emit_call_method_with_args(cur_reg, cur_reg, fn_reg, args)?;
                         i += 2;
                     } else {
-                        let property = self.names.resolve(*property).to_owned();
                         if property.starts_with('#') {
-                            self.emit_get_private(cur_reg, cur_reg, &property)?;
+                            self.emit_get_private(cur_reg, cur_reg, property)?;
                         } else {
-                            let name_idx = self.cur_mut()?.add_string_const(&property)?;
+                            let name_idx = self.cur_mut()?.add_string_const(property)?;
                             let ic_idx = self.cur_mut()?.add_ic()?;
                             self.cur_mut()?.emit(OpCode::GetPropIc {
                                 dst: cur_reg,

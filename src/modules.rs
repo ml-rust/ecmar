@@ -3970,7 +3970,7 @@ fn collect_module_static_meta(program: &Program) -> ModuleStaticMeta {
             Stmt::Export(exp) => match exp.as_ref() {
                 ExportDecl::Decl(inner) => {
                     decl_exports.clear();
-                    collect_decl_exports(inner, &program.names, &mut decl_exports);
+                    collect_decl_exports(inner, &mut decl_exports);
                     for (local, exported) in decl_exports.drain() {
                         meta.local_exports.push((exported.clone(), local.clone()));
                         meta.exported_bindings.insert(local, exported);
@@ -3979,11 +3979,10 @@ fn collect_module_static_meta(program: &Program) -> ModuleStaticMeta {
                 ExportDecl::Default(expr) => {
                     let local = match &**expr {
                         crate::ast::Expr::Function(f) => {
-                            if let Some(id) = f.name {
-                                let name = program.names.resolve(id).to_owned();
+                            if let Some(name) = &f.name {
                                 meta.exported_bindings
                                     .insert(name.clone(), "default".into());
-                                name
+                                name.clone()
                             } else {
                                 "*default*".into()
                             }
@@ -4049,22 +4048,17 @@ fn collect_module_static_meta(program: &Program) -> ModuleStaticMeta {
     meta
 }
 
-fn collect_decl_exports(
-    stmt: &Stmt,
-    names: &crate::name::NameTable,
-    out: &mut HashMap<String, String>,
-) {
+fn collect_decl_exports(stmt: &Stmt, out: &mut HashMap<String, String>) {
     match stmt {
-        Stmt::VarDecl { pattern, .. } => collect_pattern_names(pattern, names, out),
+        Stmt::VarDecl { pattern, .. } => collect_pattern_names(pattern, out),
         Stmt::Block(stmts) | Stmt::VarDeclList(stmts) => {
             for s in stmts {
-                collect_decl_exports(s, names, out);
+                collect_decl_exports(s, out);
             }
         }
         Stmt::Function(f) => {
-            if let Some(id) = f.name {
-                let name = names.resolve(id).to_owned();
-                out.insert(name.clone(), name);
+            if let Some(name) = &f.name {
+                out.insert(name.clone(), name.clone());
             }
         }
         Stmt::Class(c) => {
@@ -4149,20 +4143,15 @@ fn make_data_desc_obj(
     Ok(JsValue::from_handle(obj))
 }
 
-fn collect_pattern_names(
-    pattern: &crate::ast::Pattern,
-    names: &crate::name::NameTable,
-    out: &mut HashMap<String, String>,
-) {
+fn collect_pattern_names(pattern: &crate::ast::Pattern, out: &mut HashMap<String, String>) {
     match pattern {
-        crate::ast::Pattern::Ident(id) => {
-            let name = names.resolve(*id).to_owned();
-            out.insert(name.clone(), name);
+        crate::ast::Pattern::Ident(name) => {
+            out.insert(name.clone(), name.clone());
         }
         crate::ast::Pattern::Array(elems) => {
             for elem in elems {
                 if let Some(pat) = &elem.pattern {
-                    collect_pattern_names(pat, names, out);
+                    collect_pattern_names(pat, out);
                 }
             }
         }
@@ -4170,11 +4159,10 @@ fn collect_pattern_names(
             for prop in props {
                 match prop {
                     crate::ast::ObjectPatProp::Key { pattern, .. } => {
-                        collect_pattern_names(pattern, names, out);
+                        collect_pattern_names(pattern, out);
                     }
-                    crate::ast::ObjectPatProp::Rest(id) => {
-                        let name = names.resolve(*id).to_owned();
-                        out.insert(name.clone(), name);
+                    crate::ast::ObjectPatProp::Rest(name) => {
+                        out.insert(name.clone(), name.clone());
                     }
                 }
             }
