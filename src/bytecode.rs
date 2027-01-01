@@ -1220,9 +1220,72 @@ pub(crate) const PRIVATE_SELECT_PREFIX: &str = "\0use:";
 /// The name ends with `\0` and the accessed private name as written.
 pub(crate) const PRIVATE_REQUIRE_PREFIX: &str = "\0req:";
 
+/// Prefix on a `ThrowTypeError` constant for a failed non-derived private brand check.
+pub(crate) const PRIVATE_ERR_PREFIX: &str = "\0priv:";
+
+/// Returns the source-level private name without internal `\0<class_id>` / `\0<parked>` suffixes.
+pub(crate) fn display_private_name(raw: &str) -> &str {
+    raw.split('\0').next().unwrap_or(raw)
+}
+
+/// Formats a V8-compatible `TypeError` message for a failed private member access.
+///
+/// `spec` starts with a single-byte kind tag followed by the display name (field `#f` or class name):
+/// - `'r'`: private field read
+/// - `'w'`: private field write
+/// - `'m'`: instance private method/accessor brand check
+/// - `'s'`: static private method/accessor brand check
+pub(crate) fn format_private_access_error(
+    spec: &str,
+    obj_is_null: bool,
+    obj_is_undefined: bool,
+) -> String {
+    let mut chars = spec.chars();
+    let Some(kind) = chars.next() else {
+        return wrong_private_receiver("");
+    };
+    let name = display_private_name(chars.as_str());
+    match kind {
+        'r' => {
+            if obj_is_null {
+                format!("Cannot read properties of null (reading '{name}')")
+            } else if obj_is_undefined {
+                format!("Cannot read properties of undefined (reading '{name}')")
+            } else {
+                format!(
+                    "Cannot read private member {name} from an object whose class did not declare it"
+                )
+            }
+        }
+        'w' => {
+            if obj_is_null {
+                format!("Cannot set properties of null (setting '{name}')")
+            } else if obj_is_undefined {
+                format!("Cannot set properties of undefined (setting '{name}')")
+            } else {
+                format!(
+                    "Cannot write private member {name} to an object whose class did not declare it"
+                )
+            }
+        }
+        'm' => {
+            if obj_is_null {
+                format!("Cannot read properties of null (reading '{name}')")
+            } else if obj_is_undefined {
+                format!("Cannot read properties of undefined (reading '{name}')")
+            } else {
+                format!("Receiver must be an instance of class {name}")
+            }
+        }
+        's' => format!("Receiver must be class {name}"),
+        _ => wrong_private_receiver(spec),
+    }
+}
+
 /// Message of the `TypeError` for access to private member `name` of another class.
 pub(crate) fn wrong_private_receiver(name: &str) -> String {
-    format!("Cannot access private member '{name}' on an object whose class did not declare it")
+    let name = display_private_name(name);
+    format!("Cannot read private member {name} from an object whose class did not declare it")
 }
 
 /// Private name visible to direct `eval`.

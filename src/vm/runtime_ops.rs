@@ -4,6 +4,7 @@
 //! them reads or writes a register or needs a call frame of its own.
 
 use super::state::{TryHandler, Vm};
+use crate::bytecode::OpCode;
 use crate::error::{EcmaError, EcmaResult};
 use crate::value::{Handle, HeapKind, JsValue};
 
@@ -761,9 +762,20 @@ impl Vm {
         ic_idx: u16,
     ) -> EcmaResult<JsValue> {
         if !Self::is_js_object(obj) {
-            return Err(EcmaError::TypeError(
-                "Cannot use 'in' operator to search for a private member in a non-object".into(),
-            ));
+            let key = self.const_private_key(proto_id, name_idx);
+            let display = if self.shapes.key_name(key).starts_with("\0brand_") {
+                self.find_has_private_display_name(proto_id)
+            } else {
+                None
+            };
+            let key_name = self.shapes.key_name(key);
+            let display = display
+                .as_deref()
+                .unwrap_or_else(|| crate::bytecode::display_private_name(&key_name));
+            let target_s = self.format_value(obj);
+            return Err(EcmaError::TypeError(format!(
+                "Cannot use 'in' operator to search for '{display}' in {target_s}"
+            )));
         }
         let shape = self
             .private_bag_peek(obj)
@@ -804,6 +816,23 @@ impl Vm {
             }
         }
         Ok(JsValue::from_bool(has))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_has_private_display_name(&self, proto_id: u32) -> Option<String> {
+        let frame = self.frames.last()?;
+        let proto = self.protos.get(proto_id as usize)?;
+        let jump_pc = frame.ip;
+        let OpCode::JumpIfFalse { target, .. } = proto.code.get(jump_pc)? else {
+            return None;
+        };
+        let end_pc = (*target as usize).checked_sub(1)?;
+        let OpCode::HasPrivate { name_idx, .. } = proto.code.get(end_pc)? else {
+            return None;
+        };
+        let raw = self.read_const_str_arc(proto_id, *name_idx)?;
+        Some(crate::bytecode::display_private_name(&raw).to_owned())
     }
 }
 

@@ -3665,7 +3665,7 @@ impl Vm {
                     };
                     if !has_own && !self.heap.is_extensible(handle) {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot define property '{name}': object is not extensible"
+                            "Cannot define property {name}, object is not extensible"
                         )));
                     }
                     self.heap.update_array_elems(handle, |a| {

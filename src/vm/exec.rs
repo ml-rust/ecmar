@@ -725,6 +725,26 @@ impl Vm {
         if raw.starts_with("Assignment to constant variable") {
             return EcmaError::TypeError("Assignment to constant variable.".into());
         }
+        if let Some(spec) = raw.strip_prefix(crate::bytecode::PRIVATE_ERR_PREFIX) {
+            let (is_null, is_undef) = if let Some(proto) = self.protos.get(proto_id as usize)
+                && let Some(frame) = self.frames.get(frame_idx)
+                && let err_ip = frame.ip.saturating_sub(1)
+                && let start = err_ip.saturating_sub(8)
+                && let Some(obj) = proto.code.get(start..err_ip).and_then(|slice| {
+                    slice.iter().rev().find_map(|op| match op {
+                        OpCode::GetPrivate { obj, .. } => Some(*obj),
+                        _ => None,
+                    })
+                }) {
+                let v = self.read_reg(frame_idx, obj);
+                (v.is_null(), v.is_undefined())
+            } else {
+                (false, false)
+            };
+            return EcmaError::TypeError(crate::bytecode::format_private_access_error(
+                spec, is_null, is_undef,
+            ));
+        }
         if raw == "Cannot destructure null or undefined"
             && let Some(proto) = self.protos.get(proto_id as usize)
             && let Some(frame) = self.frames.get(frame_idx)
@@ -6812,6 +6832,9 @@ fn scan_member_receiver_start(bytes: &[u8], dot_pos: usize) -> usize {
             b'.' | b'?' => {
                 i -= 1;
             }
+            b'#' if i >= 2 && bytes.get(i - 2) == Some(&b'.') => {
+                i -= 1;
+            }
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' => {
                 i -= 1;
             }
@@ -6989,7 +7012,14 @@ fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
         let end = offset + i;
         let raw_start = if let Some(prefix) = src.get(..abs_start) {
             let trimmed_end = skip_ws_and_comments_back(prefix.as_bytes(), prefix.len());
-            if let Some(dot_pos) = trimmed_end.checked_sub(1)
+            let after_hash = if let Some(hash_pos) = trimmed_end.checked_sub(1)
+                && prefix.as_bytes().get(hash_pos) == Some(&b'#')
+            {
+                hash_pos
+            } else {
+                trimmed_end
+            };
+            if let Some(dot_pos) = after_hash.checked_sub(1)
                 && prefix.as_bytes().get(dot_pos) == Some(&b'.')
             {
                 scan_member_receiver_start(prefix.as_bytes(), dot_pos)
@@ -7024,7 +7054,68 @@ fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
         raw.to_owned()
     };
     let elided = elide_inner_call_args(&normalized);
-    Some(normalize_bracket_ident_access(&elided))
+    Some(normalize_private_member_expr(
+        &normalize_bracket_ident_access(&elided),
+    ))
+}
+
+/// Rewrites `.#ident` outside string literals to `[#ident]` to match V8's TypeError
+/// callee/constructor formatting (e.g. `o.#f` -> `o[#f]`).
+fn normalize_private_member_expr(expr: &str) -> String {
+    if !expr.contains(".#") {
+        return expr.to_owned();
+    }
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len() + 2);
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if let Some(q) = quote {
+            out.push(char::from(b));
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(char::from(b));
+            i += 1;
+            continue;
+        }
+        if b == b'.' && bytes.get(i + 1) == Some(&b'#') {
+            let mut j = i + 2;
+            while let Some(&cb) = bytes.get(j) {
+                if cb.is_ascii_alphanumeric() || matches!(cb, b'_' | b'$') {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j > i + 2 {
+                out.push('[');
+                if let Some(seg) = expr.get(i + 1..j) {
+                    out.push_str(seg);
+                }
+                out.push(']');
+                i = j;
+                continue;
+            }
+        }
+        if let Some(ch) = expr.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// Rewrites `['ident']` and `["ident"]` where `ident` matches `[A-Za-z_$][A-Za-z0-9_$]*`
@@ -7164,7 +7255,7 @@ fn extract_new_target_expr(src: &str, offset: usize) -> Option<String> {
     if raw.is_empty() {
         None
     } else {
-        Some(raw.to_owned())
+        Some(normalize_private_member_expr(raw))
     }
 }
 

@@ -7062,7 +7062,7 @@ impl Heap {
         };
         if !force && existing_slot.is_none() && (frozen || !self.is_extensible(handle)) {
             return Err(EcmaError::TypeError(format!(
-                "Cannot define property '{}': object is not extensible",
+                "Cannot define property {}, object is not extensible",
                 shapes.key_name(key)
             )));
         }
@@ -7749,7 +7749,7 @@ impl Heap {
         if !self.is_object_cell(cell) {
             return Err(EcmaError::TypeError(format!(
                 "Cannot initialize private member '{}' on non-object",
-                shapes.key_name(key)
+                crate::bytecode::display_private_name(&shapes.key_name(key))
             )));
         }
         let stored_val = if attrs.is_accessor() {
@@ -7777,8 +7777,8 @@ impl Heap {
         };
         if existing.is_some() && !attrs.is_accessor() {
             return Err(EcmaError::TypeError(format!(
-                "Cannot initialize private field '{}' twice on the same object",
-                shapes.key_name(key)
+                "Cannot initialize {} twice on the same object",
+                crate::bytecode::display_private_name(&shapes.key_name(key))
             )));
         }
         let desc = private_dict_desc(attrs, pair);
@@ -7914,8 +7914,8 @@ impl Heap {
             Some(PrivateEntry::Accessor { get: None, set }) => set,
             Some(_) => {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot initialize private member '{}' twice on the same object",
-                    shapes.key_name(key)
+                    "Cannot initialize {} twice on the same object",
+                    crate::bytecode::display_private_name(&shapes.key_name(key))
                 )));
             }
             None => None,
@@ -7946,8 +7946,8 @@ impl Heap {
             Some(PrivateEntry::Accessor { get, set: None }) => get,
             Some(_) => {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot initialize private member '{}' twice on the same object",
-                    shapes.key_name(key)
+                    "Cannot initialize {} twice on the same object",
+                    crate::bytecode::display_private_name(&shapes.key_name(key))
                 )));
             }
             None => None,

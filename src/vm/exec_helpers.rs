@@ -10,7 +10,7 @@ use crate::atom::PropertyKey;
 use crate::builtins::object_math::is_object_like_handle;
 use crate::bytecode::{
     DERIVED_BRAND_PREFIX, OpCode, PRIVATE_CLAIM_PREFIX, PRIVATE_REQUIRE_PREFIX,
-    PRIVATE_SELECT_PREFIX, wrong_private_receiver,
+    PRIVATE_SELECT_PREFIX, display_private_name, format_private_access_error,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::heap::{
@@ -518,17 +518,21 @@ impl Vm {
                 .switch_private_evaluation(obj, slot, val, false)
                 .map(|_| ());
         }
-        if let Some((slot, display)) = name
+        if let Some((slot, spec)) = name
             .strip_prefix(PRIVATE_REQUIRE_PREFIX)
             .and_then(|k| k.rsplit_once('\0'))
         {
             return if self.switch_private_evaluation(obj, slot, val, false)? {
                 Ok(())
             } else {
-                Err(EcmaError::TypeError(wrong_private_receiver(display)))
+                Err(EcmaError::TypeError(format_private_access_error(
+                    spec,
+                    obj.is_null(),
+                    obj.is_undefined(),
+                )))
             };
         }
-        let (kind, display) = if let Some(k) = name.strip_prefix("\0get:") {
+        let (kind, rest) = if let Some(k) = name.strip_prefix("\0get:") {
             (1u8, k)
         } else if let Some(k) = name.strip_prefix("\0set:") {
             (2u8, k)
@@ -537,12 +541,17 @@ impl Vm {
         } else {
             (0u8, name)
         };
+        let (slot_name, class_name) = match rest.split_once('\x01') {
+            Some((s, cn)) => (s, Some(cn)),
+            None => (rest, None),
+        };
+        let display = display_private_name(slot_name);
         let Some(bag) = self.private_bag_handle(obj, true)? else {
             return Err(EcmaError::TypeError(format!(
                 "Cannot initialize private member '{display}' on non-object"
             )));
         };
-        let key = self.shapes.atoms.private_key(display);
+        let key = self.shapes.atoms.private_key(slot_name);
         if !self.heap.is_extensible(bag) {
             let is_existing_accessor = (kind == 1 || kind == 2)
                 && matches!(
@@ -555,7 +564,7 @@ impl Vm {
                 )));
             }
         }
-        match kind {
+        let res = match kind {
             1 => self
                 .heap
                 .init_private_getter(bag, key, val, &mut self.shapes),
@@ -566,7 +575,17 @@ impl Vm {
                 .heap
                 .init_private_method(bag, key, val, &mut self.shapes),
             _ => self.heap.init_private(bag, key, val, &mut self.shapes),
+        };
+        if res.is_err()
+            && kind != 0
+            && self.heap.get_private(bag, key, &self.shapes).is_some()
+            && let Some(cn) = class_name
+        {
+            return Err(EcmaError::TypeError(format!(
+                "Cannot initialize private methods of class {cn} twice on the same object"
+            )));
         }
+        res
     }
 
     /// Makes the private members that class evaluation `brand` installed on `obj` current.
@@ -695,10 +714,21 @@ impl Vm {
         }
         let entry = bag.and_then(|b| self.heap.get_private(b, key, &self.shapes));
         let Some(entry) = entry else {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot read private member '{}' from an object whose class did not declare it",
-                self.shapes.key_name(key)
-            )));
+            let raw = self.shapes.key_name(key);
+            if raw.starts_with("\0brand_") {
+                return Ok(JsValue::undefined());
+            }
+            let display = display_private_name(&raw);
+            let msg = if obj.is_null() {
+                format!("Cannot read properties of null (reading '{display}')")
+            } else if obj.is_undefined() {
+                format!("Cannot read properties of undefined (reading '{display}')")
+            } else {
+                format!(
+                    "Cannot read private member {display} from an object whose class did not declare it"
+                )
+            };
+            return Err(EcmaError::TypeError(msg));
         };
         match entry {
             PrivateEntry::Field(v) => Ok(v),
@@ -773,8 +803,8 @@ impl Vm {
                 self.call_value(g, obj, &[])
             }
             PrivateEntry::Accessor { get: None, .. } => Err(EcmaError::TypeError(format!(
-                "Private accessor '{}' has no getter",
-                self.shapes.key_name(key)
+                "'{}' was defined without a getter",
+                display_private_name(&self.shapes.key_name(key))
             ))),
         }
     }
@@ -886,10 +916,18 @@ impl Vm {
         }
         let entry = bag.and_then(|b| self.heap.get_private(b, key, &self.shapes));
         let Some(entry) = entry else {
-            return Err(EcmaError::TypeError(format!(
-                "Cannot write private member '{}' to an object whose class did not declare it",
-                self.shapes.key_name(key)
-            )));
+            let key_name = self.shapes.key_name(key);
+            let display = display_private_name(&key_name);
+            let msg = if obj.is_null() {
+                format!("Cannot set properties of null (setting '{display}')")
+            } else if obj.is_undefined() {
+                format!("Cannot set properties of undefined (setting '{display}')")
+            } else {
+                format!(
+                    "Cannot write private member {display} to an object whose class did not declare it"
+                )
+            };
+            return Err(EcmaError::TypeError(msg));
         };
         match entry {
             PrivateEntry::Field(_) => {
@@ -899,8 +937,8 @@ impl Vm {
                 Ok(())
             }
             PrivateEntry::Method(_) => Err(EcmaError::TypeError(format!(
-                "Cannot assign to private method '{}'",
-                self.shapes.key_name(key)
+                "Private method '{}' is not writable",
+                display_private_name(&self.shapes.key_name(key))
             ))),
             PrivateEntry::Accessor { set: Some(s), .. } => {
                 if ic_idx != u16::MAX
@@ -959,8 +997,8 @@ impl Vm {
                 Ok(())
             }
             PrivateEntry::Accessor { set: None, .. } => Err(EcmaError::TypeError(format!(
-                "Private accessor '{}' has no setter",
-                self.shapes.key_name(key)
+                "'{}' was defined without a setter",
+                display_private_name(&self.shapes.key_name(key))
             ))),
         }
     }
@@ -2149,10 +2187,30 @@ impl Vm {
                 "Super constructor is not callable".into(),
             ));
         };
-        match self.prototype_of_handle(active_fn)? {
-            Some(proto_h) => Ok(JsValue::from_handle(proto_h)),
-            None => Ok(JsValue::null()),
+        let super_ctor = match self.prototype_of_handle(active_fn)? {
+            Some(proto_h) => JsValue::from_handle(proto_h),
+            None => JsValue::null(),
+        };
+        if !self.is_constructor_value(super_ctor) {
+            let ctor_name = self
+                .frames
+                .get(frame_idx)
+                .and_then(|f| self.protos.get(f.proto_id as usize))
+                .and_then(|p| p.name.as_deref())
+                .unwrap_or("");
+            let super_s = if super_ctor
+                .as_handle()
+                .is_some_and(|h| self.cur_realm.function_proto == Some(h))
+            {
+                "null".to_owned()
+            } else {
+                self.format_value(super_ctor)
+            };
+            return Err(EcmaError::TypeError(format!(
+                "Super constructor {super_s} of {ctor_name} is not a constructor"
+            )));
         }
+        Ok(super_ctor)
     }
 
     /// Executes `OpCode::New`.

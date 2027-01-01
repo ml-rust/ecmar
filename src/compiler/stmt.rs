@@ -258,6 +258,121 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
     }
 }
 
+/// Collects all binding names declared directly or via hoisted `var`/`function` in `stmt`.
+fn collect_ctor_bound_names<'a>(stmt: &'a Stmt, out: &mut std::collections::HashSet<&'a str>) {
+    match stmt {
+        Stmt::VarDecl { pattern, .. } => {
+            super::scope::collect_pattern_bound_names_ref(pattern, out);
+        }
+        Stmt::VarDeclList(decls) => {
+            for d in decls {
+                collect_ctor_bound_names(d, out);
+            }
+        }
+        Stmt::Function(f) => {
+            if let Some(name) = f.name.as_deref().filter(|n| !n.is_empty()) {
+                out.insert(name);
+            }
+        }
+        Stmt::Class(c) => {
+            if let Some(name) = c.name.as_deref().filter(|n| !n.is_empty()) {
+                out.insert(name);
+            }
+        }
+        Stmt::Block(stmts) => {
+            for s in stmts {
+                collect_ctor_bound_names(s, out);
+            }
+        }
+        Stmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_ctor_bound_names(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_ctor_bound_names(eb, out);
+            }
+        }
+        Stmt::While { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::With { body, .. }
+        | Stmt::Labeled { body, .. } => collect_ctor_bound_names(body, out),
+        Stmt::For(f) => {
+            if let Some(crate::ast::ForInit::Vars(_, decls)) = &f.init {
+                for (pat, _) in decls {
+                    super::scope::collect_pattern_bound_names_ref(pat, out);
+                }
+            }
+            collect_ctor_bound_names(&f.body, out);
+        }
+        Stmt::ForIn(f) => {
+            if f.kind.is_some() {
+                super::scope::collect_pattern_bound_names_ref(&f.pattern, out);
+            }
+            collect_ctor_bound_names(&f.body, out);
+        }
+        Stmt::ForOf(f) => {
+            if f.kind.is_some() {
+                super::scope::collect_pattern_bound_names_ref(&f.pattern, out);
+            }
+            collect_ctor_bound_names(&f.body, out);
+        }
+        Stmt::Switch(sw) => {
+            for case in &sw.cases {
+                for s in &case.body {
+                    collect_ctor_bound_names(s, out);
+                }
+            }
+        }
+        Stmt::Try(t) => {
+            for s in &t.block {
+                collect_ctor_bound_names(s, out);
+            }
+            if let Some(name) = &t.catch_param {
+                out.insert(name.as_str());
+            }
+            if let Some(cb) = &t.catch_body {
+                for s in cb {
+                    collect_ctor_bound_names(s, out);
+                }
+            }
+            if let Some(fb) = &t.finally_body {
+                for s in fb {
+                    collect_ctor_bound_names(s, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns `true` if evaluating `fields` inline inside `ctor` could resolve an identifier
+/// to one of `ctor`'s parameters or local bindings instead of the class's outer scope.
+fn ctor_shadows_field_inits(ctor: &FuncDecl, fields: &[ClassField]) -> bool {
+    if fields.is_empty() || (ctor.params.is_empty() && ctor.body.is_empty()) {
+        return false;
+    }
+    if !fields.iter().any(|f| f.init.is_some()) {
+        return false;
+    }
+    let mut bound = std::collections::HashSet::new();
+    for p in ctor.params.iter() {
+        super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut bound);
+    }
+    for s in ctor.body.iter() {
+        collect_ctor_bound_names(s, &mut bound);
+    }
+    if bound.is_empty() {
+        return false;
+    }
+    fields.iter().any(|f| {
+        f.init.as_ref().is_some_and(|init| {
+            expr_has_direct_eval(init) || bound.iter().any(|&name| expr_mentions_ident(init, name))
+        })
+    })
+}
+
 /// Returns the hidden class-scope local that holds the function which initializes the instance
 /// members of the derived class with home object binding `home`.
 pub(super) fn instance_init_name(home: &str) -> String {
@@ -2367,7 +2482,7 @@ impl Compiler {
     }
 
     pub(super) fn compile_func_value(&mut self, func: &FuncDecl, dst: u16) -> EcmaResult<()> {
-        self.compile_func_value_with_inits(func, dst, &[], &[], &[], &[], None, None, false)
+        self.compile_func_value_with_inits(func, dst, &[], &[], &[], &[], None, None, false, None)
     }
 
     pub(super) fn compile_func_value_with_super(
@@ -2376,7 +2491,18 @@ impl Compiler {
         dst: u16,
         super_ctx: Option<(String, bool)>,
     ) -> EcmaResult<()> {
-        self.compile_func_value_with_inits(func, dst, &[], &[], &[], &[], None, super_ctx, false)
+        self.compile_func_value_with_inits(
+            func,
+            dst,
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            super_ctx,
+            false,
+            None,
+        )
     }
 
     /// Throws `TypeError` when a static computed class field key resolves to `"prototype"`
@@ -2544,10 +2670,11 @@ impl Compiler {
                     c.compile_func_value_with_super(&pm.func, mreg, super_ctx.clone())?;
                 }
                 let mangled = c.resolve_private_name(&pm.name);
+                let class_name = c.cur_private_class_name().unwrap_or("");
                 let encoded_name = match pm.kind {
-                    MethodKind::Getter => format!("\0get:{mangled}"),
-                    MethodKind::Setter => format!("\0set:{mangled}"),
-                    MethodKind::Normal => format!("\0meth:{mangled}"),
+                    MethodKind::Getter => format!("\0get:{mangled}\x01{class_name}"),
+                    MethodKind::Setter => format!("\0set:{mangled}\x01{class_name}"),
+                    MethodKind::Normal => format!("\0meth:{mangled}\x01{class_name}"),
                 };
                 let name_idx = c.cur_mut()?.add_string_const(&encoded_name)?;
                 c.cur_mut()?.emit(OpCode::InitPrivate {
@@ -2674,6 +2801,7 @@ impl Compiler {
         bind_this_as: Option<&str>,
         super_ctx: Option<(String, bool)>,
         is_derived_ctor_return: bool,
+        call_instance_init_home: Option<&str>,
     ) -> EcmaResult<()> {
         let is_derived_ctor = super_ctx.as_ref().is_some_and(|(_, is_static)| !is_static);
         let effective_super = if super_ctx.is_some() {
@@ -2745,6 +2873,7 @@ impl Compiler {
             && extra_stmts.is_empty()
             && bind_this_as.is_none()
             && effective_super.is_none()
+            && call_instance_init_home.is_none()
             && self.private_scopes.is_empty()
             && func.params.iter().all(|p| {
                 !p.is_rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_))
@@ -2788,6 +2917,7 @@ impl Compiler {
             && extra_stmts.is_empty()
             && bind_this_as.is_none()
             && effective_super.is_none()
+            && call_instance_init_home.is_none()
             && self.private_scopes.is_empty()
             && self.cur()?.with_depth() == 0;
         let lazy_candidate: Option<(Vec<LazyCapture>, crate::bytecode::LazyBodyRepr)> =
@@ -3029,6 +3159,7 @@ impl Compiler {
                 is_derived_ctor,
                 is_derived_ctor_return,
                 is_strict,
+                call_instance_init_home,
             );
             let Some(state) = self.funcs.pop() else {
                 return Err(EcmaError::SyntaxError(
@@ -3196,6 +3327,7 @@ impl Compiler {
         is_derived_ctor: bool,
         is_derived_ctor_return: bool,
         is_strict: bool,
+        call_instance_init_home: Option<&str>,
     ) -> EcmaResult<()> {
         type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
@@ -3344,7 +3476,16 @@ impl Compiler {
                 }
             }
         } else {
-            if !fields.is_empty() || !private_methods.is_empty() {
+            if let Some(home) = call_instance_init_home {
+                let init_start = self.cur()?.code.len() as u32;
+                self.emit_call_instance_init(home)?;
+                let init_end = self.cur()?.code.len() as u32;
+                if init_end > init_start {
+                    self.cur_mut()?
+                        .field_init_pc_ranges
+                        .push((init_start, init_end, u32::MAX));
+                }
+            } else if !fields.is_empty() || !private_methods.is_empty() {
                 let fields_vec = fields.to_vec();
                 let pm_vec: Vec<ClassMethod> =
                     private_methods.iter().map(|&pm| pm.clone()).collect();
@@ -4365,6 +4506,7 @@ impl Compiler {
                 format!("\0brand_i_{class_id}")
             };
             let static_slot = format!("\0brand_s_{class_id}");
+            let private_class_name = ctor_decl.name.clone().unwrap_or_default();
             let mut names = std::collections::HashMap::new();
             for field in &class.fields {
                 if field.is_private {
@@ -4382,6 +4524,9 @@ impl Compiler {
                             } else {
                                 inst_slot.clone()
                             },
+                            is_field: true,
+                            is_static: field.is_static,
+                            class_name: private_class_name.clone(),
                         },
                     );
                 }
@@ -4402,6 +4547,9 @@ impl Compiler {
                             } else {
                                 inst_slot.clone()
                             },
+                            is_field: false,
+                            is_static: method.is_static,
+                            class_name: private_class_name.clone(),
                         },
                     );
                 }
@@ -4420,6 +4568,7 @@ impl Compiler {
                 names,
                 inst_brand_init,
                 static_brand_init,
+                class_name: private_class_name,
             });
             true
         } else {
@@ -4449,26 +4598,43 @@ impl Compiler {
             hoisted_inst_pm.push(stub);
         }
         let inst_private_methods: Vec<&ClassMethod> = hoisted_inst_pm.iter().collect();
+        let fields_shadowed = ctor_shadows_field_inits(&ctor_decl, &inst_fields);
         let mut instance_init_reg = None;
-        if let Some((home, false)) = &inst_super_ctx
-            && !(inst_fields.is_empty() && inst_private_methods.is_empty())
-        {
-            if !pushed_super_scope {
-                self.push_scope()?;
-                pushed_super_scope = true;
+        let mut base_init_home: Option<String> = None;
+        if !(inst_fields.is_empty() && inst_private_methods.is_empty()) {
+            if let Some((home, false)) = &inst_super_ctx {
+                if !pushed_super_scope {
+                    self.push_scope()?;
+                    pushed_super_scope = true;
+                }
+                instance_init_reg = Some(self.declare_local(&instance_init_name(home), true)?);
+            } else if fields_shadowed {
+                let home = next_home_name();
+                if !pushed_super_scope {
+                    self.push_scope()?;
+                    pushed_super_scope = true;
+                }
+                instance_init_reg = Some(self.declare_local(&instance_init_name(&home), true)?);
+                base_init_home = Some(home);
             }
-            instance_init_reg = Some(self.declare_local(&instance_init_name(home), true)?);
         }
+        let ctor_fields: &[ClassField] = if fields_shadowed { &[] } else { &inst_fields };
+        let ctor_pms: &[&ClassMethod] = if fields_shadowed {
+            &[]
+        } else {
+            &inst_private_methods
+        };
         self.compile_func_value_with_inits(
             &ctor_decl,
             dst,
-            &inst_fields,
-            &inst_private_methods,
+            ctor_fields,
+            ctor_pms,
             &[],
             &[],
             None,
             inst_super_ctx.clone(),
             super_binding.is_some(),
+            base_init_home.as_deref(),
         )?;
         if let Some(proto) = self.finished.last_mut() {
             proto.is_class_ctor = true;
@@ -4481,7 +4647,9 @@ impl Compiler {
             }
         }
         // Most constructors initialize the members inline and never read this function.
-        if let Some(reg) = instance_init_reg.filter(|&reg| self.is_local_captured(reg)) {
+        if let Some(reg) =
+            instance_init_reg.filter(|&reg| fields_shadowed || self.is_local_captured(reg))
+        {
             let init_fn_decl = FuncDecl {
                 name: Some("<instance_members_initializer>".into()),
                 params: std::sync::Arc::from([]),
@@ -4503,6 +4671,7 @@ impl Compiler {
                 None,
                 inst_super_ctx.clone(),
                 false,
+                None,
             )?;
             self.emit_sync_local(reg)?;
         }
@@ -4721,6 +4890,7 @@ impl Compiler {
                     None,
                     static_super_ctx.clone(),
                     false,
+                    None,
                 )?;
                 if let Some(proto) = c.finished.last_mut() {
                     proto.eval_allow_super_property = true;

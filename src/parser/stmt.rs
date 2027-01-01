@@ -1436,7 +1436,7 @@ impl<'a> Parser<'a> {
     pub(super) fn validate_ident_ref(&self, name: &str) -> EcmaResult<()> {
         if (self.in_class_field_init || self.in_static_block) && name == "arguments" {
             return Err(EcmaError::SyntaxError(
-                "'arguments' is not allowed in class field initializer or static block".into(),
+                "'arguments' is not allowed in class field initializer or static initialization block".into(),
             ));
         }
         self.validate_label_ident(name)
@@ -2947,7 +2947,7 @@ impl<'a> Parser<'a> {
                                 .any(|s| stmt_contains(s, InitCheck::Arguments))
                             {
                                 return Err(EcmaError::SyntaxError(
-                                    "'arguments' is not allowed in class static block".into(),
+                                    "'arguments' is not allowed in class field initializer or static initialization block".into(),
                                 ));
                             }
                             static_blocks.push(block_stmts);

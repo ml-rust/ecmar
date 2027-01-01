@@ -71,8 +71,8 @@ pub(super) fn next_super_name() -> String {
 use crate::ast::{ClassField, ClassMethod, Expr, Pattern, Program, Stmt, VarKind};
 use crate::bytecode::{
     Constant, DERIVED_BRAND_PREFIX, EvalEnv, EvalPrivateName, EvalScope, FunctionProto,
-    LazyCapture, OpCode, PRIVATE_REQUIRE_PREFIX, PRIVATE_SELECT_PREFIX, TemplateSite,
-    wrong_private_receiver,
+    LazyCapture, OpCode, PRIVATE_ERR_PREFIX, PRIVATE_REQUIRE_PREFIX, PRIVATE_SELECT_PREFIX,
+    TemplateSite,
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::ic::IcSlot;
@@ -897,6 +897,12 @@ pub(super) struct PrivateNameInfo {
     /// Private slot holding the brand token on instances (`\0brand_i_{id}`, or
     /// `\0brand_d_{id}` for a derived class) or the constructor (`\0brand_s_{id}`).
     pub(super) brand_slot: String,
+    /// `true` for private fields, `false` for private methods/getters/setters.
+    pub(super) is_field: bool,
+    /// `true` for static private members.
+    pub(super) is_static: bool,
+    /// Declaring class name (empty string for anonymous classes).
+    pub(super) class_name: String,
 }
 
 pub(super) struct PrivateScope {
@@ -905,6 +911,8 @@ pub(super) struct PrivateScope {
     pub(super) inst_brand_init: Option<(String, String)>,
     /// `(brand_binding, brand_slot)` to install on the class constructor, if any.
     pub(super) static_brand_init: Option<(String, String)>,
+    /// Declaring class name (empty string for anonymous classes).
+    pub(super) class_name: String,
 }
 
 /// Compiles parsed ECMAScript AST programs into bytecode prototypes.
@@ -1943,6 +1951,9 @@ impl Compiler {
                             mangled: p.mangled.clone(),
                             brand_binding: p.brand_binding.clone(),
                             brand_slot: p.brand_slot.clone(),
+                            is_field: true,
+                            is_static: false,
+                            class_name: String::new(),
                         },
                     )
                 })
@@ -1951,6 +1962,7 @@ impl Compiler {
                 names,
                 inst_brand_init: None,
                 static_brand_init: None,
+                class_name: String::new(),
             });
         }
         Ok(())
@@ -2184,17 +2196,24 @@ impl Compiler {
         name.to_owned()
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn lookup_private_name(
         &self,
         name: &str,
-    ) -> Option<(String, Option<(String, String)>)> {
+    ) -> Option<(String, Option<(String, String)>, bool, bool, String)> {
         for scope in self.private_scopes.iter().rev() {
             if let Some(info) = scope.names.get(name) {
                 let brand = info
                     .brand_binding
                     .as_ref()
                     .map(|b| (b.clone(), info.brand_slot.clone()));
-                return Some((info.mangled.clone(), brand));
+                return Some((
+                    info.mangled.clone(),
+                    brand,
+                    info.is_field,
+                    info.is_static,
+                    info.class_name.clone(),
+                ));
             }
         }
         None
@@ -2209,13 +2228,29 @@ impl Compiler {
         }
     }
 
+    pub(super) fn cur_private_class_name(&self) -> Option<&str> {
+        self.private_scopes.last().map(|s| s.class_name.as_str())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_check_private_brand(
         &mut self,
         obj: u16,
         brand_binding: &str,
         brand_slot: &str,
         display_name: &str,
+        is_write: bool,
+        is_field: bool,
+        is_static: bool,
+        class_name: &str,
     ) -> EcmaResult<()> {
+        let spec = if is_field {
+            format!("{}{display_name}", if is_write { 'w' } else { 'r' })
+        } else if is_static {
+            format!("s{class_name}")
+        } else {
+            format!("m{class_name}")
+        };
         self.with_saved_regs(|c| {
             let obj_brand = c.alloc_temp()?;
             let slot_idx = c.cur_mut()?.add_string_const(brand_slot)?;
@@ -2239,7 +2274,7 @@ impl Compiler {
                 target: 0,
             });
             if brand_slot.starts_with(DERIVED_BRAND_PREFIX) {
-                let name = format!("{PRIVATE_REQUIRE_PREFIX}{brand_slot}\0{display_name}");
+                let name = format!("{PRIVATE_REQUIRE_PREFIX}{brand_slot}\0{spec}");
                 let name_idx = c.cur_mut()?.add_string_const(&name)?;
                 c.cur_mut()?.emit(OpCode::InitPrivate {
                     obj,
@@ -2247,9 +2282,8 @@ impl Compiler {
                     val: cur_brand,
                 });
             } else {
-                let msg_idx = c
-                    .cur_mut()?
-                    .add_string_const(&wrong_private_receiver(display_name))?;
+                let msg = format!("{PRIVATE_ERR_PREFIX}{spec}");
+                let msg_idx = c.cur_mut()?.add_string_const(&msg)?;
                 c.cur_mut()?.emit(OpCode::ThrowTypeError { msg_idx });
             }
             let ok_pc = c.cur()?.code.len() as u32;
@@ -2259,9 +2293,20 @@ impl Compiler {
     }
 
     pub(super) fn emit_get_private(&mut self, dst: u16, obj: u16, name: &str) -> EcmaResult<()> {
-        if let Some((mangled, brand_info)) = self.lookup_private_name(name) {
+        if let Some((mangled, brand_info, is_field, is_static, class_name)) =
+            self.lookup_private_name(name)
+        {
             if let Some((brand_binding, brand_slot)) = brand_info {
-                self.emit_check_private_brand(obj, &brand_binding, &brand_slot, name)?;
+                self.emit_check_private_brand(
+                    obj,
+                    &brand_binding,
+                    &brand_slot,
+                    name,
+                    false,
+                    is_field,
+                    is_static,
+                    &class_name,
+                )?;
             }
             let name_idx = self.cur_mut()?.add_string_const(&mangled)?;
             let ic_idx = self.cur_mut()?.add_ic()?;
@@ -2285,9 +2330,20 @@ impl Compiler {
     }
 
     pub(super) fn emit_set_private(&mut self, obj: u16, name: &str, val: u16) -> EcmaResult<()> {
-        if let Some((mangled, brand_info)) = self.lookup_private_name(name) {
+        if let Some((mangled, brand_info, is_field, is_static, class_name)) =
+            self.lookup_private_name(name)
+        {
             if let Some((brand_binding, brand_slot)) = brand_info {
-                self.emit_check_private_brand(obj, &brand_binding, &brand_slot, name)?;
+                self.emit_check_private_brand(
+                    obj,
+                    &brand_binding,
+                    &brand_slot,
+                    name,
+                    true,
+                    is_field,
+                    is_static,
+                    &class_name,
+                )?;
             }
             let name_idx = self.cur_mut()?.add_string_const(&mangled)?;
             let ic_idx = self.cur_mut()?.add_ic()?;
@@ -2311,7 +2367,7 @@ impl Compiler {
     }
 
     pub(super) fn emit_has_private(&mut self, dst: u16, obj: u16, name: &str) -> EcmaResult<()> {
-        if let Some((mangled, brand_info)) = self.lookup_private_name(name) {
+        if let Some((mangled, brand_info, ..)) = self.lookup_private_name(name) {
             if let Some((brand_binding, brand_slot)) = brand_info {
                 self.with_saved_regs(|c| {
                     let slot_idx = c.cur_mut()?.add_string_const(&brand_slot)?;
