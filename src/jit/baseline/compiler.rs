@@ -910,10 +910,9 @@ mod x86_64_impl {
         let j_cap_ok = a.jcc_rel32(Cond::B);
         let grow_pos = a.pos();
         a.patch_rel32(j_grow_reg, grow_pos);
-        // Convert `rcx` (`args_ptr`) to byte offset from `REGS` before `reg_stack` may reallocate.
-        a.sub_rr(Reg::Rcx, REGS);
         // Save all live caller-saved regs (`rdi`, `rsi`, `rcx`, `rdx`, `r8`, `r9`, `r10`);
         // stub entry has `rsp % 16 == 8`, 7 pushes -> `rsp % 16 == 0`.
+        // `rcx` (`args_ptr`) points into the native stack, so it does not move when `reg_stack` grows.
         a.push(Reg::Rdi);
         a.push(Reg::Rsi);
         a.push(Reg::Rcx);
@@ -937,9 +936,8 @@ mod x86_64_impl {
         a.pop(Reg::Rcx);
         a.pop(Reg::Rsi);
         a.pop(Reg::Rdi);
-        // Refresh `REGS` from `ctx.regs_ptr` and rebase `rcx` onto the (possibly moved) `reg_stack`.
+        // Refresh `REGS` from `ctx.regs_ptr` in case `reg_stack` reallocated.
         a.mov_rm(REGS, CTX, OFF_REGS_PTR);
-        a.add_rr(Reg::Rcx, REGS);
         a.test_rr32(Reg::Rax, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::E));
         let cap_ok_pos = a.pos();
