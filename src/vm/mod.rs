@@ -32,7 +32,8 @@ pub(crate) use runtime_ops::RuntimeOp;
 pub(crate) use runtime_ops::js_pow;
 #[cfg(feature = "jit")]
 pub(crate) use state::{
-    FrameExit, GlobalVarSlot, JitCodeTier, SMALL_INT_STR_CACHE_LEN, mega_prop_set_base,
+    FrameExit, GlobalVarSlot, JitCodeTier, MAX_REG_STACK, SMALL_INT_STR_CACHE_LEN,
+    mega_prop_set_base,
 };
 
 pub(crate) use realm_state::{RealmSlot, RealmState};

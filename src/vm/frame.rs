@@ -264,6 +264,8 @@ pub(crate) struct FrameStack {
     buf: Vec<Frame>,
     /// Shared view of `buf`. `raw.len` is the active frame count.
     raw: FrameStackRaw,
+    /// Maximum call depth configured at the last JIT entry (`usize::MAX` until set).
+    max_depth: usize,
     /// Extras records. Free entries are listed in `free_extras`.
     extras: Vec<FrameExtras>,
     /// Indices of free entries in `extras`.
@@ -282,6 +284,7 @@ impl FrameStack {
         Self {
             buf,
             raw,
+            max_depth: usize::MAX,
             extras: Vec::new(),
             free_extras: Vec::new(),
         }
@@ -355,6 +358,7 @@ impl FrameStack {
             self.buf.push(frame);
             self.buf.resize(self.buf.capacity(), Frame::default());
             self.raw.ptr = self.buf.as_mut_ptr();
+            self.raw.cap = self.buf.len().min(self.max_depth);
         }
         self.raw.len = idx + 1;
         idx
@@ -472,8 +476,33 @@ impl FrameStack {
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     #[inline]
     pub(crate) fn prepare_jit(&mut self, max_depth: usize) -> *mut FrameStackRaw {
+        self.max_depth = max_depth;
         self.raw.cap = max_depth.min(self.buf.len());
         std::ptr::addr_of_mut!(self.raw)
+    }
+
+    /// Returns the current JIT push limit (`raw.cap`).
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn raw_cap(&self) -> usize {
+        self.raw.cap
+    }
+
+    /// Grows the backing buffer so JIT direct calls can push up to `min_len` frames
+    /// without exceeding `max_depth`. Returns `false` if `min_len > max_depth`.
+    #[cfg_attr(not(feature = "jit"), allow(dead_code))]
+    pub(crate) fn grow_for_jit(&mut self, min_len: usize, max_depth: usize) -> bool {
+        self.max_depth = max_depth;
+        if min_len > max_depth {
+            return false;
+        }
+        if self.buf.len() < min_len {
+            let new_len = self.buf.len().saturating_mul(2).max(min_len).min(max_depth);
+            self.buf.resize(new_len, Frame::default());
+            self.raw.ptr = self.buf.as_mut_ptr();
+        }
+        self.raw.cap = self.buf.len().min(max_depth);
+        true
     }
 
     /// Visits GC roots held by active frames and their extras with their root group name.

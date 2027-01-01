@@ -1999,6 +1999,7 @@ struct HelperSigs {
     to_int32: SigRef,
     resume_child_in_place: SigRef,
     release_frame_extras: SigRef,
+    grow_call_buffers: SigRef,
     direct_fn: SigRef,
     fast_call: SigRef,
     array_push_one: SigRef,
@@ -2163,6 +2164,7 @@ impl HelperSigs {
                 types::I64,
             )),
             release_frame_extras: builder.import_signature(mk_void(&[ptr_ty, ptr_ty])),
+            grow_call_buffers: builder.import_signature(mk(&[ptr_ty, ptr_ty], types::I32)),
             direct_fn: builder.import_signature(mk(&[ptr_ty], types::I32)),
             fast_call: builder.import_signature(mk(
                 &[
@@ -13579,7 +13581,7 @@ fn emit_direct_call_sequence_ext(
     let stack_ok = builder
         .ins()
         .icmp(IntCC::UnsignedGreaterThanOrEqual, cur_sp, stack_limit);
-    let depth_ok = builder.ins().band(depth_ok_len, stack_ok);
+    let depth_ok = stack_ok;
     let (target_reg_count_32, target_reg_count) = if let Some(kc) = known_callee {
         let rc32 = builder.ins().iconst(types::I32, i64::from(kc.reg_count));
         let rc_ptr = if state.ptr_ty == types::I32 {
@@ -13670,8 +13672,8 @@ fn emit_direct_call_sequence_ext(
         None
     };
     let ok1 = builder.ins().band(depth_ok, no_wrap);
-    let ok2 = if static_argc_fits {
-        fits_stack
+    let mut all_ok = if static_argc_fits {
+        ok1
     } else if let (Some(af), Some(flags)) = (argc_fits, target_has_rest_flags) {
         let rest_or_baseline = builder.ins().band_imm_s(
             flags,
@@ -13681,11 +13683,10 @@ fn emit_direct_call_sequence_ext(
         );
         let no_rest_or_baseline = builder.ins().icmp_imm_s(IntCC::Equal, rest_or_baseline, 0);
         let argc_ok = builder.ins().bor(af, no_rest_or_baseline);
-        builder.ins().band(fits_stack, argc_ok)
+        builder.ins().band(ok1, argc_ok)
     } else {
-        fits_stack
+        ok1
     };
-    let mut all_ok = builder.ins().band(ok1, ok2);
     let strict_flag = match callee_is_strict {
         Some(true) => None,
         Some(false) => {
@@ -13736,8 +13737,28 @@ fn emit_direct_call_sequence_ext(
         let has_fuel = builder.ins().icmp_imm_s(IntCC::NotEqual, fuel, 0);
         all_ok = builder.ins().band(all_ok, has_fuel);
     }
+    let check_cap_blk = builder.create_block();
+    let grow_blk = builder.create_block();
+    builder.set_cold_block(grow_blk);
     let fast_blk = builder.create_block();
-    builder.ins().brif(all_ok, fast_blk, &[], slow_blk, &[]);
+    builder
+        .ins()
+        .brif(all_ok, check_cap_blk, &[], slow_blk, &[]);
+
+    builder.switch_to_block(check_cap_blk);
+    let cap_ok = builder.ins().band(depth_ok_len, fits_stack);
+    builder.ins().brif(cap_ok, fast_blk, &[], grow_blk, &[]);
+
+    builder.switch_to_block(grow_blk);
+    let grow_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, grow_call_buffers));
+    let grow_call = builder.ins().call_indirect(
+        state.sigs.grow_call_buffers,
+        grow_fn,
+        &[state.ctx_ptr, new_top],
+    );
+    let grew = builder.inst_results(grow_call)[0];
+    let grew_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, grew, 0);
+    builder.ins().brif(grew_ok, fast_blk, &[], slow_blk, &[]);
 
     // Fast path: direct native-to-native call.
     builder.switch_to_block(fast_blk);

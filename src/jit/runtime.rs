@@ -584,6 +584,9 @@ pub struct JitHelpers {
         extern "C" fn(*mut JitContext, u32, u32, u32, i32, u64, *const u64, u32) -> u64,
     /// Releases any pooled `FrameExtras` attached to a direct-called frame on return.
     pub release_frame_extras: extern "C" fn(*mut JitContext, usize),
+    /// Grows `vm.frames` and/or `vm.reg_stack` in place so a direct JIT call can stay compiled.
+    /// Returns `1` on success, `0` when `max_call_depth` or `MAX_REG_STACK` is exceeded.
+    pub grow_call_buffers: extern "C" fn(*mut JitContext, usize) -> i32,
     /// Reports that a direct-call target reached `DirectCallTarget::run_limit`.
     /// Never allocates, triggers GC, throws, or mutates `ctx` / register state.
     pub report_direct_call_hot: extern "C" fn(*mut JitContext, u32),
@@ -793,6 +796,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     resume_child_in_place: jit_resume_child_in_place,
     fast_call_exit: jit_fast_call_exit,
     release_frame_extras: jit_release_frame_extras,
+    grow_call_buffers: jit_grow_call_buffers,
     report_direct_call_hot: jit_report_direct_call_hot,
     array_push_one: jit_array_push_one,
     array_pop: jit_array_pop,
@@ -5641,6 +5645,55 @@ pub extern "C" fn jit_release_frame_extras(ctx: *mut JitContext, frame_idx: usiz
     // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous call.
     let vm = unsafe { &mut *vm_ptr };
     vm.frames.release_extras_at(frame_idx);
+}
+
+/// Grows `vm.frames` and/or `vm.reg_stack` in place so direct JIT calls stay in compiled code.
+///
+/// Returns `1` when both buffers can accommodate the pending call, or `0` when `max_call_depth`
+/// or `MAX_REG_STACK` would be exceeded (caller falls back to slow path to throw `RangeError`).
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_grow_call_buffers(ctx: *mut JitContext, needed_reg_top: usize) -> i32 {
+    if ctx.is_null() || needed_reg_top > crate::vm::MAX_REG_STACK {
+        return 0;
+    }
+    record_rt_call_ctx(ctx, "jit_grow_call_buffers");
+    // SAFETY: `ctx` is valid and exclusively accessed for this synchronous trampoline call.
+    let vm_ptr = unsafe { (*ctx).vm };
+    if vm_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous call.
+    let vm = unsafe { &mut *vm_ptr };
+    // SAFETY: `ctx` is live and exclusively accessed for this call.
+    let fc_depth = unsafe { (*ctx).fast_call_depth as usize };
+    let needed_frames = vm
+        .frames
+        .len()
+        .saturating_add(fc_depth)
+        .saturating_add(if fc_depth > 0 { 2 } else { 1 });
+    if needed_frames > vm.frames.raw_cap()
+        && !vm.frames.grow_for_jit(needed_frames, vm.max_call_depth)
+    {
+        return 0;
+    }
+    if needed_reg_top > vm.reg_stack.len() {
+        let new_len = vm
+            .reg_stack
+            .len()
+            .max(1)
+            .saturating_mul(2)
+            .max(needed_reg_top)
+            .min(crate::vm::MAX_REG_STACK);
+        vm.reg_stack.resize(new_len, JsValue::undefined());
+    }
+    // SAFETY: `ctx` is live and `vm.reg_stack` has been resized to cover `(*ctx).reg_base`.
+    unsafe {
+        let base = vm.reg_stack.as_mut_ptr().cast::<u64>();
+        (*ctx).reg_stack_base_ptr = base;
+        (*ctx).reg_stack_cap = vm.reg_stack.len();
+        (*ctx).regs_ptr = base.add((*ctx).reg_base);
+    }
+    1
 }
 
 /// Reports that a direct native-to-native call target reached its `run_limit` threshold.

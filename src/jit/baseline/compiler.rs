@@ -444,6 +444,7 @@ mod x86_64_impl {
     const OFF_CALL_HOST_METHOD: i32 = offset_of!(JitHelpers, call_host_method) as i32;
     const OFF_CALL_FAST_HOST: i32 = offset_of!(JitHelpers, call_fast_host) as i32;
     const OFF_RELEASE_FRAME_EXTRAS: i32 = offset_of!(JitHelpers, release_frame_extras) as i32;
+    const OFF_GROW_CALL_BUFFERS: i32 = offset_of!(JitHelpers, grow_call_buffers) as i32;
     const OFF_H_REPORT_DIRECT_CALL_HOT: i32 = offset_of!(JitHelpers, report_direct_call_hot) as i32;
     const OFF_RESUME_CHILD_IN_PLACE: i32 = offset_of!(JitHelpers, resume_child_in_place) as i32;
     const OFF_TYPEOF_VAL: i32 = offset_of!(JitHelpers, typeof_val) as i32;
@@ -876,19 +877,15 @@ mod x86_64_impl {
         a.patch_rel32(j_this_ok_obj, this_ok_pos);
         a.patch_rel32(j_this_ok_fn, this_ok_pos);
 
-        // 8. Guard `frame_stack != null`, `frames.len < frames.cap`, and `rsp >= native_stack_limit`.
+        // 8. Guard `frame_stack != null` and `rsp >= native_stack_limit`.
         a.mov_rm(Reg::R11, CTX, OFF_FRAME_STACK);
         a.test_rr(Reg::R11, Reg::R11);
         miss.push(a.jcc_rel32(Cond::E));
-        a.mov_rm(Reg::Rax, Reg::R11, OFF_FS_LEN);
-        a.mov_rm(Reg::R11, Reg::R11, OFF_FS_CAP);
-        a.cmp_rr(Reg::Rax, Reg::R11);
-        miss.push(a.jcc_rel32(Cond::Ae));
         a.mov_rm(Reg::Rax, CTX, OFF_NATIVE_STACK_LIMIT);
         a.cmp_rr(Reg::Rsp, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::B));
 
-        // 9. Guard `argc <= target_param_count` and `caller_top + target_reg_count <= reg_stack_cap` (no wrap).
+        // 9. Guard `argc <= target_param_count` and `caller_top + target_reg_count` does not wrap.
         a.mov_rm(Reg::R11, CTX, OFF_REG_TOP_PTR);
         a.mov_rm(Reg::R11, Reg::R11, 0);
         a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_PARAM_COUNT);
@@ -897,13 +894,43 @@ mod x86_64_impl {
         a.mov_rm32(Reg::Rax, Reg::R10, OFF_DT_REG_COUNT);
         a.add_rr(Reg::Rax, Reg::R11);
         miss.push(a.jcc_rel32(Cond::B));
-        a.mov_rm(Reg::R11, CTX, OFF_REG_STACK_CAP);
-        a.cmp_rr(Reg::Rax, Reg::R11);
-        miss.push(a.jcc_rel32(Cond::A));
 
         // 10. Guard `FUEL != 0`.
         a.test_rr(FUEL, FUEL);
         miss.push(a.jcc_rel32(Cond::E));
+
+        // 11. Guard `frames.len < frames.cap` and `new_top <= reg_stack_cap`; grow in place on miss.
+        a.mov_rm(Reg::R11, CTX, OFF_REG_STACK_CAP);
+        a.cmp_rr(Reg::Rax, Reg::R11);
+        let j_grow_reg = a.jcc_rel32(Cond::A);
+        a.mov_rm(Reg::R11, CTX, OFF_FRAME_STACK);
+        a.mov_rm(Reg::R9, Reg::R11, OFF_FS_LEN);
+        a.mov_rm(Reg::R11, Reg::R11, OFF_FS_CAP);
+        a.cmp_rr(Reg::R9, Reg::R11);
+        let j_cap_ok = a.jcc_rel32(Cond::B);
+        let grow_pos = a.pos();
+        a.patch_rel32(j_grow_reg, grow_pos);
+        // Save live caller-saved regs (`rcx`, `rdx`, `r8`, `r10`, `rdi`); `rsp` is 16-byte aligned
+        // on stub entry (`rsp % 16 == 8`, 5 pushes -> `rsp % 16 == 0`).
+        a.push(Reg::Rdi);
+        a.push(Reg::Rcx);
+        a.push(Reg::Rdx);
+        a.push(Reg::R8);
+        a.push(Reg::R10);
+        a.mov_rr(Reg::Rsi, Reg::Rax);
+        a.mov_rr(Reg::Rdi, CTX);
+        a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
+        a.mov_rm(Reg::Rax, Reg::Rax, OFF_GROW_CALL_BUFFERS);
+        a.call_r(Reg::Rax);
+        a.pop(Reg::R10);
+        a.pop(Reg::R8);
+        a.pop(Reg::Rdx);
+        a.pop(Reg::Rcx);
+        a.pop(Reg::Rdi);
+        a.test_rr32(Reg::Rax, Reg::Rax);
+        miss.push(a.jcc_rel32(Cond::E));
+        let cap_ok_pos = a.pos();
+        a.patch_rel32(j_cap_ok, cap_ok_pos);
 
         // All guards passed; link FP chain and allocate 16-byte-aligned scratch frame
         // (entry rsp%16==8, push rbp -> rsp%16==0, sub 128 -> rsp%16==0).
