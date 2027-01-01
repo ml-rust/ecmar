@@ -4106,6 +4106,9 @@ impl Compiler {
         type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         let mut has_param_inits = false;
+        let mut simple_param_regs = [0u16; 8];
+        let mut simple_param_count = 0usize;
+        let use_inline_params = params.len() <= simple_param_regs.len();
         if self.cur()?.rest_forward_param.is_none() {
             for (i, param) in params.iter().enumerate() {
                 let (reg, destruct, inferred_name) = match &param.pattern {
@@ -4119,9 +4122,25 @@ impl Compiler {
                 };
                 self.emit_sync_local(reg)?;
                 if param.default.is_some() || destruct.is_some() {
-                    has_param_inits = true;
+                    if !has_param_inits {
+                        has_param_inits = true;
+                        if use_inline_params {
+                            for (j, prev) in params[..i].iter().enumerate() {
+                                let prev_name = match &prev.pattern {
+                                    Pattern::Ident(name) => Some(name.as_str()),
+                                    _ => None,
+                                };
+                                param_inits.push((simple_param_regs[j], None, None, prev_name));
+                            }
+                        }
+                    }
+                    param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
+                } else if has_param_inits || !use_inline_params {
+                    param_inits.push((reg, None, None, inferred_name));
+                } else {
+                    simple_param_regs[simple_param_count] = reg;
+                    simple_param_count += 1;
                 }
-                param_inits.push((reg, param.default.as_ref(), destruct, inferred_name));
             }
         }
         if !lazy.is_arrow && !param_shadows_arguments {
@@ -4143,8 +4162,11 @@ impl Compiler {
                     self.cur_mut()?.arguments_reg = Some(args_reg);
                     self.emit_sync_local(args_reg)?;
                     if !lazy.is_strict && !has_param_inits {
-                        let param_regs: Vec<u16> =
-                            param_inits.iter().map(|&(r, _, _, _)| r).collect();
+                        let param_regs: Vec<u16> = if use_inline_params {
+                            simple_param_regs[..simple_param_count].to_vec()
+                        } else {
+                            param_inits.iter().map(|&(r, _, _, _)| r).collect()
+                        };
                         self.emit_mapped_arguments_links(params, &param_regs, args_reg)?;
                     }
                 }

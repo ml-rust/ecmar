@@ -889,25 +889,64 @@ impl FuncState {
                 *slots = self.scopes[i].ctx_slots;
             }
         }
-        let has_loop = self
-            .code
-            .iter()
-            .any(|op| matches!(op, crate::bytecode::OpCode::LoopBack { .. }));
-        let observes_lexical_this = FunctionProto::code_observes_lexical_this(&self.code);
-        let mut code_flags = FunctionProto::compute_code_call_flags(
-            &self.code,
-            self.is_derived_ctor,
-            self.eval_allow_super_call,
-            |child_id| {
-                finished.get(child_id as usize).is_some_and(|child| {
-                    child.is_arrow
-                        && (child.call_flags
-                            & (crate::bytecode::CALL_FLAG_USES_NEW_TARGET
-                                | crate::bytecode::CALL_FLAG_USES_SUPER_CALL))
-                            != 0
-                })
-            },
-        );
+        let mut has_loop = false;
+        let mut observes_lexical_this = false;
+        let mut code_flags = 0u32;
+        for op in &self.code {
+            match *op {
+                OpCode::LoopBack { .. } => {
+                    has_loop = true;
+                }
+                OpCode::LoadThis { .. } => {
+                    observes_lexical_this = true;
+                }
+                OpCode::LoadNewTarget { .. } => {
+                    observes_lexical_this = true;
+                    code_flags |= crate::bytecode::CALL_FLAG_USES_NEW_TARGET;
+                }
+                OpCode::DirectCall { .. } | OpCode::DirectCallSpread { .. } => {
+                    observes_lexical_this = true;
+                    code_flags |= crate::bytecode::CALL_FLAG_USES_NEW_TARGET;
+                    if self.eval_allow_super_call {
+                        code_flags |= crate::bytecode::CALL_FLAG_USES_SUPER_CALL;
+                    }
+                }
+                OpCode::MakeClosure { proto_id, .. } => {
+                    observes_lexical_this = true;
+                    if finished.get(proto_id as usize).is_some_and(|child| {
+                        child.is_arrow
+                            && (child.call_flags
+                                & (crate::bytecode::CALL_FLAG_USES_NEW_TARGET
+                                    | crate::bytecode::CALL_FLAG_USES_SUPER_CALL))
+                                != 0
+                    }) {
+                        code_flags |= crate::bytecode::CALL_FLAG_USES_NEW_TARGET;
+                    }
+                }
+                OpCode::SuperCall { .. }
+                | OpCode::SuperCallSpread { .. }
+                | OpCode::BindSuperThis { .. } => {
+                    observes_lexical_this = true;
+                    code_flags |= crate::bytecode::CALL_FLAG_USES_SUPER_CALL;
+                }
+                OpCode::SuperCallForward { .. } => {
+                    observes_lexical_this = true;
+                    code_flags |= crate::bytecode::CALL_FLAG_USES_SUPER_CALL
+                        | crate::bytecode::CALL_FLAG_UNESCAPED_ARGS;
+                }
+                OpCode::PushTry { .. }
+                | OpCode::PopTry
+                | OpCode::EndFinally { .. }
+                | OpCode::PushWith { .. }
+                | OpCode::PopWith => {
+                    code_flags |= crate::bytecode::CALL_FLAG_HAS_TRY_OR_WITH;
+                }
+                _ => {}
+            }
+        }
+        if self.is_derived_ctor {
+            code_flags |= crate::bytecode::CALL_FLAG_USES_SUPER_CALL;
+        }
         if self.unescaped_arguments {
             code_flags |= crate::bytecode::CALL_FLAG_UNESCAPED_ARGS;
         }
