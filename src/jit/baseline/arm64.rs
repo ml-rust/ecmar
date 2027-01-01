@@ -114,10 +114,20 @@ pub enum Cond {
 }
 
 /// Minimal AArch64 little-endian instruction buffer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Arm64Asm {
     /// Emitted machine-code bytes (always a multiple of 4).
     pub code: Vec<u8>,
+    /// Current bytecode PC being lowered (`u32::MAX` outside the bytecode loop).
+    pub current_pc: u32,
+    /// Exact return-address offsets recorded for calls emitted while `current_pc != u32::MAX`.
+    pub call_sites: Vec<crate::jit::CallSiteEntry>,
+}
+
+impl Default for Arm64Asm {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
 }
 
 impl Arm64Asm {
@@ -126,6 +136,22 @@ impl Arm64Asm {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             code: Vec::with_capacity(cap),
+            current_pc: u32::MAX,
+            call_sites: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn record_call_site(&mut self) {
+        if self.current_pc != u32::MAX
+            && let Ok(ret_off) = u32::try_from(self.code.len())
+        {
+            self.call_sites.push(crate::jit::CallSiteEntry {
+                start_off: ret_off,
+                end_off: ret_off,
+                pc: self.current_pc,
+                inline_chain_id: u32::MAX,
+            });
         }
     }
 
@@ -492,6 +518,7 @@ impl Arm64Asm {
     #[inline]
     pub fn blr(&mut self, rn: Reg) {
         self.emit(0xD63F_0000 | ((rn as u32) << 5));
+        self.record_call_site();
     }
 
     /// `RET` (`RET X30`).
@@ -2374,7 +2401,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
     proto: &FunctionProto,
     proto_id: u32,
     extra_boxed: &[u16],
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, Vec<crate::jit::CallSiteEntry>)> {
     if proto.is_async
         || proto.is_generator
         || proto.has_rest
@@ -2396,6 +2423,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
     for (pc_usize, &op) in proto.code.iter().enumerate() {
         pc_offsets.push(e.a.pos());
         let pc = pc_usize as u32;
+        e.a.current_pc = pc;
         if touches_boxed(op, &boxed_regs) {
             e.emit_single_op(pc);
             continue;
@@ -2566,6 +2594,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
         }
     }
 
+    e.a.current_pc = u32::MAX;
     // Implicit fallthrough return `undefined`.
     pc_offsets.push(e.a.pos());
     e.a.mov_imm64(Reg::X0, JsValue::undefined().to_bits());
@@ -2586,7 +2615,7 @@ pub(crate) fn compile_baseline_arm64_bytes(
     if !e.patch_ok || e.a.code.len() >= MAX_BASELINE_ARM64_CODE_LEN {
         return None;
     }
-    Some(e.a.code)
+    Some((e.a.code, e.a.call_sites))
 }
 
 #[cfg(test)]
@@ -2730,7 +2759,7 @@ mod tests {
 
         let compiled = compile_baseline_arm64_bytes(&proto, u32::MAX, &[1]);
         assert!(compiled.is_some());
-        if let Some(bytes) = compiled {
+        if let Some((bytes, _call_sites)) = compiled {
             assert!(!bytes.is_empty());
             assert_eq!(bytes.len() % 4, 0);
             assert!(bytes.len() < MAX_BASELINE_ARM64_CODE_LEN);

@@ -111,17 +111,31 @@ pub enum Cond {
 }
 
 /// Minimal safe byte-buffer emitter for x86-64 machine code.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct X64Asm {
     /// Emitted machine-code bytes.
     pub code: Vec<u8>,
+    /// Current bytecode PC being lowered (`u32::MAX` outside the bytecode loop).
+    pub current_pc: u32,
+    /// Exact return-address offsets recorded for calls emitted while `current_pc != u32::MAX`.
+    pub call_sites: Vec<crate::jit::CallSiteEntry>,
+}
+
+impl Default for X64Asm {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl X64Asm {
     /// Creates an empty assembler buffer.
     #[inline]
     pub fn new() -> Self {
-        Self { code: Vec::new() }
+        Self {
+            code: Vec::new(),
+            current_pc: u32::MAX,
+            call_sites: Vec::new(),
+        }
     }
 
     /// Creates an assembler buffer with pre-reserved byte capacity.
@@ -129,6 +143,22 @@ impl X64Asm {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             code: Vec::with_capacity(cap),
+            current_pc: u32::MAX,
+            call_sites: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn record_call_site(&mut self) {
+        if self.current_pc != u32::MAX
+            && let Ok(ret_off) = u32::try_from(self.code.len())
+        {
+            self.call_sites.push(crate::jit::CallSiteEntry {
+                start_off: ret_off,
+                end_off: ret_off,
+                pc: self.current_pc,
+                inline_chain_id: u32::MAX,
+            });
         }
     }
 
@@ -501,6 +531,7 @@ impl X64Asm {
         self.emit_u8(0xE8);
         let patch_off = self.pos();
         self.emit_i32(0);
+        self.record_call_site();
         patch_off
     }
 
@@ -509,6 +540,7 @@ impl X64Asm {
         self.emit_rex_b(false, reg);
         self.emit_u8(0xFF);
         self.emit_modrm(0b11, 2, reg);
+        self.record_call_site();
     }
 
     /// `movq dst_xmm, src_r64` (bitwise 64-bit transfer into low lane).

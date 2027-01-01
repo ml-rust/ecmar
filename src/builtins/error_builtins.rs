@@ -513,6 +513,124 @@ fn push_native_frames_above(
     }
 }
 
+#[cfg(feature = "jit")]
+type JitStackCallSite<'a> = (u32, u32, &'a [(u32, u32)]);
+
+#[cfg(feature = "jit")]
+#[inline(never)]
+#[allow(unsafe_code)]
+fn collect_jit_call_sites(vm: &Vm) -> Vec<JitStackCallSite<'_>> {
+    const MAX_STACK_SCAN_BYTES: usize = 256 * 1024;
+    if vm.jit_ctx_depth == 0 || vm.jit_stack_top == 0 {
+        return Vec::new();
+    }
+    let mut jit_pids: Vec<u32> = Vec::new();
+    for f in vm.frames.iter() {
+        if (f.flags & crate::vm::FRAME_JIT) != 0 && !jit_pids.contains(&f.proto_id) {
+            jit_pids.push(f.proto_id);
+        }
+    }
+    if jit_pids.is_empty() {
+        return Vec::new();
+    }
+    let mut active: Vec<&crate::jit::CompiledNativeFn> = Vec::new();
+    fn push_unique<'a>(
+        active: &mut Vec<&'a crate::jit::CompiledNativeFn>,
+        c: &'a crate::jit::CompiledNativeFn,
+    ) {
+        let addr = std::ptr::from_ref(c) as usize;
+        if !active
+            .iter()
+            .any(|existing| std::ptr::from_ref(*existing) as usize == addr)
+        {
+            active.push(c);
+        }
+    }
+    for &pid in &jit_pids {
+        if let Some(c) = vm
+            .jit_table
+            .get(pid as usize)
+            .and_then(Option::as_ref)
+            .and_then(|e| e.compiled.as_deref())
+        {
+            push_unique(&mut active, c);
+        }
+    }
+    for retired in &vm.jit_retired_code {
+        push_unique(&mut active, retired.as_ref());
+    }
+    for (&(pid, _), entry) in &vm.osr_unboxed_cache {
+        if jit_pids.contains(&pid)
+            && let Some(c) = entry.compiled.as_deref()
+        {
+            push_unique(&mut active, c);
+        }
+    }
+    for (&(pid, _, _), entry) in &vm.osr_boxed_cache {
+        if jit_pids.contains(&pid)
+            && let Some(c) = entry.compiled.as_deref()
+        {
+            push_unique(&mut active, c);
+        }
+    }
+    if let Some(ctx) = vm.jit_ctx.as_deref()
+        && !ctx.active_compiled.is_null()
+    {
+        // SAFETY: `active_compiled` is kept alive by `Vm::jit_retired_code` while `jit_ctx_depth > 0`.
+        push_unique(&mut active, unsafe { &*ctx.active_compiled });
+    }
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let mut min_addr = usize::MAX;
+    let mut max_addr = 0usize;
+    for c in &active {
+        let (s, e) = c.code_range();
+        if s < min_addr {
+            min_addr = s;
+        }
+        if e > max_addr {
+            max_addr = e;
+        }
+        if let Some((fs, fe)) = c.fast_code_range() {
+            if fs < min_addr {
+                min_addr = fs;
+            }
+            if fe > max_addr {
+                max_addr = fe;
+            }
+        }
+    }
+    if min_addr > max_addr {
+        return Vec::new();
+    }
+    let sp_anchor: usize = 0;
+    let align = std::mem::align_of::<usize>();
+    let low_sp = ((&raw const sp_anchor) as usize + (align - 1)) & !(align - 1);
+    let high_sp = vm.jit_stack_top;
+    if low_sp >= high_sp {
+        return Vec::new();
+    }
+    let scan_end = high_sp.min(low_sp.saturating_add(MAX_STACK_SCAN_BYTES));
+    let mut sites = Vec::new();
+    let mut p = low_sp;
+    while p.saturating_add(std::mem::size_of::<usize>()) <= scan_end {
+        // SAFETY: `[low_sp, scan_end)` lies strictly within the current thread's live
+        // native stack frame chain between `sp_anchor` and `vm.jit_stack_top`.
+        let word = unsafe { (p as *const usize).read() };
+        if word >= min_addr && word <= max_addr {
+            for c in &active {
+                if let Some((pc, chain)) = c.lookup_call_site(word) {
+                    sites.push((c.proto_id(), pc, chain));
+                    break;
+                }
+            }
+        }
+        p += std::mem::size_of::<usize>();
+    }
+    sites
+}
+
 fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<CapturedFrames> {
     let limit = read_stack_trace_limit(vm)?;
     if limit == 0 {
@@ -528,6 +646,10 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                 .filter(|s| s.frames.len() > 1)
                 .map(|s| s.frames.as_slice())
         });
+    #[cfg(feature = "jit")]
+    let jit_call_sites = collect_jit_call_sites(vm);
+    #[cfg(feature = "jit")]
+    let mut site_idx = 0usize;
 
     let mut frames = CapturedFrames::empty();
     let mut skipping = skip_until_callee.is_some();
@@ -537,6 +659,14 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
             push_native_frames_above(vm, &mut nf_idx, fidx, skipping, limit, &mut frames);
         }
         if skipping {
+            #[cfg(feature = "jit")]
+            if (frame.flags & crate::vm::FRAME_JIT) != 0
+                && let Some(pos) = jit_call_sites[site_idx..]
+                    .iter()
+                    .position(|&(pid, _, _)| pid == frame.proto_id)
+            {
+                site_idx += pos + 1;
+            }
             if Some(frame.callee) == skip_until_callee {
                 skipping = false;
             }
@@ -551,6 +681,12 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
             && site.first().is_some_and(|f| f.proto_id == frame.proto_id)
         {
             inline_site = None;
+            if let Some(pos) = jit_call_sites[site_idx..]
+                .iter()
+                .position(|&(pid, _, _)| pid == frame.proto_id)
+            {
+                site_idx += pos + 1;
+            }
             let last_idx = site.len() - 1;
             for (i, df) in site[1..].iter().enumerate().rev() {
                 if frames.len() >= limit {
@@ -588,6 +724,72 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                     eval_caller,
                     this_val: sanitize_receiver(vm, frame.this_val),
                     native_callee: JsValue::undefined(),
+                });
+            }
+            continue;
+        }
+        #[cfg(feature = "jit")]
+        let matched_jit_site = if (frame.flags & crate::vm::FRAME_JIT) != 0 {
+            jit_call_sites[site_idx..]
+                .iter()
+                .position(|&(pid, _, _)| pid == frame.proto_id)
+                .map(|pos| {
+                    let entry = jit_call_sites[site_idx + pos];
+                    site_idx += pos + 1;
+                    entry
+                })
+        } else {
+            None
+        };
+        #[cfg(feature = "jit")]
+        if let Some((_, outer_pc, chain)) = matched_jit_site {
+            for (i, &(ip_pid, ip_pc)) in chain.iter().enumerate() {
+                if frames.len() >= limit {
+                    return Some(frames);
+                }
+                let flags = if i == 0 {
+                    frame.flags & !crate::vm::FRAME_JIT
+                } else {
+                    0
+                };
+                frames.push(StackFrameRecord {
+                    proto_id: ip_pid,
+                    pc: ip_pc,
+                    frame_idx: u32::MAX,
+                    flags,
+                    eval_caller: None,
+                    this_val: JsValue::undefined(),
+                    native_callee: JsValue::undefined(),
+                });
+            }
+            if frames.len() < limit {
+                let eval_caller = if vm.fn_eval_origins.is_empty() {
+                    None
+                } else {
+                    frame
+                        .callee
+                        .as_handle()
+                        .and_then(|h| vm.fn_eval_origins.get(&h).copied())
+                };
+                let need_callee_name = vm.protos.get(frame.proto_id as usize).is_some_and(|p| {
+                    p.name
+                        .as_deref()
+                        .is_none_or(|s| s.is_empty() || s == "<anonymous>")
+                        && p.display_name.as_deref().is_none_or(str::is_empty)
+                });
+                let js_callee = if need_callee_name {
+                    frame.callee
+                } else {
+                    JsValue::undefined()
+                };
+                frames.push(StackFrameRecord {
+                    proto_id: frame.proto_id,
+                    pc: outer_pc,
+                    frame_idx: fidx as u32,
+                    flags: frame.flags,
+                    eval_caller,
+                    this_val: sanitize_receiver(vm, frame.this_val),
+                    native_callee: js_callee,
                 });
             }
             continue;

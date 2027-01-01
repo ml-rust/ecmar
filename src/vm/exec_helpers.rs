@@ -3044,6 +3044,13 @@ impl Vm {
                     .and_then(|entry| entry.compiled.as_ref())
                     .map(std::sync::Arc::as_ptr);
                 if let Some(compiled_ptr) = compiled_ptr {
+                    let prev_frame_jit = self
+                        .frames
+                        .get(frame_idx)
+                        .is_some_and(|f| (f.flags & crate::vm::FRAME_JIT) != 0);
+                    if let Some(f) = self.frames.get_mut(frame_idx) {
+                        f.flags |= crate::vm::FRAME_JIT;
+                    }
                     let stack_anchor = 0u64;
                     let prev_stack_top = self.jit_stack_top;
                     if prev_stack_top == 0 {
@@ -3052,6 +3059,9 @@ impl Vm {
                     let (outcome, effective_pc, _check_pc, _inlined_protos) =
                         crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
                     self.jit_stack_top = prev_stack_top;
+                    if !prev_frame_jit && let Some(f) = self.frames.get_mut(frame_idx) {
+                        f.flags &= !crate::vm::FRAME_JIT;
+                    }
                     let (
                         _ctx_fuel,
                         _ctx_ic_hits,
@@ -5983,7 +5993,10 @@ impl Vm {
                                 f
                             };
                             std::sync::Arc::new(
-                                f.with_embedded_proto_ids(res.embedded_proto_ids)
+                                f.with_proto_id(pid)
+                                    .with_call_sites(res.call_sites, res.inline_call_chains)
+                                    .with_fast_call_sites(res.fast_call_sites)
+                                    .with_embedded_proto_ids(res.embedded_proto_ids)
                                     .with_validity_cells(
                                         res.validity_cells.into_iter().map(|g| g.cell).collect(),
                                     )
@@ -7826,6 +7839,13 @@ impl Vm {
         } else if !is_unopt_osr {
             self.stats.legacy_tier2_runs += 1;
         }
+        let prev_frame_jit = self
+            .frames
+            .get(frame_idx)
+            .is_some_and(|f| (f.flags & crate::vm::FRAME_JIT) != 0);
+        if let Some(f) = self.frames.get_mut(frame_idx) {
+            f.flags |= crate::vm::FRAME_JIT;
+        }
         let stack_anchor = 0u64;
         let prev_stack_top = self.jit_stack_top;
         if prev_stack_top == 0 {
@@ -7833,6 +7853,9 @@ impl Vm {
         }
         let outcome = compiled.execute_raw(ctx_ptr);
         self.jit_stack_top = prev_stack_top;
+        if !prev_frame_jit && let Some(f) = self.frames.get_mut(frame_idx) {
+            f.flags &= !crate::vm::FRAME_JIT;
+        }
         let (
             ctx_fuel,
             _ctx_ic_hits,
@@ -10518,6 +10541,13 @@ impl Vm {
             .and_then(Option::as_ref)
             .and_then(|e| e.compiled.as_ref())
             .map_or((false, false), |c| (c.omit_try_ops(), c.used_opt()));
+        let prev_frame_jit = self
+            .frames
+            .get(frame_idx)
+            .is_some_and(|f| (f.flags & crate::vm::FRAME_JIT) != 0);
+        if let Some(f) = self.frames.get_mut(frame_idx) {
+            f.flags |= crate::vm::FRAME_JIT;
+        }
         let stack_anchor = 0u64;
         let prev_stack_top = self.jit_stack_top;
         if prev_stack_top == 0 {
@@ -10526,6 +10556,9 @@ impl Vm {
         let (outcome, effective_pc, check_pc, inlined_protos) =
             crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
         self.jit_stack_top = prev_stack_top;
+        if !prev_frame_jit && let Some(f) = self.frames.get_mut(frame_idx) {
+            f.flags &= !crate::vm::FRAME_JIT;
+        }
         let (_, _, _, ctx_baseline_osr_budget, ctx_pending_error) = self.end_jit_entry(has_saved);
         if entry_tier == JitCodeTier::Baseline && ctx_baseline_osr_budget < u64::MAX {
             self.record_baseline_backedge_and_maybe_promote(proto_id, ctx_baseline_osr_budget);
@@ -14837,6 +14870,9 @@ mod jit_deopt_tests {
             requeued: false,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            call_sites: Vec::new(),
+            fast_call_sites: Vec::new(),
+            inline_call_chains: Vec::new(),
             panicked: false,
         };
         realm
@@ -15440,6 +15476,9 @@ mod code_cache_limit_tests {
             requeued: false,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            call_sites: Vec::new(),
+            fast_call_sites: Vec::new(),
+            inline_call_chains: Vec::new(),
             panicked: false,
         };
         realm
@@ -16153,6 +16192,9 @@ mod code_cache_limit_tests {
             requeued: false,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            call_sites: Vec::new(),
+            fast_call_sites: Vec::new(),
+            inline_call_chains: Vec::new(),
             panicked: false,
         };
         vm.bg_completed
@@ -16199,6 +16241,9 @@ mod code_cache_limit_tests {
             requeued: true,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            call_sites: Vec::new(),
+            fast_call_sites: Vec::new(),
+            inline_call_chains: Vec::new(),
             panicked: false,
         };
         // The requeued job runs on a real worker. Detach its queue so only `res2` is drained.
@@ -16307,6 +16352,9 @@ mod code_cache_limit_tests {
             requeued: true,
             job_id: 0,
             inline_stats: crate::jit::cranelift::InlineCompileStats::default(),
+            call_sites: Vec::new(),
+            fast_call_sites: Vec::new(),
+            inline_call_chains: Vec::new(),
             panicked: false,
         };
         vm.bg_completed = std::sync::Arc::default();

@@ -145,6 +145,12 @@ pub struct BgCompileResult {
     pub compiled: Option<(Vec<u8>, Vec<u16>, Vec<DeoptSite>)>,
     /// Optional register-passing fast-call entry machine-code bytes.
     pub fast_code_bytes: Option<Vec<u8>>,
+    /// Return-address call-site table for `compiled`.
+    pub call_sites: Vec<crate::jit::CallSiteEntry>,
+    /// Return-address call-site table for `fast_code_bytes`.
+    pub fast_call_sites: Vec<crate::jit::CallSiteEntry>,
+    /// Deduplicated innermost-to-outermost inline call chains referenced by `call_sites`.
+    pub inline_call_chains: Vec<Box<[(u32, u32)]>>,
     /// Function `proto_id` constants embedded in the compiled machine code.
     pub embedded_proto_ids: Vec<u32>,
     /// Exact `(cell, version)` dependencies recorded while compiling this job.
@@ -251,6 +257,9 @@ impl BgCompilePool {
                 callee_live_bases: Vec::new(),
                 compiled: None,
                 fast_code_bytes: None,
+                call_sites: Vec::new(),
+                fast_call_sites: Vec::new(),
+                inline_call_chains: Vec::new(),
                 embedded_proto_ids: Vec::new(),
                 validity_cells: Vec::new(),
                 compile_ns: 0,
@@ -378,43 +387,56 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
                 job.allow_opt,
             )
         }));
-        let (compiled, embedded_proto_ids, validity_cells, fast_code_bytes, inline_stats, panicked) =
-            match compile_res {
-                Ok(Some((
-                    code_bytes,
-                    boxed_regs,
-                    deopt_sites,
-                    embedded_proto_ids,
-                    validity_cells,
-                ))) => (
+        let (
+            compiled,
+            embedded_proto_ids,
+            validity_cells,
+            fast_code_bytes,
+            (call_sites, fast_call_sites, inline_call_chains),
+            inline_stats,
+            panicked,
+        ) = match compile_res {
+            Ok(Some((code_bytes, boxed_regs, deopt_sites, embedded_proto_ids, validity_cells))) => {
+                (
                     Some((code_bytes, boxed_regs, deopt_sites)),
                     embedded_proto_ids,
                     validity_cells,
                     compiler.take_last_fast_code_bytes(),
+                    compiler.take_last_call_sites(),
                     compiler.last_inline_stats(),
                     false,
-                ),
-                Ok(None) => {
-                    let stats = compiler.last_inline_stats();
-                    let panicked = stats.compile_panicked;
-                    (
-                        None,
-                        Vec::new(),
-                        Vec::new(),
-                        compiler.take_last_fast_code_bytes(),
-                        stats,
-                        panicked,
-                    )
-                }
-                Err(_) => {
-                    compiler.reset_after_panic();
-                    let stats = crate::jit::cranelift::InlineCompileStats {
-                        compile_panicked: true,
-                        ..crate::jit::cranelift::InlineCompileStats::default()
-                    };
-                    (None, Vec::new(), Vec::new(), None, stats, true)
-                }
-            };
+                )
+            }
+            Ok(None) => {
+                let stats = compiler.last_inline_stats();
+                let panicked = stats.compile_panicked;
+                (
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    compiler.take_last_fast_code_bytes(),
+                    (Vec::new(), Vec::new(), Vec::new()),
+                    stats,
+                    panicked,
+                )
+            }
+            Err(_) => {
+                compiler.reset_after_panic();
+                let stats = crate::jit::cranelift::InlineCompileStats {
+                    compile_panicked: true,
+                    ..crate::jit::cranelift::InlineCompileStats::default()
+                };
+                (
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    (Vec::new(), Vec::new(), Vec::new()),
+                    stats,
+                    true,
+                )
+            }
+        };
         let compile_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         dirty = true;
 
@@ -438,6 +460,9 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
             callee_live_bases,
             compiled,
             fast_code_bytes,
+            call_sites,
+            fast_call_sites,
+            inline_call_chains,
             embedded_proto_ids,
             validity_cells,
             compile_ns,

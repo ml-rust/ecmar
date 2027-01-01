@@ -361,6 +361,19 @@ pub fn set_test_compile_panic_fn(name: Option<&str>) {
     TEST_COMPILE_PANIC_ACTIVE.store(name.is_some(), std::sync::atomic::Ordering::Release);
 }
 
+/// Return-address-to-bytecode call-site mapping entry for a [`CompiledNativeFn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallSiteEntry {
+    /// Inclusive start byte offset in `mem` (for exact Baseline calls, `start_off == end_off == ret_offset`).
+    pub start_off: u32,
+    /// Inclusive end byte offset in `mem` (for Cranelift `MachSrcLoc`, `ret_addr` lies in `start_off..=end_off`).
+    pub end_off: u32,
+    /// Outer bytecode PC (0-based) of the call/throwing op.
+    pub pc: u32,
+    /// Index into `CompiledNativeFn::inline_call_chains`, or `u32::MAX` if not inlined.
+    pub inline_chain_id: u32,
+}
+
 /// Native machine code compiled from an eligible [`FunctionProto`].
 #[derive(Debug)]
 pub struct CompiledNativeFn {
@@ -370,6 +383,11 @@ pub struct CompiledNativeFn {
     fast_code_size: usize,
     boxed_regs: Vec<u16>,
     deopt_sites: Vec<DeoptSite>,
+    call_sites: Box<[CallSiteEntry]>,
+    fast_call_sites: Box<[CallSiteEntry]>,
+    #[allow(clippy::type_complexity)]
+    inline_call_chains: Box<[Box<[(u32, u32)]>]>,
+    proto_id: u32,
     embedded_proto_ids: Box<[u32]>,
     validity_cells: Box<[std::sync::Arc<crate::vm::ValidityCell>]>,
     inline_stats: InlineCompileStats,
@@ -435,6 +453,10 @@ impl CompiledNativeFn {
             fast_code_size: 0,
             boxed_regs,
             deopt_sites,
+            call_sites: Box::new([]),
+            fast_call_sites: Box::new([]),
+            inline_call_chains: Box::new([]),
+            proto_id: u32::MAX,
             embedded_proto_ids: Box::new([]),
             validity_cells: Box::new([]),
             inline_stats: InlineCompileStats::default(),
@@ -541,6 +563,105 @@ impl CompiledNativeFn {
         crate::jit::perf_map::record(start, self.code_size, name, proto_id, tier);
     }
 
+    /// Attaches the return-address call-site table and deduplicated inline call chains.
+    #[inline]
+    pub fn with_call_sites(
+        mut self,
+        call_sites: Vec<CallSiteEntry>,
+        inline_call_chains: Vec<Box<[(u32, u32)]>>,
+    ) -> Self {
+        self.call_sites = call_sites.into_boxed_slice();
+        self.inline_call_chains = inline_call_chains.into_boxed_slice();
+        self
+    }
+
+    /// Attaches the return-address call-site table for `fast_mem`.
+    #[inline]
+    pub fn with_fast_call_sites(mut self, fast_call_sites: Vec<CallSiteEntry>) -> Self {
+        self.fast_call_sites = fast_call_sites.into_boxed_slice();
+        self
+    }
+
+    /// Records the owning function `proto_id` for native stack-frame resolution.
+    #[inline]
+    pub fn with_proto_id(mut self, proto_id: u32) -> Self {
+        self.proto_id = proto_id;
+        self
+    }
+
+    /// Returns the owning function `proto_id` (`u32::MAX` if unset).
+    #[inline]
+    pub fn proto_id(&self) -> u32 {
+        self.proto_id
+    }
+
+    /// Returns the `[start, end)` native code address range for `mem`.
+    #[inline]
+    pub fn code_range(&self) -> (usize, usize) {
+        let start = self.mem.as_ptr() as usize;
+        (start, start.saturating_add(self.code_size))
+    }
+
+    /// Returns the `[start, end)` native code address range for `fast_mem`, if present.
+    #[inline]
+    pub fn fast_code_range(&self) -> Option<(usize, usize)> {
+        self.fast_mem.as_ref().map(|m| {
+            let start = m.as_ptr() as usize;
+            (start, start.saturating_add(self.fast_code_size))
+        })
+    }
+
+    /// Looks up `(outer_pc, inline_chain)` for a native return address within `mem` or `fast_mem`.
+    ///
+    /// `inline_chain` is ordered innermost-to-outermost `(proto_id, pc)`.
+    pub fn lookup_call_site(&self, ret_addr: usize) -> Option<(u32, &[(u32, u32)])> {
+        #[inline]
+        fn lookup_in_table(
+            table: &[CallSiteEntry],
+            base: usize,
+            size: usize,
+            ret_addr: usize,
+        ) -> Option<CallSiteEntry> {
+            if table.is_empty() || ret_addr < base || ret_addr > base.saturating_add(size) {
+                return None;
+            }
+            let off = u32::try_from(ret_addr - base).ok()?;
+            let idx = table.partition_point(|e| {
+                e.start_off < off || (e.start_off == e.end_off && e.start_off <= off)
+            });
+            let entry = table.get(idx.checked_sub(1)?)?;
+            if entry.start_off <= off && off <= entry.end_off {
+                Some(*entry)
+            } else {
+                None
+            }
+        }
+
+        let entry = lookup_in_table(
+            &self.call_sites,
+            self.mem.as_ptr() as usize,
+            self.code_size,
+            ret_addr,
+        )
+        .or_else(|| {
+            let fm = self.fast_mem.as_ref()?;
+            lookup_in_table(
+                &self.fast_call_sites,
+                fm.as_ptr() as usize,
+                self.fast_code_size,
+                ret_addr,
+            )
+        })?;
+        let chain: &[(u32, u32)] = if entry.inline_chain_id == u32::MAX {
+            &[]
+        } else {
+            self.inline_call_chains
+                .get(entry.inline_chain_id as usize)
+                .map_or(&[], Box::as_ref)
+        };
+        Some((entry.pc, chain))
+    }
+
     /// Returns the multi-frame deoptimization table recorded for this compiled function.
     #[inline]
     pub fn deopt_sites(&self) -> &[DeoptSite] {
@@ -621,6 +742,46 @@ impl CompiledNativeFn {
     }
 }
 
+/// Converts Cranelift's sorted `MachSrcLoc` table into merged [`CallSiteEntry`] records.
+fn extract_srcloc_call_sites(
+    compiled: &cranelift_codegen::CompiledCode,
+    map_loc: impl Fn(u32) -> Option<(u32, u32)>,
+) -> Vec<CallSiteEntry> {
+    let mut out: Vec<CallSiteEntry> = Vec::new();
+    for sl in compiled.buffer.get_srclocs_sorted() {
+        let loc = if sl.loc.is_rel() {
+            sl.loc
+                .as_rel()
+                .expand(cranelift_codegen::ir::SourceLoc::default())
+        } else {
+            sl.loc.as_abs()
+        };
+        if loc.is_default() {
+            continue;
+        }
+        let Some((pc, inline_chain_id)) = map_loc(loc.bits()) else {
+            continue;
+        };
+        if let Some(last) = out.last_mut()
+            && last.pc == pc
+            && last.inline_chain_id == inline_chain_id
+            && sl.start <= last.end_off
+        {
+            if sl.end > last.end_off {
+                last.end_off = sl.end;
+            }
+            continue;
+        }
+        out.push(CallSiteEntry {
+            start_off: sl.start,
+            end_off: sl.end,
+            pc,
+            inline_chain_id,
+        });
+    }
+    out
+}
+
 /// Cranelift compiler targeting the host architecture.
 pub struct JitCompiler {
     isa: Arc<dyn TargetIsa>,
@@ -630,6 +791,9 @@ pub struct JitCompiler {
     has_native_floor: bool,
     last_inline_stats: InlineCompileStats,
     last_fast_code_bytes: Option<Vec<u8>>,
+    last_call_sites: Vec<CallSiteEntry>,
+    last_fast_call_sites: Vec<CallSiteEntry>,
+    last_inline_call_chains: Vec<Box<[(u32, u32)]>>,
 }
 
 impl std::fmt::Debug for JitCompiler {
@@ -740,6 +904,9 @@ impl JitCompiler {
             has_native_floor: *has_native_floor,
             last_inline_stats: InlineCompileStats::default(),
             last_fast_code_bytes: None,
+            last_call_sites: Vec::new(),
+            last_fast_call_sites: Vec::new(),
+            last_inline_call_chains: Vec::new(),
         })
     }
 
@@ -755,12 +922,32 @@ impl JitCompiler {
         self.last_fast_code_bytes.take()
     }
 
+    /// Takes the `(call_sites, fast_call_sites, inline_call_chains)` from the most recent compile.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub fn take_last_call_sites(
+        &mut self,
+    ) -> (
+        Vec<CallSiteEntry>,
+        Vec<CallSiteEntry>,
+        Vec<Box<[(u32, u32)]>>,
+    ) {
+        (
+            std::mem::take(&mut self.last_call_sites),
+            std::mem::take(&mut self.last_fast_call_sites),
+            std::mem::take(&mut self.last_inline_call_chains),
+        )
+    }
+
     /// Rebuilds Cranelift scratch contexts after a caught panic so the compiler
     /// can safely compile subsequent functions.
     pub fn reset_after_panic(&mut self) {
         self.ctx = Context::new();
         self.fb_ctx = FunctionBuilderContext::new();
         self.last_fast_code_bytes = None;
+        self.last_call_sites.clear();
+        self.last_fast_call_sites.clear();
+        self.last_inline_call_chains.clear();
     }
     #[allow(clippy::too_many_arguments)]
     fn compile_opt_fast_call<'a>(
@@ -774,7 +961,7 @@ impl JitCompiler {
         call_conv: cranelift_codegen::isa::CallConv,
         has_fuel_limit: bool,
         omit_try_ops: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, Vec<CallSiteEntry>)> {
         let mut fast_graph = crate::jit::opt::build::build_graph_with_lookup(
             caller_proto_id,
             proto,
@@ -815,12 +1002,15 @@ impl JitCompiler {
             }
             res
         };
-        lowered?;
+        let (_, srclocs) = lowered?;
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
-        fast_ctx
-            .compile(isa, &mut trap_sink)
-            .ok()
-            .map(|c| c.code_buffer().to_vec())
+        fast_ctx.compile(isa, &mut trap_sink).ok().map(|c| {
+            let sites = extract_srcloc_call_sites(c, |bits| {
+                let idx = bits.checked_sub(1)? as usize;
+                srclocs.entries.get(idx).copied()
+            });
+            (c.code_buffer().to_vec(), sites)
+        })
     }
 
     /// Releases retained Cranelift IR and regalloc2 buffers while keeping target ISAs intact.
@@ -948,6 +1138,7 @@ impl JitCompiler {
         } else {
             (None, 0)
         };
+        let (call_sites, fast_call_sites, inline_call_chains) = self.take_last_call_sites();
         let compiled = match CompiledNativeFn::from_bytes_with_deopt_checked(
             &code_bytes,
             proto.param_count as usize,
@@ -956,7 +1147,10 @@ impl JitCompiler {
             arena,
         ) {
             CompileOutcome::Compiled(c) => c
+                .with_proto_id(caller_proto_id)
                 .with_fast_entry(fast_mem, fast_code_size)
+                .with_call_sites(call_sites, inline_call_chains)
+                .with_fast_call_sites(fast_call_sites)
                 .with_embedded_proto_ids(embedded_proto_ids)
                 .with_validity_cells(validity_cells.into_iter().map(|g| g.cell).collect())
                 .with_inline_stats(self.last_inline_stats),
@@ -1065,6 +1259,7 @@ impl JitCompiler {
         else {
             return CompileOutcome::Unsupported;
         };
+        let (call_sites, fast_call_sites, inline_call_chains) = self.take_last_call_sites();
         let compiled = match CompiledNativeFn::from_bytes_with_deopt_checked(
             &code_bytes,
             proto.reg_count as usize,
@@ -1073,6 +1268,9 @@ impl JitCompiler {
             arena,
         ) {
             CompileOutcome::Compiled(c) => c
+                .with_proto_id(caller_proto_id)
+                .with_call_sites(call_sites, inline_call_chains)
+                .with_fast_call_sites(fast_call_sites)
                 .with_embedded_proto_ids(embedded_proto_ids)
                 .with_validity_cells(validity_cells.into_iter().map(|g| g.cell).collect())
                 .with_inline_stats(self.last_inline_stats),
@@ -1201,6 +1399,9 @@ impl JitCompiler {
         self.ctx.clear();
         self.last_inline_stats = InlineCompileStats::default();
         self.last_fast_code_bytes = None;
+        self.last_call_sites.clear();
+        self.last_fast_call_sites.clear();
+        self.last_inline_call_chains.clear();
         let isa = if optimize
             && crate::vm::Vm::proto_benefits_from_tier2(main.proto)
             && !is_fallback_heavy(main.proto)
@@ -1239,19 +1440,26 @@ impl JitCompiler {
                 res
             };
             match opt_sites {
-                Ok((deopt_sites, embedded_proto_ids, validity_cells)) => {
+                Ok((deopt_sites, embedded_proto_ids, validity_cells, srclocs)) => {
                     let ir_insts = self.ctx.func.dfg.num_insts();
                     let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
-                    let code_bytes = match self.ctx.compile(isa, &mut trap_sink) {
-                        Ok(compiled) => Some(compiled.code_buffer().to_vec()),
+                    let compiled_opt = match self.ctx.compile(isa, &mut trap_sink) {
+                        Ok(compiled) => {
+                            let sites = extract_srcloc_call_sites(compiled, |bits| {
+                                let idx = bits.checked_sub(1)? as usize;
+                                srclocs.entries.get(idx).copied()
+                            });
+                            Some((compiled.code_buffer().to_vec(), sites))
+                        }
                         Err(_) => None,
                     };
-                    if let Some(code_bytes) = code_bytes {
+                    if let Some((code_bytes, call_sites)) = compiled_opt {
+                        self.last_call_sites = call_sites;
+                        self.last_inline_call_chains = srclocs.inline_chains;
                         if osr_entry.is_none()
                             && caller_proto_id != u32::MAX
                             && proto_fast_call_eligible(main.proto)
-                        {
-                            let fast_bytes = Self::compile_opt_fast_call(
+                            && let Some((fast_bytes, fast_sites)) = Self::compile_opt_fast_call(
                                 main.proto,
                                 caller_proto_id,
                                 deopted_pcs,
@@ -1262,8 +1470,10 @@ impl JitCompiler {
                                 call_conv,
                                 has_fuel_limit,
                                 main.proto.can_omit_jit_try(),
-                            );
-                            self.last_fast_code_bytes = fast_bytes;
+                            )
+                        {
+                            self.last_fast_code_bytes = Some(fast_bytes);
+                            self.last_fast_call_sites = fast_sites;
                         }
                         if ir_insts > CRANELIFT_SHRINK_IR_INST_THRESHOLD {
                             self.shrink_buffers();
@@ -1326,15 +1536,17 @@ impl JitCompiler {
 
         let ir_insts = self.ctx.func.dfg.num_insts();
         let mut trap_sink = cranelift_codegen::control::ControlPlane::default();
-        let code_bytes = self
-            .ctx
-            .compile(isa, &mut trap_sink)
-            .ok()
-            .map(|compiled| compiled.code_buffer().to_vec());
+        let compiled_legacy = self.ctx.compile(isa, &mut trap_sink).ok().map(|compiled| {
+            let sites =
+                extract_srcloc_call_sites(compiled, |bits| Some((bits.checked_sub(1)?, u32::MAX)));
+            (compiled.code_buffer().to_vec(), sites)
+        });
         if ir_insts > CRANELIFT_SHRINK_IR_INST_THRESHOLD {
             self.shrink_buffers();
         }
-        let code_bytes = code_bytes?;
+        let (code_bytes, call_sites) = compiled_legacy?;
+        self.last_call_sites = call_sites;
+        self.last_inline_call_chains.clear();
         Some((code_bytes, deopt_sites, embedded_proto_ids, validity_cells))
     }
 }
@@ -5707,7 +5919,12 @@ fn build_ir<'a>(
         }
         let op = proto.code[idx];
         let next_block = blocks.get(idx + 1).copied().flatten();
-        block_terminated = emit_op(builder, &state, idx as u32, op, &blocks, next_block)?;
+        builder.set_srcloc(cranelift_codegen::ir::SourceLoc::new(
+            (idx as u32).saturating_add(1),
+        ));
+        let emit_res = emit_op(builder, &state, idx as u32, op, &blocks, next_block);
+        builder.set_srcloc(cranelift_codegen::ir::SourceLoc::default());
+        block_terminated = emit_res?;
         idx += 1;
     }
 
@@ -13756,27 +13973,6 @@ fn emit_direct_call_sequence_ext(
         .iconst(state.ptr_ty, std::mem::size_of::<JitFrame>() as i64);
     let jf_off = builder.ins().imul(old_jf_len, jf_stride);
     let jf_entry = builder.ins().iadd(jf_ptr, jf_off);
-    // Update caller's `Frame::ip = pc + 1` so stack traces report the exact call site.
-    let has_caller = builder.ins().icmp_imm_s(IntCC::NotEqual, old_jf_len, 0);
-    let set_caller_ip_blk = builder.create_block();
-    let after_caller_ip_blk = builder.create_block();
-    builder
-        .ins()
-        .brif(has_caller, set_caller_ip_blk, &[], after_caller_ip_blk, &[]);
-    builder.switch_to_block(set_caller_ip_blk);
-    let caller_entry = builder.ins().isub(jf_entry, jf_stride);
-    let caller_ip_v = builder
-        .ins()
-        .iconst(state.ptr_ty, i64::from(pc.saturating_add(1)));
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        caller_ip_v,
-        caller_entry,
-        offset_of!(JitFrame, ip) as i32,
-    );
-    builder.ins().jump(after_caller_ip_blk, &[]);
-    builder.switch_to_block(after_caller_ip_blk);
-
     let target_proto_v32 = if let Some(target_proto_id) = expected_proto_id {
         builder.ins().iconst(types::I32, i64::from(target_proto_id))
     } else {

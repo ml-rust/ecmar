@@ -2831,7 +2831,7 @@ impl OptGraph {
 
 /// Exhaustively returns the `frame: u32` index carried by `op`, if any.
 #[inline]
-fn op_frame(op: &Op) -> Option<u32> {
+pub(super) fn op_frame(op: &Op) -> Option<u32> {
     match op {
         Op::BytecodeOp { frame, .. }
         | Op::ColdThrow { frame, .. }
@@ -4127,12 +4127,13 @@ fn op_is_general_form(
     }
 }
 
-/// Output tuple returned by [`try_build_ir`]: deopt sites, embedded proto IDs, and pinned
-/// prototype validity guards.
+/// Output tuple returned by [`try_build_ir`]: deopt sites, embedded proto IDs, pinned
+/// prototype validity guards, and call-site `SourceLoc` metadata.
 pub type OptBuildOutput = (
     Vec<crate::jit::cranelift::DeoptSite>,
     Vec<u32>,
     Vec<crate::vm::ValidityCellGuard>,
+    lower::OptSrcLocs,
 );
 
 /// Attempts to compile `proto` through the typed SSA optimiser pipeline (`build` →
@@ -4249,7 +4250,7 @@ pub fn try_build_ir<'a>(
             }
         }
     }
-    let sites = lower::lower_to_cranelift(
+    let (sites, srclocs) = lower::lower_to_cranelift(
         builder,
         &graph,
         ptr_ty,
@@ -4258,5 +4259,5 @@ pub fn try_build_ir<'a>(
         omit_try_ops,
     )
     .ok_or(OptRefusalReason::LowerFailed)?;
-    Ok((sites, embedded_proto_ids, graph.validity_cells))
+    Ok((sites, embedded_proto_ids, graph.validity_cells, srclocs))
 }

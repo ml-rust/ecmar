@@ -278,6 +278,16 @@ fn graph_has_calls(graph: &OptGraph) -> bool {
     false
 }
 
+/// Deduplicated `SourceLoc` metadata produced while lowering an [`OptGraph`].
+#[derive(Debug, Default)]
+pub struct OptSrcLocs {
+    /// Maps 0-based index (encoded in Cranelift as `SourceLoc::new(idx + 1)`)
+    /// to `(outer_pc, inline_chain_id)` where `inline_chain_id == u32::MAX` means not inlined.
+    pub entries: Vec<(u32, u32)>,
+    /// Deduplicated innermost-to-outermost `(proto_id, pc)` chains for inlined frames.
+    pub inline_chains: Vec<Box<[(u32, u32)]>>,
+}
+
 /// Lowers a typed SSA [`OptGraph`] into Cranelift IR using the standard `(ctx) -> i32` ABI.
 pub fn lower_to_cranelift(
     builder: &mut FunctionBuilder<'_>,
@@ -286,7 +296,7 @@ pub fn lower_to_cranelift(
     call_conv: CallConv,
     has_fuel_limit: bool,
     omit_try_ops: bool,
-) -> Option<Vec<DeoptSite>> {
+) -> Option<(Vec<DeoptSite>, OptSrcLocs)> {
     lower_to_cranelift_inner(
         builder,
         graph,
@@ -307,7 +317,7 @@ pub fn lower_to_cranelift_fast_call(
     call_conv: CallConv,
     has_fuel_limit: bool,
     omit_try_ops: bool,
-) -> Option<Vec<DeoptSite>> {
+) -> Option<(Vec<DeoptSite>, OptSrcLocs)> {
     if !is_graph_fast_call_eligible(graph) {
         return None;
     }
@@ -330,7 +340,7 @@ fn lower_to_cranelift_inner(
     has_fuel_limit: bool,
     omit_try_ops: bool,
     fast_call_abi: bool,
-) -> Option<Vec<DeoptSite>> {
+) -> Option<(Vec<DeoptSite>, OptSrcLocs)> {
     if !graph_supported_for_lowering(graph) {
         return None;
     }
@@ -1022,6 +1032,9 @@ fn lower_to_cranelift_inner(
         cur_bb: graph.entry,
         cl_blocks: Vec::with_capacity(graph.blocks.len()),
         deopt_sites: Vec::new(),
+        srclocs: OptSrcLocs::default(),
+        srcloc_cache: HashMap::new(),
+        inline_chain_cache: HashMap::new(),
         backedges,
         current_check_pc: 0,
     };
@@ -1189,7 +1202,7 @@ fn lower_to_cranelift_inner(
         }
     }
 
-    Some(state.deopt_sites)
+    Some((state.deopt_sites, state.srclocs))
 }
 
 struct ActivePromotedGlobal {
@@ -1261,6 +1274,9 @@ struct LowerState<'a> {
     cur_bb: BlockId,
     cl_blocks: Vec<Block>,
     deopt_sites: Vec<DeoptSite>,
+    srclocs: OptSrcLocs,
+    srcloc_cache: HashMap<(u32, u32), u32>,
+    inline_chain_cache: HashMap<Box<[(u32, u32)]>, u32>,
     backedges: HashSet<(BlockId, BlockId)>,
     current_check_pc: u32,
 }
@@ -6169,6 +6185,51 @@ impl<'a> LowerState<'a> {
         true
     }
 
+    fn set_inst_srcloc(&mut self, builder: &mut FunctionBuilder<'_>, inst_pc: u32, op: &Op) {
+        let (outer_pc, chain_id) = if let Some(fi) = super::op_frame(op)
+            && let Some(fs) = self.graph.frames.get(fi as usize)
+            && fs.caller.is_some()
+        {
+            let mut chain: Vec<(u32, u32)> = Vec::new();
+            let mut cur = Some(fs);
+            while let Some(f) = cur {
+                chain.push((f.proto_id, f.pc));
+                cur = f.caller.as_deref();
+            }
+            let outer_pc = chain.pop().map_or(inst_pc, |(_, pc)| pc);
+            let cid = if chain.is_empty() {
+                u32::MAX
+            } else {
+                let key = chain.into_boxed_slice();
+                if let Some(&existing) = self.inline_chain_cache.get(&key) {
+                    existing
+                } else {
+                    let next = u32::try_from(self.srclocs.inline_chains.len()).unwrap_or(u32::MAX);
+                    if next != u32::MAX {
+                        self.inline_chain_cache.insert(key.clone(), next);
+                        self.srclocs.inline_chains.push(key);
+                    }
+                    next
+                }
+            };
+            (outer_pc, cid)
+        } else {
+            (inst_pc, u32::MAX)
+        };
+        let tag = if let Some(&t) = self.srcloc_cache.get(&(outer_pc, chain_id)) {
+            t
+        } else if let Ok(idx) = u32::try_from(self.srclocs.entries.len())
+            && let Some(t) = idx.checked_add(1)
+        {
+            self.srclocs.entries.push((outer_pc, chain_id));
+            self.srcloc_cache.insert((outer_pc, chain_id), t);
+            t
+        } else {
+            0
+        };
+        builder.set_srcloc(cranelift_codegen::ir::SourceLoc::new(tag));
+    }
+
     fn lower_inst(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
@@ -6178,6 +6239,20 @@ impl<'a> LowerState<'a> {
         inst_pc: u32,
     ) -> bool {
         self.current_check_pc = inst_pc;
+        self.set_inst_srcloc(builder, inst_pc, op);
+        let ok = self.lower_inst_inner(builder, id, op, result_repr, inst_pc);
+        builder.set_srcloc(cranelift_codegen::ir::SourceLoc::default());
+        ok
+    }
+
+    fn lower_inst_inner(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        id: ValId,
+        op: &Op,
+        result_repr: Repr,
+        inst_pc: u32,
+    ) -> bool {
         match op {
             Op::ConstI32(v) => {
                 let cv = builder.ins().iconst(types::I32, i64::from(*v));

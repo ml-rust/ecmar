@@ -41,9 +41,9 @@ pub mod runtime;
 #[cfg(feature = "jit")]
 pub use baseline::compile_baseline;
 pub use cranelift::{
-    CompileOutcome, CompiledNativeFn, DeoptFrame, DeoptKind, DeoptSite, JIT_STATUS_BAILOUT,
-    JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_BOOL, JIT_STATUS_OK_INT,
-    JIT_STATUS_OK_UNDEF, JitCompiler, JitOutcome,
+    CallSiteEntry, CompileOutcome, CompiledNativeFn, DeoptFrame, DeoptKind, DeoptSite,
+    JIT_STATUS_BAILOUT, JIT_STATUS_ERROR, JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_OK_BOOL,
+    JIT_STATUS_OK_INT, JIT_STATUS_OK_UNDEF, JitCompiler, JitOutcome,
 };
 pub use exec_mem::{
     AllocError, CodeArena, ExecMem, MAX_JIT_CODE_BYTES, probe_wx_support, total_jit_code_bytes,

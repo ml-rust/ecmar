@@ -49,7 +49,7 @@ pub fn compile_baseline_for_proto_checked(
         }
         #[cfg(target_arch = "aarch64")]
         {
-            let Some(bytes) =
+            let Some((bytes, call_sites)) =
                 super::arm64::compile_baseline_arm64_bytes(proto, proto_id, extra_boxed)
             else {
                 return CompileOutcome::Unsupported;
@@ -61,6 +61,10 @@ pub fn compile_baseline_for_proto_checked(
                 boxed_regs,
                 arena,
             )
+            .map(|f| {
+                f.with_proto_id(proto_id)
+                    .with_call_sites(call_sites, Vec::new())
+            })
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
@@ -4853,6 +4857,7 @@ mod x86_64_impl {
         for (pc_usize, &op) in proto.code.iter().enumerate() {
             pc_offsets.push(e.a.pos());
             let pc = pc_usize as u32;
+            e.a.current_pc = pc;
             if matches!(op, OpCode::Yield { .. } | OpCode::Await { .. }) {
                 e.a.mov_ri32(Reg::Rcx, pc);
                 e.a.mov_mr32(CTX, OFF_RESUME_PC, Reg::Rcx);
@@ -5169,6 +5174,7 @@ mod x86_64_impl {
                 }
             }
         }
+        e.a.current_pc = u32::MAX;
         // Reject functions dominated by `slow_single_op` fallbacks where the
         // C-ABI trampoline per opcode is slower than the bytecode interpreter.
         if slow_ops.saturating_mul(2) > proto.code.len() {
@@ -5200,7 +5206,9 @@ mod x86_64_impl {
             arena,
         )
         .map(|f| {
-            f.with_embedded_proto_ids(e.embedded_proto_ids)
+            f.with_proto_id(proto_id)
+                .with_call_sites(e.a.call_sites, Vec::new())
+                .with_embedded_proto_ids(e.embedded_proto_ids)
                 .with_validity_cells(e.validity_cells)
         })
     }
