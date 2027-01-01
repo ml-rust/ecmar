@@ -3987,18 +3987,27 @@ impl Compiler {
         let may_have_nested_fns = has_nested_fns || has_param_exprs;
 
         let mut state_opt = Some(cached_state);
+        let mut next_plan: Option<CapturePlan> = None;
         let result = (|| -> EcmaResult<(
             crate::bytecode::FunctionProto,
             Vec<crate::bytecode::FunctionProto>,
         )> {
-            let mut plan = CapturePlan::default();
-            for _ in 0..MAX_CAPTURE_PASSES {
+            for pass in 0..MAX_CAPTURE_PASSES {
                 compiler.funcs.clear();
                 compiler.finished.clear();
                 compiler.private_scopes.clear();
                 compiler.class_inner_names.clear();
                 let mut state = match state_opt.take() {
-                    Some(s) => s,
+                    Some(mut s) => {
+                        if pass == 0 {
+                            s.name.clone_from(&lazy.name);
+                            s.is_arrow = lazy.is_arrow;
+                            s.is_strict = lazy.is_strict;
+                        } else {
+                            s.reset_for_lazy(&lazy.name, lazy.is_arrow, lazy.is_strict);
+                        }
+                        s
+                    }
                     None => FuncState::new(
                         lazy.name.clone(),
                         false,
@@ -4008,7 +4017,6 @@ impl Compiler {
                         lazy.is_strict,
                     ),
                 };
-                state.reset_for_lazy(&lazy.name, lazy.is_arrow, lazy.is_strict);
                 state.param_count = param_count;
                 state.has_rest = has_rest;
                 if eval_has_non_simple_params {
@@ -4027,8 +4035,12 @@ impl Compiler {
                     state.unescaped_arguments = true;
                     state.rest_forward_param = Some(rest_name.to_string());
                 }
-                state.prebound.clone_from(&lazy.captures);
-                state.capture_plan = plan;
+                if !lazy.captures.is_empty() {
+                    state.prebound.clone_from(&lazy.captures);
+                }
+                if let Some(plan) = next_plan.take() {
+                    state.capture_plan = plan;
+                }
                 state.open_root_context();
                 compiler.funcs.push(state);
                 let pass_res = compiler.compile_lazy_pass(
@@ -4049,11 +4061,11 @@ impl Compiler {
                     return Err(err);
                 }
                 if let Some(next) = compiled_state.next_capture_plan() {
-                    plan = next;
+                    next_plan = Some(next);
                     state_opt = Some(compiled_state);
                     continue;
                 }
-                let proto = compiled_state.finish_taking(&compiler.finished);
+                let proto = compiled_state.finish_reusing(&compiler.finished);
                 let finished = std::mem::take(&mut compiler.finished);
                 state_opt = Some(compiled_state);
                 return Ok((proto, finished));

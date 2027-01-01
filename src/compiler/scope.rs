@@ -32,6 +32,30 @@ use crate::fxhash::{FxHashMap, FxHashSet, fx_map_with_capacity};
 
 /// Number of locals in a single scope above which a hash map replaces linear lookup.
 const SCOPE_MAP_THRESHOLD: usize = 8;
+const CONST_MAP_THRESHOLD: usize = 16;
+
+#[inline]
+fn constants_eq(a: &Constant, b: &Constant) -> bool {
+    match (a, b) {
+        (Constant::Number(x), Constant::Number(y)) => {
+            let xb = if x.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                x.to_bits()
+            };
+            let yb = if y.is_nan() {
+                f64::NAN.to_bits()
+            } else {
+                y.to_bits()
+            };
+            xb == yb
+        }
+        (Constant::BigInt(x), Constant::BigInt(y)) => x == y,
+        (Constant::String(x), Constant::String(y)) => x == y,
+        (Constant::Utf16String(x), Constant::Utf16String(y)) => x == y,
+        _ => false,
+    }
+}
 
 /// Hashable deduplication key for [`Constant`] pool entries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -614,14 +638,34 @@ impl FuncState {
     }
 
     pub(super) fn add_const(&mut self, c: Constant) -> EcmaResult<u16> {
-        let key = ConstKey::from_constant(&c);
-        if let Some(&idx) = self.const_map.get(&key) {
+        if !self.const_map.is_empty() {
+            let key = ConstKey::from_constant(&c);
+            if let Some(&idx) = self.const_map.get(&key) {
+                return Ok(idx);
+            }
+            let idx = u16::try_from(self.constants.len())
+                .map_err(|_| EcmaError::RangeError("Constant pool overflow".into()))?;
+            self.constants.push(c);
+            self.const_map.insert(key, idx);
             return Ok(idx);
+        }
+        if let Some(pos) = self
+            .constants
+            .iter()
+            .position(|existing| constants_eq(existing, &c))
+        {
+            return Ok(pos as u16);
         }
         let idx = u16::try_from(self.constants.len())
             .map_err(|_| EcmaError::RangeError("Constant pool overflow".into()))?;
         self.constants.push(c);
-        self.const_map.insert(key, idx);
+        if self.constants.len() >= CONST_MAP_THRESHOLD {
+            self.const_map.reserve(self.constants.len() + 8);
+            for (i, existing) in self.constants.iter().enumerate() {
+                self.const_map
+                    .insert(ConstKey::from_constant(existing), i as u16);
+            }
+        }
         Ok(idx)
     }
 
@@ -730,16 +774,40 @@ impl FuncState {
         self.unescaped_arguments = false;
         self.rest_forward_param = None;
         self.code.clear();
+        if self.code.capacity() > 4096 {
+            self.code.shrink_to_fit();
+        }
         self.constants.clear();
+        if self.constants.capacity() > 512 {
+            self.constants.shrink_to_fit();
+        }
         self.const_map.clear();
+        if self.const_map.capacity() > 512 {
+            self.const_map.shrink_to_fit();
+        }
         self.ics.clear();
+        if self.ics.capacity() > 512 {
+            self.ics.shrink_to_fit();
+        }
         self.call_ics.clear();
+        if self.call_ics.capacity() > 512 {
+            self.call_ics.shrink_to_fit();
+        }
         self.template_sites.clear();
         self.cur_byte_offset = u32::MAX;
         self.pc_offsets.clear();
+        if self.pc_offsets.capacity() > 1024 {
+            self.pc_offsets.shrink_to_fit();
+        }
         self.field_init_pc_ranges.clear();
         self.locals.clear();
+        if self.locals.capacity() > 256 {
+            self.locals.shrink_to_fit();
+        }
         self.reg_to_local.clear();
+        if self.reg_to_local.capacity() > 256 {
+            self.reg_to_local.shrink_to_fit();
+        }
         self.prebound.clear();
         self.scope_depth = 0;
         if let Some(root) = self.scopes.first_mut() {
@@ -805,7 +873,15 @@ impl FuncState {
         self.for_await_iters.clear();
     }
 
+    pub(super) fn finish_reusing(&mut self, finished: &[FunctionProto]) -> FunctionProto {
+        self.finish_inner(finished, true)
+    }
+
     pub(super) fn finish_taking(&mut self, finished: &[FunctionProto]) -> FunctionProto {
+        self.finish_inner(finished, false)
+    }
+
+    fn finish_inner(&mut self, finished: &[FunctionProto], reuse_buffers: bool) -> FunctionProto {
         for i in 0..self.scopes.len() {
             if let Some(pc) = self.scopes[i].ctx_push_pc
                 && let Some(OpCode::PushContext { slots }) = self.code.get_mut(pc)
@@ -835,26 +911,94 @@ impl FuncState {
         if self.unescaped_arguments {
             code_flags |= crate::bytecode::CALL_FLAG_UNESCAPED_ARGS;
         }
-        let mut code = std::mem::take(&mut self.code);
-        let mut constants = std::mem::take(&mut self.constants);
-        let mut ics = std::mem::take(&mut self.ics);
-        let mut call_ics = std::mem::take(&mut self.call_ics);
-        let mut template_sites = std::mem::take(&mut self.template_sites);
-        let pc_offsets = if self.pc_offsets.is_empty() {
-            Box::new([]) as Box<[(u32, u32)]>
+        let (
+            code,
+            constants,
+            ics,
+            call_ics,
+            template_sites,
+            pc_offsets,
+            field_init_pc_ranges,
+            eval_envs,
+        ) = if reuse_buffers {
+            let code = self.code.clone();
+            let constants = if self.constants.is_empty() {
+                Vec::new()
+            } else {
+                self.constants.clone()
+            };
+            let ics = if self.ics.is_empty() {
+                Vec::new()
+            } else {
+                self.ics.clone()
+            };
+            let call_ics = if self.call_ics.is_empty() {
+                Vec::new()
+            } else {
+                self.call_ics.clone()
+            };
+            let template_sites = if self.template_sites.is_empty() {
+                Vec::new()
+            } else {
+                self.template_sites.clone()
+            };
+            let pc_offsets = if self.pc_offsets.is_empty() {
+                Box::new([]) as Box<[(u32, u32)]>
+            } else {
+                Box::from(self.pc_offsets.as_slice())
+            };
+            let field_init_pc_ranges = if self.field_init_pc_ranges.is_empty() {
+                Box::new([]) as Box<[(u32, u32, u32)]>
+            } else {
+                Box::from(self.field_init_pc_ranges.as_slice())
+            };
+            let eval_envs = if self.eval_envs.is_empty() {
+                Vec::new()
+            } else {
+                self.eval_envs.clone()
+            };
+            (
+                code,
+                constants,
+                ics,
+                call_ics,
+                template_sites,
+                pc_offsets,
+                field_init_pc_ranges,
+                eval_envs,
+            )
         } else {
-            std::mem::take(&mut self.pc_offsets).into_boxed_slice()
+            let mut code = std::mem::take(&mut self.code);
+            let mut constants = std::mem::take(&mut self.constants);
+            let mut ics = std::mem::take(&mut self.ics);
+            let mut call_ics = std::mem::take(&mut self.call_ics);
+            let mut template_sites = std::mem::take(&mut self.template_sites);
+            let pc_offsets = if self.pc_offsets.is_empty() {
+                Box::new([]) as Box<[(u32, u32)]>
+            } else {
+                std::mem::take(&mut self.pc_offsets).into_boxed_slice()
+            };
+            let field_init_pc_ranges = if self.field_init_pc_ranges.is_empty() {
+                Box::new([]) as Box<[(u32, u32, u32)]>
+            } else {
+                std::mem::take(&mut self.field_init_pc_ranges).into_boxed_slice()
+            };
+            code.shrink_to_fit();
+            constants.shrink_to_fit();
+            ics.shrink_to_fit();
+            call_ics.shrink_to_fit();
+            template_sites.shrink_to_fit();
+            (
+                code,
+                constants,
+                ics,
+                call_ics,
+                template_sites,
+                pc_offsets,
+                field_init_pc_ranges,
+                std::mem::take(&mut self.eval_envs),
+            )
         };
-        let field_init_pc_ranges = if self.field_init_pc_ranges.is_empty() {
-            Box::new([]) as Box<[(u32, u32, u32)]>
-        } else {
-            std::mem::take(&mut self.field_init_pc_ranges).into_boxed_slice()
-        };
-        code.shrink_to_fit();
-        constants.shrink_to_fit();
-        ics.shrink_to_fit();
-        call_ics.shrink_to_fit();
-        template_sites.shrink_to_fit();
         let mut proto = FunctionProto::default();
         proto.observes_lexical_this = observes_lexical_this;
         proto.name = self.name.take();
@@ -877,7 +1021,7 @@ impl FuncState {
         proto.eval_allow_super_call = self.eval_allow_super_call;
         proto.eval_allow_new_target = self.eval_allow_new_target;
         proto.eval_in_class_field_init = self.eval_in_class_field_init;
-        proto.eval_envs = std::mem::take(&mut self.eval_envs);
+        proto.eval_envs = eval_envs;
         proto.call_flags = code_flags;
         proto.set_ics(ics);
         proto.sync_call_flags();

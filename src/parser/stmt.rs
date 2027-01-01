@@ -100,18 +100,19 @@ pub(super) struct NameTable<'a> {
 
 impl<'a> NameTable<'a> {
     pub(super) fn new() -> Self {
-        let mut table = Self {
+        Self {
             names: Vec::new(),
             borrowed_map: FxHashMap::default(),
             owned_map: FxHashMap::default(),
             arguments_id: 0,
-        };
-        table.arguments_id = table.intern_borrowed("arguments");
-        table
+        }
     }
 
     #[inline]
     pub(super) fn intern_borrowed(&mut self, s: &'a str) -> NameId {
+        if s == "arguments" {
+            return 0;
+        }
         if let Some(&id) = self.borrowed_map.get(s) {
             return id;
         }
@@ -120,7 +121,7 @@ impl<'a> NameTable<'a> {
         {
             return id;
         }
-        let id = self.names.len() as NameId;
+        let id = (self.names.len() as NameId) + 1;
         self.names.push(Cow::Borrowed(s));
         self.borrowed_map.insert(s, id);
         id
@@ -128,6 +129,9 @@ impl<'a> NameTable<'a> {
 
     #[inline]
     pub(super) fn intern_str(&mut self, s: &str) -> NameId {
+        if s == "arguments" {
+            return 0;
+        }
         if let Some(&id) = self.borrowed_map.get(s) {
             return id;
         }
@@ -137,7 +141,7 @@ impl<'a> NameTable<'a> {
             return id;
         }
         let owned = s.to_owned();
-        let id = self.names.len() as NameId;
+        let id = (self.names.len() as NameId) + 1;
         self.names.push(Cow::Owned(owned.clone()));
         self.owned_map.insert(owned, id);
         id
@@ -145,6 +149,9 @@ impl<'a> NameTable<'a> {
 
     #[inline]
     pub(super) fn intern_owned(&mut self, s: String) -> NameId {
+        if s == "arguments" {
+            return 0;
+        }
         if let Some(&id) = self.borrowed_map.get(s.as_str()) {
             return id;
         }
@@ -153,7 +160,7 @@ impl<'a> NameTable<'a> {
         {
             return id;
         }
-        let id = self.names.len() as NameId;
+        let id = (self.names.len() as NameId) + 1;
         self.names.push(Cow::Owned(s.clone()));
         self.owned_map.insert(s, id);
         id
@@ -161,7 +168,10 @@ impl<'a> NameTable<'a> {
 
     #[inline]
     pub(super) fn resolve(&self, id: NameId) -> &str {
-        self.names.get(id as usize).map_or("", Cow::as_ref)
+        if id == 0 {
+            return "arguments";
+        }
+        self.names.get((id - 1) as usize).map_or("", Cow::as_ref)
     }
 }
 
