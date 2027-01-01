@@ -1,9 +1,9 @@
 //! Statement parser and core cursor helpers for [`Parser`].
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::fxhash::FxHashSet;
+use crate::name::{NameId, NameTable};
 
 use crate::ast::{
     ArrayElem, AssignOp, CallArg, ClassDecl, ClassField, ClassMethod, ExportDecl, ExportSpec, Expr,
@@ -84,86 +84,6 @@ pub(super) const SE_SUPER: u8 = 11;
 pub(super) const SE_PRIVATE_MEMBER: u8 = 12;
 pub(super) const SE_PRIVATE_OPTIONAL: u8 = 13;
 pub(super) const SE_ASSIGN_VALID: u8 = 14;
-
-/// Compact identifier handle into [`NameTable`].
-pub(super) type NameId = u32;
-
-/// Per-script identifier interner backing `SyntaxScope` so preparsing compares and hashes `u32` IDs
-/// instead of allocating/cloning `String` or `Cow<str>` values.
-#[derive(Debug)]
-pub(super) struct NameTable<'a> {
-    names: Vec<Cow<'a, str>>,
-    borrowed_map: FxHashMap<&'a str, NameId>,
-    owned_map: FxHashMap<String, NameId>,
-    pub(super) arguments_id: NameId,
-}
-
-impl<'a> NameTable<'a> {
-    pub(super) fn new() -> Self {
-        let mut table = Self {
-            names: Vec::new(),
-            borrowed_map: FxHashMap::default(),
-            owned_map: FxHashMap::default(),
-            arguments_id: 0,
-        };
-        table.arguments_id = table.intern_borrowed("arguments");
-        table
-    }
-
-    #[inline]
-    pub(super) fn intern_borrowed(&mut self, s: &'a str) -> NameId {
-        if let Some(&id) = self.borrowed_map.get(s) {
-            return id;
-        }
-        if !self.owned_map.is_empty()
-            && let Some(&id) = self.owned_map.get(s)
-        {
-            return id;
-        }
-        let id = self.names.len() as NameId;
-        self.names.push(Cow::Borrowed(s));
-        self.borrowed_map.insert(s, id);
-        id
-    }
-
-    #[inline]
-    pub(super) fn intern_str(&mut self, s: &str) -> NameId {
-        if let Some(&id) = self.borrowed_map.get(s) {
-            return id;
-        }
-        if !self.owned_map.is_empty()
-            && let Some(&id) = self.owned_map.get(s)
-        {
-            return id;
-        }
-        let owned = s.to_owned();
-        let id = self.names.len() as NameId;
-        self.names.push(Cow::Owned(owned.clone()));
-        self.owned_map.insert(owned, id);
-        id
-    }
-
-    #[inline]
-    pub(super) fn intern_owned(&mut self, s: String) -> NameId {
-        if let Some(&id) = self.borrowed_map.get(s.as_str()) {
-            return id;
-        }
-        if !self.owned_map.is_empty()
-            && let Some(&id) = self.owned_map.get(s.as_str())
-        {
-            return id;
-        }
-        let id = self.names.len() as NameId;
-        self.names.push(Cow::Owned(s.clone()));
-        self.owned_map.insert(s, id);
-        id
-    }
-
-    #[inline]
-    pub(super) fn resolve(&self, id: NameId) -> &str {
-        self.names.get(id as usize).map_or("", Cow::as_ref)
-    }
-}
 
 /// Lightweight scope record maintained per function/arrow when `SyntaxOnly` mode is active.
 #[derive(Debug, Clone)]
@@ -325,8 +245,8 @@ impl SyntaxScope {
     }
 
     #[inline(always)]
-    pub(super) fn record_ident_id(&mut self, id: NameId, arguments_id: NameId) {
-        if id == arguments_id {
+    pub(super) fn record_ident_id(&mut self, id: NameId) {
+        if id == NameId::ARGUMENTS {
             self.flags |= PREPARSE_FLAG_USES_ARGUMENTS;
         }
         if self.used_set.insert(id) {
@@ -351,7 +271,7 @@ pub(super) struct ParserCtx {
     switch_depth: u32,
     paren_depth: u32,
     class_depth: u32,
-    active_labels: Vec<(String, bool)>,
+    active_labels: Vec<(NameId, bool)>,
 }
 
 /// Recursive-descent and Pratt parser producing an AST [`Program`].
@@ -391,7 +311,7 @@ pub struct Parser<'a> {
     pub(super) mode: ParseMode,
     pub(super) eager_functions: bool,
     pub(super) skip_table: Option<SkipTable>,
-    pub(super) name_table: NameTable<'a>,
+    pub(super) name_table: NameTable,
     pub(super) syntax_scopes: Vec<SyntaxScope>,
     pub(super) syntax_scope_pool: Vec<SyntaxScope>,
     pub(super) syntax_private_scopes: Vec<(HashSet<String>, Vec<String>)>,
@@ -399,12 +319,18 @@ pub struct Parser<'a> {
     pub(super) syntax_pattern_err: Option<&'static str>,
     pub(super) last_stmt_was_fn: bool,
     pub(super) last_stmt_was_labelled_fn: bool,
-    pub(super) active_labels: Vec<(String, bool)>,
+    pub(super) active_labels: Vec<(NameId, bool)>,
 }
 
 impl<'a> Parser<'a> {
     /// Creates a streaming parser backed by `lexer`.
-    pub fn from_lexer(mut lexer: Lexer<'a>) -> Self {
+    #[inline]
+    pub fn from_lexer(lexer: Lexer<'a>) -> Self {
+        Self::from_lexer_with_names(lexer, NameTable::new())
+    }
+
+    /// Creates a streaming parser backed by `lexer` reusing an existing [`NameTable`].
+    pub fn from_lexer_with_names(mut lexer: Lexer<'a>, name_table: NameTable) -> Self {
         let mut lex_eof = false;
         let mut pending_lex_error = None;
         let cur = match lexer.next_token() {
@@ -455,7 +381,7 @@ impl<'a> Parser<'a> {
             mode: ParseMode::EmitAst,
             eager_functions: false,
             skip_table: None,
-            name_table: NameTable::new(),
+            name_table,
             syntax_scopes: Vec::new(),
             syntax_scope_pool: Vec::new(),
             syntax_private_scopes: Vec::new(),
@@ -465,6 +391,12 @@ impl<'a> Parser<'a> {
             last_stmt_was_labelled_fn: false,
             active_labels: Vec::new(),
         }
+    }
+
+    /// Takes ownership of the parser's [`NameTable`], leaving a fresh empty table in its place.
+    #[inline]
+    pub fn take_name_table(&mut self) -> NameTable {
+        std::mem::take(&mut self.name_table)
     }
 
     pub(super) fn record_syntax_private_ref(&mut self, name: &str) -> EcmaResult<()> {
@@ -480,7 +412,7 @@ impl<'a> Parser<'a> {
         } else if self.class_depth > 0 {
             // Inside an EmitAst class whose method body or field-init function
             // is being preparsed; record so validate_private_names_func checks it.
-            let id = self.name_table.intern_str(name);
+            let id = self.name_table.intern(name);
             if let Some(scope) = self.syntax_scopes.last_mut()
                 && !scope.private_refs.contains(&id)
             {
@@ -556,10 +488,19 @@ impl<'a> Parser<'a> {
         if self.syntax_scopes.is_empty() {
             return;
         }
-        let id = self.name_table.intern_str(name);
-        let args_id = self.name_table.arguments_id;
+        let id = self.name_table.intern(name);
         if let Some(scope) = self.syntax_scopes.last_mut() {
-            scope.record_ident_id(id, args_id);
+            scope.record_ident_id(id);
+        }
+    }
+
+    /// Records an already-interned referenced identifier ID.
+    #[inline(always)]
+    pub(super) fn record_syntax_ident_id(&mut self, id: NameId) {
+        if let Some(scope) = self.syntax_scopes.last_mut()
+            && scope.track_idents
+        {
+            scope.record_ident_id(id);
         }
     }
 
@@ -574,29 +515,16 @@ impl<'a> Parser<'a> {
         if self.syntax_scopes.is_empty() {
             return;
         }
-        let id = self.name_table.intern_borrowed(name);
-        let args_id = self.name_table.arguments_id;
+        let id = self.name_table.intern(name);
         if let Some(scope) = self.syntax_scopes.last_mut() {
-            scope.record_ident_id(id, args_id);
+            scope.record_ident_id(id);
         }
     }
 
     /// Records an owned (escaped) referenced identifier in the active `SyntaxScope`.
     #[inline]
     pub(super) fn record_syntax_ident_owned(&mut self, name: String) {
-        if let Some(scope) = self.syntax_scopes.last()
-            && !scope.track_idents
-        {
-            return;
-        }
-        if self.syntax_scopes.is_empty() {
-            return;
-        }
-        let id = self.name_table.intern_owned(name);
-        let args_id = self.name_table.arguments_id;
-        if let Some(scope) = self.syntax_scopes.last_mut() {
-            scope.record_ident_id(id, args_id);
-        }
+        self.record_syntax_ident(&name);
     }
 
     /// Records a `PREPARSE_FLAG_*` bit in the active `SyntaxScope` (no-op outside `SyntaxOnly` mode).
@@ -612,7 +540,7 @@ impl<'a> Parser<'a> {
         if self.syntax_scopes.is_empty() {
             return Ok(());
         }
-        let id = self.name_table.intern_str(name);
+        let id = self.name_table.intern(name);
         let Some(scope) = self.syntax_scopes.last_mut() else {
             return Ok(());
         };
@@ -643,7 +571,7 @@ impl<'a> Parser<'a> {
         if self.syntax_scopes.is_empty() {
             return Ok(());
         }
-        let id = self.name_table.intern_str(name);
+        let id = self.name_table.intern(name);
         let Some(scope) = self.syntax_scopes.last_mut() else {
             return Ok(());
         };
@@ -673,14 +601,15 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Records a `function` declaration binding in the active `SyntaxScope` and checks for duplicates.
-    /// `is_lexical` is `true` for `async function` and `function*`, which are always lexical inside blocks.
-    pub(super) fn syntax_declare_func(&mut self, name: &str, is_lexical: bool) -> EcmaResult<()> {
+    pub(super) fn syntax_declare_func_id(
+        &mut self,
+        id: NameId,
+        is_lexical: bool,
+    ) -> EcmaResult<()> {
         if self.syntax_scopes.is_empty() {
             return Ok(());
         }
         let strict = self.is_strict;
-        let id = self.name_table.intern_str(name);
         let Some(scope) = self.syntax_scopes.last_mut() else {
             return Ok(());
         };
@@ -688,6 +617,7 @@ impl<'a> Parser<'a> {
         let depth = scope.block_depth;
         if depth == 0 {
             if scope.lex_decls.iter().any(|&(n, d)| d == 0 && n == id) {
+                let name = self.name_table.resolve(id);
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
                 )));
@@ -710,6 +640,7 @@ impl<'a> Parser<'a> {
                     .iter()
                     .any(|&(n, d, _)| d == depth && n == id)
             {
+                let name = self.name_table.resolve(id);
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
                 )));
@@ -726,6 +657,7 @@ impl<'a> Parser<'a> {
                     .iter()
                     .any(|&(n, d, _)| d == depth && n == id)
             {
+                let name = self.name_table.resolve(id);
                 return Err(EcmaError::SyntaxError(format!(
                     "Identifier '{name}' has already been declared"
                 )));
@@ -897,14 +829,10 @@ impl<'a> Parser<'a> {
             || self.syntax_scopes.last().is_some_and(|s| s.track_idents);
         self.push_syntax_scope(is_arrow, outer_strict, track_idents);
         if !params.is_empty() && !self.syntax_scopes.is_empty() {
-            let mut param_names = Vec::new();
+            let mut param_ids = Vec::new();
             for p in params {
-                collect_pattern_bound_names(&p.pattern, &mut param_names);
+                collect_pattern_bound_ids(&p.pattern, &mut param_ids);
             }
-            let param_ids: Vec<NameId> = param_names
-                .into_iter()
-                .map(|n| self.name_table.intern_owned(n))
-                .collect();
             if let Some(scope) = self.syntax_scopes.last_mut() {
                 scope.params.extend(param_ids);
             }
@@ -984,10 +912,6 @@ impl<'a> Parser<'a> {
                 declared_ids.push(id);
             }
         }
-        let declared_names: Vec<String> = declared_ids
-            .into_iter()
-            .map(|id| self.name_table.resolve(id).to_owned())
-            .collect();
         let mut free_ids: Vec<NameId> = Vec::new();
         for id in scope.used_idents.drain(..) {
             if scope.params.contains(&id)
@@ -999,17 +923,9 @@ impl<'a> Parser<'a> {
             }
             free_ids.push(id);
         }
-        let free_idents: Vec<String> = free_ids
-            .iter()
-            .map(|&id| self.name_table.resolve(id).to_owned())
-            .collect();
         scope.inner_functions.sort_unstable_by_key(|f| f.body_start);
         let inner_functions = std::mem::take(&mut scope.inner_functions);
         let private_ids: Vec<NameId> = std::mem::take(&mut scope.private_refs);
-        let private_refs: Vec<String> = private_ids
-            .iter()
-            .map(|&id| self.name_table.resolve(id).to_owned())
-            .collect();
         let flags = scope.flags;
         let stmt_count = scope.stmt_count;
         self.recycle_syntax_scope(scope);
@@ -1022,17 +938,16 @@ impl<'a> Parser<'a> {
             body_end_col,
             is_strict: strict,
             flags,
-            declared_names: declared_names.into_boxed_slice(),
-            free_idents: free_idents.into_boxed_slice(),
+            declared_names: declared_ids.into_boxed_slice(),
+            free_idents: free_ids.clone().into_boxed_slice(),
             inner_functions: inner_functions.into_boxed_slice(),
-            private_refs: private_refs.into_boxed_slice(),
+            private_refs: private_ids.clone().into_boxed_slice(),
             stmt_count,
         };
         // Propagate captures and dynamic flags into parent SyntaxScope when nested inside SyntaxOnly.
         if let Some(parent) = self.syntax_scopes.last_mut() {
-            let args_id = self.name_table.arguments_id;
             for id in free_ids {
-                parent.record_ident_id(id, args_id);
+                parent.record_ident_id(id);
             }
             for id in private_ids {
                 if !parent.private_refs.contains(&id) {
@@ -1442,6 +1357,11 @@ impl<'a> Parser<'a> {
         self.validate_label_ident(name)
     }
 
+    #[inline]
+    pub(super) fn validate_label_ident_id(&self, id: NameId) -> EcmaResult<()> {
+        self.validate_label_ident(self.name_table.resolve(id))
+    }
+
     pub(super) fn validate_label_ident(&self, name: &str) -> EcmaResult<()> {
         if is_reserved_word(name) {
             return Err(EcmaError::SyntaxError(format!(
@@ -1521,6 +1441,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn check_params_body_lex_duplicates(
+        &self,
         params: &[Param],
         body: &[Stmt],
     ) -> EcmaResult<()> {
@@ -1529,18 +1450,18 @@ impl<'a> Parser<'a> {
         }
         let mut lex_names = Vec::new();
         for stmt in body {
-            collect_top_level_lex_names(stmt, &mut lex_names);
+            collect_top_level_lex_names(stmt, &self.name_table, &mut lex_names);
         }
         if lex_names.is_empty() {
             return Ok(());
         }
-        validate_script_redeclarations(body)?;
+        validate_script_redeclarations(body, &self.name_table)?;
         if params.is_empty() {
             return Ok(());
         }
         let mut param_names = Vec::new();
         for p in params {
-            collect_pattern_bound_names(&p.pattern, &mut param_names);
+            collect_pattern_bound_names(&p.pattern, &self.name_table, &mut param_names);
         }
         if param_names.len() <= 16 {
             for name in &lex_names {
@@ -1574,10 +1495,10 @@ impl<'a> Parser<'a> {
     }
 
     fn validate_pattern_bindings(&self, pat: &Pattern) -> EcmaResult<()> {
-        let mut names = Vec::new();
-        collect_pattern_bound_names(pat, &mut names);
-        for name in &names {
-            self.validate_binding_name(name)?;
+        let mut ids = Vec::new();
+        collect_pattern_bound_ids(pat, &mut ids);
+        for id in ids {
+            self.validate_binding_name(self.name_table.resolve(id))?;
         }
         Ok(())
     }
@@ -1616,7 +1537,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             names.clear();
-            collect_pattern_bound_names(&p.pattern, &mut names);
+            collect_pattern_bound_names(&p.pattern, &self.name_table, &mut names);
             for name in &names {
                 validate_binding_name(name, in_async, in_generator, self.is_module, strict)?;
                 if require_unique && !seen.insert(name.clone()) {
@@ -1726,11 +1647,11 @@ impl<'a> Parser<'a> {
             let mut var_names = Vec::new();
             for stmt in &program.body {
                 if let Stmt::Function(f) = stmt
-                    && let Some(name) = &f.name
+                    && let Some(id) = f.name
                 {
-                    var_names.push(name.clone());
+                    var_names.push(program.names.resolve(id).to_owned());
                 }
-                collect_var_declared_names(stmt, &mut var_names);
+                collect_var_declared_names(stmt, &program.names, &mut var_names);
             }
             if conflict_names.len() <= 16 {
                 for name in &var_names {
@@ -1901,9 +1822,9 @@ impl<'a> Parser<'a> {
             self.check_legacy_octal_in_range(0, self.pos)?;
         }
         if is_module {
-            validate_module_exports(&body)?;
+            validate_module_exports(&body, &self.name_table)?;
         } else {
-            validate_script_redeclarations(&body)?;
+            validate_script_redeclarations(&body, &self.name_table)?;
         }
         if !body.is_empty() && self.lexer.src().as_bytes().contains(&b'#') {
             let mut private_scopes = Vec::new();
@@ -1915,9 +1836,13 @@ impl<'a> Parser<'a> {
                         .collect(),
                 );
             }
-            validate_private_names_stmts(&body, &mut private_scopes)?;
+            validate_private_names_stmts(&body, &mut private_scopes, &self.name_table)?;
         }
-        Ok(Program { body, is_module })
+        Ok(Program {
+            body,
+            is_module,
+            names: std::mem::take(&mut self.name_table),
+        })
     }
 
     #[inline(always)]
@@ -2167,6 +2092,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
+    pub(super) fn expect_ident_id(&mut self) -> EcmaResult<NameId> {
+        match *self.advance() {
+            TokenKind::Ident(s) => Ok(self.name_table.intern(s)),
+            TokenKind::IdentEsc(idx) => {
+                let s = self.lexer.get_str(idx);
+                Ok(self.name_table.intern(s))
+            }
+            TokenKind::Of => Ok(self.name_table.intern("of")),
+            TokenKind::Async => Ok(NameId::ASYNC),
+            TokenKind::Static => Ok(self.name_table.intern("static")),
+            TokenKind::Await => Ok(NameId::AWAIT),
+            TokenKind::Yield => Ok(NameId::YIELD),
+            TokenKind::Let => Ok(self.name_table.intern("let")),
+            other => {
+                let msg = format!("Expected identifier, got {other:?}");
+                self.take_lex_error()?;
+                Err(EcmaError::SyntaxError(msg))
+            }
+        }
+    }
+
     #[inline(always)]
     pub(super) fn eat_semi(&mut self) -> EcmaResult<()> {
         if self.eat(&TokenKind::Semi)
@@ -2226,7 +2173,7 @@ impl<'a> Parser<'a> {
         p.in_function = true;
         p.in_new_target = true;
         let body = p.parse_function_body()?;
-        validate_script_redeclarations(&body)?;
+        validate_script_redeclarations(&body, &p.name_table)?;
         p.expect(&TokenKind::Eof)?;
         Ok(())
     }
@@ -2372,8 +2319,8 @@ impl<'a> Parser<'a> {
             self.advance();
             let func = self.parse_func_decl(true, true)?;
             if self.is_syntax_only() {
-                if let Some(n) = &func.name {
-                    self.syntax_declare_func(n, true)?;
+                if let Some(n) = func.name {
+                    self.syntax_declare_func_id(n, true)?;
                 }
                 return Ok(Stmt::Empty);
             }
@@ -2385,20 +2332,24 @@ impl<'a> Parser<'a> {
         ) && matches!(self.peek_at(1), TokenKind::Colon)
         {
             let label = match *self.advance() {
-                TokenKind::Ident(s) => s.to_owned(),
-                TokenKind::IdentEsc(idx) => self.lexer.get_str(idx).to_owned(),
-                TokenKind::Await => "await".into(),
-                _ => "yield".into(),
+                TokenKind::Ident(s) => self.name_table.intern(s),
+                TokenKind::IdentEsc(idx) => {
+                    let s = self.lexer.get_str(idx);
+                    self.name_table.intern(s)
+                }
+                TokenKind::Await => NameId::AWAIT,
+                _ => NameId::YIELD,
             };
-            self.validate_label_ident(&label)?;
-            if self.active_labels.iter().any(|(l, _)| l == &label) {
+            self.validate_label_ident_id(label)?;
+            if self.active_labels.iter().any(|&(l, _)| l == label) {
                 return Err(EcmaError::SyntaxError(format!(
-                    "Label '{label}' has already been declared"
+                    "Label '{}' has already been declared",
+                    self.name_table.resolve(label)
                 )));
             }
             self.expect(&TokenKind::Colon)?;
             let is_iter = self.is_iteration_stmt_ahead();
-            self.active_labels.push((label.clone(), is_iter));
+            self.active_labels.push((label, is_iter));
             let syntax_only = self.is_syntax_only();
             if syntax_only {
                 self.syntax_enter_block();
@@ -2434,7 +2385,7 @@ impl<'a> Parser<'a> {
                     return Ok(Stmt::Empty);
                 }
                 let stmts = self.parse_block()?;
-                validate_block_redeclarations(&stmts, self.is_strict)?;
+                validate_block_redeclarations(&stmts, self.is_strict, &self.name_table)?;
                 Ok(Stmt::Block(stmts))
             }
             TokenKind::Const => self.parse_var_stmt(VarKind::Const),
@@ -2442,8 +2393,8 @@ impl<'a> Parser<'a> {
             TokenKind::Function => {
                 let func = self.parse_func_decl(false, true)?;
                 if self.is_syntax_only() {
-                    if let Some(n) = &func.name {
-                        self.syntax_declare_func(n, func.is_generator)?;
+                    if let Some(n) = func.name {
+                        self.syntax_declare_func_id(n, func.is_generator)?;
                     }
                     self.last_stmt_was_fn = !func.is_generator;
                     return Ok(Stmt::Empty);
@@ -2467,22 +2418,23 @@ impl<'a> Parser<'a> {
                 let label = if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::IdentEsc(_))
                     && !self.has_newline_before_current()
                 {
-                    let name = self.expect_ident()?;
-                    self.validate_label_ident(&name)?;
-                    Some(name)
+                    let id = self.expect_ident_id()?;
+                    self.validate_label_ident_id(id)?;
+                    Some(id)
                 } else {
                     None
                 };
-                match &label {
+                match label {
                     None => {
                         if self.loop_depth == 0 && self.switch_depth == 0 {
                             return Err(EcmaError::SyntaxError("Illegal break statement".into()));
                         }
                     }
-                    Some(name) => {
-                        if !self.active_labels.iter().any(|(l, _)| l == name) {
+                    Some(id) => {
+                        if !self.active_labels.iter().any(|&(l, _)| l == id) {
                             return Err(EcmaError::SyntaxError(format!(
-                                "Undefined label '{name}'"
+                                "Undefined label '{}'",
+                                self.name_table.resolve(id)
                             )));
                         }
                     }
@@ -2495,13 +2447,13 @@ impl<'a> Parser<'a> {
                 let label = if matches!(self.peek(), TokenKind::Ident(_) | TokenKind::IdentEsc(_))
                     && !self.has_newline_before_current()
                 {
-                    let name = self.expect_ident()?;
-                    self.validate_label_ident(&name)?;
-                    Some(name)
+                    let id = self.expect_ident_id()?;
+                    self.validate_label_ident_id(id)?;
+                    Some(id)
                 } else {
                     None
                 };
-                match &label {
+                match label {
                     None => {
                         if self.loop_depth == 0 {
                             return Err(EcmaError::SyntaxError(
@@ -2510,14 +2462,15 @@ impl<'a> Parser<'a> {
                             ));
                         }
                     }
-                    Some(name) => {
+                    Some(id) => {
                         if !self
                             .active_labels
                             .iter()
-                            .any(|(l, is_iter)| l == name && *is_iter)
+                            .any(|&(l, is_iter)| l == id && is_iter)
                         {
                             return Err(EcmaError::SyntaxError(format!(
-                                "Undefined or non-iteration label '{name}'"
+                                "Undefined or non-iteration label '{}'",
+                                self.name_table.resolve(id)
                             )));
                         }
                     }
@@ -2635,7 +2588,7 @@ impl<'a> Parser<'a> {
             let pattern = self.parse_pattern()?;
             if matches!(kind, VarKind::Let | VarKind::Const) {
                 let mut bound = Vec::new();
-                collect_pattern_bound_names(&pattern, &mut bound);
+                collect_pattern_bound_names(&pattern, &self.name_table, &mut bound);
                 if bound.iter().any(|n| n == "let") {
                     return Err(EcmaError::SyntaxError(
                         "'let' is disallowed as a lexically bound name".into(),
@@ -2643,7 +2596,7 @@ impl<'a> Parser<'a> {
                 }
             } else if matches!(kind, VarKind::Using | VarKind::AwaitUsing) {
                 match &pattern {
-                    Pattern::Ident(name) if name == "let" => {
+                    Pattern::Ident(id) if self.name_table.resolve(*id) == "let" => {
                         return Err(EcmaError::SyntaxError(
                             "'let' is disallowed as a lexically bound name".into(),
                         ));
@@ -2674,7 +2627,7 @@ impl<'a> Parser<'a> {
             };
             if self.is_syntax_only() {
                 let mut bound = Vec::new();
-                collect_pattern_bound_names(&pattern, &mut bound);
+                collect_pattern_bound_names(&pattern, &self.name_table, &mut bound);
                 for name in &bound {
                     if kind == VarKind::Var {
                         self.syntax_declare_var(name)?;
@@ -2749,13 +2702,14 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::Function)?;
         let is_generator = self.eat(&TokenKind::Star);
         let name = if Self::is_contextual_ident(self.peek()) {
-            Some(self.expect_ident()?)
+            Some(self.expect_ident_id()?)
         } else if require_name {
             return Err(EcmaError::SyntaxError("Expected function name".into()));
         } else {
             None
         };
-        if let Some(n) = &name {
+        if let Some(id) = name {
+            let n = self.name_table.resolve(id);
             if require_name {
                 self.validate_binding_name(n)?;
             } else {
@@ -2809,7 +2763,8 @@ impl<'a> Parser<'a> {
                 let pre = self.preparse_function_body_unified(
                     false,
                     outer_strict,
-                    name.as_deref(),
+                    name.map(|id| self.name_table.resolve(id).to_owned())
+                        .as_deref(),
                     &params,
                     is_async,
                     is_generator,
@@ -2830,14 +2785,14 @@ impl<'a> Parser<'a> {
             }
             let body = self.parse_function_body()?;
             Self::check_use_strict_params(&params, &body)?;
-            Self::check_params_body_lex_duplicates(&params, &body)?;
+            self.check_params_body_lex_duplicates(&params, &body)?;
             let strict = outer_strict || Self::body_has_use_strict(&body);
             if strict
                 && !outer_strict
-                && let Some(n) = &name
+                && let Some(id) = name
             {
                 validate_binding_name(
-                    n,
+                    self.name_table.resolve(id),
                     is_async || self.is_module,
                     is_generator,
                     self.is_module,
@@ -2941,7 +2896,7 @@ impl<'a> Parser<'a> {
                         let block_stmts = block_res?;
                         exit_res?;
                         if !syntax_only {
-                            validate_block_redeclarations(&block_stmts, true)?;
+                            validate_block_redeclarations(&block_stmts, true, &self.name_table)?;
                             if block_stmts
                                 .iter()
                                 .any(|s| stmt_contains(s, InitCheck::Arguments))
@@ -3138,7 +3093,7 @@ impl<'a> Parser<'a> {
                             }
                             let body = self.parse_block()?;
                             Self::check_use_strict_params(&params, &body)?;
-                            Self::check_params_body_lex_duplicates(&params, &body)?;
+                            self.check_params_body_lex_duplicates(&params, &body)?;
                             self.validate_params(
                                 &params,
                                 is_async,
@@ -3155,9 +3110,15 @@ impl<'a> Parser<'a> {
                             None
                         } else {
                             match kind {
-                                MethodKind::Getter => Some(format!("get {member_name}")),
-                                MethodKind::Setter => Some(format!("set {member_name}")),
-                                MethodKind::Normal => Some(member_name.clone()),
+                                MethodKind::Getter => {
+                                    let s = format!("get {member_name}");
+                                    Some(self.name_table.intern(&s))
+                                }
+                                MethodKind::Setter => {
+                                    let s = format!("set {member_name}");
+                                    Some(self.name_table.intern(&s))
+                                }
+                                MethodKind::Normal => Some(self.name_table.intern(&member_name)),
                             }
                         };
                         let member_src_end = self.last_tok_end_byte_pos();
@@ -3260,7 +3221,7 @@ impl<'a> Parser<'a> {
                         if let Some((_, parent_refs)) = self.syntax_private_scopes.last_mut() {
                             parent_refs.push(r);
                         } else if class_saved.class_depth > 0 && !self.syntax_scopes.is_empty() {
-                            let id = self.name_table.intern_owned(r);
+                            let id = self.name_table.intern(&r);
                             if let Some(scope) = self.syntax_scopes.last_mut()
                                 && !scope.private_refs.contains(&id)
                             {
@@ -3360,7 +3321,7 @@ impl<'a> Parser<'a> {
         if syntax_only {
             return Ok(Stmt::Empty);
         }
-        validate_switch_redeclarations(&cases, self.is_strict)?;
+        validate_switch_redeclarations(&cases, self.is_strict, &self.name_table)?;
         Ok(Stmt::Switch(Box::new(SwitchStmt { discr, cases })))
     }
 
@@ -3509,7 +3470,7 @@ impl<'a> Parser<'a> {
             let pattern = self.parse_pattern()?;
             if matches!(var_kind, VarKind::Let | VarKind::Const) {
                 let mut bound = Vec::new();
-                collect_pattern_bound_names(&pattern, &mut bound);
+                collect_pattern_bound_names(&pattern, &self.name_table, &mut bound);
                 if bound.iter().any(|n| n == "let") {
                     return Err(EcmaError::SyntaxError(
                         "'let' is disallowed as a lexically bound name".into(),
@@ -3517,7 +3478,7 @@ impl<'a> Parser<'a> {
                 }
             } else if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
                 match &pattern {
-                    Pattern::Ident(name) if name == "let" => {
+                    Pattern::Ident(id) if self.name_table.resolve(*id) == "let" => {
                         return Err(EcmaError::SyntaxError(
                             "'let' is disallowed as a lexically bound name".into(),
                         ));
@@ -3536,7 +3497,7 @@ impl<'a> Parser<'a> {
             if self.eat(&TokenKind::Of) {
                 if syntax_only {
                     let mut bound = Vec::new();
-                    collect_pattern_bound_names(&pattern, &mut bound);
+                    collect_pattern_bound_names(&pattern, &self.name_table, &mut bound);
                     if var_kind == VarKind::Var {
                         for name in &bound {
                             self.syntax_declare_var(name)?;
@@ -3565,7 +3526,7 @@ impl<'a> Parser<'a> {
                 let iterable = self.parse_assign_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
-                check_for_head_lex_bindings(var_kind, &pattern, &body)?;
+                check_for_head_lex_bindings(var_kind, &pattern, &body, &self.name_table)?;
                 return Ok(Stmt::ForOf(Box::new(ForOfStmt {
                     kind: Some(var_kind),
                     pattern,
@@ -3584,7 +3545,7 @@ impl<'a> Parser<'a> {
                 }
                 if syntax_only {
                     let mut bound = Vec::new();
-                    collect_pattern_bound_names(&pattern, &mut bound);
+                    collect_pattern_bound_names(&pattern, &self.name_table, &mut bound);
                     if var_kind == VarKind::Var {
                         for name in &bound {
                             self.syntax_declare_var(name)?;
@@ -3612,7 +3573,7 @@ impl<'a> Parser<'a> {
                 let object = self.parse_expr()?;
                 self.expect(&TokenKind::RParen)?;
                 let body = self.parse_loop_body()?;
-                check_for_head_lex_bindings(var_kind, &pattern, &body)?;
+                check_for_head_lex_bindings(var_kind, &pattern, &body, &self.name_table)?;
                 return Ok(Stmt::ForIn(Box::new(ForInStmt {
                     kind: Some(var_kind),
                     pattern,
@@ -3640,7 +3601,7 @@ impl<'a> Parser<'a> {
             let c_for_res = (|| {
                 if syntax_only {
                     let mut bound = Vec::new();
-                    collect_pattern_bound_names(&pattern, &mut bound);
+                    collect_pattern_bound_names(&pattern, &self.name_table, &mut bound);
                     for name in &bound {
                         if var_kind == VarKind::Var {
                             self.syntax_declare_var(name)?;
@@ -3655,7 +3616,7 @@ impl<'a> Parser<'a> {
                     let next_pat = self.parse_pattern()?;
                     if matches!(var_kind, VarKind::Let | VarKind::Const) {
                         let mut bound = Vec::new();
-                        collect_pattern_bound_names(&next_pat, &mut bound);
+                        collect_pattern_bound_names(&next_pat, &self.name_table, &mut bound);
                         if bound.iter().any(|n| n == "let") {
                             return Err(EcmaError::SyntaxError(
                                 "'let' is disallowed as a lexically bound name".into(),
@@ -3663,7 +3624,7 @@ impl<'a> Parser<'a> {
                         }
                     } else if matches!(var_kind, VarKind::Using | VarKind::AwaitUsing) {
                         match &next_pat {
-                            Pattern::Ident(name) if name == "let" => {
+                            Pattern::Ident(id) if self.name_table.resolve(*id) == "let" => {
                                 return Err(EcmaError::SyntaxError(
                                     "'let' is disallowed as a lexically bound name".into(),
                                 ));
@@ -3693,7 +3654,7 @@ impl<'a> Parser<'a> {
                     };
                     if syntax_only {
                         let mut bound = Vec::new();
-                        collect_pattern_bound_names(&next_pat, &mut bound);
+                        collect_pattern_bound_names(&next_pat, &self.name_table, &mut bound);
                         for name in &bound {
                             if var_kind == VarKind::Var {
                                 self.syntax_declare_var(name)?;
@@ -3725,9 +3686,9 @@ impl<'a> Parser<'a> {
             && matches!(self.peek_at(1), TokenKind::Of | TokenKind::In)
         {
             let binding_offset = self.peek_byte_pos();
-            let name = self.expect_ident()?;
+            let name = self.expect_ident_id()?;
             if self.is_syntax_only() {
-                self.record_syntax_ident(&name);
+                self.record_syntax_ident_id(name);
             }
             if self.eat(&TokenKind::Of) {
                 let iterable_offset = self.peek_byte_pos();
@@ -3772,7 +3733,7 @@ impl<'a> Parser<'a> {
             let lhs_is_async_ident = if syntax_only {
                 self.syntax_expr_kind == SE_IDENT
             } else {
-                matches!(&init_expr, Expr::Ident(name) if name == "async")
+                matches!(&init_expr, Expr::Ident(id) if *id == NameId::ASYNC)
             };
             if !is_await
                 && lhs_is_async_ident
@@ -3795,7 +3756,7 @@ impl<'a> Parser<'a> {
             let iterable = self.parse_assign_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;
-            return Ok(Self::finish_for_of_lhs(init_expr, iterable, body, is_await));
+            return Ok(self.finish_for_of_lhs(init_expr, iterable, body, is_await));
         }
         if self.eat(&TokenKind::In) {
             self.validate_assign_target(&init_expr)?;
@@ -3805,13 +3766,13 @@ impl<'a> Parser<'a> {
             let object = self.parse_expr()?;
             self.expect(&TokenKind::RParen)?;
             let body = *self.parse_loop_body()?;
-            return Ok(Self::finish_for_in_lhs(init_expr, object, body));
+            return Ok(self.finish_for_in_lhs(init_expr, object, body));
         }
         self.expect(&TokenKind::Semi)?;
         self.parse_for_tail(Some(ForInit::Expr(init_expr)))
     }
 
-    fn finish_for_of_lhs(lhs: Expr, iterable: Expr, body: Stmt, is_await: bool) -> Stmt {
+    fn finish_for_of_lhs(&mut self, lhs: Expr, iterable: Expr, body: Stmt, is_await: bool) -> Stmt {
         if let Expr::Ident(name) = lhs {
             return Stmt::ForOf(Box::new(ForOfStmt {
                 kind: None,
@@ -3823,12 +3784,12 @@ impl<'a> Parser<'a> {
                 binding_offset: u32::MAX,
             }));
         }
-        let tmp = "\0for_lhs".to_string();
+        let tmp = self.name_table.intern("\0for_lhs");
         let assign = Stmt::Expr(
             Expr::Assign {
                 op: AssignOp::Assign,
                 target: Box::new(lhs),
-                value: Box::new(Expr::Ident(tmp.clone())),
+                value: Box::new(Expr::Ident(tmp)),
                 offset: u32::MAX,
             },
             u32::MAX,
@@ -3844,7 +3805,7 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn finish_for_in_lhs(lhs: Expr, object: Expr, body: Stmt) -> Stmt {
+    fn finish_for_in_lhs(&mut self, lhs: Expr, object: Expr, body: Stmt) -> Stmt {
         if let Expr::Ident(name) = lhs {
             return Stmt::ForIn(Box::new(ForInStmt {
                 kind: None,
@@ -3853,12 +3814,12 @@ impl<'a> Parser<'a> {
                 body: Box::new(body),
             }));
         }
-        let tmp = "\0for_lhs".to_string();
+        let tmp = self.name_table.intern("\0for_lhs");
         let assign = Stmt::Expr(
             Expr::Assign {
                 op: AssignOp::Assign,
                 target: Box::new(lhs),
-                value: Box::new(Expr::Ident(tmp.clone())),
+                value: Box::new(Expr::Ident(tmp)),
                 offset: u32::MAX,
             },
             u32::MAX,
@@ -3895,9 +3856,9 @@ impl<'a> Parser<'a> {
         {
             let mut head_names = Vec::new();
             for (pat, _) in decls {
-                collect_pattern_bound_names(pat, &mut head_names);
+                collect_pattern_bound_names(pat, &self.name_table, &mut head_names);
             }
-            check_lex_head_names_vs_body(&head_names, &body)?;
+            check_lex_head_names_vs_body(&head_names, &body, &self.name_table)?;
         }
         Ok(Stmt::For(Box::new(ForStmt {
             init,
@@ -3923,28 +3884,25 @@ impl<'a> Parser<'a> {
                         let p = self.parse_pattern()?;
                         self.validate_pattern_bindings(&p)?;
                         let is_simple = matches!(p, Pattern::Ident(_));
-                        let mut pat_names = Vec::new();
-                        collect_pattern_bound_names(&p, &mut pat_names);
+                        let mut pat_ids = Vec::new();
+                        collect_pattern_bound_ids(&p, &mut pat_ids);
                         if !is_simple {
                             let mut seen = HashSet::new();
-                            for name in &pat_names {
-                                if !seen.insert(name.as_str()) {
+                            for &id in &pat_ids {
+                                if !seen.insert(id) {
+                                    let name = self.name_table.resolve(id);
                                     return Err(EcmaError::SyntaxError(format!(
                                         "Duplicate binding '{name}' in catch parameter"
                                     )));
                                 }
                             }
                         }
-                        if !pat_names.is_empty() && !self.syntax_scopes.is_empty() {
-                            let pat_ids: Vec<NameId> = pat_names
-                                .into_iter()
-                                .map(|n| self.name_table.intern_owned(n))
-                                .collect();
-                            if let Some(scope) = self.syntax_scopes.last_mut() {
-                                let depth = scope.block_depth;
-                                for id in pat_ids {
-                                    scope.catch_params.push((id, depth, is_simple));
-                                }
+                        if !pat_ids.is_empty()
+                            && let Some(scope) = self.syntax_scopes.last_mut()
+                        {
+                            let depth = scope.block_depth;
+                            for id in pat_ids {
+                                scope.catch_params.push((id, depth, is_simple));
                             }
                         }
                         self.expect(&TokenKind::RParen)?;
@@ -3977,7 +3935,7 @@ impl<'a> Parser<'a> {
             return Ok(Stmt::Empty);
         }
         let block = self.parse_block()?;
-        validate_block_redeclarations(&block, self.is_strict)?;
+        validate_block_redeclarations(&block, self.is_strict, &self.name_table)?;
         let (catch_param, catch_body) = if self.eat(&TokenKind::Catch) {
             let param_pat = if self.eat(&TokenKind::LParen) {
                 let p = self.parse_pattern()?;
@@ -3989,16 +3947,21 @@ impl<'a> Parser<'a> {
             };
             let body = self.parse_block()?;
             let (param, body) = match param_pat {
-                Some(Pattern::Ident(name)) => {
-                    validate_catch_param_redeclarations(std::slice::from_ref(&name), &body)?;
-                    validate_block_redeclarations(&body, self.is_strict)?;
+                Some(Pattern::Ident(id)) => {
+                    let name = self.name_table.resolve(id).to_owned();
+                    validate_catch_param_redeclarations(
+                        std::slice::from_ref(&name),
+                        &body,
+                        &self.name_table,
+                    )?;
+                    validate_block_redeclarations(&body, self.is_strict, &self.name_table)?;
                     (Some(name), body)
                 }
                 Some(pat) => {
                     static NEXT_CATCH_ID: std::sync::atomic::AtomicUsize =
                         std::sync::atomic::AtomicUsize::new(0);
                     let mut pat_names = Vec::new();
-                    collect_pattern_bound_names(&pat, &mut pat_names);
+                    collect_pattern_bound_names(&pat, &self.name_table, &mut pat_names);
                     let mut seen = HashSet::new();
                     for name in &pat_names {
                         if !seen.insert(name.as_str()) {
@@ -4007,15 +3970,16 @@ impl<'a> Parser<'a> {
                             )));
                         }
                     }
-                    validate_catch_param_redeclarations(&pat_names, &body)?;
-                    validate_block_redeclarations(&body, self.is_strict)?;
+                    validate_catch_param_redeclarations(&pat_names, &body, &self.name_table)?;
+                    validate_block_redeclarations(&body, self.is_strict, &self.name_table)?;
                     let id = NEXT_CATCH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let temp_name = format!("__ecmar_catch_{id}");
+                    let temp_id = self.name_table.intern(&temp_name);
                     let wrapped = vec![
                         Stmt::VarDecl {
                             kind: VarKind::Let,
                             pattern: pat,
-                            init: Some(Box::new(Expr::Ident(temp_name.clone()))),
+                            init: Some(Box::new(Expr::Ident(temp_id))),
                             init_offset: u32::MAX,
                         },
                         Stmt::Block(body),
@@ -4023,7 +3987,7 @@ impl<'a> Parser<'a> {
                     (Some(temp_name), wrapped)
                 }
                 None => {
-                    validate_block_redeclarations(&body, self.is_strict)?;
+                    validate_block_redeclarations(&body, self.is_strict, &self.name_table)?;
                     (None, body)
                 }
             };
@@ -4033,7 +3997,7 @@ impl<'a> Parser<'a> {
         };
         let finally_body = if self.eat(&TokenKind::Finally) {
             let body = self.parse_block()?;
-            validate_block_redeclarations(&body, self.is_strict)?;
+            validate_block_redeclarations(&body, self.is_strict, &self.name_table)?;
             Some(body)
         } else {
             None
@@ -4424,7 +4388,11 @@ fn is_labelled_function(stmt: &Stmt) -> bool {
     }
 }
 
-fn check_lex_head_names_vs_body(head_names: &[String], body: &Stmt) -> EcmaResult<()> {
+fn check_lex_head_names_vs_body(
+    head_names: &[String],
+    body: &Stmt,
+    names: &NameTable,
+) -> EcmaResult<()> {
     let mut seen = HashSet::new();
     for name in head_names {
         if !seen.insert(name.as_str()) {
@@ -4434,7 +4402,7 @@ fn check_lex_head_names_vs_body(head_names: &[String], body: &Stmt) -> EcmaResul
         }
     }
     let mut var_names = Vec::new();
-    collect_var_declared_names(body, &mut var_names);
+    collect_var_declared_names(body, names, &mut var_names);
     for v in &var_names {
         if seen.contains(v.as_str()) {
             return Err(EcmaError::SyntaxError(format!(
@@ -4460,6 +4428,7 @@ fn check_for_head_lex_bindings(
     var_kind: VarKind,
     pattern: &Pattern,
     body: &Stmt,
+    names: &NameTable,
 ) -> EcmaResult<()> {
     if !matches!(
         var_kind,
@@ -4468,17 +4437,17 @@ fn check_for_head_lex_bindings(
         return Ok(());
     }
     let mut head_names = Vec::new();
-    collect_pattern_bound_names(pattern, &mut head_names);
-    check_lex_head_names_vs_body(&head_names, body)
+    collect_pattern_bound_names(pattern, names, &mut head_names);
+    check_lex_head_names_vs_body(&head_names, body, names)
 }
 
-fn collect_pattern_bound_names(pat: &Pattern, out: &mut Vec<String>) {
+fn collect_pattern_bound_ids(pat: &Pattern, out: &mut Vec<NameId>) {
     match pat {
-        Pattern::Ident(name) => out.push(name.clone()),
+        Pattern::Ident(id) => out.push(*id),
         Pattern::Array(elems) => {
             for elem in elems {
                 if let Some(p) = &elem.pattern {
-                    collect_pattern_bound_names(p, out);
+                    collect_pattern_bound_ids(p, out);
                 }
             }
         }
@@ -4486,20 +4455,43 @@ fn collect_pattern_bound_names(pat: &Pattern, out: &mut Vec<String>) {
             for prop in props {
                 match prop {
                     ObjectPatProp::Key { pattern, .. } => {
-                        collect_pattern_bound_names(pattern, out);
+                        collect_pattern_bound_ids(pattern, out);
                     }
-                    ObjectPatProp::Rest(name) => out.push(name.clone()),
+                    ObjectPatProp::Rest(id) => out.push(*id),
                 }
             }
         }
     }
 }
 
-fn collect_stmt_bound_names(stmt: &Stmt, out: &mut Vec<String>) {
+fn collect_pattern_bound_names(pat: &Pattern, names: &NameTable, out: &mut Vec<String>) {
+    match pat {
+        Pattern::Ident(id) => out.push(names.resolve(*id).to_owned()),
+        Pattern::Array(elems) => {
+            for elem in elems {
+                if let Some(p) = &elem.pattern {
+                    collect_pattern_bound_names(p, names, out);
+                }
+            }
+        }
+        Pattern::Object(props) => {
+            for prop in props {
+                match prop {
+                    ObjectPatProp::Key { pattern, .. } => {
+                        collect_pattern_bound_names(pattern, names, out);
+                    }
+                    ObjectPatProp::Rest(id) => out.push(names.resolve(*id).to_owned()),
+                }
+            }
+        }
+    }
+}
+
+fn collect_stmt_bound_names(stmt: &Stmt, names: &NameTable, out: &mut Vec<String>) {
     match stmt {
         Stmt::Function(f) => {
-            if let Some(name) = &f.name {
-                out.push(name.clone());
+            if let Some(id) = f.name {
+                out.push(names.resolve(id).to_owned());
             }
         }
         Stmt::Class(c) => {
@@ -4507,26 +4499,26 @@ fn collect_stmt_bound_names(stmt: &Stmt, out: &mut Vec<String>) {
                 out.push(name.clone());
             }
         }
-        Stmt::VarDecl { pattern, .. } => collect_pattern_bound_names(pattern, out),
+        Stmt::VarDecl { pattern, .. } => collect_pattern_bound_names(pattern, names, out),
         Stmt::VarDeclList(stmts) => {
             for s in stmts {
-                collect_stmt_bound_names(s, out);
+                collect_stmt_bound_names(s, names, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_top_level_lex_names(stmt: &Stmt, out: &mut Vec<String>) {
+fn collect_top_level_lex_names(stmt: &Stmt, names: &NameTable, out: &mut Vec<String>) {
     match stmt {
         Stmt::VarDecl {
             kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
             pattern,
             ..
-        } => collect_pattern_bound_names(pattern, out),
+        } => collect_pattern_bound_names(pattern, names, out),
         Stmt::VarDeclList(decls) => {
             for decl in decls {
-                collect_top_level_lex_names(decl, out);
+                collect_top_level_lex_names(decl, names, out);
             }
         }
         Stmt::Class(c) => {
@@ -4554,6 +4546,7 @@ fn add_strict_lexical(
 fn collect_lexical_names(
     stmt: &Stmt,
     strict: bool,
+    names: &NameTable,
     strict_lexical: &mut HashSet<String>,
     plain_funcs: &mut HashSet<String>,
     buf: &mut Vec<String>,
@@ -4565,14 +4558,14 @@ fn collect_lexical_names(
             ..
         } => {
             buf.clear();
-            collect_pattern_bound_names(pattern, buf);
+            collect_pattern_bound_names(pattern, names, buf);
             for name in buf.drain(..) {
                 add_strict_lexical(name, strict_lexical, plain_funcs)?;
             }
         }
         Stmt::VarDeclList(decls) => {
             for decl in decls {
-                collect_lexical_names(decl, strict, strict_lexical, plain_funcs, buf)?;
+                collect_lexical_names(decl, strict, names, strict_lexical, plain_funcs, buf)?;
             }
         }
         Stmt::Class(c) => {
@@ -4581,16 +4574,17 @@ fn collect_lexical_names(
             }
         }
         Stmt::Function(f) => {
-            if let Some(name) = &f.name {
+            if let Some(id) = f.name {
+                let name = names.resolve(id);
                 if strict || f.is_async || f.is_generator {
-                    add_strict_lexical(name.clone(), strict_lexical, plain_funcs)?;
+                    add_strict_lexical(name.to_owned(), strict_lexical, plain_funcs)?;
                 } else {
                     if strict_lexical.contains(name) {
                         return Err(EcmaError::SyntaxError(format!(
                             "Identifier '{name}' has already been declared"
                         )));
                     }
-                    plain_funcs.insert(name.clone());
+                    plain_funcs.insert(name.to_owned());
                 }
             }
         }
@@ -4599,21 +4593,21 @@ fn collect_lexical_names(
     Ok(())
 }
 
-fn collect_var_declared_names(stmt: &Stmt, out: &mut Vec<String>) {
+fn collect_var_declared_names(stmt: &Stmt, names: &NameTable, out: &mut Vec<String>) {
     match stmt {
         Stmt::VarDecl {
             kind: VarKind::Var,
             pattern,
             ..
-        } => collect_pattern_bound_names(pattern, out),
+        } => collect_pattern_bound_names(pattern, names, out),
         Stmt::VarDeclList(decls) => {
             for d in decls {
-                collect_var_declared_names(d, out);
+                collect_var_declared_names(d, names, out);
             }
         }
         Stmt::Block(stmts) => {
             for s in stmts {
-                collect_var_declared_names(s, out);
+                collect_var_declared_names(s, names, out);
             }
         }
         Stmt::If {
@@ -4621,54 +4615,54 @@ fn collect_var_declared_names(stmt: &Stmt, out: &mut Vec<String>) {
             else_branch,
             ..
         } => {
-            collect_var_declared_names(then_branch, out);
+            collect_var_declared_names(then_branch, names, out);
             if let Some(b) = else_branch {
-                collect_var_declared_names(b, out);
+                collect_var_declared_names(b, names, out);
             }
         }
         Stmt::While { body, .. }
         | Stmt::DoWhile { body, .. }
         | Stmt::With { body, .. }
-        | Stmt::Labeled { body, .. } => collect_var_declared_names(body, out),
+        | Stmt::Labeled { body, .. } => collect_var_declared_names(body, names, out),
         Stmt::For(f) => {
             if let Some(ForInit::Vars(VarKind::Var, decls)) = &f.init {
                 for (pat, _) in decls {
-                    collect_pattern_bound_names(pat, out);
+                    collect_pattern_bound_names(pat, names, out);
                 }
             }
-            collect_var_declared_names(&f.body, out);
+            collect_var_declared_names(&f.body, names, out);
         }
         Stmt::ForIn(fi) => {
             if matches!(fi.kind, Some(VarKind::Var)) {
-                collect_pattern_bound_names(&fi.pattern, out);
+                collect_pattern_bound_names(&fi.pattern, names, out);
             }
-            collect_var_declared_names(&fi.body, out);
+            collect_var_declared_names(&fi.body, names, out);
         }
         Stmt::ForOf(fo) => {
             if matches!(fo.kind, Some(VarKind::Var)) {
-                collect_pattern_bound_names(&fo.pattern, out);
+                collect_pattern_bound_names(&fo.pattern, names, out);
             }
-            collect_var_declared_names(&fo.body, out);
+            collect_var_declared_names(&fo.body, names, out);
         }
         Stmt::Switch(sw) => {
             for case in &sw.cases {
                 for s in &case.body {
-                    collect_var_declared_names(s, out);
+                    collect_var_declared_names(s, names, out);
                 }
             }
         }
         Stmt::Try(t) => {
             for s in &t.block {
-                collect_var_declared_names(s, out);
+                collect_var_declared_names(s, names, out);
             }
             if let Some(b) = &t.catch_body {
                 for s in b {
-                    collect_var_declared_names(s, out);
+                    collect_var_declared_names(s, names, out);
                 }
             }
             if let Some(b) = &t.finally_body {
                 for s in b {
-                    collect_var_declared_names(s, out);
+                    collect_var_declared_names(s, names, out);
                 }
             }
         }
@@ -4676,7 +4670,11 @@ fn collect_var_declared_names(stmt: &Stmt, out: &mut Vec<String>) {
     }
 }
 
-fn validate_catch_param_redeclarations(param_names: &[String], body: &[Stmt]) -> EcmaResult<()> {
+fn validate_catch_param_redeclarations(
+    param_names: &[String],
+    body: &[Stmt],
+    names: &NameTable,
+) -> EcmaResult<()> {
     let mut lex_names = Vec::new();
     for stmt in body {
         match stmt {
@@ -4684,7 +4682,7 @@ fn validate_catch_param_redeclarations(param_names: &[String], body: &[Stmt]) ->
                 kind: VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing,
                 pattern,
                 ..
-            } => collect_pattern_bound_names(pattern, &mut lex_names),
+            } => collect_pattern_bound_names(pattern, names, &mut lex_names),
             Stmt::VarDeclList(decls) => {
                 for decl in decls {
                     if let Stmt::VarDecl {
@@ -4693,7 +4691,7 @@ fn validate_catch_param_redeclarations(param_names: &[String], body: &[Stmt]) ->
                         ..
                     } = decl
                     {
-                        collect_pattern_bound_names(pattern, &mut lex_names);
+                        collect_pattern_bound_names(pattern, names, &mut lex_names);
                     }
                 }
             }
@@ -4703,8 +4701,8 @@ fn validate_catch_param_redeclarations(param_names: &[String], body: &[Stmt]) ->
                 }
             }
             Stmt::Function(func) => {
-                if let Some(name) = &func.name {
-                    lex_names.push(name.clone());
+                if let Some(id) = func.name {
+                    lex_names.push(names.resolve(id).to_owned());
                 }
             }
             _ => {}
@@ -4731,12 +4729,12 @@ fn validate_catch_param_redeclarations(param_names: &[String], body: &[Stmt]) ->
     Ok(())
 }
 
-fn validate_script_redeclarations(stmts: &[Stmt]) -> EcmaResult<()> {
+fn validate_script_redeclarations(stmts: &[Stmt], names: &NameTable) -> EcmaResult<()> {
     let mut lex_names = HashSet::new();
     let mut buf = Vec::new();
     for stmt in stmts {
         buf.clear();
-        collect_top_level_lex_names(stmt, &mut buf);
+        collect_top_level_lex_names(stmt, names, &mut buf);
         for name in buf.drain(..) {
             if !lex_names.insert(name.clone()) {
                 return Err(EcmaError::SyntaxError(format!(
@@ -4751,14 +4749,16 @@ fn validate_script_redeclarations(stmts: &[Stmt]) -> EcmaResult<()> {
     let mut var_names = Vec::new();
     for stmt in stmts {
         if let Stmt::Function(f) = stmt
-            && let Some(name) = &f.name
-            && lex_names.contains(name)
+            && let Some(id) = f.name
         {
-            return Err(EcmaError::SyntaxError(format!(
-                "Identifier '{name}' has already been declared"
-            )));
+            let name = names.resolve(id);
+            if lex_names.contains(name) {
+                return Err(EcmaError::SyntaxError(format!(
+                    "Identifier '{name}' has already been declared"
+                )));
+            }
         }
-        collect_var_declared_names(stmt, &mut var_names);
+        collect_var_declared_names(stmt, names, &mut var_names);
     }
     for name in var_names {
         if lex_names.contains(&name) {
@@ -4770,15 +4770,23 @@ fn validate_script_redeclarations(stmts: &[Stmt]) -> EcmaResult<()> {
     Ok(())
 }
 
-fn validate_block_redeclarations(stmts: &[Stmt], strict: bool) -> EcmaResult<()> {
-    validate_redeclarations(stmts.iter(), strict)
+fn validate_block_redeclarations(
+    stmts: &[Stmt],
+    strict: bool,
+    names: &NameTable,
+) -> EcmaResult<()> {
+    validate_redeclarations(stmts.iter(), strict, names)
 }
 
-fn validate_switch_redeclarations(cases: &[SwitchCase], strict: bool) -> EcmaResult<()> {
-    validate_redeclarations(cases.iter().flat_map(|c| c.body.iter()), strict)
+fn validate_switch_redeclarations(
+    cases: &[SwitchCase],
+    strict: bool,
+    names: &NameTable,
+) -> EcmaResult<()> {
+    validate_redeclarations(cases.iter().flat_map(|c| c.body.iter()), strict, names)
 }
 
-fn validate_redeclarations<'a, I>(stmts: I, strict: bool) -> EcmaResult<()>
+fn validate_redeclarations<'a, I>(stmts: I, strict: bool, names: &NameTable) -> EcmaResult<()>
 where
     I: Iterator<Item = &'a Stmt> + Clone,
 {
@@ -4789,6 +4797,7 @@ where
         collect_lexical_names(
             stmt,
             strict,
+            names,
             &mut strict_lexical,
             &mut plain_funcs,
             &mut buf,
@@ -4799,7 +4808,7 @@ where
     }
     let mut var_names = Vec::new();
     for stmt in stmts {
-        collect_var_declared_names(stmt, &mut var_names);
+        collect_var_declared_names(stmt, names, &mut var_names);
     }
     for name in var_names {
         if strict_lexical.contains(&name) || plain_funcs.contains(&name) {
@@ -4811,7 +4820,7 @@ where
     Ok(())
 }
 
-fn validate_module_exports(body: &[Stmt]) -> EcmaResult<()> {
+fn validate_module_exports(body: &[Stmt], names: &NameTable) -> EcmaResult<()> {
     let mut exported = HashSet::new();
     let mut add_export = |name: String| -> EcmaResult<()> {
         if !exported.insert(name.clone()) {
@@ -4843,8 +4852,12 @@ fn validate_module_exports(body: &[Stmt]) -> EcmaResult<()> {
                     add_export("default".into())?;
                     match expr.as_ref() {
                         Expr::Function(f) => {
-                            if let Some(name) = &f.name {
-                                add_strict_lexical(name.clone(), &mut lex_names, &plain_funcs)?;
+                            if let Some(id) = f.name {
+                                add_strict_lexical(
+                                    names.resolve(id).to_owned(),
+                                    &mut lex_names,
+                                    &plain_funcs,
+                                )?;
                             }
                         }
                         Expr::Class(c) => {
@@ -4871,18 +4884,32 @@ fn validate_module_exports(body: &[Stmt]) -> EcmaResult<()> {
                     }
                 }
                 ExportDecl::Decl(inner) => {
-                    collect_lexical_names(inner, true, &mut lex_names, &mut plain_funcs, &mut buf)?;
-                    collect_var_declared_names(inner, &mut var_names);
-                    let mut names = Vec::new();
-                    collect_stmt_bound_names(inner, &mut names);
-                    for name in names {
+                    collect_lexical_names(
+                        inner,
+                        true,
+                        names,
+                        &mut lex_names,
+                        &mut plain_funcs,
+                        &mut buf,
+                    )?;
+                    collect_var_declared_names(inner, names, &mut var_names);
+                    let mut bound = Vec::new();
+                    collect_stmt_bound_names(inner, names, &mut bound);
+                    for name in bound {
                         add_export(name)?;
                     }
                 }
             },
             other => {
-                collect_lexical_names(other, true, &mut lex_names, &mut plain_funcs, &mut buf)?;
-                collect_var_declared_names(other, &mut var_names);
+                collect_lexical_names(
+                    other,
+                    true,
+                    names,
+                    &mut lex_names,
+                    &mut plain_funcs,
+                    &mut buf,
+                )?;
+                collect_var_declared_names(other, names, &mut var_names);
             }
         }
     }
@@ -4967,7 +4994,7 @@ fn expr_contains(expr: &Expr, check: InitCheck) -> bool {
 
 fn node_contains(expr: &Expr, check: InitCheck) -> bool {
     match expr {
-        Expr::Ident(name) => matches!(check, InitCheck::Arguments) && name == "arguments",
+        Expr::Ident(id) => matches!(check, InitCheck::Arguments) && *id == NameId::ARGUMENTS,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             ArrayElem::Value(v) | ArrayElem::Spread(v, _) => expr_contains(v, check),
             ArrayElem::Hole => false,
@@ -5127,9 +5154,10 @@ fn check_private_name_in_scope(name: &str, scopes: &[HashSet<&str>]) -> EcmaResu
 fn validate_private_names_stmts<'a>(
     stmts: &'a [Stmt],
     scopes: &mut Vec<HashSet<&'a str>>,
+    names: &'a NameTable,
 ) -> EcmaResult<()> {
     for stmt in stmts {
-        validate_private_names_stmt(stmt, scopes)?;
+        validate_private_names_stmt(stmt, scopes, names)?;
     }
     Ok(())
 }
@@ -5137,36 +5165,37 @@ fn validate_private_names_stmts<'a>(
 fn validate_private_names_stmt<'a>(
     stmt: &'a Stmt,
     scopes: &mut Vec<HashSet<&'a str>>,
+    names: &'a NameTable,
 ) -> EcmaResult<()> {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => Ok(()),
-        Stmt::Expr(e, _) | Stmt::Throw(e) => validate_private_names_expr(e, scopes),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => validate_private_names_expr(e, scopes, names),
         Stmt::Return(e, _) => {
             if let Some(expr) = e {
-                validate_private_names_expr(expr, scopes)?;
+                validate_private_names_expr(expr, scopes, names)?;
             }
             Ok(())
         }
         Stmt::Block(stmts) | Stmt::VarDeclList(stmts) => {
-            validate_private_names_stmts(stmts, scopes)
+            validate_private_names_stmts(stmts, scopes, names)
         }
         Stmt::VarDecl { pattern, init, .. } => {
-            validate_private_names_pat(pattern, scopes)?;
+            validate_private_names_pat(pattern, scopes, names)?;
             if let Some(expr) = init {
-                validate_private_names_expr(expr, scopes)?;
+                validate_private_names_expr(expr, scopes, names)?;
             }
             Ok(())
         }
-        Stmt::Function(f) => validate_private_names_func(f, scopes),
-        Stmt::Class(c) => validate_private_names_class(c, scopes),
-        Stmt::Labeled { body, .. } => validate_private_names_stmt(body, scopes),
+        Stmt::Function(f) => validate_private_names_func(f, scopes, names),
+        Stmt::Class(c) => validate_private_names_class(c, scopes, names),
+        Stmt::Labeled { body, .. } => validate_private_names_stmt(body, scopes, names),
         Stmt::Switch(sw) => {
-            validate_private_names_expr(&sw.discr, scopes)?;
+            validate_private_names_expr(&sw.discr, scopes, names)?;
             for case in &sw.cases {
                 if let Some(test) = &case.test {
-                    validate_private_names_expr(test, scopes)?;
+                    validate_private_names_expr(test, scopes, names)?;
                 }
-                validate_private_names_stmts(&case.body, scopes)?;
+                validate_private_names_stmts(&case.body, scopes, names)?;
             }
             Ok(())
         }
@@ -5175,65 +5204,65 @@ fn validate_private_names_stmt<'a>(
             then_branch,
             else_branch,
         } => {
-            validate_private_names_expr(cond, scopes)?;
-            validate_private_names_stmt(then_branch, scopes)?;
+            validate_private_names_expr(cond, scopes, names)?;
+            validate_private_names_stmt(then_branch, scopes, names)?;
             if let Some(b) = else_branch {
-                validate_private_names_stmt(b, scopes)?;
+                validate_private_names_stmt(b, scopes, names)?;
             }
             Ok(())
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-            validate_private_names_expr(cond, scopes)?;
-            validate_private_names_stmt(body, scopes)
+            validate_private_names_expr(cond, scopes, names)?;
+            validate_private_names_stmt(body, scopes, names)
         }
         Stmt::For(f) => {
             if let Some(i) = &f.init {
                 match i {
-                    ForInit::Expr(e) => validate_private_names_expr(e, scopes)?,
+                    ForInit::Expr(e) => validate_private_names_expr(e, scopes, names)?,
                     ForInit::Vars(_, vars) => {
                         for (p, init_e) in vars {
-                            validate_private_names_pat(p, scopes)?;
+                            validate_private_names_pat(p, scopes, names)?;
                             if let Some(e) = init_e {
-                                validate_private_names_expr(e, scopes)?;
+                                validate_private_names_expr(e, scopes, names)?;
                             }
                         }
                     }
                 }
             }
             if let Some(e) = &f.cond {
-                validate_private_names_expr(e, scopes)?;
+                validate_private_names_expr(e, scopes, names)?;
             }
             if let Some(e) = &f.update {
-                validate_private_names_expr(e, scopes)?;
+                validate_private_names_expr(e, scopes, names)?;
             }
-            validate_private_names_stmt(&f.body, scopes)
+            validate_private_names_stmt(&f.body, scopes, names)
         }
         Stmt::ForOf(fo) => {
-            validate_private_names_pat(&fo.pattern, scopes)?;
-            validate_private_names_expr(&fo.iterable, scopes)?;
-            validate_private_names_stmt(&fo.body, scopes)
+            validate_private_names_pat(&fo.pattern, scopes, names)?;
+            validate_private_names_expr(&fo.iterable, scopes, names)?;
+            validate_private_names_stmt(&fo.body, scopes, names)
         }
         Stmt::ForIn(fi) => {
-            validate_private_names_pat(&fi.pattern, scopes)?;
-            validate_private_names_expr(&fi.object, scopes)?;
-            validate_private_names_stmt(&fi.body, scopes)
+            validate_private_names_pat(&fi.pattern, scopes, names)?;
+            validate_private_names_expr(&fi.object, scopes, names)?;
+            validate_private_names_stmt(&fi.body, scopes, names)
         }
         Stmt::Try(t) => {
-            validate_private_names_stmts(&t.block, scopes)?;
+            validate_private_names_stmts(&t.block, scopes, names)?;
             if let Some(b) = &t.catch_body {
-                validate_private_names_stmts(b, scopes)?;
+                validate_private_names_stmts(b, scopes, names)?;
             }
             if let Some(b) = &t.finally_body {
-                validate_private_names_stmts(b, scopes)?;
+                validate_private_names_stmts(b, scopes, names)?;
             }
             Ok(())
         }
         Stmt::With { object, body } => {
-            validate_private_names_expr(object, scopes)?;
-            validate_private_names_stmt(body, scopes)
+            validate_private_names_expr(object, scopes, names)?;
+            validate_private_names_stmt(body, scopes, names)
         }
         Stmt::Export(exp) => match exp.as_ref() {
-            ExportDecl::Decl(inner) => validate_private_names_stmt(inner, scopes),
+            ExportDecl::Decl(inner) => validate_private_names_stmt(inner, scopes, names),
             _ => Ok(()),
         },
     }
@@ -5242,27 +5271,29 @@ fn validate_private_names_stmt<'a>(
 fn validate_private_names_func<'a>(
     f: &'a FuncDecl,
     scopes: &mut Vec<HashSet<&'a str>>,
+    names: &'a NameTable,
 ) -> EcmaResult<()> {
     for p in f.params.iter() {
-        validate_private_names_pat(&p.pattern, scopes)?;
+        validate_private_names_pat(&p.pattern, scopes, names)?;
         if let Some(d) = &p.default {
-            validate_private_names_expr(d, scopes)?;
+            validate_private_names_expr(d, scopes, names)?;
         }
     }
     if let Some(pre) = &f.preparsed {
-        for name in pre.private_refs.iter() {
-            check_private_name_in_scope(name, scopes)?;
+        for &id in pre.private_refs.iter() {
+            check_private_name_in_scope(names.resolve(id), scopes)?;
         }
     }
-    validate_private_names_stmts(&f.body, scopes)
+    validate_private_names_stmts(&f.body, scopes, names)
 }
 
 fn validate_private_names_class<'a>(
     c: &'a ClassDecl,
     scopes: &mut Vec<HashSet<&'a str>>,
+    names: &'a NameTable,
 ) -> EcmaResult<()> {
     if let Some(sc) = &c.super_class {
-        validate_private_names_expr(sc, scopes)?;
+        validate_private_names_expr(sc, scopes, names)?;
     }
     let mut own: HashSet<&'a str> = HashSet::new();
     for m in &c.methods {
@@ -5279,20 +5310,20 @@ fn validate_private_names_class<'a>(
     let res = (|| {
         for m in &c.methods {
             if let Some(k) = &m.computed_key {
-                validate_private_names_expr(k, scopes)?;
+                validate_private_names_expr(k, scopes, names)?;
             }
-            validate_private_names_func(&m.func, scopes)?;
+            validate_private_names_func(&m.func, scopes, names)?;
         }
         for f in &c.fields {
             if let Some(k) = &f.computed_key {
-                validate_private_names_expr(k, scopes)?;
+                validate_private_names_expr(k, scopes, names)?;
             }
             if let Some(init) = &f.init {
-                validate_private_names_expr(init, scopes)?;
+                validate_private_names_expr(init, scopes, names)?;
             }
         }
         for block in &c.static_blocks {
-            validate_private_names_stmts(block, scopes)?;
+            validate_private_names_stmts(block, scopes, names)?;
         }
         Ok(())
     })();
@@ -5303,16 +5334,17 @@ fn validate_private_names_class<'a>(
 fn validate_private_names_pat<'a>(
     pat: &'a Pattern,
     scopes: &mut Vec<HashSet<&'a str>>,
+    names: &'a NameTable,
 ) -> EcmaResult<()> {
     match pat {
         Pattern::Ident(_) => Ok(()),
         Pattern::Array(elems) => {
             for elem in elems {
                 if let Some(p) = &elem.pattern {
-                    validate_private_names_pat(p, scopes)?;
+                    validate_private_names_pat(p, scopes, names)?;
                 }
                 if let Some(d) = &elem.default {
-                    validate_private_names_expr(d, scopes)?;
+                    validate_private_names_expr(d, scopes, names)?;
                 }
             }
             Ok(())
@@ -5328,11 +5360,11 @@ fn validate_private_names_pat<'a>(
                 } = prop
                 {
                     if *computed {
-                        validate_private_names_expr(key, scopes)?;
+                        validate_private_names_expr(key, scopes, names)?;
                     }
-                    validate_private_names_pat(pattern, scopes)?;
+                    validate_private_names_pat(pattern, scopes, names)?;
                     if let Some(d) = default {
-                        validate_private_names_expr(d, scopes)?;
+                        validate_private_names_expr(d, scopes, names)?;
                     }
                 }
             }
@@ -5344,10 +5376,11 @@ fn validate_private_names_pat<'a>(
 fn validate_private_names_expr<'a>(
     expr: &'a Expr,
     scopes: &mut Vec<HashSet<&'a str>>,
+    names: &'a NameTable,
 ) -> EcmaResult<()> {
     let mut result = Ok(());
     expr.all_along_spine(|node| {
-        result = validate_private_names_node(node, scopes);
+        result = validate_private_names_node(node, scopes, names);
         result.is_ok()
     });
     result
@@ -5356,6 +5389,7 @@ fn validate_private_names_expr<'a>(
 fn validate_private_names_node<'a>(
     expr: &'a Expr,
     scopes: &mut Vec<HashSet<&'a str>>,
+    names: &'a NameTable,
 ) -> EcmaResult<()> {
     match expr {
         Expr::Number(_)
@@ -5373,7 +5407,7 @@ fn validate_private_names_node<'a>(
         Expr::Array(elems) => {
             for elem in elems {
                 if let ArrayElem::Value(e) | ArrayElem::Spread(e, _) = elem {
-                    validate_private_names_expr(e, scopes)?;
+                    validate_private_names_expr(e, scopes, names)?;
                 }
             }
             Ok(())
@@ -5388,9 +5422,9 @@ fn validate_private_names_node<'a>(
                         ..
                     } => {
                         if *computed {
-                            validate_private_names_expr(key, scopes)?;
+                            validate_private_names_expr(key, scopes, names)?;
                         }
-                        validate_private_names_expr(value, scopes)?;
+                        validate_private_names_expr(value, scopes, names)?;
                     }
                     ObjectProp::Accessor {
                         key,
@@ -5399,54 +5433,55 @@ fn validate_private_names_node<'a>(
                         ..
                     } => {
                         if *computed {
-                            validate_private_names_expr(key, scopes)?;
+                            validate_private_names_expr(key, scopes, names)?;
                         }
-                        validate_private_names_func(func, scopes)?;
+                        validate_private_names_func(func, scopes, names)?;
                     }
-                    ObjectProp::Spread(e) => validate_private_names_expr(e, scopes)?,
+                    ObjectProp::Spread(e) => validate_private_names_expr(e, scopes, names)?,
                 }
             }
             Ok(())
         }
         Expr::Template(tpl) => {
             for e in &tpl.exprs {
-                validate_private_names_expr(e, scopes)?;
+                validate_private_names_expr(e, scopes, names)?;
             }
             Ok(())
         }
         Expr::Sequence(exprs) => {
             for e in exprs {
-                validate_private_names_expr(e, scopes)?;
+                validate_private_names_expr(e, scopes, names)?;
             }
             Ok(())
         }
-        Expr::Function(f) => validate_private_names_func(f, scopes),
-        Expr::Class(c) => validate_private_names_class(c, scopes),
+        Expr::Function(f) => validate_private_names_func(f, scopes, names),
+        Expr::Class(c) => validate_private_names_class(c, scopes, names),
         Expr::Unary { arg, .. }
         | Expr::Update { target: arg, .. }
         | Expr::Await { arg, .. }
-        | Expr::DynamicImport { spec: arg, .. } => validate_private_names_expr(arg, scopes),
+        | Expr::DynamicImport { spec: arg, .. } => validate_private_names_expr(arg, scopes, names),
         Expr::Yield { arg, .. } => {
             if let Some(a) = arg {
-                validate_private_names_expr(a, scopes)?;
+                validate_private_names_expr(a, scopes, names)?;
             }
             Ok(())
         }
         // Chain children are visited by the caller.
-        Expr::Binary { right, .. } => validate_private_names_expr(right, scopes),
-        Expr::Index { index, .. } => validate_private_names_expr(index, scopes),
+        Expr::Binary { right, .. } => validate_private_names_expr(right, scopes, names),
+        Expr::Index { index, .. } => validate_private_names_expr(index, scopes, names),
         Expr::Assign { target, value, .. } => {
-            validate_private_names_expr(target, scopes)?;
-            validate_private_names_expr(value, scopes)
+            validate_private_names_expr(target, scopes, names)?;
+            validate_private_names_expr(value, scopes, names)
         }
         Expr::HasPrivate { name, object } => {
-            validate_private_names_expr(object, scopes)?;
+            validate_private_names_expr(object, scopes, names)?;
             check_private_name_in_scope(name, scopes)
         }
         Expr::OptionalChain(_) => Ok(()),
         Expr::Member { property, .. } => {
-            if property.starts_with('#') {
-                check_private_name_in_scope(property, scopes)?;
+            let prop_str = names.resolve(*property);
+            if prop_str.starts_with('#') {
+                check_private_name_in_scope(prop_str, scopes)?;
             }
             Ok(())
         }
@@ -5455,15 +5490,15 @@ fn validate_private_names_node<'a>(
             then_expr,
             else_expr,
         } => {
-            validate_private_names_expr(cond, scopes)?;
-            validate_private_names_expr(then_expr, scopes)?;
-            validate_private_names_expr(else_expr, scopes)
+            validate_private_names_expr(cond, scopes, names)?;
+            validate_private_names_expr(then_expr, scopes, names)?;
+            validate_private_names_expr(else_expr, scopes, names)
         }
         Expr::Call { args, .. } | Expr::New { args, .. } => {
             for a in args {
                 match a {
                     CallArg::Value(e) | CallArg::Spread(e) => {
-                        validate_private_names_expr(e, scopes)?;
+                        validate_private_names_expr(e, scopes, names)?;
                     }
                 }
             }

@@ -1,5 +1,7 @@
 //! Abstract syntax tree definitions for ECMAScript programs.
 
+use crate::name::{NameId, NameTable};
+
 /// Complete parsed ECMAScript program.
 #[derive(Debug, Clone)]
 pub struct Program {
@@ -7,6 +9,8 @@ pub struct Program {
     pub body: Vec<Stmt>,
     /// Whether the program was parsed as an ES module.
     pub is_module: bool,
+    /// Arena of interned identifiers, property names, and bindings referenced by this AST.
+    pub names: NameTable,
 }
 
 /// Binding declaration kind.
@@ -28,7 +32,7 @@ pub enum VarKind {
 #[derive(Debug, Clone)]
 pub enum Pattern {
     /// Simple identifier binding `x`.
-    Ident(String),
+    Ident(NameId),
     /// Array destructuring pattern `[a, b = 1, ...rest]`.
     Array(Vec<ArrayPatElem>),
     /// Object destructuring pattern `{ x, y: z = 2, ...others }`.
@@ -64,7 +68,7 @@ pub enum ObjectPatProp {
         offset: u32,
     },
     /// Rest property `...others` capturing remaining enumerable own keys.
-    Rest(String),
+    Rest(NameId),
 }
 
 /// Function parameter with optional default expression or rest flag.
@@ -115,14 +119,14 @@ pub struct PreparsedBody {
     /// Packed `PREPARSE_FLAG_*` bits summarizing dynamic/lexical features inside the body.
     pub flags: u8,
     /// Top-level `var`, lexical (`let`/`const`/`class`/`using`), and hoisted `function` names.
-    pub declared_names: Box<[String]>,
+    pub declared_names: Box<[NameId]>,
     /// Free identifier names referenced inside the body (excluding local `var`/`let`/`const` and params).
-    pub free_idents: Box<[String]>,
+    pub free_idents: Box<[NameId]>,
     /// Direct nested function bodies inside this body, sorted by `body_start` for O(1) cursor skipping.
     pub inner_functions: Box<[PreparsedBody]>,
     /// Private identifier names referenced inside the body (or nested functions) that were not
     /// declared by an inner class inside this body.
-    pub private_refs: Box<[String]>,
+    pub private_refs: Box<[NameId]>,
     /// Number of top-level statements inside the body.
     pub stmt_count: u32,
 }
@@ -131,7 +135,7 @@ pub struct PreparsedBody {
 #[derive(Debug, Clone)]
 pub struct FuncDecl {
     /// Optional function name.
-    pub name: Option<String>,
+    pub name: Option<NameId>,
     /// Parameter list.
     pub params: std::sync::Arc<[Param]>,
     /// Function body statements.
@@ -329,13 +333,13 @@ pub enum Stmt {
     /// `throw expr`
     Throw(Expr),
     /// `break label?`
-    Break(Option<String>),
+    Break(Option<NameId>),
     /// `continue label?`
-    Continue(Option<String>),
+    Continue(Option<NameId>),
     /// Labeled statement `label: stmt`.
     Labeled {
         /// Label identifier.
-        label: String,
+        label: NameId,
         /// Labeled body statement.
         body: Box<Stmt>,
     },
@@ -755,7 +759,7 @@ impl Expr {
                 ..
             } => Self::Member {
                 object: child,
-                property: property.clone(),
+                property: *property,
                 optional: *optional,
                 offset: *offset,
             },
@@ -850,7 +854,7 @@ pub enum Expr {
     /// `super`
     Super,
     /// Identifier reference.
-    Ident(String),
+    Ident(NameId),
     /// Array literal.
     Array(Vec<ArrayElem>),
     /// Object literal.
@@ -930,7 +934,7 @@ pub enum Expr {
         /// Receiver object expression.
         object: Link,
         /// Property name.
-        property: String,
+        property: NameId,
         /// Whether this uses optional chaining (`?.`).
         optional: bool,
         /// Byte offset in the original source text (`u32::MAX` if synthetic).

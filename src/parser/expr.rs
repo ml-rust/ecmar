@@ -10,6 +10,7 @@ use crate::ast::{
 };
 use crate::error::{EcmaError, EcmaResult};
 use crate::lexer::{Lexer, TokenKind};
+use crate::name::NameId;
 use crate::parser::Parser;
 use crate::parser::stmt::{
     SE_ARRAY, SE_ASSIGN_VALID, SE_CALL, SE_IDENT, SE_IDENT_ARGS, SE_IDENT_EVAL, SE_INDEX,
@@ -366,7 +367,7 @@ impl<'a> Parser<'a> {
         if lhs_start_is_lparen && matches!(&left, Expr::Ident(_)) {
             match value.as_mut() {
                 Expr::Function(func) if func.name.is_none() => {
-                    func.name = Some(String::new());
+                    func.name = Some(NameId::EMPTY);
                 }
                 Expr::Class(class) if class.name.is_none() => {
                     class.name = Some(String::new());
@@ -552,10 +553,11 @@ impl<'a> Parser<'a> {
 
     fn validate_assign_target_inner(&self, expr: &Expr, in_pattern: bool) -> EcmaResult<()> {
         match expr {
-            Expr::Ident(name) => {
-                if self.is_strict && (name == "eval" || name == "arguments") {
+            Expr::Ident(id) => {
+                if self.is_strict && (*id == NameId::EVAL || *id == NameId::ARGUMENTS) {
                     return Err(EcmaError::SyntaxError(format!(
-                        "Unexpected '{name}' in strict mode"
+                        "Unexpected '{}' in strict mode",
+                        self.name_table.resolve(*id)
                     )));
                 }
                 Ok(())
@@ -667,7 +669,7 @@ impl<'a> Parser<'a> {
             self.in_async_params = true;
         }
         let params_res = if is_single_ident {
-            let name = self.expect_ident()?;
+            let name = self.expect_ident_id()?;
             Ok(vec![Param {
                 pattern: Pattern::Ident(name),
                 default: None,
@@ -765,7 +767,7 @@ impl<'a> Parser<'a> {
                 }
             };
             Self::check_use_strict_params(&params, &body)?;
-            Self::check_params_body_lex_duplicates(&params, &body)?;
+            self.check_params_body_lex_duplicates(&params, &body)?;
             let strict = self.is_strict || Self::body_has_use_strict(&body);
             self.validate_params(
                 &params,
@@ -1221,9 +1223,11 @@ impl<'a> Parser<'a> {
                     (
                         matches!(&arg, Expr::Ident(_)),
                         match &arg {
-                            Expr::Member { property, .. } => property.starts_with('#'),
+                            Expr::Member { property, .. } => {
+                                self.name_table.resolve(*property).starts_with('#')
+                            }
                             Expr::OptionalChain(inner) => {
-                                matches!(inner.as_ref(), Expr::Member { property, .. } if property.starts_with('#'))
+                                matches!(inner.as_ref(), Expr::Member { property, .. } if self.name_table.resolve(*property).starts_with('#'))
                             }
                             _ => false,
                         },
@@ -1483,10 +1487,11 @@ impl<'a> Parser<'a> {
                                         "Private fields cannot be accessed on super".into(),
                                     ));
                                 }
-                                let s = (*s).to_owned();
-                                self.record_syntax_private_ref(&s)?;
+                                let s = *s;
+                                self.record_syntax_private_ref(s)?;
+                                let id = self.name_table.intern(s);
                                 self.advance();
-                                s
+                                id
                             }
                             TokenKind::PrivateIdentEsc(idx) => {
                                 if is_super {
@@ -1496,10 +1501,11 @@ impl<'a> Parser<'a> {
                                 }
                                 let s = self.lexer.get_str(*idx).to_owned();
                                 self.record_syntax_private_ref(&s)?;
+                                let id = self.name_table.intern(&s);
                                 self.advance();
-                                s
+                                id
                             }
-                            _ => self.expect_ident_name()?,
+                            _ => self.expect_ident_name_id()?,
                         };
                         expr = Expr::Member {
                             object: Link::new(expr),
@@ -1547,7 +1553,11 @@ impl<'a> Parser<'a> {
                         let call_offset = match &expr {
                             Expr::Member {
                                 property, offset, ..
-                            } if !property.starts_with('#') && *offset != u32::MAX => *offset,
+                            } if !self.name_table.resolve(*property).starts_with('#')
+                                && *offset != u32::MAX =>
+                            {
+                                *offset
+                            }
                             Expr::Ident(_) | Expr::Super => expr_start,
                             _ => lparen_pos,
                         };
@@ -1622,18 +1632,20 @@ impl<'a> Parser<'a> {
                         let prop_pos = self.peek_byte_pos();
                         let property = match self.peek() {
                             TokenKind::PrivateIdent(s) => {
-                                let s = (*s).to_owned();
-                                self.record_syntax_private_ref(&s)?;
+                                let s = *s;
+                                self.record_syntax_private_ref(s)?;
+                                let id = self.name_table.intern(s);
                                 self.advance();
-                                s
+                                id
                             }
                             TokenKind::PrivateIdentEsc(idx) => {
                                 let s = self.lexer.get_str(*idx).to_owned();
                                 self.record_syntax_private_ref(&s)?;
+                                let id = self.name_table.intern(&s);
                                 self.advance();
-                                s
+                                id
                             }
-                            _ => self.expect_ident_name()?,
+                            _ => self.expect_ident_name_id()?,
                         };
                         expr = Expr::Member {
                             object: Link::new(expr),
@@ -1712,10 +1724,11 @@ impl<'a> Parser<'a> {
                                         "Private fields cannot be accessed on super".into(),
                                     ));
                                 }
-                                let s = (*s).to_owned();
-                                self.record_syntax_private_ref(&s)?;
+                                let s = *s;
+                                self.record_syntax_private_ref(s)?;
+                                let id = self.name_table.intern(s);
                                 self.advance();
-                                s
+                                id
                             }
                             TokenKind::PrivateIdentEsc(idx) => {
                                 if is_super {
@@ -1725,10 +1738,11 @@ impl<'a> Parser<'a> {
                                 }
                                 let s = self.lexer.get_str(*idx).to_owned();
                                 self.record_syntax_private_ref(&s)?;
+                                let id = self.name_table.intern(&s);
                                 self.advance();
-                                s
+                                id
                             }
-                            _ => self.expect_ident_name()?,
+                            _ => self.expect_ident_name_id()?,
                         };
                         expr = Expr::Member {
                             object: Link::new(expr),
@@ -1839,7 +1853,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    pub(super) fn expect_ident_name(&mut self) -> EcmaResult<String> {
+    #[inline]
+    pub(super) fn expect_ident_name_id(&mut self) -> EcmaResult<NameId> {
         if matches!(
             self.peek(),
             TokenKind::String(_)
@@ -1852,7 +1867,8 @@ impl<'a> Parser<'a> {
                 self.peek()
             )));
         }
-        self.expect_property_name()
+        let cow = self.expect_property_name_cow()?;
+        Ok(self.name_table.intern(&cow))
     }
 
     #[inline]
@@ -2186,68 +2202,72 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Null)
             }
             TokenKind::Ident(s) => {
-                let s = s.to_owned();
-                self.validate_ident_ref(&s)?;
+                self.validate_ident_ref(s)?;
+                let id = self.name_table.intern(s);
                 self.advance();
-                Ok(Expr::Ident(s))
+                Ok(Expr::Ident(id))
             }
             TokenKind::IdentEsc(idx) => {
                 let s = self.lexer.get_str(idx).to_owned();
                 self.validate_ident_ref(&s)?;
+                let id = self.name_table.intern(&s);
                 self.advance();
-                Ok(Expr::Ident(s))
+                Ok(Expr::Ident(id))
             }
             TokenKind::Await => {
                 self.validate_ident_ref("await")?;
-                self.record_syntax_ident("await");
+                self.record_syntax_ident_id(NameId::AWAIT);
                 self.advance();
                 self.syntax_expr_kind = SE_IDENT;
                 if self.is_syntax_only() {
                     Ok(Expr::Null)
                 } else {
-                    Ok(Expr::Ident("await".into()))
+                    Ok(Expr::Ident(NameId::AWAIT))
                 }
             }
             TokenKind::Yield => {
                 self.validate_ident_ref("yield")?;
-                self.record_syntax_ident("yield");
+                self.record_syntax_ident_id(NameId::YIELD);
                 self.advance();
                 self.syntax_expr_kind = SE_IDENT;
                 if self.is_syntax_only() {
                     Ok(Expr::Null)
                 } else {
-                    Ok(Expr::Ident("yield".into()))
+                    Ok(Expr::Ident(NameId::YIELD))
                 }
             }
             TokenKind::Of => {
-                self.record_syntax_ident("of");
+                let id = self.name_table.intern("of");
+                self.record_syntax_ident_id(id);
                 self.advance();
                 self.syntax_expr_kind = SE_IDENT;
                 if self.is_syntax_only() {
                     Ok(Expr::Null)
                 } else {
-                    Ok(Expr::Ident("of".into()))
+                    Ok(Expr::Ident(id))
                 }
             }
             TokenKind::Static => {
                 self.validate_ident_ref("static")?;
-                self.record_syntax_ident("static");
+                let id = self.name_table.intern("static");
+                self.record_syntax_ident_id(id);
                 self.advance();
                 self.syntax_expr_kind = SE_IDENT;
                 if self.is_syntax_only() {
                     Ok(Expr::Null)
                 } else {
-                    Ok(Expr::Ident("static".into()))
+                    Ok(Expr::Ident(id))
                 }
             }
             TokenKind::Let if !is_strict => {
-                self.record_syntax_ident("let");
+                let id = self.name_table.intern("let");
+                self.record_syntax_ident_id(id);
                 self.advance();
                 self.syntax_expr_kind = SE_IDENT;
                 if self.is_syntax_only() {
                     Ok(Expr::Null)
                 } else {
-                    Ok(Expr::Ident("let".into()))
+                    Ok(Expr::Ident(id))
                 }
             }
             TokenKind::Function => {
@@ -2271,13 +2291,13 @@ impl<'a> Parser<'a> {
                         Ok(Expr::Function(Box::new(func)))
                     }
                 } else {
-                    self.record_syntax_ident("async");
+                    self.record_syntax_ident_id(NameId::ASYNC);
                     self.advance();
                     self.syntax_expr_kind = SE_IDENT;
                     if syntax_only {
                         Ok(Expr::Null)
                     } else {
-                        Ok(Expr::Ident("async".into()))
+                        Ok(Expr::Ident(NameId::ASYNC))
                     }
                 }
             }
@@ -2814,7 +2834,7 @@ impl<'a> Parser<'a> {
                 }
                 let body = self.parse_function_body()?;
                 Self::check_use_strict_params(&params, &body)?;
-                Self::check_params_body_lex_duplicates(&params, &body)?;
+                self.check_params_body_lex_duplicates(&params, &body)?;
                 let strict = self.is_strict || Self::body_has_use_strict(&body);
                 self.validate_params(&params, false, false, false, true, strict)?;
                 Ok((params, body, None))
@@ -2828,7 +2848,10 @@ impl<'a> Parser<'a> {
                 key,
                 computed,
                 func: FuncDecl {
-                    name: fn_name.map(|n| format!("{prefix}{n}")),
+                    name: fn_name.map(|n| {
+                        let s = format!("{prefix}{n}");
+                        self.name_table.intern(&s)
+                    }),
                     params: std::sync::Arc::from(params),
                     body: std::sync::Arc::from(body),
                     is_async: false,
@@ -2885,7 +2908,7 @@ impl<'a> Parser<'a> {
                 }
                 let body = self.parse_function_body()?;
                 Self::check_use_strict_params(&params, &body)?;
-                Self::check_params_body_lex_duplicates(&params, &body)?;
+                self.check_params_body_lex_duplicates(&params, &body)?;
                 let strict = self.is_strict || Self::body_has_use_strict(&body);
                 self.validate_params(&params, is_async, is_generator, false, true, strict)?;
                 Ok((params, body, None))
@@ -2953,11 +2976,12 @@ impl<'a> Parser<'a> {
                     SE_IDENT
                 };
             }
+            let name_id = self.name_table.intern(&name);
             Ok(ObjectProp::KeyValue {
                 key,
                 value: Expr::Assign {
                     op: AssignOp::Assign,
-                    target: Box::new(Expr::Ident(name)),
+                    target: Box::new(Expr::Ident(name_id)),
                     value: Box::new(default),
                     offset: u32::MAX,
                 },
@@ -2972,11 +2996,12 @@ impl<'a> Parser<'a> {
             }
             let name = fn_name.unwrap_or_default();
             self.validate_ident_ref(&name)?;
-            self.record_syntax_ident(&name);
+            let name_id = self.name_table.intern(&name);
+            self.record_syntax_ident_id(name_id);
             if self.is_syntax_only() {
-                self.syntax_expr_kind = if name == "eval" {
+                self.syntax_expr_kind = if name_id == NameId::EVAL {
                     SE_IDENT_EVAL
-                } else if name == "arguments" {
+                } else if name_id == NameId::ARGUMENTS {
                     SE_IDENT_ARGS
                 } else {
                     SE_IDENT
@@ -2984,7 +3009,7 @@ impl<'a> Parser<'a> {
             }
             Ok(ObjectProp::KeyValue {
                 key,
-                value: Expr::Ident(name),
+                value: Expr::Ident(name_id),
                 computed: false,
                 is_shorthand: true,
             })

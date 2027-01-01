@@ -10,7 +10,7 @@ impl<'a> Parser<'a> {
         self.with_depth(|p| match p.peek() {
             TokenKind::LBracket => p.parse_array_pattern(),
             TokenKind::LBrace => p.parse_object_pattern(),
-            tok if Parser::is_contextual_ident(tok) => Ok(Pattern::Ident(p.expect_ident()?)),
+            tok if Parser::is_contextual_ident(tok) => Ok(Pattern::Ident(p.expect_ident_id()?)),
             other => Err(EcmaError::SyntaxError(format!(
                 "Expected binding pattern, got {other:?}"
             ))),
@@ -63,7 +63,7 @@ impl<'a> Parser<'a> {
         let mut props = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
             if self.eat(&TokenKind::Ellipsis) {
-                let name = self.expect_ident()?;
+                let name = self.expect_ident_id()?;
                 props.push(ObjectPatProp::Rest(name));
                 let _ = self.eat(&TokenKind::Comma);
                 break;
@@ -103,7 +103,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
-                    (Pattern::Ident(name.clone()), def)
+                    (Pattern::Ident(self.name_table.intern(&name)), def)
                 };
                 props.push(ObjectPatProp::Key {
                     key: Expr::String(name),

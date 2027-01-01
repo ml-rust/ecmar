@@ -3968,6 +3968,7 @@ impl Vm {
     /// pattern or loop-header binding that cannot be rewritten simply.
     fn collect_simple_eval_vars(
         stmts: &[crate::ast::Stmt],
+        names: &crate::name::NameTable,
         var_names: &mut Vec<String>,
         seen: &mut crate::fxhash::FxHashSet<String>,
         has_top_fn: &mut bool,
@@ -3982,9 +3983,10 @@ impl Vm {
                     pattern,
                     ..
                 } => match pattern {
-                    Pattern::Ident(name) => {
-                        if seen.insert(name.clone()) {
-                            var_names.push(name.clone());
+                    Pattern::Ident(id) => {
+                        let name = names.resolve(*id);
+                        if seen.insert(name.to_owned()) {
+                            var_names.push(name.to_owned());
                         }
                     }
                     _ => return false,
@@ -3992,6 +3994,7 @@ impl Vm {
                 Stmt::VarDeclList(decls) => {
                     if !Self::collect_simple_eval_vars(
                         decls,
+                        names,
                         var_names,
                         seen,
                         has_top_fn,
@@ -4001,7 +4004,9 @@ impl Vm {
                     }
                 }
                 Stmt::Block(body) => {
-                    if !Self::collect_simple_eval_vars(body, var_names, seen, has_top_fn, false) {
+                    if !Self::collect_simple_eval_vars(
+                        body, names, var_names, seen, has_top_fn, false,
+                    ) {
                         return false;
                     }
                 }
@@ -4012,6 +4017,7 @@ impl Vm {
                 } => {
                     if !Self::collect_simple_eval_vars(
                         std::slice::from_ref(then_branch.as_ref()),
+                        names,
                         var_names,
                         seen,
                         has_top_fn,
@@ -4022,6 +4028,7 @@ impl Vm {
                     if let Some(els) = else_branch
                         && !Self::collect_simple_eval_vars(
                             std::slice::from_ref(els.as_ref()),
+                            names,
                             var_names,
                             seen,
                             has_top_fn,
@@ -4037,6 +4044,7 @@ impl Vm {
                 | Stmt::With { body, .. } => {
                     if !Self::collect_simple_eval_vars(
                         std::slice::from_ref(body.as_ref()),
+                        names,
                         var_names,
                         seen,
                         has_top_fn,
@@ -4051,6 +4059,7 @@ impl Vm {
                     }
                     if !Self::collect_simple_eval_vars(
                         std::slice::from_ref(f.body.as_ref()),
+                        names,
                         var_names,
                         seen,
                         has_top_fn,
@@ -4065,6 +4074,7 @@ impl Vm {
                     }
                     if !Self::collect_simple_eval_vars(
                         std::slice::from_ref(fi.body.as_ref()),
+                        names,
                         var_names,
                         seen,
                         has_top_fn,
@@ -4079,6 +4089,7 @@ impl Vm {
                     }
                     if !Self::collect_simple_eval_vars(
                         std::slice::from_ref(fo.body.as_ref()),
+                        names,
                         var_names,
                         seen,
                         has_top_fn,
@@ -4090,7 +4101,7 @@ impl Vm {
                 Stmt::Switch(sw) => {
                     for case in &sw.cases {
                         if !Self::collect_simple_eval_vars(
-                            &case.body, var_names, seen, has_top_fn, false,
+                            &case.body, names, var_names, seen, has_top_fn, false,
                         ) {
                             return false;
                         }
@@ -4099,6 +4110,7 @@ impl Vm {
                 Stmt::Try(try_stmt) => {
                     if !Self::collect_simple_eval_vars(
                         &try_stmt.block,
+                        names,
                         var_names,
                         seen,
                         has_top_fn,
@@ -4108,7 +4120,7 @@ impl Vm {
                     }
                     if let Some(catch_body) = &try_stmt.catch_body
                         && !Self::collect_simple_eval_vars(
-                            catch_body, var_names, seen, has_top_fn, false,
+                            catch_body, names, var_names, seen, has_top_fn, false,
                         )
                     {
                         return false;
@@ -4116,6 +4128,7 @@ impl Vm {
                     if let Some(finally_body) = &try_stmt.finally_body
                         && !Self::collect_simple_eval_vars(
                             finally_body,
+                            names,
                             var_names,
                             seen,
                             has_top_fn,
@@ -4162,6 +4175,7 @@ impl Vm {
         });
         if !Self::collect_simple_eval_vars(
             &program.body[split..],
+            &program.names,
             &mut var_names,
             &mut seen,
             &mut has_top_fn,
@@ -4176,9 +4190,10 @@ impl Vm {
         if !var_names.is_empty() {
             let mut hoisted = Vec::with_capacity(var_names.len() + block_body.len());
             for name in var_names {
+                let id = program.names.intern(&name);
                 hoisted.push(Stmt::VarDecl {
                     kind: VarKind::Let,
-                    pattern: Pattern::Ident(name),
+                    pattern: Pattern::Ident(id),
                     init: None,
                     init_offset: u32::MAX,
                 });
@@ -5281,14 +5296,18 @@ impl Vm {
     }
 
     /// Collects bound names from a destructuring/identifier pattern.
-    fn collect_pattern_names(pattern: &crate::ast::Pattern, out: &mut Vec<String>) {
+    fn collect_pattern_names(
+        pattern: &crate::ast::Pattern,
+        names: &crate::name::NameTable,
+        out: &mut Vec<String>,
+    ) {
         use crate::ast::{ObjectPatProp, Pattern};
         match pattern {
-            Pattern::Ident(name) => out.push(name.clone()),
+            Pattern::Ident(id) => out.push(names.resolve(*id).to_owned()),
             Pattern::Array(elems) => {
                 for elem in elems {
                     if let Some(pat) = &elem.pattern {
-                        Self::collect_pattern_names(pat, out);
+                        Self::collect_pattern_names(pat, names, out);
                     }
                 }
             }
@@ -5296,9 +5315,9 @@ impl Vm {
                 for prop in props {
                     match prop {
                         ObjectPatProp::Key { pattern, .. } => {
-                            Self::collect_pattern_names(pattern, out);
+                            Self::collect_pattern_names(pattern, names, out);
                         }
-                        ObjectPatProp::Rest(name) => out.push(name.clone()),
+                        ObjectPatProp::Rest(id) => out.push(names.resolve(*id).to_owned()),
                     }
                 }
             }
@@ -5306,7 +5325,11 @@ impl Vm {
     }
 
     /// Collects top-level lexical declaration names (`let`, `const`, `class`).
-    fn collect_script_lex_names(stmts: &[crate::ast::Stmt], out: &mut Vec<String>) {
+    fn collect_script_lex_names(
+        stmts: &[crate::ast::Stmt],
+        names: &crate::name::NameTable,
+        out: &mut Vec<String>,
+    ) {
         use crate::ast::{Stmt, VarKind};
         for stmt in stmts {
             match stmt {
@@ -5314,13 +5337,13 @@ impl Vm {
                     kind: VarKind::Let | VarKind::Const,
                     pattern,
                     ..
-                } => Self::collect_pattern_names(pattern, out),
+                } => Self::collect_pattern_names(pattern, names, out),
                 Stmt::Class(cls) => {
                     if let Some(name) = &cls.name {
                         out.push(name.clone());
                     }
                 }
-                Stmt::VarDeclList(decls) => Self::collect_script_lex_names(decls, out),
+                Stmt::VarDeclList(decls) => Self::collect_script_lex_names(decls, names, out),
                 _ => {}
             }
         }
@@ -5330,6 +5353,7 @@ impl Vm {
     /// block-level hoisted function declaration names.
     fn collect_script_var_names_stmts(
         stmts: &[crate::ast::Stmt],
+        names: &crate::name::NameTable,
         var_out: &mut Vec<String>,
         mut annex_b_fns: Option<&mut Vec<String>>,
         is_top_level: bool,
@@ -5337,6 +5361,7 @@ impl Vm {
         for stmt in stmts {
             Self::collect_script_var_names_stmt(
                 stmt,
+                names,
                 var_out,
                 annex_b_fns.as_deref_mut(),
                 is_top_level,
@@ -5346,6 +5371,7 @@ impl Vm {
 
     fn collect_script_var_names_stmt(
         stmt: &crate::ast::Stmt,
+        names: &crate::name::NameTable,
         var_out: &mut Vec<String>,
         mut annex_b_fns: Option<&mut Vec<String>>,
         is_top_level: bool,
@@ -5354,21 +5380,27 @@ impl Vm {
         match stmt {
             Stmt::Function(func) if !is_top_level => {
                 if let Some(out) = annex_b_fns
-                    && let Some(name) = &func.name
+                    && let Some(id) = func.name
                 {
-                    out.push(name.clone());
+                    out.push(names.resolve(id).to_owned());
                 }
             }
             Stmt::VarDecl {
                 kind: VarKind::Var,
                 pattern,
                 ..
-            } => Self::collect_pattern_names(pattern, var_out),
+            } => Self::collect_pattern_names(pattern, names, var_out),
             Stmt::VarDeclList(decls) => {
-                Self::collect_script_var_names_stmts(decls, var_out, annex_b_fns, is_top_level);
+                Self::collect_script_var_names_stmts(
+                    decls,
+                    names,
+                    var_out,
+                    annex_b_fns,
+                    is_top_level,
+                );
             }
             Stmt::Block(decls) => {
-                Self::collect_script_var_names_stmts(decls, var_out, annex_b_fns, false);
+                Self::collect_script_var_names_stmts(decls, names, var_out, annex_b_fns, false);
             }
             Stmt::If {
                 then_branch,
@@ -5377,44 +5409,46 @@ impl Vm {
             } => {
                 Self::collect_script_var_names_stmt(
                     then_branch,
+                    names,
                     var_out,
                     annex_b_fns.as_deref_mut(),
                     false,
                 );
                 if let Some(els) = else_branch {
-                    Self::collect_script_var_names_stmt(els, var_out, annex_b_fns, false);
+                    Self::collect_script_var_names_stmt(els, names, var_out, annex_b_fns, false);
                 }
             }
             Stmt::While { body, .. }
             | Stmt::DoWhile { body, .. }
             | Stmt::Labeled { body, .. }
             | Stmt::With { body, .. } => {
-                Self::collect_script_var_names_stmt(body, var_out, annex_b_fns, false);
+                Self::collect_script_var_names_stmt(body, names, var_out, annex_b_fns, false);
             }
             Stmt::For(f) => {
                 if let Some(ForInit::Vars(VarKind::Var, decls)) = &f.init {
                     for (pattern, _) in decls {
-                        Self::collect_pattern_names(pattern, var_out);
+                        Self::collect_pattern_names(pattern, names, var_out);
                     }
                 }
-                Self::collect_script_var_names_stmt(&f.body, var_out, annex_b_fns, false);
+                Self::collect_script_var_names_stmt(&f.body, names, var_out, annex_b_fns, false);
             }
             Stmt::ForIn(fi) => {
                 if fi.kind == Some(VarKind::Var) {
-                    Self::collect_pattern_names(&fi.pattern, var_out);
+                    Self::collect_pattern_names(&fi.pattern, names, var_out);
                 }
-                Self::collect_script_var_names_stmt(&fi.body, var_out, annex_b_fns, false);
+                Self::collect_script_var_names_stmt(&fi.body, names, var_out, annex_b_fns, false);
             }
             Stmt::ForOf(fo) => {
                 if fo.kind == Some(VarKind::Var) {
-                    Self::collect_pattern_names(&fo.pattern, var_out);
+                    Self::collect_pattern_names(&fo.pattern, names, var_out);
                 }
-                Self::collect_script_var_names_stmt(&fo.body, var_out, annex_b_fns, false);
+                Self::collect_script_var_names_stmt(&fo.body, names, var_out, annex_b_fns, false);
             }
             Stmt::Switch(sw) => {
                 for case in &sw.cases {
                     Self::collect_script_var_names_stmts(
                         &case.body,
+                        names,
                         var_out,
                         annex_b_fns.as_deref_mut(),
                         false,
@@ -5424,6 +5458,7 @@ impl Vm {
             Stmt::Try(try_stmt) => {
                 Self::collect_script_var_names_stmts(
                     &try_stmt.block,
+                    names,
                     var_out,
                     annex_b_fns.as_deref_mut(),
                     false,
@@ -5431,13 +5466,20 @@ impl Vm {
                 if let Some(catch_body) = &try_stmt.catch_body {
                     Self::collect_script_var_names_stmts(
                         catch_body,
+                        names,
                         var_out,
                         annex_b_fns.as_deref_mut(),
                         false,
                     );
                 }
                 if let Some(finally_body) = &try_stmt.finally_body {
-                    Self::collect_script_var_names_stmts(finally_body, var_out, annex_b_fns, false);
+                    Self::collect_script_var_names_stmts(
+                        finally_body,
+                        names,
+                        var_out,
+                        annex_b_fns,
+                        false,
+                    );
                 }
             }
             _ => {}
@@ -5500,14 +5542,14 @@ impl Vm {
         is_strict_eval: bool,
     ) -> ScriptDeclMeta {
         let mut lex_names = Vec::new();
-        Self::collect_script_lex_names(&program.body, &mut lex_names);
+        Self::collect_script_lex_names(&program.body, &program.names, &mut lex_names);
 
         let mut fn_names = Vec::new();
         for stmt in &program.body {
             if let crate::ast::Stmt::Function(func) = stmt
-                && let Some(name) = &func.name
+                && let Some(id) = func.name
             {
-                fn_names.push(name.clone());
+                fn_names.push(program.names.resolve(id).to_owned());
             }
         }
 
@@ -5516,6 +5558,7 @@ impl Vm {
         let mut annex_b_fn_names = Vec::new();
         Self::collect_script_var_names_stmts(
             &program.body,
+            &program.names,
             &mut var_names,
             if is_strict {
                 None
@@ -5526,7 +5569,7 @@ impl Vm {
         );
 
         let mut const_names = Vec::new();
-        Self::collect_script_const_names_stmts(&program.body, &mut const_names);
+        Self::collect_script_const_names_stmts(&program.body, &program.names, &mut const_names);
 
         ScriptDeclMeta {
             is_module: program.is_module,
@@ -5690,7 +5733,11 @@ impl Vm {
         Ok(())
     }
 
-    fn collect_script_const_names_stmts(stmts: &[crate::ast::Stmt], out: &mut Vec<String>) {
+    fn collect_script_const_names_stmts(
+        stmts: &[crate::ast::Stmt],
+        names: &crate::name::NameTable,
+        out: &mut Vec<String>,
+    ) {
         use crate::ast::{Stmt, VarKind};
         for stmt in stmts {
             match stmt {
@@ -5698,8 +5745,10 @@ impl Vm {
                     kind: VarKind::Const,
                     pattern,
                     ..
-                } => Self::collect_pattern_names(pattern, out),
-                Stmt::VarDeclList(decls) => Self::collect_script_const_names_stmts(decls, out),
+                } => Self::collect_pattern_names(pattern, names, out),
+                Stmt::VarDeclList(decls) => {
+                    Self::collect_script_const_names_stmts(decls, names, out);
+                }
                 _ => {}
             }
         }

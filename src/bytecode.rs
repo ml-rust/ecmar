@@ -1168,6 +1168,8 @@ pub enum LazyBodyRepr {
         params: Arc<[crate::ast::Param]>,
         /// Function body statements.
         body: Arc<[crate::ast::Stmt]>,
+        /// Name table backing `NameId`s in `params` and `body`.
+        names: Arc<crate::name::NameTable>,
     },
     /// Verified source byte range to be re-lexed and parsed on first call.
     Source {
@@ -1185,6 +1187,8 @@ pub enum LazyBodyRepr {
         flags: u8,
         /// Direct nested preparsed bodies sorted by `body_start` for O(1) cursor skipping.
         inner_functions: Box<[crate::ast::PreparsedBody]>,
+        /// Name table backing `inner_functions` when non-empty.
+        inner_names: Option<Arc<crate::name::NameTable>>,
         /// Whether this body belongs to an ES module (enables `import.meta` and module lexing).
         is_module: bool,
     },

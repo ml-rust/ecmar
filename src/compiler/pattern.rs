@@ -17,30 +17,70 @@ impl Compiler {
         kind: Option<VarKind>,
     ) -> EcmaResult<()> {
         match pattern {
-            Pattern::Ident(name) => match kind {
-                Some(k) => self.emit_declare_and_store(k, name, val_reg),
-                None => {
-                    if self.is_enclosing_script_tdz(name)
-                        && let Some(flag) = self.resolve_script_tdz_flag(name)
-                    {
-                        self.with_saved_regs(|c| {
-                            let flag_reg = c.alloc_temp()?;
-                            c.cur_mut()?.emit(OpCode::LoadCtx {
-                                dst: flag_reg,
-                                depth: flag.depth,
-                                slot: flag.slot,
+            Pattern::Ident(id) => match kind {
+                Some(k) => {
+                    let is_lexical = matches!(
+                        k,
+                        VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
+                    );
+                    if !self.cur()?.is_script && !self.is_module {
+                        let local_reg = if k == VarKind::Var {
+                            let frame_idx = self.funcs.len().saturating_sub(1);
+                            match self.resolve_local_at_id(frame_idx, *id) {
+                                Some((r, _)) => r,
+                                None => self.declare_local_id(*id, false)?,
+                            }
+                        } else {
+                            match self.lookup_local_in_scope_id(*id) {
+                                Some((r, _)) => r,
+                                None => self.declare_local_id(*id, k == VarKind::Const)?,
+                            }
+                        };
+                        if local_reg != val_reg {
+                            self.cur_mut()?.emit(OpCode::Move {
+                                dst: local_reg,
+                                src: val_reg,
                             });
-                            let j_ok = c.cur_mut()?.emit(OpCode::JumpIfTrue {
-                                cond: flag_reg,
-                                target: 0,
-                            });
-                            c.emit_throw_tdz(name)?;
-                            let ok_pc = c.cur()?.code.len() as u32;
-                            c.cur_mut()?.patch_jump(j_ok, ok_pc);
-                            Ok(())
-                        })?;
+                        }
+                        self.emit_sync_local(local_reg)?;
+                        if is_lexical {
+                            self.set_local_tdz(local_reg, false);
+                        }
+                        return Ok(());
                     }
-                    self.emit_assign_ident(name, val_reg)
+                    let name = self.names.resolve(*id).to_owned();
+                    self.emit_declare_and_store(k, &name, val_reg)
+                }
+                None => {
+                    if self.funcs.len() > 1
+                        && self
+                            .funcs
+                            .first()
+                            .is_some_and(|r| r.is_script && r.script_tdz.contains(id))
+                    {
+                        let name = self.names.resolve(*id).to_owned();
+                        if self.is_enclosing_script_tdz(&name)
+                            && let Some(flag) = self.resolve_script_tdz_flag(&name)
+                        {
+                            self.with_saved_regs(|c| {
+                                let flag_reg = c.alloc_temp()?;
+                                c.cur_mut()?.emit(OpCode::LoadCtx {
+                                    dst: flag_reg,
+                                    depth: flag.depth,
+                                    slot: flag.slot,
+                                });
+                                let j_ok = c.cur_mut()?.emit(OpCode::JumpIfTrue {
+                                    cond: flag_reg,
+                                    target: 0,
+                                });
+                                c.emit_throw_tdz(&name)?;
+                                let ok_pc = c.cur()?.code.len() as u32;
+                                c.cur_mut()?.patch_jump(j_ok, ok_pc);
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    self.emit_write_ident_id(*id, val_reg)
                 }
             },
             Pattern::Array(elems) => self.emit_bind_array(elems, val_reg, kind),
@@ -115,10 +155,10 @@ impl Compiler {
         self.cur_mut()?.patch_jump(j_undef, def_start);
         match (default, inferred_name) {
             (Expr::Function(func), Some(name))
-                if func.name.as_deref().is_none_or(str::is_empty) =>
+                if func.name.is_none_or(|id| id == crate::name::NameId::EMPTY) =>
             {
                 let mut named = func.clone();
-                named.name = Some(name.to_owned());
+                named.name = Some(self.names.intern(name));
                 self.compile_func_value(&named, target_reg)?;
             }
             (Expr::Class(class), Some(name)) if class.name.as_deref().is_none_or(str::is_empty) => {
@@ -319,10 +359,10 @@ impl Compiler {
             self.cur_mut()?.patch_jump(j_done, step_end);
             if let Some(default) = &elem.default {
                 let inferred = match pat {
-                    Pattern::Ident(name) => Some(name.as_str()),
+                    Pattern::Ident(id) => Some(self.names.resolve(*id).to_owned()),
                     _ => None,
                 };
-                self.emit_default_if_undef_named(elem_reg, default, inferred)?;
+                self.emit_default_if_undef_named(elem_reg, default, inferred.as_deref())?;
             }
             self.emit_bind_pattern(pat, elem_reg, kind)?;
         }
@@ -441,14 +481,14 @@ impl Compiler {
                     }
                     if let Some(def) = default {
                         let inferred = match pattern {
-                            Pattern::Ident(name) => Some(name.as_str()),
+                            Pattern::Ident(id) => Some(self.names.resolve(*id).to_owned()),
                             _ => None,
                         };
-                        self.emit_default_if_undef_named(val_reg, def, inferred)?;
+                        self.emit_default_if_undef_named(val_reg, def, inferred.as_deref())?;
                     }
                     self.emit_bind_pattern(pattern, val_reg, kind)?;
                 }
-                ObjectPatProp::Rest(name) => {
+                ObjectPatProp::Rest(id) => {
                     let rest_reg = match val_scratch {
                         Some(r) => r,
                         None => {
@@ -463,9 +503,10 @@ impl Compiler {
                         src: obj_reg,
                         exclude_arr: excl,
                     });
+                    let name = self.names.resolve(*id).to_owned();
                     match kind {
-                        Some(k) => self.emit_declare_and_store(k, name, rest_reg)?,
-                        None => self.emit_assign_ident(name, rest_reg)?,
+                        Some(k) => self.emit_declare_and_store(k, &name, rest_reg)?,
+                        None => self.emit_assign_ident(&name, rest_reg)?,
                     }
                 }
             }

@@ -13,14 +13,569 @@ use crate::compiler::scope::{
 };
 use crate::error::{EcmaError, EcmaResult};
 
+fn rekey_id(
+    id: crate::name::NameId,
+    src_names: &crate::name::NameTable,
+    dst_names: &mut crate::name::NameTable,
+) -> crate::name::NameId {
+    dst_names.intern(src_names.resolve(id))
+}
+
+fn rekey_pattern(
+    pat: &Pattern,
+    src_names: &crate::name::NameTable,
+    dst_names: &mut crate::name::NameTable,
+) -> Pattern {
+    match pat {
+        Pattern::Ident(id) => Pattern::Ident(rekey_id(*id, src_names, dst_names)),
+        Pattern::Array(elems) => Pattern::Array(
+            elems
+                .iter()
+                .map(|e| ArrayPatElem {
+                    pattern: e
+                        .pattern
+                        .as_ref()
+                        .map(|p| rekey_pattern(p, src_names, dst_names)),
+                    default: e
+                        .default
+                        .as_ref()
+                        .map(|d| rekey_expr(d, src_names, dst_names)),
+                    is_rest: e.is_rest,
+                })
+                .collect(),
+        ),
+        Pattern::Object(props) => Pattern::Object(
+            props
+                .iter()
+                .map(|p| match p {
+                    ObjectPatProp::Key {
+                        key,
+                        computed,
+                        pattern,
+                        default,
+                        offset,
+                    } => ObjectPatProp::Key {
+                        key: rekey_expr(key, src_names, dst_names),
+                        computed: *computed,
+                        pattern: rekey_pattern(pattern, src_names, dst_names),
+                        default: default
+                            .as_ref()
+                            .map(|d| rekey_expr(d, src_names, dst_names)),
+                        offset: *offset,
+                    },
+                    ObjectPatProp::Rest(id) => {
+                        ObjectPatProp::Rest(rekey_id(*id, src_names, dst_names))
+                    }
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn rekey_func_decl(
+    f: &FuncDecl,
+    src_names: &crate::name::NameTable,
+    dst_names: &mut crate::name::NameTable,
+) -> FuncDecl {
+    FuncDecl {
+        name: f.name.map(|id| rekey_id(id, src_names, dst_names)),
+        params: std::sync::Arc::from(rekey_params(&f.params, src_names, dst_names)),
+        body: std::sync::Arc::from(
+            f.body
+                .iter()
+                .map(|s| rekey_stmt(s, src_names, dst_names))
+                .collect::<Vec<_>>(),
+        ),
+        is_async: f.is_async,
+        is_generator: f.is_generator,
+        is_arrow: f.is_arrow,
+        is_method: f.is_method,
+        source_span: f.source_span,
+        preparsed: f
+            .preparsed
+            .as_ref()
+            .map(|p| Box::new(rekey_preparsed_body(p, src_names, dst_names))),
+    }
+}
+
+fn rekey_class_decl(
+    c: &ClassDecl,
+    src_names: &crate::name::NameTable,
+    dst_names: &mut crate::name::NameTable,
+) -> ClassDecl {
+    ClassDecl {
+        name: c.name.clone(),
+        super_class: c
+            .super_class
+            .as_ref()
+            .map(|e| Box::new(rekey_expr(e, src_names, dst_names))),
+        methods: c
+            .methods
+            .iter()
+            .map(|m| ClassMethod {
+                name: m.name.clone(),
+                computed_key: m
+                    .computed_key
+                    .as_ref()
+                    .map(|e| rekey_expr(e, src_names, dst_names)),
+                func: rekey_func_decl(&m.func, src_names, dst_names),
+                is_static: m.is_static,
+                is_private: m.is_private,
+                kind: m.kind,
+            })
+            .collect(),
+        fields: c
+            .fields
+            .iter()
+            .map(|f| ClassField {
+                name: f.name.clone(),
+                computed_key: f
+                    .computed_key
+                    .as_ref()
+                    .map(|e| rekey_expr(e, src_names, dst_names)),
+                init: f.init.as_ref().map(|e| rekey_expr(e, src_names, dst_names)),
+                is_static: f.is_static,
+                is_private: f.is_private,
+            })
+            .collect(),
+        static_blocks: c
+            .static_blocks
+            .iter()
+            .map(|b| {
+                b.iter()
+                    .map(|s| rekey_stmt(s, src_names, dst_names))
+                    .collect()
+            })
+            .collect(),
+        static_order: c.static_order.clone(),
+        source_span: c.source_span,
+    }
+}
+
+fn rekey_call_args(
+    args: &[CallArg],
+    src_names: &crate::name::NameTable,
+    dst_names: &mut crate::name::NameTable,
+) -> Vec<CallArg> {
+    args.iter()
+        .map(|a| match a {
+            CallArg::Value(e) => CallArg::Value(rekey_expr(e, src_names, dst_names)),
+            CallArg::Spread(e) => CallArg::Spread(rekey_expr(e, src_names, dst_names)),
+        })
+        .collect()
+}
+
+fn rekey_expr(
+    expr: &Expr,
+    src_names: &crate::name::NameTable,
+    dst_names: &mut crate::name::NameTable,
+) -> Expr {
+    match expr {
+        Expr::Number(_)
+        | Expr::BigInt(_)
+        | Expr::String(_)
+        | Expr::RegExp(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::This
+        | Expr::NewTarget
+        | Expr::Super
+        | Expr::TemplateObject(_)
+        | Expr::ImportMeta => expr.clone(),
+        Expr::Ident(id) => Expr::Ident(rekey_id(*id, src_names, dst_names)),
+        Expr::Array(elems) => Expr::Array(
+            elems
+                .iter()
+                .map(|e| match e {
+                    ArrayElem::Value(x) => ArrayElem::Value(rekey_expr(x, src_names, dst_names)),
+                    ArrayElem::Spread(x, off) => {
+                        ArrayElem::Spread(rekey_expr(x, src_names, dst_names), *off)
+                    }
+                    ArrayElem::Hole => ArrayElem::Hole,
+                })
+                .collect(),
+        ),
+        Expr::Object(props) => Expr::Object(
+            props
+                .iter()
+                .map(|p| match p {
+                    ObjectProp::KeyValue {
+                        key,
+                        value,
+                        computed,
+                        is_shorthand,
+                    } => ObjectProp::KeyValue {
+                        key: rekey_expr(key, src_names, dst_names),
+                        value: rekey_expr(value, src_names, dst_names),
+                        computed: *computed,
+                        is_shorthand: *is_shorthand,
+                    },
+                    ObjectProp::Accessor {
+                        key,
+                        computed,
+                        func,
+                        is_setter,
+                    } => ObjectProp::Accessor {
+                        key: rekey_expr(key, src_names, dst_names),
+                        computed: *computed,
+                        func: rekey_func_decl(func, src_names, dst_names),
+                        is_setter: *is_setter,
+                    },
+                    ObjectProp::Spread(x) => {
+                        ObjectProp::Spread(rekey_expr(x, src_names, dst_names))
+                    }
+                })
+                .collect(),
+        ),
+        Expr::Template(tpl) => Expr::Template(Box::new(crate::ast::TemplateLit {
+            parts: tpl.parts.clone(),
+            exprs: tpl
+                .exprs
+                .iter()
+                .map(|e| rekey_expr(e, src_names, dst_names))
+                .collect(),
+        })),
+        Expr::Function(f) => Expr::Function(Box::new(rekey_func_decl(f, src_names, dst_names))),
+        Expr::Class(c) => Expr::Class(Box::new(rekey_class_decl(c, src_names, dst_names))),
+        Expr::Unary { op, arg, offset } => Expr::Unary {
+            op: *op,
+            arg: Box::new(rekey_expr(arg, src_names, dst_names)),
+            offset: *offset,
+        },
+        Expr::Update {
+            target,
+            increment,
+            prefix,
+            offset,
+        } => Expr::Update {
+            target: Box::new(rekey_expr(target, src_names, dst_names)),
+            increment: *increment,
+            prefix: *prefix,
+            offset: *offset,
+        },
+        Expr::Binary {
+            op,
+            left,
+            right,
+            offset,
+        } => Expr::Binary {
+            op: *op,
+            left: Link::new(rekey_expr(left, src_names, dst_names)),
+            right: Box::new(rekey_expr(right, src_names, dst_names)),
+            offset: *offset,
+        },
+        Expr::HasPrivate { name, object } => Expr::HasPrivate {
+            name: name.clone(),
+            object: Box::new(rekey_expr(object, src_names, dst_names)),
+        },
+        Expr::Conditional {
+            cond,
+            then_expr,
+            else_expr,
+        } => Expr::Conditional {
+            cond: Box::new(rekey_expr(cond, src_names, dst_names)),
+            then_expr: Box::new(rekey_expr(then_expr, src_names, dst_names)),
+            else_expr: Box::new(rekey_expr(else_expr, src_names, dst_names)),
+        },
+        Expr::Assign {
+            op,
+            target,
+            value,
+            offset,
+        } => Expr::Assign {
+            op: *op,
+            target: Box::new(rekey_expr(target, src_names, dst_names)),
+            value: Box::new(rekey_expr(value, src_names, dst_names)),
+            offset: *offset,
+        },
+        Expr::OptionalChain(inner) => {
+            Expr::OptionalChain(Link::new(rekey_expr(inner, src_names, dst_names)))
+        }
+        Expr::Member {
+            object,
+            property,
+            optional,
+            offset,
+        } => Expr::Member {
+            object: Link::new(rekey_expr(object, src_names, dst_names)),
+            property: rekey_id(*property, src_names, dst_names),
+            optional: *optional,
+            offset: *offset,
+        },
+        Expr::Index {
+            object,
+            index,
+            optional,
+            offset,
+        } => Expr::Index {
+            object: Link::new(rekey_expr(object, src_names, dst_names)),
+            index: Box::new(rekey_expr(index, src_names, dst_names)),
+            optional: *optional,
+            offset: *offset,
+        },
+        Expr::Call {
+            callee,
+            args,
+            optional,
+            offset,
+        } => Expr::Call {
+            callee: Link::new(rekey_expr(callee, src_names, dst_names)),
+            args: rekey_call_args(args, src_names, dst_names),
+            optional: *optional,
+            offset: *offset,
+        },
+        Expr::New {
+            callee,
+            args,
+            offset,
+        } => Expr::New {
+            callee: Link::new(rekey_expr(callee, src_names, dst_names)),
+            args: rekey_call_args(args, src_names, dst_names),
+            offset: *offset,
+        },
+        Expr::Await { arg, offset } => Expr::Await {
+            arg: Box::new(rekey_expr(arg, src_names, dst_names)),
+            offset: *offset,
+        },
+        Expr::Yield { arg, delegate } => Expr::Yield {
+            arg: arg
+                .as_ref()
+                .map(|e| Box::new(rekey_expr(e, src_names, dst_names))),
+            delegate: *delegate,
+        },
+        Expr::DynamicImport {
+            spec,
+            options,
+            phase,
+        } => Expr::DynamicImport {
+            spec: Box::new(rekey_expr(spec, src_names, dst_names)),
+            options: options
+                .as_ref()
+                .map(|o| Box::new(rekey_expr(o, src_names, dst_names))),
+            phase: *phase,
+        },
+        Expr::Sequence(exprs) => Expr::Sequence(
+            exprs
+                .iter()
+                .map(|e| rekey_expr(e, src_names, dst_names))
+                .collect(),
+        ),
+    }
+}
+
+fn rekey_stmt(
+    stmt: &Stmt,
+    src_names: &crate::name::NameTable,
+    dst_names: &mut crate::name::NameTable,
+) -> Stmt {
+    match stmt {
+        Stmt::Empty | Stmt::Import(_) => stmt.clone(),
+        Stmt::Expr(e, off) => Stmt::Expr(rekey_expr(e, src_names, dst_names), *off),
+        Stmt::Block(ss) => Stmt::Block(
+            ss.iter()
+                .map(|s| rekey_stmt(s, src_names, dst_names))
+                .collect(),
+        ),
+        Stmt::VarDeclList(ss) => Stmt::VarDeclList(
+            ss.iter()
+                .map(|s| rekey_stmt(s, src_names, dst_names))
+                .collect(),
+        ),
+        Stmt::VarDecl {
+            kind,
+            pattern,
+            init,
+            init_offset,
+        } => Stmt::VarDecl {
+            kind: *kind,
+            pattern: rekey_pattern(pattern, src_names, dst_names),
+            init: init
+                .as_ref()
+                .map(|e| Box::new(rekey_expr(e, src_names, dst_names))),
+            init_offset: *init_offset,
+        },
+        Stmt::Function(f) => Stmt::Function(Box::new(rekey_func_decl(f, src_names, dst_names))),
+        Stmt::Class(c) => Stmt::Class(Box::new(rekey_class_decl(c, src_names, dst_names))),
+        Stmt::Return(e, off) => Stmt::Return(
+            e.as_ref().map(|x| rekey_expr(x, src_names, dst_names)),
+            *off,
+        ),
+        Stmt::Throw(e) => Stmt::Throw(rekey_expr(e, src_names, dst_names)),
+        Stmt::Break(lbl) => Stmt::Break(lbl.map(|id| rekey_id(id, src_names, dst_names))),
+        Stmt::Continue(lbl) => Stmt::Continue(lbl.map(|id| rekey_id(id, src_names, dst_names))),
+        Stmt::Labeled { label, body } => Stmt::Labeled {
+            label: rekey_id(*label, src_names, dst_names),
+            body: Box::new(rekey_stmt(body, src_names, dst_names)),
+        },
+        Stmt::Switch(sw) => Stmt::Switch(Box::new(crate::ast::SwitchStmt {
+            discr: rekey_expr(&sw.discr, src_names, dst_names),
+            cases: sw
+                .cases
+                .iter()
+                .map(|c| SwitchCase {
+                    test: c.test.as_ref().map(|t| rekey_expr(t, src_names, dst_names)),
+                    body: c
+                        .body
+                        .iter()
+                        .map(|s| rekey_stmt(s, src_names, dst_names))
+                        .collect(),
+                })
+                .collect(),
+        })),
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => Stmt::If {
+            cond: rekey_expr(cond, src_names, dst_names),
+            then_branch: Box::new(rekey_stmt(then_branch, src_names, dst_names)),
+            else_branch: else_branch
+                .as_ref()
+                .map(|b| Box::new(rekey_stmt(b, src_names, dst_names))),
+        },
+        Stmt::While { cond, body } => Stmt::While {
+            cond: rekey_expr(cond, src_names, dst_names),
+            body: Box::new(rekey_stmt(body, src_names, dst_names)),
+        },
+        Stmt::DoWhile { body, cond } => Stmt::DoWhile {
+            body: Box::new(rekey_stmt(body, src_names, dst_names)),
+            cond: rekey_expr(cond, src_names, dst_names),
+        },
+        Stmt::For(f) => Stmt::For(Box::new(crate::ast::ForStmt {
+            init: f.init.as_ref().map(|init| match init {
+                ForInit::Vars(k, decls) => ForInit::Vars(
+                    *k,
+                    decls
+                        .iter()
+                        .map(|(p, e)| {
+                            (
+                                rekey_pattern(p, src_names, dst_names),
+                                e.as_ref().map(|x| rekey_expr(x, src_names, dst_names)),
+                            )
+                        })
+                        .collect(),
+                ),
+                ForInit::Expr(e) => ForInit::Expr(rekey_expr(e, src_names, dst_names)),
+            }),
+            cond: f.cond.as_ref().map(|e| rekey_expr(e, src_names, dst_names)),
+            update: f
+                .update
+                .as_ref()
+                .map(|e| rekey_expr(e, src_names, dst_names)),
+            body: Box::new(rekey_stmt(&f.body, src_names, dst_names)),
+        })),
+        Stmt::ForOf(fo) => Stmt::ForOf(Box::new(crate::ast::ForOfStmt {
+            kind: fo.kind,
+            pattern: rekey_pattern(&fo.pattern, src_names, dst_names),
+            iterable: rekey_expr(&fo.iterable, src_names, dst_names),
+            body: Box::new(rekey_stmt(&fo.body, src_names, dst_names)),
+            is_await: fo.is_await,
+            iterable_offset: fo.iterable_offset,
+            binding_offset: fo.binding_offset,
+        })),
+        Stmt::ForIn(fi) => Stmt::ForIn(Box::new(crate::ast::ForInStmt {
+            kind: fi.kind,
+            pattern: rekey_pattern(&fi.pattern, src_names, dst_names),
+            object: rekey_expr(&fi.object, src_names, dst_names),
+            body: Box::new(rekey_stmt(&fi.body, src_names, dst_names)),
+        })),
+        Stmt::Try(t) => Stmt::Try(Box::new(TryStmt {
+            block: t
+                .block
+                .iter()
+                .map(|s| rekey_stmt(s, src_names, dst_names))
+                .collect(),
+            catch_param: t.catch_param.clone(),
+            catch_body: t.catch_body.as_ref().map(|b| {
+                b.iter()
+                    .map(|s| rekey_stmt(s, src_names, dst_names))
+                    .collect()
+            }),
+            finally_body: t.finally_body.as_ref().map(|b| {
+                b.iter()
+                    .map(|s| rekey_stmt(s, src_names, dst_names))
+                    .collect()
+            }),
+        })),
+        Stmt::With { object, body } => Stmt::With {
+            object: rekey_expr(object, src_names, dst_names),
+            body: Box::new(rekey_stmt(body, src_names, dst_names)),
+        },
+        Stmt::Export(exp) => Stmt::Export(Box::new(match exp.as_ref() {
+            crate::ast::ExportDecl::Default(e) => {
+                crate::ast::ExportDecl::Default(Box::new(rekey_expr(e, src_names, dst_names)))
+            }
+            crate::ast::ExportDecl::Decl(s) => {
+                crate::ast::ExportDecl::Decl(Box::new(rekey_stmt(s, src_names, dst_names)))
+            }
+            other => other.clone(),
+        })),
+    }
+}
+
+fn rekey_params(
+    params: &[Param],
+    src_names: &crate::name::NameTable,
+    dst_names: &mut crate::name::NameTable,
+) -> Vec<Param> {
+    params
+        .iter()
+        .map(|p| Param {
+            pattern: rekey_pattern(&p.pattern, src_names, dst_names),
+            default: p
+                .default
+                .as_ref()
+                .map(|d| rekey_expr(d, src_names, dst_names)),
+            is_rest: p.is_rest,
+        })
+        .collect()
+}
+
+fn rekey_preparsed_body(
+    pre: &crate::ast::PreparsedBody,
+    src_names: &crate::name::NameTable,
+    dst_names: &mut crate::name::NameTable,
+) -> crate::ast::PreparsedBody {
+    let mut out = pre.clone();
+    out.declared_names = pre
+        .declared_names
+        .iter()
+        .map(|&id| dst_names.intern(src_names.resolve(id)))
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    out.free_idents = pre
+        .free_idents
+        .iter()
+        .map(|&id| dst_names.intern(src_names.resolve(id)))
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    out.private_refs = pre
+        .private_refs
+        .iter()
+        .map(|&id| dst_names.intern(src_names.resolve(id)))
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    if !pre.inner_functions.is_empty() {
+        out.inner_functions = pre
+            .inner_functions
+            .iter()
+            .map(|inner| rekey_preparsed_body(inner, src_names, dst_names))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-fn reparse_preparsed_body(
+fn reparse_preparsed_body_with_names(
     src: &str,
     body_start: u32,
     body_end: u32,
     body_start_line: u32,
     body_start_col: u32,
     inner_functions: &[crate::ast::PreparsedBody],
+    inner_names: Option<&crate::name::NameTable>,
+    mut names: crate::name::NameTable,
     is_strict: bool,
     is_module: bool,
     is_async: bool,
@@ -29,7 +584,7 @@ fn reparse_preparsed_body(
     allow_super_call: bool,
     allow_new_target: bool,
     in_class_field_init: bool,
-) -> EcmaResult<Vec<Stmt>> {
+) -> EcmaResult<(Vec<Stmt>, crate::name::NameTable)> {
     let start = body_start as usize;
     let end = body_end as usize;
     let sliced_src = if start <= end && src.is_char_boundary(start) {
@@ -45,9 +600,22 @@ fn reparse_preparsed_body(
         body_start_col,
         is_module,
     );
-    let mut parser = crate::parser::Parser::from_lexer(lexer);
-    if !inner_functions.is_empty() {
-        parser.set_skip_table(crate::parser::SkipTable::new(inner_functions.into()));
+    let skip_entries = if !inner_functions.is_empty() {
+        if let Some(src_names) = inner_names {
+            let rekeyed: Vec<_> = inner_functions
+                .iter()
+                .map(|p| rekey_preparsed_body(p, src_names, &mut names))
+                .collect();
+            Some(rekeyed.into_boxed_slice())
+        } else {
+            Some(inner_functions.into())
+        }
+    } else {
+        None
+    };
+    let mut parser = crate::parser::Parser::from_lexer_with_names(lexer, names);
+    if let Some(entries) = skip_entries {
+        parser.set_skip_table(crate::parser::SkipTable::new(entries));
     }
     parser.set_strict(is_strict);
     parser.set_is_module(is_module);
@@ -60,7 +628,9 @@ fn reparse_preparsed_body(
         allow_new_target,
         in_class_field_init,
     );
-    parser.parse_function_body()
+    let body = parser.parse_function_body()?;
+    let names = parser.take_name_table();
+    Ok((body, names))
 }
 fn next_using_name() -> String {
     static NEXT_USING_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -80,14 +650,21 @@ fn next_private_class_id() -> usize {
     NEXT_PRIV_CLASS_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn stmts_have_hoisted_var_name(stmts: &[Stmt], name: &str) -> bool {
-    stmts.iter().any(|s| stmt_has_hoisted_var_name(s, name))
+fn stmts_have_hoisted_var_name(stmts: &[Stmt], name: &str, names: &crate::name::NameTable) -> bool {
+    stmts
+        .iter()
+        .any(|s| stmt_has_hoisted_var_name(s, name, names))
 }
 
-fn stmts_have_hoisted_var_or_fn_name(stmts: &[Stmt], name: &str) -> bool {
+fn stmts_have_hoisted_var_or_fn_name(
+    stmts: &[Stmt],
+    name: &str,
+    names: &crate::name::NameTable,
+) -> bool {
+    let name_id = names.lookup(name);
     stmts.iter().any(|s| {
-        matches!(s, Stmt::Function(f) if f.name.as_deref() == Some(name))
-            || stmt_has_hoisted_var_name(s, name)
+        matches!(s, Stmt::Function(f) if f.name == name_id && name_id.is_some())
+            || stmt_has_hoisted_var_name(s, name, names)
     })
 }
 
@@ -115,56 +692,58 @@ fn params_have_exprs(params: &[Param]) -> bool {
         .any(|p| p.default.is_some() || p.is_rest || pattern_has_expr(&p.pattern))
 }
 
-fn stmt_has_hoisted_var_name(stmt: &Stmt, name: &str) -> bool {
+fn stmt_has_hoisted_var_name(stmt: &Stmt, name: &str, names: &crate::name::NameTable) -> bool {
     match stmt {
         Stmt::VarDecl {
             kind: VarKind::Var,
             pattern,
             ..
-        } => pattern_binds_name(pattern, name),
-        Stmt::VarDeclList(decls) | Stmt::Block(decls) => stmts_have_hoisted_var_name(decls, name),
+        } => pattern_binds_name(pattern, name, names),
+        Stmt::VarDeclList(decls) | Stmt::Block(decls) => {
+            stmts_have_hoisted_var_name(decls, name, names)
+        }
         Stmt::If {
             then_branch,
             else_branch,
             ..
         } => {
-            stmt_has_hoisted_var_name(then_branch, name)
+            stmt_has_hoisted_var_name(then_branch, name, names)
                 || else_branch
                     .as_deref()
-                    .is_some_and(|e| stmt_has_hoisted_var_name(e, name))
+                    .is_some_and(|e| stmt_has_hoisted_var_name(e, name, names))
         }
         Stmt::While { body, .. }
         | Stmt::DoWhile { body, .. }
         | Stmt::Labeled { body, .. }
-        | Stmt::With { body, .. } => stmt_has_hoisted_var_name(body, name),
+        | Stmt::With { body, .. } => stmt_has_hoisted_var_name(body, name, names),
         Stmt::For(f) => {
             let init_has = matches!(
                 &f.init,
                 Some(ForInit::Vars(VarKind::Var, decls))
-                    if decls.iter().any(|(p, _)| pattern_binds_name(p, name))
+                    if decls.iter().any(|(p, _)| pattern_binds_name(p, name, names))
             );
-            init_has || stmt_has_hoisted_var_name(&f.body, name)
+            init_has || stmt_has_hoisted_var_name(&f.body, name, names)
         }
         Stmt::ForIn(fi) => {
-            (fi.kind == Some(VarKind::Var) && pattern_binds_name(&fi.pattern, name))
-                || stmt_has_hoisted_var_name(&fi.body, name)
+            (fi.kind == Some(VarKind::Var) && pattern_binds_name(&fi.pattern, name, names))
+                || stmt_has_hoisted_var_name(&fi.body, name, names)
         }
         Stmt::ForOf(fo) => {
-            (fo.kind == Some(VarKind::Var) && pattern_binds_name(&fo.pattern, name))
-                || stmt_has_hoisted_var_name(&fo.body, name)
+            (fo.kind == Some(VarKind::Var) && pattern_binds_name(&fo.pattern, name, names))
+                || stmt_has_hoisted_var_name(&fo.body, name, names)
         }
         Stmt::Switch(sw) => sw
             .cases
             .iter()
-            .any(|case| stmts_have_hoisted_var_name(&case.body, name)),
+            .any(|case| stmts_have_hoisted_var_name(&case.body, name, names)),
         Stmt::Try(t) => {
-            stmts_have_hoisted_var_name(&t.block, name)
+            stmts_have_hoisted_var_name(&t.block, name, names)
                 || t.catch_body
                     .as_deref()
-                    .is_some_and(|b| stmts_have_hoisted_var_name(b, name))
+                    .is_some_and(|b| stmts_have_hoisted_var_name(b, name, names))
                 || t.finally_body
                     .as_deref()
-                    .is_some_and(|b| stmts_have_hoisted_var_name(b, name))
+                    .is_some_and(|b| stmts_have_hoisted_var_name(b, name, names))
         }
         _ => false,
     }
@@ -172,7 +751,7 @@ fn stmt_has_hoisted_var_name(stmt: &Stmt, name: &str) -> bool {
 
 fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
     match expr {
-        Expr::Ident(name) => Some(Pattern::Ident(name.clone())),
+        Expr::Ident(id) => Some(Pattern::Ident(*id)),
         Expr::Array(elems) => {
             let mut pat_elems = Vec::with_capacity(elems.len());
             for elem in elems {
@@ -216,8 +795,8 @@ fn expr_to_assign_pattern(expr: &Expr) -> Option<Pattern> {
             let mut pat_props = Vec::with_capacity(props.len());
             for prop in props {
                 match prop {
-                    ObjectProp::Spread(Expr::Ident(name)) => {
-                        pat_props.push(ObjectPatProp::Rest(name.clone()));
+                    ObjectProp::Spread(Expr::Ident(id)) => {
+                        pat_props.push(ObjectPatProp::Rest(*id));
                     }
                     ObjectProp::KeyValue {
                         key,
@@ -444,7 +1023,7 @@ fn node_has_super(expr: &Expr) -> bool {
             callee,
             optional: false,
             ..
-        } if matches!(callee.as_ref(), Expr::Ident(n) if n == "eval") => true,
+        } if matches!(callee.as_ref(), Expr::Ident(id) if *id == crate::name::NameId::EVAL) => true,
         Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
             CallArg::Value(x) | CallArg::Spread(x) => expr_has_super(x),
         }),
@@ -652,7 +1231,8 @@ fn node_has_direct_eval_mode(expr: &Expr, include_non_arrow: bool) -> bool {
             optional,
             ..
         } => {
-            (!optional && matches!(callee.as_ref(), Expr::Ident(n) if n == "eval"))
+            (!optional
+                && matches!(callee.as_ref(), Expr::Ident(id) if *id == crate::name::NameId::EVAL))
                 || args.iter().any(|a| match a {
                     CallArg::Value(x) | CallArg::Spread(x) => {
                         expr_has_direct_eval_mode(x, include_non_arrow)
@@ -978,7 +1558,12 @@ fn scan_using_decls(stmt: &Stmt, has_using: &mut bool, has_await_using: &mut boo
     }
 }
 
-fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -> Stmt {
+fn rewrite_using_stmt(
+    stmt: &Stmt,
+    stack_id: crate::name::NameId,
+    await_flag: Option<crate::name::NameId>,
+    names: &mut crate::name::NameTable,
+) -> Stmt {
     match stmt {
         Stmt::VarDecl {
             kind,
@@ -989,14 +1574,14 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
             let init_expr = init
                 .as_deref()
                 .cloned()
-                .unwrap_or_else(|| Expr::Ident("undefined".into()));
+                .unwrap_or_else(|| Expr::Ident(names.intern("undefined")));
             let is_await = *kind == VarKind::AwaitUsing;
             let mark_awaited = if is_await {
-                await_flag.map(|flag| {
+                await_flag.map(|flag_id| {
                     Stmt::Expr(
                         Expr::Assign {
                             op: AssignOp::Assign,
-                            target: Box::new(Expr::Ident(flag.into())),
+                            target: Box::new(Expr::Ident(flag_id)),
                             value: Box::new(Expr::Bool(true)),
                             offset: u32::MAX,
                         },
@@ -1006,25 +1591,26 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
             } else {
                 None
             };
-            if let Pattern::Ident(name) = pattern {
+            let use_id = names.intern("use");
+            if let Pattern::Ident(id) = pattern {
                 // Keep the initializer unwrapped so NamedEvaluation sets `.name` on
                 // anonymous functions/classes before registering the resource.
                 let mut stmts = vec![
                     Stmt::VarDecl {
                         kind: VarKind::Const,
-                        pattern: Pattern::Ident(name.clone()),
+                        pattern: Pattern::Ident(*id),
                         init: Some(Box::new(init_expr)),
                         init_offset: u32::MAX,
                     },
                     Stmt::Expr(
                         Expr::Call {
                             callee: Link::new(Expr::Member {
-                                object: Link::new(Expr::Ident(stack_name.into())),
-                                property: "use".into(),
+                                object: Link::new(Expr::Ident(stack_id)),
+                                property: use_id,
                                 optional: false,
                                 offset: u32::MAX,
                             }),
-                            args: vec![CallArg::Value(Expr::Ident(name.clone()))],
+                            args: vec![CallArg::Value(Expr::Ident(*id))],
                             optional: false,
                             offset: u32::MAX,
                         },
@@ -1041,8 +1627,8 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
                     pattern: pattern.clone(),
                     init: Some(Box::new(Expr::Call {
                         callee: Link::new(Expr::Member {
-                            object: Link::new(Expr::Ident(stack_name.into())),
-                            property: "use".into(),
+                            object: Link::new(Expr::Ident(stack_id)),
+                            property: use_id,
                             optional: false,
                             offset: u32::MAX,
                         }),
@@ -1062,7 +1648,7 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
         Stmt::VarDeclList(decls) => Stmt::VarDeclList(
             decls
                 .iter()
-                .map(|d| rewrite_using_stmt(d, stack_name, await_flag))
+                .map(|d| rewrite_using_stmt(d, stack_id, await_flag, names))
                 .collect(),
         ),
         other => other.clone(),
@@ -1072,7 +1658,10 @@ fn rewrite_using_stmt(stmt: &Stmt, stack_name: &str, await_flag: Option<&str>) -
 /// Desugars direct `using` / `await using` declarations in `stmts` into a hidden
 /// `DisposableStack` / `AsyncDisposableStack` wrapped in `try { ... } finally { ... }`.
 /// Returns `None` when `stmts` contains no direct `using` or `await using` declarations.
-pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
+pub(super) fn desugar_using_stmts(
+    stmts: &[Stmt],
+    names: &mut crate::name::NameTable,
+) -> Option<Vec<Stmt>> {
     let mut has_using = false;
     let mut has_await_using = false;
     for s in stmts {
@@ -1082,17 +1671,21 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
         return None;
     }
     let stack_name = next_using_name();
-    let await_flag = has_await_using.then(next_using_name);
-    let ctor_name = if has_await_using {
+    let stack_id = names.intern(&stack_name);
+    let await_flag = has_await_using.then(|| {
+        let f = next_using_name();
+        names.intern(&f)
+    });
+    let ctor_id = names.intern(if has_await_using {
         "AsyncDisposableStack"
     } else {
         "DisposableStack"
-    };
+    });
     let stack_decl = Stmt::VarDecl {
         kind: VarKind::Const,
-        pattern: Pattern::Ident(stack_name.clone()),
+        pattern: Pattern::Ident(stack_id),
         init: Some(Box::new(Expr::New {
-            callee: Link::new(Expr::Ident(ctor_name.into())),
+            callee: Link::new(Expr::Ident(ctor_id)),
             args: Vec::new(),
             offset: u32::MAX,
         })),
@@ -1100,16 +1693,17 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
     };
     let rewritten: Vec<Stmt> = stmts
         .iter()
-        .map(|s| rewrite_using_stmt(s, &stack_name, await_flag.as_deref()))
+        .map(|s| rewrite_using_stmt(s, stack_id, await_flag, names))
         .collect();
+    let dispose_id = names.intern(if has_await_using {
+        "disposeAsync"
+    } else {
+        "dispose"
+    });
     let dispose_call = Expr::Call {
         callee: Link::new(Expr::Member {
-            object: Link::new(Expr::Ident(stack_name)),
-            property: if has_await_using {
-                "disposeAsync".into()
-            } else {
-                "dispose".into()
-            },
+            object: Link::new(Expr::Ident(stack_id)),
+            property: dispose_id,
             optional: false,
             offset: u32::MAX,
         }),
@@ -1118,15 +1712,15 @@ pub(super) fn desugar_using_stmts(stmts: &[Stmt]) -> Option<Vec<Stmt>> {
         offset: u32::MAX,
     };
     let mut out = vec![stack_decl];
-    let finally_stmt = if let Some(flag_name) = await_flag {
+    let finally_stmt = if let Some(flag_id) = await_flag {
         out.push(Stmt::VarDecl {
             kind: VarKind::Let,
-            pattern: Pattern::Ident(flag_name.clone()),
+            pattern: Pattern::Ident(flag_id),
             init: Some(Box::new(Expr::Bool(false))),
             init_offset: u32::MAX,
         });
         Stmt::If {
-            cond: Expr::Ident(flag_name),
+            cond: Expr::Ident(flag_id),
             then_branch: Box::new(Stmt::Expr(
                 Expr::Await {
                     arg: Box::new(dispose_call.clone()),
@@ -1254,7 +1848,7 @@ impl Compiler {
                 Ok(())
             }
             Stmt::Block(stmts) => {
-                if let Some(desugared) = desugar_using_stmts(stmts) {
+                if let Some(desugared) = desugar_using_stmts(stmts, &mut self.names) {
                     self.push_scope()?;
                     for s in &desugared {
                         self.compile_stmt(s)?;
@@ -1323,10 +1917,7 @@ impl Compiler {
                 let target_idx = {
                     let state = self.cur()?;
                     match label {
-                        Some(lbl) => state
-                            .loops
-                            .iter()
-                            .rposition(|ctx| ctx.labels.iter().any(|l| l == lbl)),
+                        Some(lbl) => state.loops.iter().rposition(|ctx| ctx.labels.contains(lbl)),
                         None => state.loops.len().checked_sub(1),
                     }
                 };
@@ -1349,7 +1940,7 @@ impl Compiler {
                         Some(lbl) => state
                             .loops
                             .iter()
-                            .rposition(|ctx| !ctx.is_switch && ctx.labels.iter().any(|l| l == lbl)),
+                            .rposition(|ctx| !ctx.is_switch && ctx.labels.contains(lbl)),
                         None => state.loops.iter().rposition(|ctx| !ctx.is_switch),
                     }
                 };
@@ -1365,7 +1956,7 @@ impl Compiler {
                 }
                 Ok(())
             }
-            Stmt::Labeled { label, body } => self.compile_labeled(label, body),
+            Stmt::Labeled { label, body } => self.compile_labeled(*label, body),
             Stmt::Switch(sw) => self.compile_switch(&sw.discr, &sw.cases),
             Stmt::If {
                 cond,
@@ -1400,9 +1991,13 @@ impl Compiler {
                 Expr::Function(f) if f.name.is_some() => {
                     self.compile_func_stmt(f)?;
                     if self.is_module
-                        && let Some(name) = f.name.as_deref()
-                        && self.exported_bindings.get(name).map(String::as_str) != Some("default")
-                        && let Some((reg, _)) = self.lookup_local_in_scope(name)
+                        && let Some(id) = f.name
+                        && self
+                            .exported_bindings
+                            .get(self.names.resolve(id))
+                            .map(String::as_str)
+                            != Some("default")
+                        && let Some((reg, _)) = self.lookup_local_in_scope_id(id)
                     {
                         self.emit_load_local(reg)?;
                         self.emit_set_module_export("default", reg)?;
@@ -1518,13 +2113,13 @@ impl Compiler {
         Ok(())
     }
 
-    fn compile_labeled(&mut self, label: &str, body: &Stmt) -> EcmaResult<()> {
+    fn compile_labeled(&mut self, label: crate::name::NameId, body: &Stmt) -> EcmaResult<()> {
         self.compile_labeled_with_result(label, body, None)
     }
 
     pub(super) fn compile_labeled_with_result(
         &mut self,
-        label: &str,
+        label: crate::name::NameId,
         body: &Stmt,
         result_reg: Option<u16>,
     ) -> EcmaResult<()> {
@@ -1539,7 +2134,7 @@ impl Compiler {
                 | Stmt::Labeled { .. }
         );
         if is_breakable_target {
-            self.cur_mut()?.pending_labels.push(label.to_owned());
+            self.cur_mut()?.pending_labels.push(label);
             let res = match result_reg {
                 Some(r) => self.compile_script_stmt(body, r),
                 None => self.compile_stmt(body),
@@ -1548,7 +2143,7 @@ impl Compiler {
             return res;
         }
         let mut labels = std::mem::take(&mut self.cur_mut()?.pending_labels);
-        labels.push(label.to_owned());
+        labels.push(label);
         let scope_depth = self.cur()?.scope_depth;
         self.cur_mut()?.loops.push(LoopCtx {
             labels,
@@ -1753,7 +2348,7 @@ impl Compiler {
             return Ok(());
         }
         let mut names = std::collections::HashSet::new();
-        Self::collect_module_hoisted_var_names(stmts, &mut names);
+        Self::collect_module_hoisted_var_names(stmts, &self.names, &mut names);
         if names.is_empty() {
             return Ok(());
         }
@@ -1777,15 +2372,17 @@ impl Compiler {
 
     fn collect_module_hoisted_var_names<'a>(
         stmts: &'a [Stmt],
+        table: &'a crate::name::NameTable,
         names: &mut std::collections::HashSet<&'a str>,
     ) {
         for stmt in stmts {
-            Self::collect_module_hoisted_var_names_stmt(stmt, names);
+            Self::collect_module_hoisted_var_names_stmt(stmt, table, names);
         }
     }
 
     fn collect_module_hoisted_var_names_stmt<'a>(
         stmt: &'a Stmt,
+        table: &'a crate::name::NameTable,
         names: &mut std::collections::HashSet<&'a str>,
     ) {
         match stmt {
@@ -1793,63 +2390,63 @@ impl Compiler {
                 kind: VarKind::Var,
                 pattern,
                 ..
-            } => super::scope::collect_pattern_bound_names_ref(pattern, names),
+            } => super::scope::collect_pattern_bound_names_ref(pattern, table, names),
             Stmt::VarDeclList(decls) | Stmt::Block(decls) => {
-                Self::collect_module_hoisted_var_names(decls, names);
+                Self::collect_module_hoisted_var_names(decls, table, names);
             }
             Stmt::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                Self::collect_module_hoisted_var_names_stmt(then_branch, names);
+                Self::collect_module_hoisted_var_names_stmt(then_branch, table, names);
                 if let Some(els) = else_branch {
-                    Self::collect_module_hoisted_var_names_stmt(els, names);
+                    Self::collect_module_hoisted_var_names_stmt(els, table, names);
                 }
             }
             Stmt::While { body, .. }
             | Stmt::DoWhile { body, .. }
             | Stmt::Labeled { body, .. }
             | Stmt::With { body, .. } => {
-                Self::collect_module_hoisted_var_names_stmt(body, names);
+                Self::collect_module_hoisted_var_names_stmt(body, table, names);
             }
             Stmt::For(f) => {
                 if let Some(ForInit::Vars(VarKind::Var, decls)) = &f.init {
                     for (pattern, _) in decls {
-                        super::scope::collect_pattern_bound_names_ref(pattern, names);
+                        super::scope::collect_pattern_bound_names_ref(pattern, table, names);
                     }
                 }
-                Self::collect_module_hoisted_var_names_stmt(&f.body, names);
+                Self::collect_module_hoisted_var_names_stmt(&f.body, table, names);
             }
             Stmt::ForIn(fi) => {
                 if fi.kind == Some(VarKind::Var) {
-                    super::scope::collect_pattern_bound_names_ref(&fi.pattern, names);
+                    super::scope::collect_pattern_bound_names_ref(&fi.pattern, table, names);
                 }
-                Self::collect_module_hoisted_var_names_stmt(&fi.body, names);
+                Self::collect_module_hoisted_var_names_stmt(&fi.body, table, names);
             }
             Stmt::ForOf(fo) => {
                 if fo.kind == Some(VarKind::Var) {
-                    super::scope::collect_pattern_bound_names_ref(&fo.pattern, names);
+                    super::scope::collect_pattern_bound_names_ref(&fo.pattern, table, names);
                 }
-                Self::collect_module_hoisted_var_names_stmt(&fo.body, names);
+                Self::collect_module_hoisted_var_names_stmt(&fo.body, table, names);
             }
             Stmt::Switch(sw) => {
                 for case in &sw.cases {
-                    Self::collect_module_hoisted_var_names(&case.body, names);
+                    Self::collect_module_hoisted_var_names(&case.body, table, names);
                 }
             }
             Stmt::Try(try_stmt) => {
-                Self::collect_module_hoisted_var_names(&try_stmt.block, names);
+                Self::collect_module_hoisted_var_names(&try_stmt.block, table, names);
                 if let Some(catch_body) = &try_stmt.catch_body {
-                    Self::collect_module_hoisted_var_names(catch_body, names);
+                    Self::collect_module_hoisted_var_names(catch_body, table, names);
                 }
                 if let Some(finally_body) = &try_stmt.finally_body {
-                    Self::collect_module_hoisted_var_names(finally_body, names);
+                    Self::collect_module_hoisted_var_names(finally_body, table, names);
                 }
             }
             Stmt::Export(exp) => {
                 if let crate::ast::ExportDecl::Decl(inner) = exp.as_ref() {
-                    Self::collect_module_hoisted_var_names_stmt(inner, names);
+                    Self::collect_module_hoisted_var_names_stmt(inner, table, names);
                 }
             }
             _ => {}
@@ -1863,19 +2460,19 @@ impl Compiler {
                     match stmt {
                         Stmt::VarDecl {
                             kind,
-                            pattern: Pattern::Ident(name),
+                            pattern: Pattern::Ident(id),
                             ..
                         } if matches!(
                             *kind,
                             VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing
                         ) =>
                         {
-                            if self.lookup_local_in_scope(name).is_none() {
+                            if self.lookup_local_in_scope_id(*id).is_none() {
                                 let is_const = matches!(
                                     *kind,
                                     VarKind::Const | VarKind::Using | VarKind::AwaitUsing
                                 );
-                                let reg = self.declare_local(name, is_const)?;
+                                let reg = self.declare_local_id(*id, is_const)?;
                                 self.set_local_tdz(reg, true);
                                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                             }
@@ -1893,10 +2490,11 @@ impl Compiler {
                             }
                         }
                         Stmt::Function(func) => {
-                            if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty())
-                                && self.lookup_local_in_scope(name).is_none()
+                            if let Some(id) =
+                                func.name.filter(|&id| id != crate::name::NameId::EMPTY)
+                                && self.lookup_local_in_scope_id(id).is_none()
                             {
-                                let reg = self.declare_local(name, false)?;
+                                let reg = self.declare_local_id(id, false)?;
                                 self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                             }
                         }
@@ -1935,10 +2533,10 @@ impl Compiler {
                     }
                 }
                 Stmt::Function(func) => {
-                    if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty())
-                        && self.lookup_local_in_scope(name).is_none()
+                    if let Some(id) = func.name.filter(|&id| id != crate::name::NameId::EMPTY)
+                        && self.lookup_local_in_scope_id(id).is_none()
                     {
-                        let reg = self.declare_local(name, false)?;
+                        let reg = self.declare_local_id(id, false)?;
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                     }
                 }
@@ -1961,8 +2559,8 @@ impl Compiler {
         }
         for stmt in stmts {
             if let Stmt::Function(func) = stmt
-                && let Some(name) = func.name.as_deref().filter(|n| !n.is_empty())
-                && let Some((reg, _)) = self.lookup_local_in_scope(name)
+                && let Some(id) = func.name.filter(|&id| id != crate::name::NameId::EMPTY)
+                && let Some((reg, _)) = self.lookup_local_in_scope_id(id)
             {
                 self.compile_func_value(func, reg)?;
                 self.emit_sync_local(reg)?;
@@ -1978,14 +2576,14 @@ impl Compiler {
         is_tdz: bool,
     ) -> EcmaResult<()> {
         match pattern {
-            Pattern::Ident(name) => {
-                if let Some((reg, _)) = self.lookup_local_in_scope(name) {
+            Pattern::Ident(id) => {
+                if let Some((reg, _)) = self.lookup_local_in_scope_id(*id) {
                     // Only `let arguments` can find a local here. It takes over that local.
                     if is_tdz && let Some(local) = self.cur_mut()?.local_for_reg_mut(reg) {
                         local.lexical = true;
                     }
                 } else {
-                    let reg = self.declare_local(name, is_const)?;
+                    let reg = self.declare_local_id(*id, is_const)?;
                     if is_tdz {
                         self.set_local_tdz(reg, true);
                     }
@@ -2007,9 +2605,9 @@ impl Compiler {
                         crate::ast::ObjectPatProp::Key { pattern, .. } => {
                             self.predeclare_pattern(pattern, is_const, is_tdz)?;
                         }
-                        crate::ast::ObjectPatProp::Rest(name) => {
-                            if self.lookup_local_in_scope(name).is_none() {
-                                let reg = self.declare_local(name, is_const)?;
+                        crate::ast::ObjectPatProp::Rest(id) => {
+                            if self.lookup_local_in_scope_id(*id).is_none() {
+                                let reg = self.declare_local_id(*id, is_const)?;
                                 if is_tdz {
                                     self.set_local_tdz(reg, true);
                                 }
@@ -2032,7 +2630,7 @@ impl Compiler {
         match expr {
             Expr::Function(func) if func.name.is_none() => {
                 let mut named = func.clone();
-                named.name = Some(inferred_name.to_owned());
+                named.name = Some(self.names.intern(inferred_name));
                 self.compile_func_value(&named, dst)
             }
             Expr::Class(class) if class.name.is_none() => {
@@ -2056,13 +2654,15 @@ impl Compiler {
         init: Option<&crate::ast::Expr>,
         init_offset: u32,
     ) -> EcmaResult<()> {
-        if let Pattern::Ident(name) = pattern {
+        if let Pattern::Ident(id) = pattern {
+            let name = self.names.resolve(*id).to_owned();
+            let name = name.as_str();
             let frame_idx = self.funcs.len().saturating_sub(1);
             let is_script_global = self.cur()?.is_script
                 && (kind == VarKind::Var || self.cur()?.scope_depth == 0)
                 && !(self.cur()?.is_strict
                     && kind == VarKind::Var
-                    && self.resolve_local_at(frame_idx, name).is_some());
+                    && self.resolve_local_at_id(frame_idx, *id).is_some());
             if is_script_global {
                 if kind == VarKind::Var && init.is_none() {
                     return Ok(());
@@ -2200,7 +2800,8 @@ impl Compiler {
                     })?;
                 } else if kind == VarKind::Var
                     && !expr_writes_dst_once(e)
-                    && (!self.cur()?.try_stack.is_empty() || expr_mentions_ident(e, name))
+                    && (!self.cur()?.try_stack.is_empty()
+                        || expr_mentions_ident(e, name, &self.names))
                 {
                     // The variable's old value is still needed, so intermediate results
                     // must not go into its register. Closures read it from its context slot,
@@ -2252,9 +2853,10 @@ impl Compiler {
         bind_res?;
         if is_lexical {
             let mut names = std::collections::HashSet::new();
-            super::scope::collect_pattern_bound_names_ref(pattern, &mut names);
+            super::scope::collect_pattern_bound_names_ref(pattern, &self.names, &mut names);
+            let names: Vec<String> = names.into_iter().map(str::to_owned).collect();
             for name in names {
-                if let Some((r, _)) = self.lookup_local_in_scope(name) {
+                if let Some((r, _)) = self.lookup_local_in_scope(&name) {
                     self.mark_local_lexical(r);
                 }
             }
@@ -2268,14 +2870,19 @@ impl Compiler {
     fn emit_body_param_shadows(&mut self, params: &[Param], body_stmts: &[Stmt]) -> EcmaResult<()> {
         let mut param_names = std::collections::HashSet::new();
         for p in params {
-            super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
+            super::scope::collect_pattern_bound_names_ref(
+                &p.pattern,
+                &self.names,
+                &mut param_names,
+            );
         }
+        let param_names: Vec<String> = param_names.into_iter().map(str::to_owned).collect();
         for name in param_names {
-            if !stmts_have_hoisted_var_or_fn_name(body_stmts, name) {
+            if !stmts_have_hoisted_var_or_fn_name(body_stmts, &name, &self.names) {
                 continue;
             }
-            if let Some((param_reg, _)) = self.lookup_local_in_scope(name) {
-                let body_reg = self.declare_local(name, false)?;
+            if let Some((param_reg, _)) = self.lookup_local_in_scope(&name) {
+                let body_reg = self.declare_local(&name, false)?;
                 self.emit_load_local(param_reg)?;
                 self.cur_mut()?.emit(OpCode::Move {
                     dst: body_reg,
@@ -2288,7 +2895,10 @@ impl Compiler {
     }
 
     pub(super) fn compile_func_stmt(&mut self, func: &FuncDecl) -> EcmaResult<()> {
-        let name = func.name.clone().unwrap_or_default();
+        let name = func
+            .name
+            .map(|id| self.names.resolve(id).to_owned())
+            .unwrap_or_default();
         if self.cur()?.is_script && self.cur()?.scope_depth > 0 && self.cur()?.is_strict {
             if self.lookup_local_in_scope(&name).is_some() {
                 return Ok(());
@@ -2536,10 +3146,11 @@ impl Compiler {
             // evaluating instance field initializers (which may call `this.#method()`).
             for pm in private_methods {
                 let mreg = c.alloc_temp()?;
-                if let [Stmt::Expr(Expr::Ident(binding), _)] = &*pm.func.body
+                if let [Stmt::Expr(Expr::Ident(binding_id), _)] = &*pm.func.body
+                    && let binding = c.names.resolve(*binding_id).to_owned()
                     && binding.starts_with("\0pm_bind_")
                 {
-                    c.emit_read_ident(binding, mreg)?;
+                    c.emit_read_ident(&binding, mreg)?;
                 } else {
                     c.compile_func_value_with_super(&pm.func, mreg, super_ctx.clone())?;
                 }
@@ -2568,7 +3179,7 @@ impl Compiler {
                         || (!field.is_static && expr_has_outer_new_target(init))
                     {
                         let field_fn = FuncDecl {
-                            name: Some("<field_init>".into()),
+                            name: Some(c.names.intern("<field_init>")),
                             params: std::sync::Arc::from([]),
                             body: std::sync::Arc::from([Stmt::Return(
                                 Some(init.clone()),
@@ -2608,7 +3219,9 @@ impl Compiler {
                     }
                     if let Some(init) = &field.init {
                         let is_anon = match init {
-                            Expr::Function(func) => func.name.as_deref().is_none_or(str::is_empty),
+                            Expr::Function(func) => {
+                                func.name.is_none_or(|id| id == crate::name::NameId::EMPTY)
+                            }
                             Expr::Class(class) => {
                                 class.name.as_deref().is_none_or(str::is_empty)
                                     && !class.methods.iter().any(|m| {
@@ -2712,8 +3325,9 @@ impl Compiler {
                 })
                 .unwrap_or((effective_super.is_some(), false, false, false))
         } else {
-            let is_field_init = func.name.as_deref() == Some("<field_init>");
-            let is_static_init = func.name.as_deref() == Some("<static_init>");
+            let fn_name_str = func.name.map(|id| self.names.resolve(id));
+            let is_field_init = fn_name_str == Some("<field_init>");
+            let is_static_init = fn_name_str == Some("<static_init>");
             (
                 effective_super.is_some() || is_field_init,
                 is_derived_ctor_return && !is_field_init,
@@ -2728,7 +3342,7 @@ impl Compiler {
         let eval_param_names: Vec<String> = if eval_has_non_simple_params {
             let mut refs = std::collections::HashSet::new();
             for p in func.params.iter() {
-                super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut refs);
+                super::scope::collect_pattern_bound_names_ref(&p.pattern, &self.names, &mut refs);
             }
             refs.into_iter().map(str::to_owned).collect()
         } else {
@@ -2752,7 +3366,7 @@ impl Compiler {
         if is_simple_empty {
             let param_count = func.params.len() as u16;
             let mut proto = crate::bytecode::FunctionProto::default();
-            proto.name = func.name.clone();
+            proto.name = func.name.map(|id| self.names.resolve(id).to_owned());
             proto.param_count = param_count;
             proto.reg_count = param_count.max(1);
             proto.is_arrow = func.is_arrow;
@@ -2794,7 +3408,7 @@ impl Compiler {
             if can_defer_base && let Some(pre) = &func.preparsed {
                 let parent_idx = self.funcs.len() - 1;
                 let mut captures: Vec<LazyCapture> = Vec::new();
-                let mut seen_captures: crate::fxhash::FxHashSet<String> =
+                let mut seen_captures: crate::fxhash::FxHashSet<crate::name::NameId> =
                     crate::fxhash::FxHashSet::default();
                 let has_dynamic = (pre.flags
                     & (crate::ast::PREPARSE_FLAG_HAS_DIRECT_EVAL
@@ -2805,29 +3419,36 @@ impl Compiler {
                 } else if let Some(param_free) =
                     super::scope::collect_param_free_identifiers(&func.params)
                 {
-                    for name in param_free
+                    for id in param_free
                         .into_iter()
-                        .chain(pre.free_idents.iter().map(String::as_str))
+                        .chain(pre.free_idents.iter().copied())
                     {
                         self.bump_steps(1);
-                        if !seen_captures.insert(name.to_owned()) {
+                        if !seen_captures.insert(id) {
                             continue;
                         }
-                        if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
-                            captures.push(b.into_capture(name));
+                        let name = self.names.resolve(id).to_owned();
+                        if let Some(b) = self.resolve_closure_capture(parent_idx, &name) {
+                            captures.push(b.into_capture(&name));
                         }
-                        let tdz_name = super::scope::script_tdz_flag_name(name);
+                        let tdz_name = super::scope::script_tdz_flag_name(&name);
                         if let Some(b) = self.resolve_closure_capture(parent_idx, &tdz_name) {
                             captures.push(b.into_capture(&tdz_name));
                         }
                     }
                     if func.is_arrow
                         && (pre.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0
-                        && seen_captures.insert("arguments".to_owned())
+                        && seen_captures.insert(crate::name::NameId::ARGUMENTS)
                         && let Some(b) = self.resolve_closure_capture(parent_idx, "arguments")
                     {
                         captures.push(b.into_capture("arguments"));
                     }
+                    let inner_names = if !func.params.is_empty() || !pre.inner_functions.is_empty()
+                    {
+                        Some(self.lazy_names_arc())
+                    } else {
+                        None
+                    };
                     Some((
                         captures,
                         crate::bytecode::LazyBodyRepr::Source {
@@ -2838,6 +3459,7 @@ impl Compiler {
                             body_start_col: pre.body_start_col,
                             flags: pre.flags,
                             inner_functions: pre.inner_functions.clone(),
+                            inner_names,
                             is_module: self.is_module,
                         },
                     ))
@@ -2846,23 +3468,27 @@ impl Compiler {
                 }
             } else if can_defer_base
                 && func.body.len() >= 3
-                && let Some(candidate_names) =
-                    super::scope::collect_free_identifiers(&func.params, &func.body)
+                && let Some(candidate_ids) = super::scope::collect_free_identifiers(
+                    &func.params,
+                    &func.body,
+                    &mut self.names,
+                )
             {
                 let parent_idx = self.funcs.len() - 1;
                 let mut captures: Vec<LazyCapture> = Vec::new();
-                if !candidate_names.is_empty() {
-                    let mut seen_captures: crate::fxhash::FxHashSet<&str> =
+                if !candidate_ids.is_empty() {
+                    let mut seen_captures: crate::fxhash::FxHashSet<crate::name::NameId> =
                         crate::fxhash::FxHashSet::default();
-                    for name in candidate_names {
+                    for id in candidate_ids {
                         self.bump_steps(1);
-                        if !seen_captures.insert(name) {
+                        if !seen_captures.insert(id) {
                             continue;
                         }
-                        if let Some(b) = self.resolve_closure_capture(parent_idx, name) {
-                            captures.push(b.into_capture(name));
+                        let name = self.names.resolve(id).to_owned();
+                        if let Some(b) = self.resolve_closure_capture(parent_idx, &name) {
+                            captures.push(b.into_capture(&name));
                         }
-                        let tdz_name = super::scope::script_tdz_flag_name(name);
+                        let tdz_name = super::scope::script_tdz_flag_name(&name);
                         if let Some(b) = self.resolve_closure_capture(parent_idx, &tdz_name) {
                             captures.push(b.into_capture(&tdz_name));
                         }
@@ -2873,6 +3499,7 @@ impl Compiler {
                     crate::bytecode::LazyBodyRepr::Ast {
                         params: std::sync::Arc::clone(&func.params),
                         body: std::sync::Arc::clone(&func.body),
+                        names: self.lazy_names_arc(),
                     },
                 ))
             } else {
@@ -2881,8 +3508,9 @@ impl Compiler {
         if let Some((captures, repr)) = lazy_candidate {
             let param_count = func.params.iter().filter(|p| !p.is_rest).count() as u16;
             let has_rest = func.params.last().is_some_and(|p| p.is_rest);
+            let fn_name_str = func.name.map(|id| self.names.resolve(id).to_owned());
             let mut proto = crate::bytecode::FunctionProto::default();
-            proto.name = func.name.clone();
+            proto.name = fn_name_str.clone();
             proto.param_count = param_count;
             proto.has_rest = has_rest;
             proto.reg_count = 1;
@@ -2892,7 +3520,7 @@ impl Compiler {
             proto.source_start = func.source_span.0;
             proto.source_end = func.source_span.1;
             proto.lazy_body = Some(Box::new(crate::bytecode::LazyFunctionBody {
-                name: func.name.clone(),
+                name: fn_name_str,
                 repr,
                 is_arrow: func.is_arrow,
                 is_strict,
@@ -2937,13 +3565,16 @@ impl Compiler {
                     "Missing source text for non-deferrable preparsed function body".into(),
                 )
             })?;
-            let body = reparse_preparsed_body(
+            let names = std::mem::take(&mut self.names);
+            let (body, names) = reparse_preparsed_body_with_names(
                 src,
                 pre.body_start,
                 pre.body_end,
                 pre.body_start_line,
                 pre.body_start_col,
                 &pre.inner_functions,
+                None,
+                names,
                 is_strict,
                 self.is_module,
                 func.is_async,
@@ -2953,8 +3584,9 @@ impl Compiler {
                 eval_allow_new_target,
                 eval_in_class_field_init,
             )?;
+            self.names = names;
             reparsed_func = FuncDecl {
-                name: func.name.clone(),
+                name: func.name,
                 params: std::sync::Arc::clone(&func.params),
                 body: std::sync::Arc::from(body),
                 is_async: func.is_async,
@@ -2984,8 +3616,9 @@ impl Compiler {
         for _ in 0..MAX_CAPTURE_PASSES {
             self.finished.truncate(finished_mark);
             self.private_scopes.truncate(private_mark);
+            let fn_name_str = func.name.map(|id| self.names.resolve(id).to_owned());
             let mut state = FuncState::new(
-                func.name.clone(),
+                fn_name_str.clone(),
                 false,
                 func.is_async,
                 func.is_generator,
@@ -2999,7 +3632,7 @@ impl Compiler {
             state.eval_allow_super_call = eval_allow_super_call;
             state.eval_allow_new_target = eval_allow_new_target;
             state.eval_in_class_field_init = eval_in_class_field_init;
-            state.is_static_init = func.name.as_deref() == Some("<static_init>");
+            state.is_static_init = fn_name_str.as_deref() == Some("<static_init>");
             state.has_param_exprs = params_have_exprs(&func.params);
             state.eval_param_names = eval_param_names.clone();
             state.outer_with_depth = outer_scopes.len() as u32;
@@ -3009,7 +3642,7 @@ impl Compiler {
             if state.has_rest && !func.is_generator && !func.is_async {
                 let has_eval = stmts_have_any_direct_eval(&func.body);
                 if let Some(rest_name) =
-                    super::scope::rest_forward_name(&func.params, &func.body, has_eval)
+                    super::scope::rest_forward_name(&func.params, &func.body, has_eval, &self.names)
                 {
                     state.has_rest = false;
                     state.unescaped_arguments = true;
@@ -3097,19 +3730,23 @@ impl Compiler {
         let mut links: Vec<(usize, String, u16)> = Vec::new();
         let mut need_retry = false;
         for (i, param) in params.iter().enumerate().rev() {
-            let Pattern::Ident(name) = &param.pattern else {
+            let Pattern::Ident(id) = param.pattern else {
                 continue;
             };
-            if !seen_names.insert(name.as_str()) {
+            let name = self.names.resolve(id);
+            if !seen_names.insert(name) {
                 continue;
             }
             let Some(&reg) = param_regs.get(i) else {
                 continue;
             };
-            let state = self.cur_mut()?;
+            let state = self
+                .funcs
+                .last_mut()
+                .ok_or_else(|| EcmaError::SyntaxError("Compiler frame stack empty".into()))?;
             if let Some(local) = state.local_for_reg(reg) {
                 if let Some(slot) = local.ctx_slot {
-                    links.push((i, name.clone(), slot));
+                    links.push((i, name.to_owned(), slot));
                 } else {
                     let decl_id = local.decl_id;
                     state.discovered_captures.insert(decl_id);
@@ -3197,15 +3834,18 @@ impl Compiler {
         is_derived_ctor_return: bool,
         is_strict: bool,
     ) -> EcmaResult<()> {
-        type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
+        type ParamInit<'a> = (
+            u16,
+            Option<&'a Expr>,
+            Option<&'a Pattern>,
+            Option<crate::name::NameId>,
+        );
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         let mut has_param_inits = false;
         if self.cur()?.rest_forward_param.is_none() {
             for (i, param) in func.params.iter().enumerate() {
                 let (reg, destruct, inferred_name) = match &param.pattern {
-                    Pattern::Ident(name) => {
-                        (self.declare_local(name, false)?, None, Some(name.as_str()))
-                    }
+                    Pattern::Ident(id) => (self.declare_local_id(*id, false)?, None, Some(*id)),
                     pat => {
                         let r = self.declare_local(&format!("__param_{i}"), false)?;
                         (r, Some(pat), None)
@@ -3235,7 +3875,7 @@ impl Compiler {
         let param_shadows_arguments = func
             .params
             .iter()
-            .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+            .any(|p| pattern_binds_name(&p.pattern, "arguments", &self.names));
         let has_eval = !func.is_arrow
             && !param_shadows_arguments
             && (func.body.iter().any(stmt_has_direct_eval)
@@ -3246,18 +3886,19 @@ impl Compiler {
         if !func.is_arrow
             && !param_shadows_arguments
             && (has_eval
-                || params_mention_ident(&func.params, "arguments")
-                || stmts_mention_ident(&func.body, "arguments"))
+                || params_mention_ident(&func.params, "arguments", &self.names)
+                || stmts_mention_ident(&func.body, "arguments", &self.names))
         {
             if !has_eval
                 && !func.is_generator
                 && !func.is_async
-                && !params_mention_ident(&func.params, "arguments")
+                && !params_mention_ident(&func.params, "arguments", &self.names)
                 && !super::scope::arguments_escapes(
                     &func.params,
                     &func.body,
                     self.cur()?.is_strict,
                     has_eval,
+                    &self.names,
                 )
             {
                 self.cur_mut()?.unescaped_arguments = true;
@@ -3282,7 +3923,8 @@ impl Compiler {
             }
             for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
                 if let Some(default_expr) = default_expr {
-                    self.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+                    let inferred = inferred_name.map(|id| self.names.resolve(id).to_owned());
+                    self.emit_default_if_undef_named(reg, default_expr, inferred.as_deref())?;
                     self.emit_sync_local(reg)?;
                 }
                 if let Some(pat) = destruct_pat {
@@ -3379,23 +4021,30 @@ impl Compiler {
             self.cur_mut()?.body_eval_scope = lvl;
         }
 
-        let desugared_body = desugar_using_stmts(&func.body);
+        let desugared_body = desugar_using_stmts(&func.body, &mut self.names);
         let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(&func.body);
         if !is_strict && !self.is_module {
             let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for p in func.params.iter() {
-                super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
+                super::scope::collect_pattern_bound_names_ref(
+                    &p.pattern,
+                    &self.names,
+                    &mut param_names,
+                );
             }
-            let (ptrs, names) = super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names);
+            let (ptrs, names) =
+                super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names, &self.names);
+            let name_ids: Vec<crate::name::NameId> =
+                names.into_iter().map(|n| self.names.intern(&n)).collect();
             if let Some(st) = self.funcs.last_mut() {
                 st.annex_b_fn_ptrs = ptrs;
-                st.annex_b_hoisted_names = names;
+                st.annex_b_hoisted_names = name_ids;
             }
         }
         if has_param_inits
             && !func.is_arrow
             && let Some(param_args_reg) = self.cur()?.arguments_reg
-            && stmts_have_hoisted_var_name(body_stmts, "arguments")
+            && stmts_have_hoisted_var_name(body_stmts, "arguments", &self.names)
         {
             let body_args_reg = self.declare_local("arguments", false)?;
             self.emit_load_local(param_args_reg)?;
@@ -3416,9 +4065,9 @@ impl Compiler {
                 .last()
                 .map(|s| s.annex_b_hoisted_names.clone())
                 .unwrap_or_default();
-            for name in annex_b_names {
-                if self.lookup_local_in_scope(&name).is_none() {
-                    let reg = self.declare_local(&name, false)?;
+            for id in annex_b_names {
+                if self.lookup_local_in_scope_id(id).is_none() {
+                    let reg = self.declare_local_id(id, false)?;
                     self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                 }
             }
@@ -3735,15 +4384,45 @@ impl Compiler {
             static LAZY_COMPILER_CACHE: std::cell::RefCell<Option<(Compiler, FuncState)>> =
                 const { std::cell::RefCell::new(None) };
         }
+        let (mut compiler, cached_state) = LAZY_COMPILER_CACHE
+            .with(|slot| slot.borrow_mut().take())
+            .unwrap_or_else(|| {
+                (
+                    Self {
+                        funcs: Vec::new(),
+                        finished: Vec::new(),
+                        is_module: false,
+                        imported_bindings: std::collections::HashMap::new(),
+                        exported_bindings: std::collections::HashMap::new(),
+                        private_scopes: Vec::new(),
+                        class_inner_names: Vec::new(),
+                        capture_hints: std::collections::HashMap::new(),
+                        precompiled: None,
+                        source: None,
+                        names: crate::name::NameTable::new(),
+                        lazy_names_arc: None,
+                        work_steps: std::cell::Cell::new(0),
+                    },
+                    FuncState::new(None, false, false, false, lazy.is_arrow, lazy.is_strict),
+                )
+            });
+        compiler.names.clear_reuse();
+        compiler.lazy_names_arc = None;
         let parsed_body: Vec<Stmt>;
+        let rekeyed_params: Vec<Param>;
         let is_module;
         let preparse_flags: Option<u8>;
         let has_nested_fns: bool;
         let (params, body): (&[Param], &[Stmt]) = match &lazy.repr {
-            crate::bytecode::LazyBodyRepr::Ast { params, body } => {
+            crate::bytecode::LazyBodyRepr::Ast {
+                params,
+                body,
+                names,
+            } => {
                 is_module = false;
                 preparse_flags = None;
                 has_nested_fns = true;
+                compiler.names = (**names).clone();
                 (params.as_ref(), body.as_ref())
             }
             crate::bytecode::LazyBodyRepr::Source {
@@ -3754,6 +4433,7 @@ impl Compiler {
                 body_start_col,
                 flags,
                 inner_functions,
+                inner_names,
                 is_module: repr_is_module,
             } => {
                 is_module = *repr_is_module;
@@ -3762,13 +4442,16 @@ impl Compiler {
                 let src = source.ok_or_else(|| {
                     EcmaError::SyntaxError("Missing source text for lazy function body".into())
                 })?;
-                parsed_body = reparse_preparsed_body(
+                let names = std::mem::take(&mut compiler.names);
+                let (reparsed, mut names) = reparse_preparsed_body_with_names(
                     src,
                     *body_start,
                     *body_end,
                     *body_start_line,
                     *body_start_col,
                     inner_functions,
+                    inner_names.as_deref(),
+                    names,
                     lazy.is_strict,
                     is_module,
                     false,
@@ -3778,29 +4461,19 @@ impl Compiler {
                     true,
                     false,
                 )?;
-                (params.as_ref(), parsed_body.as_slice())
+                let params_slice = if !params.is_empty()
+                    && let Some(src_names) = inner_names.as_deref()
+                {
+                    rekeyed_params = rekey_params(params, src_names, &mut names);
+                    rekeyed_params.as_slice()
+                } else {
+                    params.as_ref()
+                };
+                compiler.names = names;
+                parsed_body = reparsed;
+                (params_slice, parsed_body.as_slice())
             }
         };
-        let (mut compiler, cached_state) = LAZY_COMPILER_CACHE
-            .with(|slot| slot.borrow_mut().take())
-            .unwrap_or_else(|| {
-                (
-                    Self {
-                        funcs: Vec::new(),
-                        finished: Vec::new(),
-                        is_module,
-                        imported_bindings: std::collections::HashMap::new(),
-                        exported_bindings: std::collections::HashMap::new(),
-                        private_scopes: Vec::new(),
-                        class_inner_names: Vec::new(),
-                        capture_hints: std::collections::HashMap::new(),
-                        precompiled: None,
-                        source: None,
-                        work_steps: std::cell::Cell::new(0),
-                    },
-                    FuncState::new(None, false, false, false, lazy.is_arrow, lazy.is_strict),
-                )
-            });
         compiler.funcs.clear();
         compiler.finished.clear();
         compiler.is_module = is_module;
@@ -3822,7 +4495,7 @@ impl Compiler {
         let param_shadows_arguments = !lazy.is_arrow
             && params
                 .iter()
-                .any(|p| pattern_binds_name(&p.pattern, "arguments"));
+                .any(|p| pattern_binds_name(&p.pattern, "arguments", &compiler.names));
         let body_may_have_eval = match preparse_flags {
             Some(flags) => (flags & crate::ast::PREPARSE_FLAG_HAS_DIRECT_EVAL) != 0,
             None => true,
@@ -3873,14 +4546,22 @@ impl Compiler {
                 if eval_has_non_simple_params {
                     let mut refs = std::collections::HashSet::new();
                     for p in params {
-                        super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut refs);
+                        super::scope::collect_pattern_bound_names_ref(
+                            &p.pattern,
+                            &compiler.names,
+                            &mut refs,
+                        );
                     }
                     state.eval_param_names = refs.into_iter().map(str::to_owned).collect();
                 }
                 state.has_param_exprs = has_param_exprs;
                 if state.has_rest
-                    && let Some(rest_name) =
-                        super::scope::rest_forward_name(params, body, body_has_eval)
+                    && let Some(rest_name) = super::scope::rest_forward_name(
+                        params,
+                        body,
+                        body_has_eval,
+                        &compiler.names,
+                    )
                 {
                     state.has_rest = false;
                     state.unescaped_arguments = true;
@@ -3929,6 +4610,7 @@ impl Compiler {
         compiler.class_inner_names.clear();
         compiler.capture_hints.clear();
         compiler.precompiled = None;
+        compiler.lazy_names_arc = None;
         if let Some(mut st) = state_opt {
             st.reset_for_lazy(&None, false, false);
             LAZY_COMPILER_CACHE.with(|slot| {
@@ -3950,15 +4632,18 @@ impl Compiler {
         body_may_use_arguments: bool,
         may_have_nested_fns: bool,
     ) -> EcmaResult<()> {
-        type ParamInit<'a> = (u16, Option<&'a Expr>, Option<&'a Pattern>, Option<&'a str>);
+        type ParamInit<'a> = (
+            u16,
+            Option<&'a Expr>,
+            Option<&'a Pattern>,
+            Option<crate::name::NameId>,
+        );
         let mut param_inits: Vec<ParamInit<'_>> = Vec::new();
         let mut has_param_inits = false;
         if self.cur()?.rest_forward_param.is_none() {
             for (i, param) in params.iter().enumerate() {
                 let (reg, destruct, inferred_name) = match &param.pattern {
-                    Pattern::Ident(name) => {
-                        (self.declare_local(name, false)?, None, Some(name.as_str()))
-                    }
+                    Pattern::Ident(id) => (self.declare_local_id(*id, false)?, None, Some(*id)),
                     pat => {
                         let r = self.declare_local(&format!("__param_{i}"), false)?;
                         (r, Some(pat), None)
@@ -3972,8 +4657,10 @@ impl Compiler {
             }
         }
         if !lazy.is_arrow && !param_shadows_arguments {
-            let params_use_args = has_param_inits && params_mention_ident(params, "arguments");
-            let body_use_args = body_may_use_arguments && stmts_mention_ident(body, "arguments");
+            let params_use_args =
+                has_param_inits && params_mention_ident(params, "arguments", &self.names);
+            let body_use_args =
+                body_may_use_arguments && stmts_mention_ident(body, "arguments", &self.names);
             if has_eval || params_use_args || body_use_args {
                 if !has_eval
                     && !params_use_args
@@ -3982,6 +4669,7 @@ impl Compiler {
                         body,
                         self.cur()?.is_strict,
                         has_eval,
+                        &self.names,
                     )
                 {
                     self.cur_mut()?.unescaped_arguments = true;
@@ -4008,7 +4696,8 @@ impl Compiler {
             }
             for (reg, default_expr, destruct_pat, inferred_name) in param_inits {
                 if let Some(default_expr) = default_expr {
-                    self.emit_default_if_undef_named(reg, default_expr, inferred_name)?;
+                    let inferred = inferred_name.map(|id| self.names.resolve(id).to_owned());
+                    self.emit_default_if_undef_named(reg, default_expr, inferred.as_deref())?;
                     self.emit_sync_local(reg)?;
                 }
                 if let Some(pat) = destruct_pat {
@@ -4024,7 +4713,7 @@ impl Compiler {
             self.cur_mut()?.body_eval_scope = lvl;
         }
 
-        let desugared_body = desugar_using_stmts(body);
+        let desugared_body = desugar_using_stmts(body, &mut self.names);
         let body_stmts: &[Stmt] = desugared_body.as_deref().unwrap_or(body);
         if !lazy.is_strict
             && !self.is_module
@@ -4046,18 +4735,25 @@ impl Compiler {
         {
             let mut param_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for p in params.iter() {
-                super::scope::collect_pattern_bound_names_ref(&p.pattern, &mut param_names);
+                super::scope::collect_pattern_bound_names_ref(
+                    &p.pattern,
+                    &self.names,
+                    &mut param_names,
+                );
             }
-            let (ptrs, names) = super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names);
+            let (ptrs, names) =
+                super::scope::collect_annex_b_hoisted_fns(body_stmts, &param_names, &self.names);
+            let name_ids: Vec<crate::name::NameId> =
+                names.into_iter().map(|n| self.names.intern(&n)).collect();
             if let Some(st) = self.funcs.last_mut() {
                 st.annex_b_fn_ptrs = ptrs;
-                st.annex_b_hoisted_names = names;
+                st.annex_b_hoisted_names = name_ids;
             }
         }
         if has_param_inits
             && !lazy.is_arrow
             && let Some(param_args_reg) = self.cur()?.arguments_reg
-            && stmts_have_hoisted_var_name(body_stmts, "arguments")
+            && stmts_have_hoisted_var_name(body_stmts, "arguments", &self.names)
         {
             let body_args_reg = self.declare_local("arguments", false)?;
             self.emit_load_local(param_args_reg)?;
@@ -4078,15 +4774,15 @@ impl Compiler {
                 .last_mut()
                 .filter(|s| !s.annex_b_hoisted_names.is_empty())
                 .map(|s| std::mem::take(&mut s.annex_b_hoisted_names));
-            if let Some(names) = annex_b_names {
-                for name in &names {
-                    if self.lookup_local_in_scope(name).is_none() {
-                        let reg = self.declare_local(name, false)?;
+            if let Some(ids) = annex_b_names {
+                for &id in &ids {
+                    if self.lookup_local_in_scope_id(id).is_none() {
+                        let reg = self.declare_local_id(id, false)?;
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: reg });
                     }
                 }
                 if let Some(st) = self.funcs.last_mut() {
-                    st.annex_b_hoisted_names = names;
+                    st.annex_b_hoisted_names = ids;
                 }
             }
         }
@@ -4260,6 +4956,12 @@ impl Compiler {
             .as_ref()
             .map(|(name, _)| (name.clone(), true));
 
+        let class_name_id = class
+            .name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .map(|n| self.names.intern(n));
+        let super_args_id = self.names.intern("\0ecmar_super_args");
         let mut ctor_decl = class
             .methods
             .iter()
@@ -4270,14 +4972,12 @@ impl Compiler {
             .unwrap_or_else(|| {
                 if class.super_class.is_some() {
                     FuncDecl {
-                        name: class.name.clone(),
+                        name: class_name_id,
                         params: std::sync::Arc::from([]),
                         body: std::sync::Arc::from([Stmt::Expr(
                             Expr::Call {
                                 callee: Link::new(Expr::Super),
-                                args: vec![CallArg::Spread(Expr::Ident(
-                                    "\0ecmar_super_args".into(),
-                                ))],
+                                args: vec![CallArg::Spread(Expr::Ident(super_args_id))],
                                 optional: false,
                                 offset: class.source_span.0,
                             },
@@ -4292,7 +4992,7 @@ impl Compiler {
                     }
                 } else {
                     FuncDecl {
-                        name: class.name.clone(),
+                        name: class_name_id,
                         params: std::sync::Arc::from([]),
                         body: std::sync::Arc::from([]),
                         is_async: false,
@@ -4305,10 +5005,10 @@ impl Compiler {
                 }
             });
         ctor_decl.source_span = class.source_span;
-        if let Some(cname) = class.name.as_deref().filter(|n| !n.is_empty()) {
-            ctor_decl.name = Some(cname.to_owned());
+        if let Some(id) = class_name_id {
+            ctor_decl.name = Some(id);
         } else if let Some(name) = inferred_name {
-            ctor_decl.name = Some(name.to_owned());
+            ctor_decl.name = Some(self.names.intern(name));
         } else {
             ctor_decl.name = None;
         }
@@ -4338,7 +5038,7 @@ impl Compiler {
                     c.emit_sync_local(kreg)?;
                     Ok(())
                 })?;
-                field.computed_key = Some(Expr::Ident(key_name));
+                field.computed_key = Some(Expr::Ident(self.names.intern(&key_name)));
             }
         }
         let has_inst_private = class.fields.iter().any(|f| !f.is_static && f.is_private)
@@ -4445,7 +5145,10 @@ impl Compiler {
             self.compile_func_value_with_super(&pm.func, pm_reg, inst_super_ctx.clone())?;
             self.emit_sync_local(pm_reg)?;
             let mut stub = pm.clone();
-            stub.func.body = std::sync::Arc::from([Stmt::Expr(Expr::Ident(pm_name), u32::MAX)]);
+            stub.func.body = std::sync::Arc::from([Stmt::Expr(
+                Expr::Ident(self.names.intern(&pm_name)),
+                u32::MAX,
+            )]);
             hoisted_inst_pm.push(stub);
         }
         let inst_private_methods: Vec<&ClassMethod> = hoisted_inst_pm.iter().collect();
@@ -4483,7 +5186,7 @@ impl Compiler {
         // Most constructors initialize the members inline and never read this function.
         if let Some(reg) = instance_init_reg.filter(|&reg| self.is_local_captured(reg)) {
             let init_fn_decl = FuncDecl {
-                name: Some("<instance_members_initializer>".into()),
+                name: Some(self.names.intern("<instance_members_initializer>")),
                 params: std::sync::Arc::from([]),
                 body: std::sync::Arc::from([]),
                 is_async: false,
@@ -4700,7 +5403,7 @@ impl Compiler {
         {
             self.with_saved_regs(|c| {
                 let init_fn_decl = FuncDecl {
-                    name: Some("<static_init>".into()),
+                    name: Some(c.names.intern("<static_init>")),
                     params: std::sync::Arc::from([]),
                     body: std::sync::Arc::from([]),
                     is_async: false,
@@ -5081,9 +5784,9 @@ impl Compiler {
         binding_offset: u32,
         result_reg: Option<u16>,
     ) -> EcmaResult<()> {
-        if let (Some(VarKind::Const), Pattern::Ident(tmp_name), Stmt::Block(stmts)) =
+        if let (Some(VarKind::Const), Pattern::Ident(tmp_id), Stmt::Block(stmts)) =
             (kind, pattern, body)
-            && tmp_name == "\0for_lhs"
+            && self.names.resolve(*tmp_id) == "\0for_lhs"
             && stmts.len() == 2
             && let Stmt::Expr(
                 Expr::Assign {
@@ -5094,7 +5797,7 @@ impl Compiler {
                 },
                 _,
             ) = &stmts[0]
-            && matches!(value.as_ref(), Expr::Ident(v) if v == "\0for_lhs")
+            && matches!(value.as_ref(), Expr::Ident(v) if self.names.resolve(*v) == "\0for_lhs")
             && let Some(assign_pat) = expr_to_assign_pattern(target)
         {
             return self.compile_for_of_with_result(
@@ -5108,25 +5811,26 @@ impl Compiler {
                 result_reg,
             );
         }
-        if let (Some(k @ (VarKind::Using | VarKind::AwaitUsing)), Pattern::Ident(name)) =
+        if let (Some(k @ (VarKind::Using | VarKind::AwaitUsing)), Pattern::Ident(id)) =
             (kind, pattern)
         {
             let tmp_name = next_using_name();
+            let tmp_id = self.names.intern(&tmp_name);
             let desugared_body = Stmt::Block(vec![
                 Stmt::VarDecl {
                     kind: k,
-                    pattern: Pattern::Ident(name.clone()),
-                    init: Some(Box::new(Expr::Ident(tmp_name.clone()))),
+                    pattern: Pattern::Ident(*id),
+                    init: Some(Box::new(Expr::Ident(tmp_id))),
                     init_offset: u32::MAX,
                 },
                 body.clone(),
             ]);
             self.push_scope()?;
-            let tdz_reg = self.declare_local(name, true)?;
+            let tdz_reg = self.declare_local_id(*id, true)?;
             self.set_local_tdz(tdz_reg, true);
             let res = self.compile_for_of_with_result(
                 Some(VarKind::Const),
-                &Pattern::Ident(tmp_name),
+                &Pattern::Ident(tmp_id),
                 iterable,
                 &desugared_body,
                 is_await,
@@ -5146,18 +5850,18 @@ impl Compiler {
             kind,
             Some(VarKind::Let | VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
         );
-        let item_reg = if let (Some(k), Pattern::Ident(name)) = (kind, pattern) {
+        let item_reg = if let (Some(k), Pattern::Ident(id)) = (kind, pattern) {
             if !self.cur()?.is_script || k != VarKind::Var {
                 if k == VarKind::Var {
                     let frame_idx = self.funcs.len().saturating_sub(1);
-                    if let Some((r, _)) = self.resolve_local_at(frame_idx, name) {
+                    if let Some((r, _)) = self.resolve_local_at_id(frame_idx, *id) {
                         Some(r)
                     } else {
-                        Some(self.declare_local(name, false)?)
+                        Some(self.declare_local_id(*id, false)?)
                     }
                 } else {
-                    Some(self.declare_local(
-                        name,
+                    Some(self.declare_local_id(
+                        *id,
                         matches!(k, VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
                     )?)
                 }
@@ -5174,10 +5878,11 @@ impl Compiler {
                 tdz_regs.push(r);
             } else {
                 let mut names = std::collections::HashSet::new();
-                super::scope::collect_pattern_bound_names_ref(pattern, &mut names);
+                super::scope::collect_pattern_bound_names_ref(pattern, &self.names, &mut names);
+                let names: Vec<String> = names.into_iter().map(str::to_owned).collect();
                 for name in names {
                     let r = self.declare_local(
-                        name,
+                        &name,
                         matches!(
                             kind,
                             Some(VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
@@ -5456,9 +6161,9 @@ impl Compiler {
         );
         let mut tdz_regs: Vec<u16> = Vec::new();
         if is_lexical {
-            if let Pattern::Ident(name) = pattern {
-                let r = self.declare_local(
-                    name,
+            if let Pattern::Ident(id) = pattern {
+                let r = self.declare_local_id(
+                    *id,
                     matches!(
                         kind,
                         Some(VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
@@ -5468,10 +6173,11 @@ impl Compiler {
                 tdz_regs.push(r);
             } else {
                 let mut names = std::collections::HashSet::new();
-                super::scope::collect_pattern_bound_names_ref(pattern, &mut names);
+                super::scope::collect_pattern_bound_names_ref(pattern, &self.names, &mut names);
+                let names: Vec<String> = names.into_iter().map(str::to_owned).collect();
                 for name in names {
                     let r = self.declare_local(
-                        name,
+                        &name,
                         matches!(
                             kind,
                             Some(VarKind::Const | VarKind::Using | VarKind::AwaitUsing)
@@ -5509,7 +6215,7 @@ impl Compiler {
 
     fn compile_array_iter_loop(
         &mut self,
-        labels: Vec<String>,
+        labels: Vec<crate::name::NameId>,
         kind: Option<VarKind>,
         pattern: &Pattern,
         (obj_reg, arr_reg, snap_reg): (u16, u16, u16),
@@ -5531,20 +6237,20 @@ impl Compiler {
             ic_idx: len_ic,
         });
 
-        let item_reg = if let (Some(k), Pattern::Ident(name)) = (kind, pattern) {
+        let item_reg = if let (Some(k), Pattern::Ident(id)) = (kind, pattern) {
             if !self.cur()?.is_script || k != VarKind::Var {
                 if k == VarKind::Var {
                     let frame_idx = self.funcs.len().saturating_sub(1);
-                    if let Some((r, _)) = self.resolve_local_at(frame_idx, name) {
+                    if let Some((r, _)) = self.resolve_local_at_id(frame_idx, *id) {
                         Some(r)
                     } else {
-                        Some(self.declare_local(name, false)?)
+                        Some(self.declare_local_id(*id, false)?)
                     }
-                } else if let Some((r, _)) = self.lookup_local_in_scope(name) {
+                } else if let Some((r, _)) = self.lookup_local_in_scope_id(*id) {
                     Some(r)
                 } else {
-                    Some(self.declare_local(
-                        name,
+                    Some(self.declare_local_id(
+                        *id,
                         matches!(k, VarKind::Const | VarKind::Using | VarKind::AwaitUsing),
                     )?)
                 }

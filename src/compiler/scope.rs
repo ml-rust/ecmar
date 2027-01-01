@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::cell::Cell;
 
 use crate::fxhash::{FxHashMap, FxHashSet, fx_map_with_capacity};
+use crate::name::{NameId, NameTable};
 
 /// Number of locals in a single scope above which a hash map replaces linear lookup.
 const SCOPE_MAP_THRESHOLD: usize = 8;
@@ -80,7 +81,7 @@ use crate::ic::IcSlot;
 /// Tracks a local binding inside the current function frame.
 #[derive(Debug, Clone)]
 pub(super) struct Local {
-    pub(super) name: String,
+    pub(super) name: NameId,
     pub(super) depth: u32,
     pub(super) reg: u16,
     pub(super) is_const: bool,
@@ -119,7 +120,7 @@ pub(super) struct ScopeFrame {
     /// Highest `reg + 1` among locals visible at or below this scope.
     pub(super) local_watermark: u16,
     /// Per-scope name-to-local-index map, allocated once the scope exceeds [`SCOPE_MAP_THRESHOLD`] locals.
-    pub(super) local_map: Option<FxHashMap<String, usize>>,
+    pub(super) local_map: Option<FxHashMap<NameId, usize>>,
 }
 
 /// Capture decisions one compile pass of a function follows.
@@ -208,7 +209,7 @@ fn is_internal_binding(name: &str) -> bool {
 /// Active loop or switch patch lists for `break` and `continue`.
 #[derive(Debug, Clone)]
 pub(super) struct LoopCtx {
-    pub(super) labels: Vec<String>,
+    pub(super) labels: Vec<NameId>,
     pub(super) is_switch: bool,
     pub(super) break_jumps: Vec<usize>,
     pub(super) continue_jumps: Vec<usize>,
@@ -290,7 +291,7 @@ pub(super) struct FuncState {
     pub(super) max_reg: u16,
     pub(super) loops: Vec<LoopCtx>,
     pub(super) try_stack: Vec<TryCtx>,
-    pub(super) pending_labels: Vec<String>,
+    pub(super) pending_labels: Vec<NameId>,
     /// Active superclass binding `(binding_name, is_static)` for `super` expressions.
     pub(super) super_ctx: Option<(String, bool)>,
     /// True while compiling a derived class constructor body.
@@ -318,7 +319,7 @@ pub(super) struct FuncState {
     eval_env_key: Option<(u32, usize, u32)>,
     /// Entry frame of sloppy direct `eval`: captured names that `var` and `function`
     /// declarations refer to.
-    pub(super) eval_var_names: HashSet<String>,
+    pub(super) eval_var_names: FxHashSet<NameId>,
     /// Entry frame of sloppy direct `eval`: names that `var` declarations of nested
     /// evaluated code must not repeat either.
     eval_conflict_names: Vec<String>,
@@ -326,18 +327,18 @@ pub(super) struct FuncState {
     /// emitted immediately after `super(...)` returns.
     pub(super) pending_instance_inits: Option<(Vec<ClassField>, Vec<ClassMethod>)>,
     /// Top-level lexical names still in TDZ while compiling a script body.
-    pub(super) script_tdz: HashSet<String>,
+    pub(super) script_tdz: FxHashSet<NameId>,
     /// Frame-0 boolean registers tracking whether each top-level script lexical binding
     /// has been initialized (`false` while in TDZ, `true` after declaration executes).
-    pub(super) script_tdz_flags: HashMap<String, u16>,
+    pub(super) script_tdz_flags: FxHashMap<NameId, u16>,
     /// Top-level script-declared bindings (`var`, `function`, `let`, `const`, `class`)
     /// that cannot be deleted by `delete ident`.
-    pub(super) script_non_deletable: HashSet<String>,
+    pub(super) script_non_deletable: FxHashSet<NameId>,
     /// Pointers (`*const FuncDecl as usize`) to block-level `FunctionDeclaration` AST nodes
     /// eligible for Annex B.3.3 hoisting in this sloppy-mode frame.
     pub(super) annex_b_fn_ptrs: HashSet<usize>,
     /// Unique function names eligible for Annex B.3.3 hoisting in this sloppy-mode frame.
-    pub(super) annex_b_hoisted_names: Vec<String>,
+    pub(super) annex_b_hoisted_names: Vec<NameId>,
     /// Iterator registers of the enclosing `for await` loops.
     pub(super) for_await_iters: Vec<u16>,
 }
@@ -413,12 +414,12 @@ impl FuncState {
             eval_param_names: Vec::new(),
             eval_envs: Vec::new(),
             eval_env_key: None,
-            eval_var_names: HashSet::new(),
+            eval_var_names: FxHashSet::default(),
             eval_conflict_names: Vec::new(),
             pending_instance_inits: None,
-            script_tdz: HashSet::new(),
-            script_tdz_flags: HashMap::new(),
-            script_non_deletable: HashSet::new(),
+            script_tdz: FxHashSet::default(),
+            script_tdz_flags: FxHashMap::default(),
+            script_non_deletable: FxHashSet::default(),
             annex_b_fn_ptrs: HashSet::new(),
             annex_b_hoisted_names: Vec::new(),
             for_await_iters: Vec::new(),
@@ -498,7 +499,7 @@ impl FuncState {
     ///
     /// The declared name is then a script global, unless it is a `var` or `function`
     /// declaration of a name in `eval_var_names`.
-    fn hide_redeclared_captures(&mut self) {
+    fn hide_redeclared_captures(&mut self, names: &NameTable) {
         let Self {
             prebound,
             script_non_deletable,
@@ -510,16 +511,18 @@ impl FuncState {
             ..
         } = self;
         prebound.retain(|c| {
-            if script_tdz.contains(&c.name) {
+            let Some(id) = names.lookup(&c.name) else {
+                return true;
+            };
+            if script_tdz.contains(&id) {
                 return false;
             }
             if eval_scope.is_some() && !*is_strict {
                 // The declarations are in an object scope instead.
                 return true;
             }
-            eval_var_names.contains(&c.name)
-                || !(script_non_deletable.contains(&c.name)
-                    || annex_b_hoisted_names.contains(&c.name))
+            eval_var_names.contains(&id)
+                || !(script_non_deletable.contains(&id) || annex_b_hoisted_names.contains(&id))
         });
     }
 
@@ -535,13 +538,16 @@ impl FuncState {
     }
 
     /// Returns the number of object scopes outside the scope of `local`.
-    fn local_with_level(&self, local: &Local) -> u32 {
+    fn local_with_level(&self, local: &Local, names: &NameTable) -> u32 {
         // When the parameter list contains expressions, parameters live outside the
         // body's `EvalVars` scope (but inside any parameter-list `EvalVars` scope), so
         // only body `eval` declarations shadow them.
         if local.depth == 0 {
             if self.has_param_exprs
-                && self.eval_param_names.contains(&local.name)
+                && self
+                    .eval_param_names
+                    .iter()
+                    .any(|p| p == names.resolve(local.name))
                 && let Some(lvl) = self.body_eval_scope
                 && local.with_level as usize <= lvl
             {
@@ -928,6 +934,10 @@ pub struct Compiler {
     pub(super) precompiled: Option<(usize, u16)>,
     /// Source text for re-parsing non-deferrable preparsed function bodies.
     pub(super) source: Option<std::sync::Arc<str>>,
+    /// Contiguous UTF-8 arena interner backing all `NameId`s in this compilation.
+    pub(crate) names: NameTable,
+    /// Cached `Arc<NameTable>` snapshot shared across lazy stubs created at the same table length.
+    pub(super) lazy_names_arc: Option<(usize, Arc<NameTable>)>,
     /// Deterministic compilation work-step counter for scaling tests.
     pub(super) work_steps: Cell<usize>,
 }
@@ -1062,6 +1072,8 @@ impl Compiler {
             capture_hints: HashMap::new(),
             precompiled: None,
             source,
+            names: program.names.clone(),
+            lazy_names_arc: None,
             work_steps: Cell::new(0),
         };
         let mut plan = CapturePlan::default();
@@ -1116,6 +1128,78 @@ impl Compiler {
     }
 
     #[inline]
+    pub(super) fn add_string_const_id(&mut self, id: NameId) -> EcmaResult<u16> {
+        let s = self.names.resolve(id);
+        let state = self
+            .funcs
+            .last_mut()
+            .ok_or_else(|| EcmaError::SyntaxError("Compiler frame stack empty".into()))?;
+        state.add_string_const(s)
+    }
+
+    /// Returns a shared `Arc<NameTable>` snapshot matching the current table length.
+    #[inline]
+    pub(super) fn lazy_names_arc(&mut self) -> Arc<NameTable> {
+        let cur_len = self.names.len();
+        if let Some((len, arc)) = &self.lazy_names_arc
+            && *len == cur_len
+        {
+            return Arc::clone(arc);
+        }
+        let arc = Arc::new(self.names.clone());
+        self.lazy_names_arc = Some((cur_len, Arc::clone(&arc)));
+        arc
+    }
+
+    /// Zero-allocation fast path for reading an identifier by `NameId`.
+    #[inline]
+    pub(super) fn emit_read_ident_id(&mut self, id: NameId, dst: u16) -> EcmaResult<()> {
+        let frame_idx = self.funcs.len().saturating_sub(1);
+        if self
+            .funcs
+            .get(frame_idx)
+            .is_some_and(|s| s.with_depth() == 0)
+            && let Some((reg, _)) = self.resolve_local_at_id(frame_idx, id)
+            && !self.is_local_tdz(frame_idx, reg)
+            && !self.is_local_runtime_tdz(frame_idx, reg)
+        {
+            if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+                self.cur_mut()?.emit(OpCode::LoadCtx { dst, depth, slot });
+            } else if reg != dst {
+                self.cur_mut()?.emit(OpCode::Move { dst, src: reg });
+            }
+            return Ok(());
+        }
+        let name = self.names.resolve(id).to_owned();
+        self.emit_read_ident(&name, dst)
+    }
+
+    /// Zero-allocation fast path for assigning an identifier by `NameId`.
+    #[inline]
+    pub(super) fn emit_write_ident_id(&mut self, id: NameId, src: u16) -> EcmaResult<()> {
+        let frame_idx = self.funcs.len().saturating_sub(1);
+        if self
+            .funcs
+            .get(frame_idx)
+            .is_some_and(|s| s.with_depth() == 0)
+            && let Some((reg, is_const)) = self.resolve_local_at_id(frame_idx, id)
+            && !is_const
+            && !self.is_local_tdz(frame_idx, reg)
+            && !self.is_local_runtime_tdz(frame_idx, reg)
+            && !(frame_idx == 0 && self.is_module)
+        {
+            if let Some((depth, slot)) = self.local_ctx_loc(reg) {
+                self.cur_mut()?.emit(OpCode::StoreCtx { depth, slot, src });
+            } else if reg != src {
+                self.cur_mut()?.emit(OpCode::Move { dst: reg, src });
+            }
+            return Ok(());
+        }
+        let name = self.names.resolve(id).to_owned();
+        self.emit_assign_ident(&name, src)
+    }
+
+    #[inline]
     pub(super) fn bump_steps(&self, n: usize) {
         self.work_steps.set(self.work_steps.get().saturating_add(n));
     }
@@ -1136,7 +1220,7 @@ impl Compiler {
             .emit(OpCode::LoadUndef { dst: result_reg });
 
         let desugared_module = if program.is_module {
-            super::stmt::desugar_using_stmts(&program.body)
+            super::stmt::desugar_using_stmts(&program.body, &mut compiler.names)
         } else {
             None
         };
@@ -1156,19 +1240,27 @@ impl Compiler {
                     .filter(|_| is_eval)
                     .map(|s| s.eval_conflict_names.iter().map(String::as_str).collect())
                     .unwrap_or_default();
-                let (ptrs, names) = collect_annex_b_hoisted_fns(prog_body, &blocked);
+                let (ptrs, names) =
+                    collect_annex_b_hoisted_fns(prog_body, &blocked, &compiler.names);
+                let name_ids: Vec<NameId> = names
+                    .into_iter()
+                    .map(|n| compiler.names.intern(&n))
+                    .collect();
                 if let Some(state) = compiler.funcs.last_mut() {
                     if !is_eval {
-                        state.script_non_deletable.extend(names.iter().cloned());
+                        state.script_non_deletable.extend(name_ids.iter().copied());
                     }
                     state.annex_b_fn_ptrs = ptrs;
-                    state.annex_b_hoisted_names = names;
+                    state.annex_b_hoisted_names = name_ids;
                 }
             }
-            if is_eval && let Some(state) = compiler.funcs.last_mut() {
-                state.hide_redeclared_captures();
-                if state.declares_in_eval_scope() {
-                    compiler.emit_create_eval_vars()?;
+            if is_eval {
+                let names_ref = &compiler.names;
+                if let Some(state) = compiler.funcs.last_mut() {
+                    state.hide_redeclared_captures(names_ref);
+                    if state.declares_in_eval_scope() {
+                        compiler.emit_create_eval_vars()?;
+                    }
                 }
             }
         }
@@ -1193,12 +1285,13 @@ impl Compiler {
                 .last()
                 .map(|s| s.annex_b_hoisted_names.clone())
                 .unwrap_or_default();
-            for name in annex_b_names {
+            for name_id in annex_b_names {
                 if compiler.cur()?.declares_in_eval_scope()
-                    || compiler.cur()?.eval_var_names.contains(&name)
+                    || compiler.cur()?.eval_var_names.contains(&name_id)
                 {
                     continue;
                 }
+                let name = compiler.names.resolve(name_id).to_owned();
                 compiler.with_saved_regs(|c| {
                     let name_idx = c.cur_mut()?.add_string_const(&name)?;
                     let name_str_reg = c.alloc_temp()?;
@@ -1292,7 +1385,7 @@ impl Compiler {
                 self.compile_switch_with_result(&sw.discr, &sw.cases, Some(result_reg))
             }
             Stmt::Labeled { label, body } => {
-                self.compile_labeled_with_result(label, body, Some(result_reg))
+                self.compile_labeled_with_result(*label, body, Some(result_reg))
             }
             Stmt::While { cond, body } => {
                 self.compile_while_with_result(cond, body, Some(result_reg))
@@ -1329,7 +1422,7 @@ impl Compiler {
                 self.compile_with_with_result(object, body, Some(result_reg))
             }
             Stmt::Block(stmts) => {
-                if let Some(desugared) = super::stmt::desugar_using_stmts(stmts) {
+                if let Some(desugared) = super::stmt::desugar_using_stmts(stmts, &mut self.names) {
                     if !stmts.iter().all(stmt_has_empty_completion) {
                         self.cur_mut()?.emit(OpCode::LoadUndef { dst: result_reg });
                     }
@@ -1381,7 +1474,7 @@ impl Compiler {
                 .find_local_pos(idx, name)
                 .and_then(|pos| state.locals.get(pos))
             {
-                return state.local_with_level(local);
+                return state.local_with_level(local, &self.names);
             }
         }
         self.funcs
@@ -1462,7 +1555,13 @@ impl Compiler {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn declare_local(&mut self, name: &str, is_const: bool) -> EcmaResult<u16> {
+        let id = self.names.intern(name);
+        self.declare_local_id(id, is_const)
+    }
+
+    pub(super) fn declare_local_id(&mut self, id: NameId, is_const: bool) -> EcmaResult<u16> {
         let state = self.cur_mut()?;
         let reg = state.alloc_reg()?;
         let depth = state.scope_depth;
@@ -1494,7 +1593,7 @@ impl Compiler {
         let prev_for_reg = state.reg_to_local[reg_idx];
         state.reg_to_local[reg_idx] = pos as u32;
         state.locals.push(Local {
-            name: name.to_owned(),
+            name: id,
             depth,
             reg,
             is_const,
@@ -1515,13 +1614,13 @@ impl Compiler {
                 scope.local_watermark = wm;
             }
             if let Some(map) = &mut scope.local_map {
-                map.insert(name.to_owned(), pos);
+                map.insert(id, pos);
             } else {
                 let count = pos + 1 - scope.local_start;
                 if count > SCOPE_MAP_THRESHOLD {
                     let mut map = fx_map_with_capacity(count + 4);
                     for (i, local) in state.locals.iter().enumerate().skip(scope.local_start) {
-                        map.insert(local.name.clone(), i);
+                        map.insert(local.name, i);
                         steps += 1;
                     }
                     scope.local_map = Some(map);
@@ -1715,8 +1814,12 @@ impl Compiler {
     ///
     /// In sloppy direct `eval` the name may belong to the calling function.
     pub(super) fn emit_set_script_var(&mut self, name: &str, src: u16) -> EcmaResult<()> {
-        if self.cur()?.eval_var_names.contains(name)
-            && let Some(b) = self.resolve_outer_binding(self.funcs.len() - 1, name)
+        let id = self.names.lookup(name);
+        if id.is_some_and(|id| {
+            self.funcs
+                .last()
+                .is_some_and(|s| s.eval_var_names.contains(&id))
+        }) && let Some(b) = self.resolve_outer_binding(self.funcs.len() - 1, name)
         {
             return self.emit_store_ctx_ref(b, src, name);
         }
@@ -1732,7 +1835,12 @@ impl Compiler {
     ///
     /// Unlike the initializer of a `var`, it always writes to the variable scope.
     pub(super) fn emit_set_script_func(&mut self, name: &str, src: u16) -> EcmaResult<()> {
-        if !self.cur()?.declares_in_eval_scope() || self.cur()?.eval_var_names.contains(name) {
+        let in_eval_vars = self.names.lookup(name).is_some_and(|id| {
+            self.funcs
+                .last()
+                .is_some_and(|s| s.eval_var_names.contains(&id))
+        });
+        if !self.cur()?.declares_in_eval_scope() || in_eval_vars {
             return self.emit_set_script_var(name, src);
         }
         self.with_saved_regs(|c| {
@@ -1795,8 +1903,8 @@ impl Compiler {
             .script_non_deletable
             .iter()
             .chain(&state.annex_b_hoisted_names)
-            .filter(|n| !state.eval_var_names.contains(*n))
-            .cloned()
+            .filter(|id| !state.eval_var_names.contains(*id))
+            .map(|&id| self.names.resolve(id).to_owned())
             .collect();
         if names.is_empty() {
             return Ok(());
@@ -1892,9 +2000,14 @@ impl Compiler {
         state.eval_allow_super_property = env.super_ctx.is_some();
         state.prebound = env.captures.clone();
         if !state.is_strict {
-            state.eval_var_names = env.var_names.iter().cloned().collect();
-            state.eval_conflict_names = env.conflict_names.clone();
+            let var_ids: FxHashSet<NameId> =
+                env.var_names.iter().map(|n| self.names.intern(n)).collect();
+            if let Some(state) = self.funcs.last_mut() {
+                state.eval_var_names = var_ids;
+                state.eval_conflict_names = env.conflict_names.clone();
+            }
         }
+        let state = self.cur_mut()?;
         if let Some(slots) = env.derived_this {
             state.uses_derived_this_box = true;
             state.eval_allow_super_call = true;
@@ -2098,13 +2211,15 @@ impl Compiler {
                 conflict_names.extend_from_slice(&caller.eval_param_names);
             }
         }
+        let names = &self.names;
         for (frame_idx, state) in self.funcs.iter_mut().enumerate().rev() {
             for pos in (0..state.locals.len()).rev() {
                 steps += 1;
                 let local = &state.locals[pos];
+                let local_name = names.resolve(local.name);
                 let is_param = frame_idx == caller_idx
                     && local.depth == 0
-                    && state.eval_param_names.contains(&local.name)
+                    && state.eval_param_names.iter().any(|p| p == local_name)
                     && (state.in_params
                         || state
                             .eval_scope
@@ -2114,14 +2229,14 @@ impl Compiler {
                 if frame_idx == caller_idx
                     && !(state.is_script && local.depth == 0)
                     && !is_param
-                    && (local.lexical || (state.in_params && local.name == "arguments"))
+                    && (local.lexical || (state.in_params && local.name == NameId::ARGUMENTS))
                 {
-                    conflict_names.push(local.name.clone());
+                    conflict_names.push(local_name.to_owned());
                 }
                 // Top-level script bindings are globals.
                 if (state.is_script && local.depth == 0)
-                    || is_internal_binding(&local.name)
-                    || !seen.insert(local.name.clone())
+                    || is_internal_binding(local_name)
+                    || !seen.insert(local_name.to_owned())
                 {
                     continue;
                 }
@@ -2137,21 +2252,21 @@ impl Compiler {
                         && !local.lexical
                         && !local.is_const
                     {
-                        var_names.push(local.name.clone());
+                        var_names.push(local_name.to_owned());
                     }
                 }
                 if local.ctx_slot.is_none() {
                     state.discovered_captures.insert(local.decl_id);
                 }
                 captures.push(LazyCapture {
-                    name: local.name.clone(),
+                    name: local_name.to_owned(),
                     depth: ctx_depth(depth + state.ctx_scopes_above(local.depth))?,
                     // Without a slot this pass is discarded, so the location does not matter.
                     slot: local.ctx_slot.unwrap_or(0),
                     is_const: local.is_const,
                     tdz: local.lexical,
                     strict_only_const: local.is_strict_only_const,
-                    with_level: state.local_with_level(local),
+                    with_level: state.local_with_level(local, names),
                 });
             }
             depth += state.active_ctx_count();
@@ -2162,7 +2277,11 @@ impl Compiler {
                 if !seen.insert(cap.name.clone()) {
                     continue;
                 }
-                if caller_idx == 0 && root.eval_var_names.contains(&cap.name) {
+                if caller_idx == 0
+                    && names
+                        .lookup(&cap.name)
+                        .is_some_and(|id| root.eval_var_names.contains(&id))
+                {
                     var_names.push(cap.name.clone());
                 }
                 captures.push(LazyCapture {
@@ -2415,16 +2534,29 @@ impl Compiler {
             .is_some_and(|l| l.is_tdz)
     }
 
+    #[inline]
     pub(super) fn is_script_tdz(&self, name: &str) -> bool {
-        self.funcs
-            .last()
-            .is_some_and(|state| state.is_script && state.script_tdz.contains(name))
+        let Some(id) = self.names.lookup(name) else {
+            return false;
+        };
+        self.is_script_tdz_id(id)
     }
 
+    #[inline]
+    pub(super) fn is_script_tdz_id(&self, id: NameId) -> bool {
+        self.funcs
+            .last()
+            .is_some_and(|state| state.is_script && state.script_tdz.contains(&id))
+    }
+
+    #[inline]
     pub(super) fn is_script_non_deletable(&self, name: &str) -> bool {
+        let Some(id) = self.names.lookup(name) else {
+            return false;
+        };
         self.funcs
             .first()
-            .is_some_and(|state| state.is_script && state.script_non_deletable.contains(name))
+            .is_some_and(|state| state.is_script && state.script_non_deletable.contains(&id))
     }
 
     pub(super) fn predeclare_script_non_deletable(&mut self, stmts: &[Stmt]) {
@@ -2447,17 +2579,18 @@ impl Compiler {
                 }
             }
             Stmt::Function(f) if top_level => {
-                if let Some(name) = f.name.as_deref().filter(|n| !n.is_empty())
+                if let Some(id) = f.name.filter(|&id| id != NameId::EMPTY)
                     && let Some(state) = self.funcs.last_mut()
                 {
-                    state.script_non_deletable.insert(name.to_owned());
+                    state.script_non_deletable.insert(id);
                 }
             }
             Stmt::Class(c) if top_level => {
-                if let Some(name) = c.name.as_deref().filter(|n| !n.is_empty())
-                    && let Some(state) = self.funcs.last_mut()
-                {
-                    state.script_non_deletable.insert(name.to_owned());
+                if let Some(name) = c.name.as_deref().filter(|n| !n.is_empty()) {
+                    let id = self.names.intern(name);
+                    if let Some(state) = self.funcs.last_mut() {
+                        state.script_non_deletable.insert(id);
+                    }
                 }
             }
             Stmt::Block(body) => {
@@ -2529,9 +2662,9 @@ impl Compiler {
 
     fn add_pattern_to_script_non_deletable(&mut self, pattern: &crate::ast::Pattern) {
         match pattern {
-            crate::ast::Pattern::Ident(name) => {
+            crate::ast::Pattern::Ident(id) => {
                 if let Some(state) = self.funcs.last_mut() {
-                    state.script_non_deletable.insert(name.clone());
+                    state.script_non_deletable.insert(*id);
                 }
             }
             crate::ast::Pattern::Array(elems) => {
@@ -2547,9 +2680,9 @@ impl Compiler {
                         crate::ast::ObjectPatProp::Key { pattern, .. } => {
                             self.add_pattern_to_script_non_deletable(pattern);
                         }
-                        crate::ast::ObjectPatProp::Rest(name) => {
+                        crate::ast::ObjectPatProp::Rest(id) => {
                             if let Some(state) = self.funcs.last_mut() {
-                                state.script_non_deletable.insert(name.clone());
+                                state.script_non_deletable.insert(*id);
                             }
                         }
                     }
@@ -2559,29 +2692,36 @@ impl Compiler {
     }
 
     pub(super) fn init_script_tdz_flags(&mut self) -> EcmaResult<()> {
-        let names: Vec<String> = match self.funcs.last() {
+        let ids: Vec<NameId> = match self.funcs.last() {
             Some(state) if state.is_script && !state.script_tdz.is_empty() => {
-                state.script_tdz.iter().cloned().collect()
+                state.script_tdz.iter().copied().collect()
             }
             _ => return Ok(()),
         };
-        for name in names {
-            let flag_reg = self.declare_local(&script_tdz_flag_name(&name), false)?;
+        for id in ids {
+            let flag_name = script_tdz_flag_name(self.names.resolve(id));
+            let flag_reg = self.declare_local(&flag_name, false)?;
             let state = self.cur_mut()?;
             state.emit(OpCode::LoadBool {
                 dst: flag_reg,
                 val: false,
             });
-            state.script_tdz_flags.insert(name, flag_reg);
+            state.script_tdz_flags.insert(id, flag_reg);
         }
         Ok(())
     }
 
     pub(super) fn clear_script_tdz(&mut self, name: &str) {
+        if let Some(id) = self.names.lookup(name) {
+            self.clear_script_tdz_id(id);
+        }
+    }
+
+    pub(super) fn clear_script_tdz_id(&mut self, id: NameId) {
         let flag_reg = if let Some(state) = self.funcs.last_mut() {
-            state.script_tdz.remove(name);
+            state.script_tdz.remove(&id);
             if state.is_script
-                && let Some(&flag_reg) = state.script_tdz_flags.get(name)
+                && let Some(&flag_reg) = state.script_tdz_flags.get(&id)
             {
                 state.emit(OpCode::LoadBool {
                     dst: flag_reg,
@@ -2611,17 +2751,20 @@ impl Compiler {
             return cur.prebound.iter().any(|c| c.name == tdz_name)
                 && self.resolve_local_at(0, name).is_none();
         }
+        let Some(id) = self.names.lookup(name) else {
+            return false;
+        };
         let Some(root) = self.funcs.first() else {
             return false;
         };
         if !root.is_script
-            || !root.script_tdz.contains(name)
-            || !root.script_tdz_flags.contains_key(name)
+            || !root.script_tdz.contains(&id)
+            || !root.script_tdz_flags.contains_key(&id)
         {
             return false;
         }
         for idx in 0..self.funcs.len() {
-            if self.resolve_local_at(idx, name).is_some() {
+            if self.resolve_local_at_id(idx, id).is_some() {
                 return false;
             }
         }
@@ -2641,7 +2784,8 @@ impl Compiler {
             }
             return self.resolve_outer_binding(0, &tdz_name);
         }
-        self.funcs.first()?.script_tdz_flags.get(name)?;
+        let id = self.names.lookup(name)?;
+        self.funcs.first()?.script_tdz_flags.get(&id)?;
         let frame_idx = self.funcs.len() - 1;
         self.resolve_outer_binding(frame_idx, &script_tdz_flag_name(name))
     }
@@ -2664,10 +2808,11 @@ impl Compiler {
                     self.predeclare_script_tdz(decls);
                 }
                 Stmt::Class(class) => {
-                    if let Some(name) = class.name.as_deref().filter(|n| !n.is_empty())
-                        && let Some(state) = self.funcs.last_mut()
-                    {
-                        state.script_tdz.insert(name.to_owned());
+                    if let Some(name) = class.name.as_deref().filter(|n| !n.is_empty()) {
+                        let id = self.names.intern(name);
+                        if let Some(state) = self.funcs.last_mut() {
+                            state.script_tdz.insert(id);
+                        }
                     }
                 }
                 Stmt::Export(exp) => {
@@ -2682,9 +2827,9 @@ impl Compiler {
 
     fn add_pattern_to_script_tdz(&mut self, pattern: &crate::ast::Pattern) {
         match pattern {
-            crate::ast::Pattern::Ident(name) => {
+            crate::ast::Pattern::Ident(id) => {
                 if let Some(state) = self.funcs.last_mut() {
-                    state.script_tdz.insert(name.clone());
+                    state.script_tdz.insert(*id);
                 }
             }
             crate::ast::Pattern::Array(elems) => {
@@ -2700,9 +2845,9 @@ impl Compiler {
                         crate::ast::ObjectPatProp::Key { pattern, .. } => {
                             self.add_pattern_to_script_tdz(pattern);
                         }
-                        crate::ast::ObjectPatProp::Rest(name) => {
+                        crate::ast::ObjectPatProp::Rest(id) => {
                             if let Some(state) = self.funcs.last_mut() {
-                                state.script_tdz.insert(name.clone());
+                                state.script_tdz.insert(*id);
                             }
                         }
                     }
@@ -2713,10 +2858,10 @@ impl Compiler {
 
     pub(super) fn clear_pattern_tdz(&mut self, pattern: &crate::ast::Pattern) {
         match pattern {
-            crate::ast::Pattern::Ident(name) => {
+            crate::ast::Pattern::Ident(id) => {
                 if self.funcs.last().is_some_and(|s| s.is_script) {
-                    self.clear_script_tdz(name);
-                } else if let Some((reg, _)) = self.lookup_local_in_scope(name) {
+                    self.clear_script_tdz_id(*id);
+                } else if let Some((reg, _)) = self.lookup_local_in_scope_id(*id) {
                     self.set_local_tdz(reg, false);
                 }
             }
@@ -2733,10 +2878,10 @@ impl Compiler {
                         crate::ast::ObjectPatProp::Key { pattern, .. } => {
                             self.clear_pattern_tdz(pattern);
                         }
-                        crate::ast::ObjectPatProp::Rest(name) => {
+                        crate::ast::ObjectPatProp::Rest(id) => {
                             if self.funcs.last().is_some_and(|s| s.is_script) {
-                                self.clear_script_tdz(name);
-                            } else if let Some((reg, _)) = self.lookup_local_in_scope(name) {
+                                self.clear_script_tdz_id(*id);
+                            } else if let Some((reg, _)) = self.lookup_local_in_scope_id(*id) {
                                 self.set_local_tdz(reg, false);
                             }
                         }
@@ -2862,7 +3007,13 @@ impl Compiler {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn lookup_local_in_scope(&self, name: &str) -> Option<(u16, bool)> {
+        let id = self.names.lookup(name)?;
+        self.lookup_local_in_scope_id(id)
+    }
+
+    pub(super) fn lookup_local_in_scope_id(&self, id: NameId) -> Option<(u16, bool)> {
         let state = self.funcs.last()?;
         let depth = state.scope_depth;
         if state.is_script && depth == 0 {
@@ -2871,25 +3022,31 @@ impl Compiler {
         let scope = state.scopes.last()?;
         if let Some(map) = &scope.local_map {
             self.bump_steps(1);
-            let &pos = map.get(name)?;
+            let &pos = map.get(&id)?;
             let local = state.locals.get(pos)?;
             return Some((local.reg, local.is_const));
         }
         for local in state.locals.get(scope.local_start..)?.iter().rev() {
             self.bump_steps(1);
-            if local.name == name {
+            if local.name == id {
                 return Some((local.reg, local.is_const));
             }
         }
         None
     }
 
+    #[inline]
     pub(super) fn lookup_local_in_root_scope(&self, name: &str) -> Option<u16> {
+        let id = self.names.lookup(name)?;
+        self.lookup_local_in_root_scope_id(id)
+    }
+
+    pub(super) fn lookup_local_in_root_scope_id(&self, id: NameId) -> Option<u16> {
         let state = self.funcs.last()?;
         let scope = state.scopes.first()?;
         if let Some(map) = &scope.local_map {
             self.bump_steps(1);
-            let &pos = map.get(name)?;
+            let &pos = map.get(&id)?;
             return state.locals.get(pos).map(|l| l.reg);
         }
         let end = state
@@ -2898,7 +3055,7 @@ impl Compiler {
             .map_or(state.locals.len(), |s| s.local_start);
         for local in state.locals.get(..end)?.iter() {
             self.bump_steps(1);
-            if local.name == name {
+            if local.name == id {
                 return Some(local.reg);
             }
         }
@@ -2906,6 +3063,9 @@ impl Compiler {
     }
 
     pub(super) fn is_local_at_depth_zero(&self, frame_idx: usize, name: &str) -> bool {
+        let Some(id) = self.names.lookup(name) else {
+            return false;
+        };
         let Some(state) = self.funcs.get(frame_idx) else {
             return false;
         };
@@ -2914,13 +3074,13 @@ impl Compiler {
             let start = scope.local_start;
             if let Some(map) = &scope.local_map {
                 self.bump_steps(1);
-                if map.contains_key(name) {
+                if map.contains_key(&id) {
                     return depth == 0;
                 }
             } else {
                 for pos in (start..end).rev() {
                     self.bump_steps(1);
-                    if state.locals.get(pos).is_some_and(|l| l.name == name) {
+                    if state.locals.get(pos).is_some_and(|l| l.name == id) {
                         return depth == 0;
                     }
                 }
@@ -2935,8 +3095,22 @@ impl Compiler {
     /// Top-level script bindings are globals, so depth-0 script locals are skipped
     /// except the compiler's script TDZ flags.
     fn find_local_pos(&self, frame_idx: usize, name: &str) -> Option<usize> {
+        let id = self.names.lookup(name)?;
+        self.find_local_pos_inner(frame_idx, id, name.starts_with(SCRIPT_TDZ_FLAG_PREFIX))
+    }
+
+    fn find_local_pos_id(&self, frame_idx: usize, id: NameId) -> Option<usize> {
+        let is_tdz_flag = self.names.resolve(id).starts_with(SCRIPT_TDZ_FLAG_PREFIX);
+        self.find_local_pos_inner(frame_idx, id, is_tdz_flag)
+    }
+
+    fn find_local_pos_inner(
+        &self,
+        frame_idx: usize,
+        id: NameId,
+        is_tdz_flag: bool,
+    ) -> Option<usize> {
         let state = self.funcs.get(frame_idx)?;
-        let is_tdz_flag = name.starts_with(SCRIPT_TDZ_FLAG_PREFIX);
         let mut end = state.locals.len();
         for (depth, scope) in state.scopes.iter().enumerate().rev() {
             if state.is_script && depth == 0 && !is_tdz_flag {
@@ -2945,14 +3119,14 @@ impl Compiler {
             let start = scope.local_start;
             if let Some(map) = &scope.local_map {
                 self.bump_steps(1);
-                if let Some(&pos) = map.get(name) {
+                if let Some(&pos) = map.get(&id) {
                     return Some(pos);
                 }
             } else {
                 for pos in (start..end).rev() {
                     self.bump_steps(1);
                     if let Some(local) = state.locals.get(pos)
-                        && local.name == name
+                        && local.name == id
                     {
                         return Some(pos);
                     }
@@ -2963,8 +3137,16 @@ impl Compiler {
         None
     }
 
+    #[inline]
     pub(super) fn resolve_local_at(&self, frame_idx: usize, name: &str) -> Option<(u16, bool)> {
         let pos = self.find_local_pos(frame_idx, name)?;
+        let local = self.funcs.get(frame_idx)?.locals.get(pos)?;
+        Some((local.reg, local.is_const))
+    }
+
+    #[inline]
+    pub(super) fn resolve_local_at_id(&self, frame_idx: usize, id: NameId) -> Option<(u16, bool)> {
+        let pos = self.find_local_pos_id(frame_idx, id)?;
         let local = self.funcs.get(frame_idx)?.locals.get(pos)?;
         Some((local.reg, local.is_const))
     }
@@ -3004,7 +3186,7 @@ impl Compiler {
                 let (is_const, tdz, decl_id, local_depth) =
                     (local.is_const, local.lexical, local.decl_id, local.depth);
                 let strict_only_const = local.is_strict_only_const;
-                let with_level = state.local_with_level(local);
+                let with_level = state.local_with_level(local, &self.names);
                 let Some(slot) = local.ctx_slot else {
                     state.discovered_captures.insert(decl_id);
                     return Some(CtxRef {
@@ -3199,29 +3381,41 @@ fn node_has_await(expr: &Expr) -> bool {
     }
 }
 
-pub(super) fn pattern_binds_name(pattern: &crate::ast::Pattern, name: &str) -> bool {
+pub(super) fn pattern_binds_name(
+    pattern: &crate::ast::Pattern,
+    name: &str,
+    names: &NameTable,
+) -> bool {
+    let Some(id) = names.lookup(name) else {
+        return false;
+    };
+    pattern_binds_id(pattern, id)
+}
+
+pub(super) fn pattern_binds_id(pattern: &crate::ast::Pattern, id: NameId) -> bool {
     match pattern {
-        crate::ast::Pattern::Ident(n) => n == name,
-        crate::ast::Pattern::Array(elems) => elems.iter().any(|e| {
-            e.pattern
-                .as_ref()
-                .is_some_and(|p| pattern_binds_name(p, name))
-        }),
+        crate::ast::Pattern::Ident(n) => *n == id,
+        crate::ast::Pattern::Array(elems) => elems
+            .iter()
+            .any(|e| e.pattern.as_ref().is_some_and(|p| pattern_binds_id(p, id))),
         crate::ast::Pattern::Object(props) => props.iter().any(|p| match p {
-            crate::ast::ObjectPatProp::Key { pattern, .. } => pattern_binds_name(pattern, name),
-            crate::ast::ObjectPatProp::Rest(n) => n == name,
+            crate::ast::ObjectPatProp::Key { pattern, .. } => pattern_binds_id(pattern, id),
+            crate::ast::ObjectPatProp::Rest(n) => *n == id,
         }),
     }
 }
 
-pub(super) fn stmts_mention_ident(stmts: &[Stmt], name: &str) -> bool {
-    stmts_mention_ident_mode(stmts, name, name != "arguments")
+pub(super) fn stmts_mention_ident(stmts: &[Stmt], name: &str, names: &NameTable) -> bool {
+    let Some(id) = names.lookup(name) else {
+        return false;
+    };
+    stmts_mention_ident_mode(stmts, id, id != NameId::ARGUMENTS)
 }
 
-fn stmts_mention_ident_mode(stmts: &[Stmt], name: &str, include_non_arrow: bool) -> bool {
+fn stmts_mention_ident_mode(stmts: &[Stmt], id: NameId, include_non_arrow: bool) -> bool {
     stmts
         .iter()
-        .any(|s| stmt_mentions_ident_mode(s, name, include_non_arrow))
+        .any(|s| stmt_mentions_ident_mode(s, id, include_non_arrow))
 }
 
 /// Returns `true` if `arguments` escapes or cannot be safely lowered to frame-arg opcodes.
@@ -3242,39 +3436,40 @@ pub(super) fn arguments_escapes(
     body: &[Stmt],
     _is_strict: bool,
     has_eval: bool,
+    names: &NameTable,
 ) -> bool {
     if has_eval {
         return true;
     }
-    let mut param_names: HashSet<&str> = HashSet::new();
+    let mut param_ids: HashSet<NameId> = HashSet::new();
     for p in params {
         if p.default.is_some() || p.is_rest {
             return true;
         }
         match &p.pattern {
-            crate::ast::Pattern::Ident(n) => {
-                if n == "arguments" {
+            crate::ast::Pattern::Ident(id) => {
+                if *id == NameId::ARGUMENTS {
                     return true;
                 }
-                param_names.insert(n.as_str());
+                param_ids.insert(*id);
             }
             _ => return true,
         }
     }
-    if stmts_bind_name(body, "arguments") {
+    if stmts_bind_name(body, NameId::ARGUMENTS, names) {
         return true;
     }
-    if !param_names.is_empty() && stmts_mutate_any(body, &param_names) {
+    if !param_ids.is_empty() && stmts_mutate_any(body, &param_ids) {
         return true;
     }
-    stmts_escape_arguments(body)
+    stmts_escape_arguments(body, names)
 }
 
-fn stmts_bind_name(stmts: &[Stmt], name: &str) -> bool {
-    stmts.iter().any(|s| stmt_binds_name(s, name))
+fn stmts_bind_name(stmts: &[Stmt], id: NameId, names: &NameTable) -> bool {
+    stmts.iter().any(|s| stmt_binds_name(s, id, names))
 }
 
-fn stmt_binds_name(stmt: &Stmt, name: &str) -> bool {
+fn stmt_binds_name(stmt: &Stmt, id: NameId, names: &NameTable) -> bool {
     match stmt {
         Stmt::Empty
         | Stmt::Break(_)
@@ -3283,48 +3478,52 @@ fn stmt_binds_name(stmt: &Stmt, name: &str) -> bool {
         | Stmt::Expr(..)
         | Stmt::Throw(_)
         | Stmt::Return(..) => false,
-        Stmt::VarDecl { pattern, .. } => pattern_binds_name(pattern, name),
-        Stmt::VarDeclList(ss) | Stmt::Block(ss) => stmts_bind_name(ss, name),
-        Stmt::Function(f) => f.name.as_deref() == Some(name),
-        Stmt::Class(c) => c.name.as_deref() == Some(name),
-        Stmt::Labeled { body, .. } => stmt_binds_name(body, name),
+        Stmt::VarDecl { pattern, .. } => pattern_binds_id(pattern, id),
+        Stmt::VarDeclList(ss) | Stmt::Block(ss) => stmts_bind_name(ss, id, names),
+        Stmt::Function(f) => f.name == Some(id),
+        Stmt::Class(c) => c.name.as_deref() == Some(names.resolve(id)),
+        Stmt::Labeled { body, .. } => stmt_binds_name(body, id, names),
         Stmt::If {
             then_branch,
             else_branch,
             ..
         } => {
-            stmt_binds_name(then_branch, name)
+            stmt_binds_name(then_branch, id, names)
                 || else_branch
                     .as_deref()
-                    .is_some_and(|s| stmt_binds_name(s, name))
+                    .is_some_and(|s| stmt_binds_name(s, id, names))
         }
-        Stmt::Switch(sw) => sw.cases.iter().any(|c| stmts_bind_name(&c.body, name)),
+        Stmt::Switch(sw) => sw.cases.iter().any(|c| stmts_bind_name(&c.body, id, names)),
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::With { body, .. } => {
-            stmt_binds_name(body, name)
+            stmt_binds_name(body, id, names)
         }
         Stmt::For(f) => {
             let init_binds = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => {
-                    decls.iter().any(|(p, _)| pattern_binds_name(p, name))
+                    decls.iter().any(|(p, _)| pattern_binds_id(p, id))
                 }
                 Some(crate::ast::ForInit::Expr(_)) | None => false,
             };
-            init_binds || stmt_binds_name(&f.body, name)
+            init_binds || stmt_binds_name(&f.body, id, names)
         }
-        Stmt::ForOf(fo) => pattern_binds_name(&fo.pattern, name) || stmt_binds_name(&fo.body, name),
-        Stmt::ForIn(fi) => pattern_binds_name(&fi.pattern, name) || stmt_binds_name(&fi.body, name),
+        Stmt::ForOf(fo) => {
+            pattern_binds_id(&fo.pattern, id) || stmt_binds_name(&fo.body, id, names)
+        }
+        Stmt::ForIn(fi) => {
+            pattern_binds_id(&fi.pattern, id) || stmt_binds_name(&fi.body, id, names)
+        }
         Stmt::Try(t) => {
-            stmts_bind_name(&t.block, name)
-                || t.catch_param.as_deref() == Some(name)
+            stmts_bind_name(&t.block, id, names)
+                || t.catch_param.as_deref() == Some(names.resolve(id))
                 || t.catch_body
                     .as_deref()
-                    .is_some_and(|ss| stmts_bind_name(ss, name))
+                    .is_some_and(|ss| stmts_bind_name(ss, id, names))
                 || t.finally_body
                     .as_deref()
-                    .is_some_and(|ss| stmts_bind_name(ss, name))
+                    .is_some_and(|ss| stmts_bind_name(ss, id, names))
         }
         Stmt::Export(ex) => match ex.as_ref() {
-            crate::ast::ExportDecl::Decl(s) => stmt_binds_name(s, name),
+            crate::ast::ExportDecl::Decl(s) => stmt_binds_name(s, id, names),
             crate::ast::ExportDecl::Default(_)
             | crate::ast::ExportDecl::Named { .. }
             | crate::ast::ExportDecl::All { .. } => false,
@@ -3332,11 +3531,11 @@ fn stmt_binds_name(stmt: &Stmt, name: &str) -> bool {
     }
 }
 
-fn stmts_mutate_any(stmts: &[Stmt], names: &HashSet<&str>) -> bool {
+fn stmts_mutate_any(stmts: &[Stmt], names: &HashSet<NameId>) -> bool {
     stmts.iter().any(|s| stmt_mutates_any(s, names))
 }
 
-fn params_mutate_any(params: &[crate::ast::Param], names: &HashSet<&str>) -> bool {
+fn params_mutate_any(params: &[crate::ast::Param], names: &HashSet<NameId>) -> bool {
     params.iter().any(|p| {
         pattern_mutates_any(&p.pattern, names)
             || p.default
@@ -3345,7 +3544,7 @@ fn params_mutate_any(params: &[crate::ast::Param], names: &HashSet<&str>) -> boo
     })
 }
 
-fn pattern_mutates_any(pattern: &Pattern, names: &HashSet<&str>) -> bool {
+fn pattern_mutates_any(pattern: &Pattern, names: &HashSet<NameId>) -> bool {
     match pattern {
         Pattern::Ident(_) => false,
         Pattern::Array(elems) => elems.iter().any(|e| {
@@ -3373,7 +3572,7 @@ fn pattern_mutates_any(pattern: &Pattern, names: &HashSet<&str>) -> bool {
     }
 }
 
-fn class_mutates_any(c: &crate::ast::ClassDecl, names: &HashSet<&str>) -> bool {
+fn class_mutates_any(c: &crate::ast::ClassDecl, names: &HashSet<NameId>) -> bool {
     c.super_class
         .as_deref()
         .is_some_and(|e| expr_mutates_any(e, names))
@@ -3396,12 +3595,12 @@ fn class_mutates_any(c: &crate::ast::ClassDecl, names: &HashSet<&str>) -> bool {
 /// Returns `true` if binding `pattern` writes a function-level variable in `names`.
 ///
 /// `var` shares its binding with a parameter of the same name; `let` and `const` do not.
-fn var_binds_any(kind: Option<VarKind>, pattern: &Pattern, names: &HashSet<&str>) -> bool {
+fn var_binds_any(kind: Option<VarKind>, pattern: &Pattern, names: &HashSet<NameId>) -> bool {
     matches!(kind, None | Some(VarKind::Var))
-        && names.iter().any(|n| pattern_binds_name(pattern, n))
+        && names.iter().any(|&id| pattern_binds_id(pattern, id))
 }
 
-fn stmt_mutates_any(stmt: &Stmt, names: &HashSet<&str>) -> bool {
+fn stmt_mutates_any(stmt: &Stmt, names: &HashSet<NameId>) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
         Stmt::Expr(e, _) | Stmt::Throw(e) => expr_mutates_any(e, names),
@@ -3419,12 +3618,12 @@ fn stmt_mutates_any(stmt: &Stmt, names: &HashSet<&str>) -> bool {
                 })
         }
         Stmt::Function(f) => {
-            f.name.as_deref().is_some_and(|n| names.contains(n))
+            f.name.is_some_and(|id| names.contains(&id))
                 || params_mutate_any(&f.params, names)
                 || stmts_mutate_any(&f.body, names)
                 || f.preparsed
                     .as_ref()
-                    .is_some_and(|p| p.free_idents.iter().any(|n| names.contains(n.as_str())))
+                    .is_some_and(|p| p.free_idents.iter().any(|id| names.contains(id)))
         }
         Stmt::Class(c) => class_mutates_any(c, names),
         Stmt::Labeled { body, .. } => stmt_mutates_any(body, names),
@@ -3499,9 +3698,9 @@ fn stmt_mutates_any(stmt: &Stmt, names: &HashSet<&str>) -> bool {
     }
 }
 
-fn target_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
+fn target_mutates_any(expr: &Expr, names: &HashSet<NameId>) -> bool {
     match expr {
-        Expr::Ident(n) => names.contains(n.as_str()),
+        Expr::Ident(id) => names.contains(id),
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
                 target_mutates_any(x, names)
@@ -3525,7 +3724,7 @@ fn target_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
     }
 }
 
-fn expr_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
+fn expr_mutates_any(expr: &Expr, names: &HashSet<NameId>) -> bool {
     match expr {
         Expr::Number(_)
         | Expr::BigInt(_)
@@ -3548,7 +3747,7 @@ fn expr_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
                 || stmts_mutate_any(&f.body, names)
                 || f.preparsed
                     .as_ref()
-                    .is_some_and(|p| p.free_idents.iter().any(|n| names.contains(n.as_str())))
+                    .is_some_and(|p| p.free_idents.iter().any(|id| names.contains(id)))
         }
         Expr::Class(c) => class_mutates_any(c, names),
         Expr::Array(elems) => elems.iter().any(|e| match e {
@@ -3616,16 +3815,20 @@ fn expr_mutates_any(expr: &Expr, names: &HashSet<&str>) -> bool {
     }
 }
 
-fn stmts_escape_arguments(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(stmt_escapes_arguments)
+fn stmts_escape_arguments(stmts: &[Stmt], names: &NameTable) -> bool {
+    stmts.iter().any(|s| stmt_escapes_arguments(s, names))
 }
 
-fn pattern_escapes_arguments(pattern: &Pattern) -> bool {
+fn pattern_escapes_arguments(pattern: &Pattern, names: &NameTable) -> bool {
     match pattern {
         Pattern::Ident(_) => false,
         Pattern::Array(elems) => elems.iter().any(|e| {
-            e.pattern.as_ref().is_some_and(pattern_escapes_arguments)
-                || e.default.as_ref().is_some_and(expr_escapes_arguments)
+            e.pattern
+                .as_ref()
+                .is_some_and(|p| pattern_escapes_arguments(p, names))
+                || e.default
+                    .as_ref()
+                    .is_some_and(|x| expr_escapes_arguments(x, names))
         }),
         Pattern::Object(props) => props.iter().any(|p| match p {
             crate::ast::ObjectPatProp::Key {
@@ -3635,42 +3838,56 @@ fn pattern_escapes_arguments(pattern: &Pattern) -> bool {
                 default,
                 ..
             } => {
-                (*computed && expr_escapes_arguments(key))
-                    || pattern_escapes_arguments(pattern)
-                    || default.as_ref().is_some_and(expr_escapes_arguments)
+                (*computed && expr_escapes_arguments(key, names))
+                    || pattern_escapes_arguments(pattern, names)
+                    || default
+                        .as_ref()
+                        .is_some_and(|x| expr_escapes_arguments(x, names))
             }
             crate::ast::ObjectPatProp::Rest(_) => false,
         }),
     }
 }
 
-fn stmt_escapes_arguments(stmt: &Stmt) -> bool {
+fn stmt_escapes_arguments(stmt: &Stmt, names: &NameTable) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
         Stmt::With { .. } => true,
         Stmt::Function(_) => false,
         Stmt::Class(c) => {
-            c.super_class.as_deref().is_some_and(expr_escapes_arguments)
-                || c.methods
-                    .iter()
-                    .any(|m| m.computed_key.as_ref().is_some_and(expr_escapes_arguments))
-                || c.fields
-                    .iter()
-                    .any(|f| f.computed_key.as_ref().is_some_and(expr_escapes_arguments))
+            c.super_class
+                .as_deref()
+                .is_some_and(|e| expr_escapes_arguments(e, names))
+                || c.methods.iter().any(|m| {
+                    m.computed_key
+                        .as_ref()
+                        .is_some_and(|e| expr_escapes_arguments(e, names))
+                })
+                || c.fields.iter().any(|f| {
+                    f.computed_key
+                        .as_ref()
+                        .is_some_and(|e| expr_escapes_arguments(e, names))
+                })
         }
-        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_escapes_arguments(e),
-        Stmt::Return(opt, _) => opt.as_ref().is_some_and(expr_escapes_arguments),
-        Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_escape_arguments(ss),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_escapes_arguments(e, names),
+        Stmt::Return(opt, _) => opt
+            .as_ref()
+            .is_some_and(|e| expr_escapes_arguments(e, names)),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_escape_arguments(ss, names),
         Stmt::VarDecl { pattern, init, .. } => {
-            pattern_escapes_arguments(pattern)
-                || init.as_deref().is_some_and(expr_escapes_arguments)
+            pattern_escapes_arguments(pattern, names)
+                || init
+                    .as_deref()
+                    .is_some_and(|e| expr_escapes_arguments(e, names))
         }
-        Stmt::Labeled { body, .. } => stmt_escapes_arguments(body),
+        Stmt::Labeled { body, .. } => stmt_escapes_arguments(body, names),
         Stmt::Switch(sw) => {
-            expr_escapes_arguments(&sw.discr)
+            expr_escapes_arguments(&sw.discr, names)
                 || sw.cases.iter().any(|c| {
-                    c.test.as_ref().is_some_and(expr_escapes_arguments)
-                        || stmts_escape_arguments(&c.body)
+                    c.test
+                        .as_ref()
+                        .is_some_and(|e| expr_escapes_arguments(e, names))
+                        || stmts_escape_arguments(&c.body, names)
                 })
         }
         Stmt::If {
@@ -3678,53 +3895,62 @@ fn stmt_escapes_arguments(stmt: &Stmt) -> bool {
             then_branch,
             else_branch,
         } => {
-            expr_escapes_arguments(cond)
-                || stmt_escapes_arguments(then_branch)
-                || else_branch.as_deref().is_some_and(stmt_escapes_arguments)
+            expr_escapes_arguments(cond, names)
+                || stmt_escapes_arguments(then_branch, names)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|s| stmt_escapes_arguments(s, names))
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-            expr_escapes_arguments(cond) || stmt_escapes_arguments(body)
+            expr_escapes_arguments(cond, names) || stmt_escapes_arguments(body, names)
         }
         Stmt::For(f) => {
             let init_esc = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(p, e)| {
-                    pattern_escapes_arguments(p) || e.as_ref().is_some_and(expr_escapes_arguments)
+                    pattern_escapes_arguments(p, names)
+                        || e.as_ref().is_some_and(|x| expr_escapes_arguments(x, names))
                 }),
-                Some(crate::ast::ForInit::Expr(e)) => expr_escapes_arguments(e),
+                Some(crate::ast::ForInit::Expr(e)) => expr_escapes_arguments(e, names),
                 None => false,
             };
             init_esc
-                || f.cond.as_ref().is_some_and(expr_escapes_arguments)
-                || f.update.as_ref().is_some_and(expr_escapes_arguments)
-                || stmt_escapes_arguments(&f.body)
+                || f.cond
+                    .as_ref()
+                    .is_some_and(|e| expr_escapes_arguments(e, names))
+                || f.update
+                    .as_ref()
+                    .is_some_and(|e| expr_escapes_arguments(e, names))
+                || stmt_escapes_arguments(&f.body, names)
         }
         Stmt::ForOf(fo) => {
-            pattern_escapes_arguments(&fo.pattern)
-                || expr_escapes_arguments(&fo.iterable)
-                || stmt_escapes_arguments(&fo.body)
+            pattern_escapes_arguments(&fo.pattern, names)
+                || expr_escapes_arguments(&fo.iterable, names)
+                || stmt_escapes_arguments(&fo.body, names)
         }
         Stmt::ForIn(fi) => {
-            pattern_escapes_arguments(&fi.pattern)
-                || expr_escapes_arguments(&fi.object)
-                || stmt_escapes_arguments(&fi.body)
+            pattern_escapes_arguments(&fi.pattern, names)
+                || expr_escapes_arguments(&fi.object, names)
+                || stmt_escapes_arguments(&fi.body, names)
         }
         Stmt::Try(t) => {
-            stmts_escape_arguments(&t.block)
-                || t.catch_body.as_deref().is_some_and(stmts_escape_arguments)
+            stmts_escape_arguments(&t.block, names)
+                || t.catch_body
+                    .as_deref()
+                    .is_some_and(|ss| stmts_escape_arguments(ss, names))
                 || t.finally_body
                     .as_deref()
-                    .is_some_and(stmts_escape_arguments)
+                    .is_some_and(|ss| stmts_escape_arguments(ss, names))
         }
         Stmt::Export(ex) => match ex.as_ref() {
-            crate::ast::ExportDecl::Default(e) => expr_escapes_arguments(e),
-            crate::ast::ExportDecl::Decl(s) => stmt_escapes_arguments(s),
+            crate::ast::ExportDecl::Default(e) => expr_escapes_arguments(e, names),
+            crate::ast::ExportDecl::Decl(s) => stmt_escapes_arguments(s, names),
             crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
         },
     }
 }
 
 fn is_arguments_ident(expr: &Expr) -> bool {
-    matches!(expr, Expr::Ident(n) if n == "arguments")
+    matches!(expr, Expr::Ident(id) if *id == NameId::ARGUMENTS)
 }
 
 /// Matches `[].slice.call(arguments[, start[, end]])` (non-optional, `<= 2` extra value args).
@@ -3734,6 +3960,7 @@ pub(super) fn match_slice_call_arguments<'a>(
     callee: &Expr,
     args: &'a [crate::ast::CallArg],
     optional: bool,
+    names: &NameTable,
 ) -> Option<&'a [crate::ast::CallArg]> {
     if optional || args.is_empty() || args.len() > 3 {
         return None;
@@ -3747,7 +3974,7 @@ pub(super) fn match_slice_call_arguments<'a>(
     else {
         return None;
     };
-    if call_prop != "call" {
+    if names.resolve(*call_prop) != "call" {
         return None;
     }
     let Expr::Member {
@@ -3759,7 +3986,7 @@ pub(super) fn match_slice_call_arguments<'a>(
     else {
         return None;
     };
-    if slice_prop != "slice" {
+    if names.resolve(*slice_prop) != "slice" {
         return None;
     }
     if !matches!(arr_expr.as_ref(), Expr::Array(elems) if elems.is_empty()) {
@@ -3788,9 +4015,10 @@ pub(super) fn match_slice_call_arguments<'a>(
 /// argument in non-optional `callee(...r)` calls, with no fixed params, defaults, `eval`,
 /// `with`, or `arguments` references.
 pub(super) fn rest_forward_name<'a>(
-    params: &'a [crate::ast::Param],
+    params: &[crate::ast::Param],
     body: &[Stmt],
     has_eval: bool,
+    names: &'a NameTable,
 ) -> Option<&'a str> {
     if has_eval || params.len() != 1 {
         return None;
@@ -3799,27 +4027,27 @@ pub(super) fn rest_forward_name<'a>(
     if !p.is_rest || p.default.is_some() {
         return None;
     }
-    let Pattern::Ident(name) = &p.pattern else {
+    let Pattern::Ident(id) = p.pattern else {
         return None;
     };
-    if name == "arguments" {
+    if id == NameId::ARGUMENTS {
         return None;
     }
-    if stmts_mention_ident(body, "arguments") {
+    if stmts_mention_ident_mode(body, NameId::ARGUMENTS, false) {
         return None;
     }
-    if stmts_bind_name(body, name) {
+    if stmts_bind_name(body, id, names) {
         return None;
     }
-    let mut names = HashSet::new();
-    names.insert(name.as_str());
-    if stmts_mutate_any(body, &names) {
+    let mut name_set = HashSet::new();
+    name_set.insert(id);
+    if stmts_mutate_any(body, &name_set) {
         return None;
     }
-    if stmts_have_with(body) || stmts_escape_rest_forward(body, name) {
+    if stmts_have_with(body) || stmts_escape_rest_forward(body, id, names) {
         return None;
     }
-    Some(name.as_str())
+    Some(names.resolve(id))
 }
 
 fn stmts_have_with(stmts: &[Stmt]) -> bool {
@@ -3866,44 +4094,45 @@ fn stmt_has_with(stmt: &Stmt) -> bool {
     }
 }
 
-fn stmts_escape_rest_forward(stmts: &[Stmt], name: &str) -> bool {
-    stmts.iter().any(|s| stmt_escapes_rest_forward(s, name))
+fn stmts_escape_rest_forward(stmts: &[Stmt], id: NameId, names: &NameTable) -> bool {
+    stmts
+        .iter()
+        .any(|s| stmt_escapes_rest_forward(s, id, names))
 }
 
-fn stmt_escapes_rest_forward(stmt: &Stmt, name: &str) -> bool {
+fn stmt_escapes_rest_forward(stmt: &Stmt, id: NameId, names: &NameTable) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
         Stmt::Function(f) => {
-            params_mention_ident_mode(&f.params, name, true)
-                || stmts_mention_ident_mode(&f.body, name, true)
+            params_mention_ident_mode(&f.params, id, true)
+                || stmts_mention_ident_mode(&f.body, id, true)
                 || f.preparsed
                     .as_ref()
-                    .is_some_and(|p| p.free_idents.iter().any(|n| n == name))
+                    .is_some_and(|p| p.free_idents.contains(&id))
         }
-        Stmt::Class(c) => class_mentions_ident_mode(c, name, true),
+        Stmt::Class(c) => class_mentions_ident_mode(c, id, true),
         Stmt::With { object, body } => {
-            expr_mentions_ident_mode(object, name, true)
-                || stmt_mentions_ident_mode(body, name, true)
+            expr_mentions_ident_mode(object, id, true) || stmt_mentions_ident_mode(body, id, true)
         }
-        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_escapes_rest_forward(e, name),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_escapes_rest_forward(e, id, names),
         Stmt::Return(opt, _) => opt
             .as_ref()
-            .is_some_and(|e| expr_escapes_rest_forward(e, name)),
-        Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_escape_rest_forward(ss, name),
+            .is_some_and(|e| expr_escapes_rest_forward(e, id, names)),
+        Stmt::Block(ss) | Stmt::VarDeclList(ss) => stmts_escape_rest_forward(ss, id, names),
         Stmt::VarDecl { pattern, init, .. } => {
-            pattern_mentions_ident_mode(pattern, name, true)
+            pattern_mentions_ident_mode(pattern, id, true)
                 || init
                     .as_deref()
-                    .is_some_and(|e| expr_escapes_rest_forward(e, name))
+                    .is_some_and(|e| expr_escapes_rest_forward(e, id, names))
         }
-        Stmt::Labeled { body, .. } => stmt_escapes_rest_forward(body, name),
+        Stmt::Labeled { body, .. } => stmt_escapes_rest_forward(body, id, names),
         Stmt::Switch(sw) => {
-            expr_escapes_rest_forward(&sw.discr, name)
+            expr_escapes_rest_forward(&sw.discr, id, names)
                 || sw.cases.iter().any(|c| {
                     c.test
                         .as_ref()
-                        .is_some_and(|e| expr_escapes_rest_forward(e, name))
-                        || stmts_escape_rest_forward(&c.body, name)
+                        .is_some_and(|e| expr_escapes_rest_forward(e, id, names))
+                        || stmts_escape_rest_forward(&c.body, id, names)
                 })
         }
         Stmt::If {
@@ -3911,62 +4140,62 @@ fn stmt_escapes_rest_forward(stmt: &Stmt, name: &str) -> bool {
             then_branch,
             else_branch,
         } => {
-            expr_escapes_rest_forward(cond, name)
-                || stmt_escapes_rest_forward(then_branch, name)
+            expr_escapes_rest_forward(cond, id, names)
+                || stmt_escapes_rest_forward(then_branch, id, names)
                 || else_branch
                     .as_deref()
-                    .is_some_and(|s| stmt_escapes_rest_forward(s, name))
+                    .is_some_and(|s| stmt_escapes_rest_forward(s, id, names))
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-            expr_escapes_rest_forward(cond, name) || stmt_escapes_rest_forward(body, name)
+            expr_escapes_rest_forward(cond, id, names) || stmt_escapes_rest_forward(body, id, names)
         }
         Stmt::For(f) => {
             let init_esc = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(p, e)| {
-                    pattern_mentions_ident_mode(p, name, true)
+                    pattern_mentions_ident_mode(p, id, true)
                         || e.as_ref()
-                            .is_some_and(|x| expr_escapes_rest_forward(x, name))
+                            .is_some_and(|x| expr_escapes_rest_forward(x, id, names))
                 }),
-                Some(crate::ast::ForInit::Expr(e)) => expr_escapes_rest_forward(e, name),
+                Some(crate::ast::ForInit::Expr(e)) => expr_escapes_rest_forward(e, id, names),
                 None => false,
             };
             init_esc
                 || f.cond
                     .as_ref()
-                    .is_some_and(|e| expr_escapes_rest_forward(e, name))
+                    .is_some_and(|e| expr_escapes_rest_forward(e, id, names))
                 || f.update
                     .as_ref()
-                    .is_some_and(|e| expr_escapes_rest_forward(e, name))
-                || stmt_escapes_rest_forward(&f.body, name)
+                    .is_some_and(|e| expr_escapes_rest_forward(e, id, names))
+                || stmt_escapes_rest_forward(&f.body, id, names)
         }
         Stmt::ForOf(fo) => {
-            pattern_mentions_ident_mode(&fo.pattern, name, true)
-                || expr_escapes_rest_forward(&fo.iterable, name)
-                || stmt_escapes_rest_forward(&fo.body, name)
+            pattern_mentions_ident_mode(&fo.pattern, id, true)
+                || expr_escapes_rest_forward(&fo.iterable, id, names)
+                || stmt_escapes_rest_forward(&fo.body, id, names)
         }
         Stmt::ForIn(fi) => {
-            pattern_mentions_ident_mode(&fi.pattern, name, true)
-                || expr_escapes_rest_forward(&fi.object, name)
-                || stmt_escapes_rest_forward(&fi.body, name)
+            pattern_mentions_ident_mode(&fi.pattern, id, true)
+                || expr_escapes_rest_forward(&fi.object, id, names)
+                || stmt_escapes_rest_forward(&fi.body, id, names)
         }
         Stmt::Try(t) => {
-            stmts_escape_rest_forward(&t.block, name)
+            stmts_escape_rest_forward(&t.block, id, names)
                 || t.catch_body
                     .as_deref()
-                    .is_some_and(|ss| stmts_escape_rest_forward(ss, name))
+                    .is_some_and(|ss| stmts_escape_rest_forward(ss, id, names))
                 || t.finally_body
                     .as_deref()
-                    .is_some_and(|ss| stmts_escape_rest_forward(ss, name))
+                    .is_some_and(|ss| stmts_escape_rest_forward(ss, id, names))
         }
         Stmt::Export(ex) => match ex.as_ref() {
-            crate::ast::ExportDecl::Default(e) => expr_escapes_rest_forward(e, name),
-            crate::ast::ExportDecl::Decl(s) => stmt_escapes_rest_forward(s, name),
+            crate::ast::ExportDecl::Default(e) => expr_escapes_rest_forward(e, id, names),
+            crate::ast::ExportDecl::Decl(s) => stmt_escapes_rest_forward(s, id, names),
             crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
         },
     }
 }
 
-fn expr_escapes_rest_forward(expr: &Expr, name: &str) -> bool {
+fn expr_escapes_rest_forward(expr: &Expr, id: NameId, names: &NameTable) -> bool {
     match expr {
         Expr::Call {
             callee,
@@ -3974,14 +4203,14 @@ fn expr_escapes_rest_forward(expr: &Expr, name: &str) -> bool {
             optional: false,
             ..
         } if args.len() == 1
-            && matches!(&args[0], crate::ast::CallArg::Spread(Expr::Ident(r)) if r == name)
+            && matches!(&args[0], crate::ast::CallArg::Spread(Expr::Ident(r)) if *r == id)
             && !matches!(callee.as_ref(), Expr::Super)
             && !matches!(
                 callee.as_ref(),
                 Expr::Member {
                     property,
                     ..
-                } if property.starts_with('#')
+                } if names.resolve(*property).starts_with('#')
             )
             && !matches!(
                 callee.as_ref(),
@@ -3989,30 +4218,30 @@ fn expr_escapes_rest_forward(expr: &Expr, name: &str) -> bool {
                     if matches!(object.as_ref(), Expr::Super)
             ) =>
         {
-            expr_mentions_ident(callee, name)
+            expr_mentions_ident_mode(callee, id, true)
         }
-        _ => expr_mentions_ident(expr, name),
+        _ => expr_mentions_ident_mode(expr, id, true),
     }
 }
 
-fn expr_escapes_arguments(expr: &Expr) -> bool {
+fn expr_escapes_arguments(expr: &Expr, names: &NameTable) -> bool {
     match expr {
         // Any bare `arguments` reference escapes.
-        Expr::Ident(n) => n == "arguments",
+        Expr::Ident(id) => *id == NameId::ARGUMENTS,
         // Allowed form (a): read-only `arguments.length`.
         Expr::Member {
             object,
             property,
             optional: false,
             ..
-        } if is_arguments_ident(object) && property == "length" => false,
+        } if is_arguments_ident(object) && *property == NameId::LENGTH => false,
         // Allowed form (b): read-only `arguments[idx]`.
         Expr::Index {
             object,
             index,
             optional: false,
             ..
-        } if is_arguments_ident(object) => expr_escapes_arguments(index),
+        } if is_arguments_ident(object) => expr_escapes_arguments(index, names),
         // Calling a computed property of `arguments` (e.g. `arguments[Symbol.iterator]()`)
         // passes `arguments` as `this`, so it escapes.
         // Allowed form (c): `callee.apply(thisArg, arguments)`.
@@ -4040,102 +4269,114 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
                     crate::ast::CallArg::Value(this_arg),
                     crate::ast::CallArg::Value(second_arg),
                 ) = (callee.as_ref(), &args[0], &args[1])
-                && property == "apply"
+                && names.resolve(*property) == "apply"
                 && is_arguments_ident(second_arg)
             {
-                return expr_escapes_arguments(object) || expr_escapes_arguments(this_arg);
+                return expr_escapes_arguments(object, names)
+                    || expr_escapes_arguments(this_arg, names);
             }
-            if let Some(extra) = match_slice_call_arguments(callee, args, *optional) {
+            if let Some(extra) = match_slice_call_arguments(callee, args, *optional, names) {
                 return extra.iter().any(|a| match a {
                     crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
-                        expr_escapes_arguments(x)
+                        expr_escapes_arguments(x, names)
                     }
                 });
             }
-            expr_escapes_arguments(callee)
+            expr_escapes_arguments(callee, names)
                 || args.iter().any(|a| match a {
                     crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
-                        expr_escapes_arguments(x)
+                        expr_escapes_arguments(x, names)
                     }
                 })
         }
         // Mutation/delete of `arguments.length` or `arguments[i]` escapes.
         Expr::Assign { target, value, .. } => {
-            target_escapes_arguments(target) || expr_escapes_arguments(value)
+            target_escapes_arguments(target, names) || expr_escapes_arguments(value, names)
         }
-        Expr::Update { target, .. } => target_escapes_arguments(target),
+        Expr::Update { target, .. } => target_escapes_arguments(target, names),
         Expr::Unary {
             op: crate::ast::UnaryOp::Delete,
             arg,
             ..
-        } => target_escapes_arguments(arg),
+        } => target_escapes_arguments(arg, names),
         // Inner arrow functions capture enclosing `arguments`.
         Expr::Function(f) => {
             f.is_arrow
-                && (params_mention_ident(&f.params, "arguments")
-                    || stmts_mention_ident(&f.body, "arguments")
+                && (params_mention_ident_mode(&f.params, NameId::ARGUMENTS, false)
+                    || stmts_mention_ident_mode(&f.body, NameId::ARGUMENTS, false)
                     || f.preparsed.as_ref().is_some_and(|p| {
                         (p.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0
-                            || p.free_idents.iter().any(|n| n == "arguments")
+                            || p.free_idents.contains(&NameId::ARGUMENTS)
                     }))
         }
         Expr::Class(c) => {
-            c.super_class.as_deref().is_some_and(expr_escapes_arguments)
-                || c.methods
-                    .iter()
-                    .any(|m| m.computed_key.as_ref().is_some_and(expr_escapes_arguments))
-                || c.fields
-                    .iter()
-                    .any(|f| f.computed_key.as_ref().is_some_and(expr_escapes_arguments))
+            c.super_class
+                .as_deref()
+                .is_some_and(|e| expr_escapes_arguments(e, names))
+                || c.methods.iter().any(|m| {
+                    m.computed_key
+                        .as_ref()
+                        .is_some_and(|e| expr_escapes_arguments(e, names))
+                })
+                || c.fields.iter().any(|f| {
+                    f.computed_key
+                        .as_ref()
+                        .is_some_and(|e| expr_escapes_arguments(e, names))
+                })
         }
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
-                expr_escapes_arguments(x)
+                expr_escapes_arguments(x, names)
             }
             crate::ast::ArrayElem::Hole => false,
         }),
         Expr::Object(props) => props.iter().any(|p| match p {
             crate::ast::ObjectProp::KeyValue { key, value, .. } => {
-                expr_escapes_arguments(key) || expr_escapes_arguments(value)
+                expr_escapes_arguments(key, names) || expr_escapes_arguments(value, names)
             }
             crate::ast::ObjectProp::Accessor { key, computed, .. } => {
-                *computed && expr_escapes_arguments(key)
+                *computed && expr_escapes_arguments(key, names)
             }
-            crate::ast::ObjectProp::Spread(x) => expr_escapes_arguments(x),
+            crate::ast::ObjectProp::Spread(x) => expr_escapes_arguments(x, names),
         }),
-        Expr::Template(tpl) => tpl.exprs.iter().any(expr_escapes_arguments),
-        Expr::Sequence(exprs) => exprs.iter().any(expr_escapes_arguments),
-        Expr::Unary { arg, .. } => expr_escapes_arguments(arg),
+        Expr::Template(tpl) => tpl.exprs.iter().any(|e| expr_escapes_arguments(e, names)),
+        Expr::Sequence(exprs) => exprs.iter().any(|e| expr_escapes_arguments(e, names)),
+        Expr::Unary { arg, .. } => expr_escapes_arguments(arg, names),
         Expr::Binary { left, right, .. } => {
-            expr_escapes_arguments(left) || expr_escapes_arguments(right)
+            expr_escapes_arguments(left, names) || expr_escapes_arguments(right, names)
         }
-        Expr::HasPrivate { object, .. } => expr_escapes_arguments(object),
+        Expr::HasPrivate { object, .. } => expr_escapes_arguments(object, names),
         Expr::Conditional {
             cond,
             then_expr,
             else_expr,
         } => {
-            expr_escapes_arguments(cond)
-                || expr_escapes_arguments(then_expr)
-                || expr_escapes_arguments(else_expr)
+            expr_escapes_arguments(cond, names)
+                || expr_escapes_arguments(then_expr, names)
+                || expr_escapes_arguments(else_expr, names)
         }
-        Expr::OptionalChain(inner) => expr_escapes_arguments(inner),
-        Expr::Member { object, .. } => expr_escapes_arguments(object),
+        Expr::OptionalChain(inner) => expr_escapes_arguments(inner, names),
+        Expr::Member { object, .. } => expr_escapes_arguments(object, names),
         Expr::Index { object, index, .. } => {
-            expr_escapes_arguments(object) || expr_escapes_arguments(index)
+            expr_escapes_arguments(object, names) || expr_escapes_arguments(index, names)
         }
         Expr::New { callee, args, .. } => {
-            expr_escapes_arguments(callee)
+            expr_escapes_arguments(callee, names)
                 || args.iter().any(|a| match a {
                     crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
-                        expr_escapes_arguments(x)
+                        expr_escapes_arguments(x, names)
                     }
                 })
         }
-        Expr::Yield { arg, .. } => arg.as_deref().is_some_and(expr_escapes_arguments),
-        Expr::Await { arg: e, .. } => expr_escapes_arguments(e),
+        Expr::Yield { arg, .. } => arg
+            .as_deref()
+            .is_some_and(|e| expr_escapes_arguments(e, names)),
+        Expr::Await { arg: e, .. } => expr_escapes_arguments(e, names),
         Expr::DynamicImport { spec, options, .. } => {
-            expr_escapes_arguments(spec) || options.as_deref().is_some_and(expr_escapes_arguments)
+            expr_escapes_arguments(spec, names)
+                || options
+                    .as_deref()
+                    .is_some_and(|o| expr_escapes_arguments(o, names))
         }
         Expr::Number(_)
         | Expr::BigInt(_)
@@ -4151,37 +4392,45 @@ fn expr_escapes_arguments(expr: &Expr) -> bool {
     }
 }
 
-fn target_escapes_arguments(expr: &Expr) -> bool {
+fn target_escapes_arguments(expr: &Expr, names: &NameTable) -> bool {
     match expr {
-        Expr::Ident(n) => n == "arguments",
-        Expr::Member { object, .. } => expr_mentions_ident(object, "arguments"),
+        Expr::Ident(id) => *id == NameId::ARGUMENTS,
+        Expr::Member { object, .. } => expr_mentions_ident_mode(object, NameId::ARGUMENTS, false),
         Expr::Index { object, index, .. } => {
-            expr_mentions_ident(object, "arguments") || expr_escapes_arguments(index)
+            expr_mentions_ident_mode(object, NameId::ARGUMENTS, false)
+                || expr_escapes_arguments(index, names)
         }
-        _ => expr_escapes_arguments(expr),
+        _ => expr_escapes_arguments(expr, names),
     }
 }
 
-pub(super) fn params_mention_ident(params: &[crate::ast::Param], name: &str) -> bool {
-    params_mention_ident_mode(params, name, name != "arguments")
+pub(super) fn params_mention_ident(
+    params: &[crate::ast::Param],
+    name: &str,
+    names: &NameTable,
+) -> bool {
+    let Some(id) = names.lookup(name) else {
+        return false;
+    };
+    params_mention_ident_mode(params, id, id != NameId::ARGUMENTS)
 }
 
 fn params_mention_ident_mode(
     params: &[crate::ast::Param],
-    name: &str,
+    id: NameId,
     include_non_arrow: bool,
 ) -> bool {
     params.iter().any(|p| {
         p.default
             .as_ref()
-            .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow))
-            || pattern_mentions_ident_mode(&p.pattern, name, include_non_arrow)
+            .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow))
+            || pattern_mentions_ident_mode(&p.pattern, id, include_non_arrow)
     })
 }
 
 fn pattern_mentions_ident_mode(
     pattern: &crate::ast::Pattern,
-    name: &str,
+    id: NameId,
     include_non_arrow: bool,
 ) -> bool {
     match pattern {
@@ -4189,10 +4438,10 @@ fn pattern_mentions_ident_mode(
         crate::ast::Pattern::Array(elems) => elems.iter().any(|e| {
             e.default
                 .as_ref()
-                .is_some_and(|expr| expr_mentions_ident_mode(expr, name, include_non_arrow))
+                .is_some_and(|expr| expr_mentions_ident_mode(expr, id, include_non_arrow))
                 || e.pattern
                     .as_ref()
-                    .is_some_and(|p| pattern_mentions_ident_mode(p, name, include_non_arrow))
+                    .is_some_and(|p| pattern_mentions_ident_mode(p, id, include_non_arrow))
         }),
         crate::ast::Pattern::Object(props) => props.iter().any(|p| match p {
             crate::ast::ObjectPatProp::Key {
@@ -4202,11 +4451,11 @@ fn pattern_mentions_ident_mode(
                 default,
                 ..
             } => {
-                (*computed && expr_mentions_ident_mode(key, name, include_non_arrow))
+                (*computed && expr_mentions_ident_mode(key, id, include_non_arrow))
                     || default
                         .as_ref()
-                        .is_some_and(|expr| expr_mentions_ident_mode(expr, name, include_non_arrow))
-                    || pattern_mentions_ident_mode(pattern, name, include_non_arrow)
+                        .is_some_and(|expr| expr_mentions_ident_mode(expr, id, include_non_arrow))
+                    || pattern_mentions_ident_mode(pattern, id, include_non_arrow)
             }
             crate::ast::ObjectPatProp::Rest(_) => false,
         }),
@@ -4215,70 +4464,70 @@ fn pattern_mentions_ident_mode(
 
 fn class_mentions_ident_mode(
     c: &crate::ast::ClassDecl,
-    name: &str,
+    id: NameId,
     include_non_arrow: bool,
 ) -> bool {
     c.super_class
         .as_deref()
-        .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow))
+        .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow))
         || c.methods.iter().any(|m| {
             m.computed_key
                 .as_ref()
-                .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow))
+                .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow))
                 || (include_non_arrow
-                    && (params_mention_ident_mode(&m.func.params, name, include_non_arrow)
-                        || stmts_mention_ident_mode(&m.func.body, name, include_non_arrow)))
+                    && (params_mention_ident_mode(&m.func.params, id, include_non_arrow)
+                        || stmts_mention_ident_mode(&m.func.body, id, include_non_arrow)))
         })
         || c.fields.iter().any(|f| {
             f.computed_key
                 .as_ref()
-                .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow))
+                .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow))
                 || (include_non_arrow
                     && f.init
                         .as_ref()
-                        .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow)))
+                        .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow)))
         })
         || (include_non_arrow
             && c.static_blocks
                 .iter()
-                .any(|b| stmts_mention_ident_mode(b, name, include_non_arrow)))
+                .any(|b| stmts_mention_ident_mode(b, id, include_non_arrow)))
 }
 
-fn stmt_mentions_ident_mode(stmt: &Stmt, name: &str, include_non_arrow: bool) -> bool {
+fn stmt_mentions_ident_mode(stmt: &Stmt, id: NameId, include_non_arrow: bool) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_) => false,
         Stmt::Function(f) => {
             include_non_arrow
-                && (params_mention_ident_mode(&f.params, name, include_non_arrow)
-                    || stmts_mention_ident_mode(&f.body, name, include_non_arrow)
+                && (params_mention_ident_mode(&f.params, id, include_non_arrow)
+                    || stmts_mention_ident_mode(&f.body, id, include_non_arrow)
                     || f.preparsed.as_ref().is_some_and(|p| {
-                        p.free_idents.iter().any(|n| n == name)
-                            || (name == "arguments"
+                        p.free_idents.contains(&id)
+                            || (id == NameId::ARGUMENTS
                                 && (p.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0)
                     }))
         }
-        Stmt::Class(c) => class_mentions_ident_mode(c, name, include_non_arrow),
-        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_mentions_ident_mode(e, name, include_non_arrow),
+        Stmt::Class(c) => class_mentions_ident_mode(c, id, include_non_arrow),
+        Stmt::Expr(e, _) | Stmt::Throw(e) => expr_mentions_ident_mode(e, id, include_non_arrow),
         Stmt::Return(opt, _) => opt
             .as_ref()
-            .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow)),
+            .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow)),
         Stmt::Block(ss) | Stmt::VarDeclList(ss) => {
-            stmts_mention_ident_mode(ss, name, include_non_arrow)
+            stmts_mention_ident_mode(ss, id, include_non_arrow)
         }
         Stmt::VarDecl { pattern, init, .. } => {
-            pattern_mentions_ident_mode(pattern, name, include_non_arrow)
+            pattern_mentions_ident_mode(pattern, id, include_non_arrow)
                 || init
                     .as_deref()
-                    .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow))
+                    .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow))
         }
-        Stmt::Labeled { body, .. } => stmt_mentions_ident_mode(body, name, include_non_arrow),
+        Stmt::Labeled { body, .. } => stmt_mentions_ident_mode(body, id, include_non_arrow),
         Stmt::Switch(sw) => {
-            expr_mentions_ident_mode(&sw.discr, name, include_non_arrow)
+            expr_mentions_ident_mode(&sw.discr, id, include_non_arrow)
                 || sw.cases.iter().any(|c| {
                     c.test
                         .as_ref()
-                        .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow))
-                        || stmts_mention_ident_mode(&c.body, name, include_non_arrow)
+                        .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow))
+                        || stmts_mention_ident_mode(&c.body, id, include_non_arrow)
                 })
         }
         Stmt::If {
@@ -4286,94 +4535,97 @@ fn stmt_mentions_ident_mode(stmt: &Stmt, name: &str, include_non_arrow: bool) ->
             then_branch,
             else_branch,
         } => {
-            expr_mentions_ident_mode(cond, name, include_non_arrow)
-                || stmt_mentions_ident_mode(then_branch, name, include_non_arrow)
+            expr_mentions_ident_mode(cond, id, include_non_arrow)
+                || stmt_mentions_ident_mode(then_branch, id, include_non_arrow)
                 || else_branch
                     .as_deref()
-                    .is_some_and(|s| stmt_mentions_ident_mode(s, name, include_non_arrow))
+                    .is_some_and(|s| stmt_mentions_ident_mode(s, id, include_non_arrow))
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
-            expr_mentions_ident_mode(cond, name, include_non_arrow)
-                || stmt_mentions_ident_mode(body, name, include_non_arrow)
+            expr_mentions_ident_mode(cond, id, include_non_arrow)
+                || stmt_mentions_ident_mode(body, id, include_non_arrow)
         }
         Stmt::For(f) => {
             let init_mentions = match &f.init {
                 Some(crate::ast::ForInit::Vars(_, decls)) => decls.iter().any(|(p, e)| {
-                    pattern_mentions_ident_mode(p, name, include_non_arrow)
+                    pattern_mentions_ident_mode(p, id, include_non_arrow)
                         || e.as_ref().is_some_and(|expr| {
-                            expr_mentions_ident_mode(expr, name, include_non_arrow)
+                            expr_mentions_ident_mode(expr, id, include_non_arrow)
                         })
                 }),
                 Some(crate::ast::ForInit::Expr(e)) => {
-                    expr_mentions_ident_mode(e, name, include_non_arrow)
+                    expr_mentions_ident_mode(e, id, include_non_arrow)
                 }
                 None => false,
             };
             init_mentions
                 || f.cond
                     .as_ref()
-                    .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow))
+                    .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow))
                 || f.update
                     .as_ref()
-                    .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow))
-                || stmt_mentions_ident_mode(&f.body, name, include_non_arrow)
+                    .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow))
+                || stmt_mentions_ident_mode(&f.body, id, include_non_arrow)
         }
         Stmt::ForOf(fo) => {
-            pattern_mentions_ident_mode(&fo.pattern, name, include_non_arrow)
-                || expr_mentions_ident_mode(&fo.iterable, name, include_non_arrow)
-                || stmt_mentions_ident_mode(&fo.body, name, include_non_arrow)
+            pattern_mentions_ident_mode(&fo.pattern, id, include_non_arrow)
+                || expr_mentions_ident_mode(&fo.iterable, id, include_non_arrow)
+                || stmt_mentions_ident_mode(&fo.body, id, include_non_arrow)
         }
         Stmt::ForIn(fi) => {
-            pattern_mentions_ident_mode(&fi.pattern, name, include_non_arrow)
-                || expr_mentions_ident_mode(&fi.object, name, include_non_arrow)
-                || stmt_mentions_ident_mode(&fi.body, name, include_non_arrow)
+            pattern_mentions_ident_mode(&fi.pattern, id, include_non_arrow)
+                || expr_mentions_ident_mode(&fi.object, id, include_non_arrow)
+                || stmt_mentions_ident_mode(&fi.body, id, include_non_arrow)
         }
         Stmt::Try(t) => {
-            stmts_mention_ident_mode(&t.block, name, include_non_arrow)
+            stmts_mention_ident_mode(&t.block, id, include_non_arrow)
                 || t.catch_body
                     .as_deref()
-                    .is_some_and(|ss| stmts_mention_ident_mode(ss, name, include_non_arrow))
+                    .is_some_and(|ss| stmts_mention_ident_mode(ss, id, include_non_arrow))
                 || t.finally_body
                     .as_deref()
-                    .is_some_and(|ss| stmts_mention_ident_mode(ss, name, include_non_arrow))
+                    .is_some_and(|ss| stmts_mention_ident_mode(ss, id, include_non_arrow))
         }
         Stmt::With { object, body } => {
-            expr_mentions_ident_mode(object, name, include_non_arrow)
-                || stmt_mentions_ident_mode(body, name, include_non_arrow)
+            expr_mentions_ident_mode(object, id, include_non_arrow)
+                || stmt_mentions_ident_mode(body, id, include_non_arrow)
         }
         Stmt::Export(ex) => match ex.as_ref() {
             crate::ast::ExportDecl::Default(e) => {
-                expr_mentions_ident_mode(e, name, include_non_arrow)
+                expr_mentions_ident_mode(e, id, include_non_arrow)
             }
-            crate::ast::ExportDecl::Decl(s) => stmt_mentions_ident_mode(s, name, include_non_arrow),
+            crate::ast::ExportDecl::Decl(s) => stmt_mentions_ident_mode(s, id, include_non_arrow),
             crate::ast::ExportDecl::Named { .. } | crate::ast::ExportDecl::All { .. } => false,
         },
     }
 }
 
-pub(super) fn expr_mentions_ident(expr: &Expr, name: &str) -> bool {
-    expr_mentions_ident_mode(expr, name, name != "arguments")
+pub(super) fn expr_mentions_ident(expr: &Expr, name: &str, names: &NameTable) -> bool {
+    let Some(id) = names.lookup(name) else {
+        return false;
+    };
+    expr_mentions_ident_mode(expr, id, id != NameId::ARGUMENTS)
 }
 
-fn expr_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) -> bool {
-    expr.any_along_spine(|node| node_mentions_ident_mode(node, name, include_non_arrow))
+fn expr_mentions_ident_mode(expr: &Expr, id: NameId, include_non_arrow: bool) -> bool {
+    expr.any_along_spine(|node| node_mentions_ident_mode(node, id, include_non_arrow))
 }
 
 /// Checks one node of a chain, without its chain child.
-fn node_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) -> bool {
+fn node_mentions_ident_mode(expr: &Expr, id: NameId, include_non_arrow: bool) -> bool {
     match expr {
-        Expr::Ident(n) => n == name,
+        Expr::Ident(eid) => *eid == id,
         Expr::Function(f) => {
             (f.is_arrow || include_non_arrow)
-                && (params_mention_ident_mode(&f.params, name, include_non_arrow)
-                    || stmts_mention_ident_mode(&f.body, name, include_non_arrow)
+                && (params_mention_ident_mode(&f.params, id, include_non_arrow)
+                    || stmts_mention_ident_mode(&f.body, id, include_non_arrow)
                     || f.preparsed.as_ref().is_some_and(|p| {
-                        p.free_idents.iter().any(|n| n == name)
-                            || (name == "arguments"
+                        p.free_idents.contains(&id)
+                            || (id == NameId::ARGUMENTS
                                 && (p.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0)
                     }))
         }
-        Expr::Class(c) => class_mentions_ident_mode(c, name, include_non_arrow),
+        Expr::Class(c) => class_mentions_ident_mode(c, id, include_non_arrow),
         Expr::Number(_)
         | Expr::BigInt(_)
         | Expr::String(_)
@@ -4387,7 +4639,7 @@ fn node_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) ->
         | Expr::ImportMeta => false,
         Expr::Array(elems) => elems.iter().any(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
-                expr_mentions_ident_mode(x, name, include_non_arrow)
+                expr_mentions_ident_mode(x, id, include_non_arrow)
             }
             crate::ast::ArrayElem::Hole => false,
         }),
@@ -4398,8 +4650,8 @@ fn node_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) ->
                 computed,
                 ..
             } => {
-                (*computed && expr_mentions_ident_mode(key, name, include_non_arrow))
-                    || expr_mentions_ident_mode(value, name, include_non_arrow)
+                (*computed && expr_mentions_ident_mode(key, id, include_non_arrow))
+                    || expr_mentions_ident_mode(value, id, include_non_arrow)
             }
             crate::ast::ObjectProp::Accessor {
                 key,
@@ -4407,59 +4659,55 @@ fn node_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) ->
                 func,
                 ..
             } => {
-                (*computed && expr_mentions_ident_mode(key, name, include_non_arrow))
+                (*computed && expr_mentions_ident_mode(key, id, include_non_arrow))
                     || (include_non_arrow
-                        && (params_mention_ident_mode(&func.params, name, include_non_arrow)
-                            || stmts_mention_ident_mode(&func.body, name, include_non_arrow)))
+                        && (params_mention_ident_mode(&func.params, id, include_non_arrow)
+                            || stmts_mention_ident_mode(&func.body, id, include_non_arrow)))
             }
-            crate::ast::ObjectProp::Spread(x) => {
-                expr_mentions_ident_mode(x, name, include_non_arrow)
-            }
+            crate::ast::ObjectProp::Spread(x) => expr_mentions_ident_mode(x, id, include_non_arrow),
         }),
         Expr::Template(tpl) => tpl
             .exprs
             .iter()
-            .any(|e| expr_mentions_ident_mode(e, name, include_non_arrow)),
+            .any(|e| expr_mentions_ident_mode(e, id, include_non_arrow)),
         Expr::Sequence(exprs) => exprs
             .iter()
-            .any(|e| expr_mentions_ident_mode(e, name, include_non_arrow)),
-        Expr::Unary { arg, .. } => expr_mentions_ident_mode(arg, name, include_non_arrow),
-        Expr::Update { target, .. } => expr_mentions_ident_mode(target, name, include_non_arrow),
-        Expr::Binary { right, .. } => expr_mentions_ident_mode(right, name, include_non_arrow),
-        Expr::HasPrivate { object, .. } => {
-            expr_mentions_ident_mode(object, name, include_non_arrow)
-        }
+            .any(|e| expr_mentions_ident_mode(e, id, include_non_arrow)),
+        Expr::Unary { arg, .. } => expr_mentions_ident_mode(arg, id, include_non_arrow),
+        Expr::Update { target, .. } => expr_mentions_ident_mode(target, id, include_non_arrow),
+        Expr::Binary { right, .. } => expr_mentions_ident_mode(right, id, include_non_arrow),
+        Expr::HasPrivate { object, .. } => expr_mentions_ident_mode(object, id, include_non_arrow),
         Expr::Conditional {
             cond,
             then_expr,
             else_expr,
         } => {
-            expr_mentions_ident_mode(cond, name, include_non_arrow)
-                || expr_mentions_ident_mode(then_expr, name, include_non_arrow)
-                || expr_mentions_ident_mode(else_expr, name, include_non_arrow)
+            expr_mentions_ident_mode(cond, id, include_non_arrow)
+                || expr_mentions_ident_mode(then_expr, id, include_non_arrow)
+                || expr_mentions_ident_mode(else_expr, id, include_non_arrow)
         }
         Expr::Assign { target, value, .. } => {
-            expr_mentions_ident_mode(target, name, include_non_arrow)
-                || expr_mentions_ident_mode(value, name, include_non_arrow)
+            expr_mentions_ident_mode(target, id, include_non_arrow)
+                || expr_mentions_ident_mode(value, id, include_non_arrow)
         }
         Expr::OptionalChain(_) | Expr::Member { .. } => false,
-        Expr::Index { index, .. } => expr_mentions_ident_mode(index, name, include_non_arrow),
+        Expr::Index { index, .. } => expr_mentions_ident_mode(index, id, include_non_arrow),
         Expr::Call { args, .. } | Expr::New { args, .. } => args.iter().any(|a| match a {
             crate::ast::CallArg::Value(x) | crate::ast::CallArg::Spread(x) => {
-                expr_mentions_ident_mode(x, name, include_non_arrow)
+                expr_mentions_ident_mode(x, id, include_non_arrow)
             }
         }),
         Expr::Yield { arg, .. } => arg
             .as_deref()
-            .is_some_and(|e| expr_mentions_ident_mode(e, name, include_non_arrow)),
-        Expr::Await { arg: e, .. } => expr_mentions_ident_mode(e, name, include_non_arrow),
+            .is_some_and(|e| expr_mentions_ident_mode(e, id, include_non_arrow)),
+        Expr::Await { arg: e, .. } => expr_mentions_ident_mode(e, id, include_non_arrow),
         Expr::DynamicImport {
             spec: e, options, ..
         } => {
-            expr_mentions_ident_mode(e, name, include_non_arrow)
+            expr_mentions_ident_mode(e, id, include_non_arrow)
                 || options
                     .as_deref()
-                    .is_some_and(|o| expr_mentions_ident_mode(o, name, include_non_arrow))
+                    .is_some_and(|o| expr_mentions_ident_mode(o, id, include_non_arrow))
         }
     }
 }
@@ -4467,10 +4715,10 @@ fn node_mentions_ident_mode(expr: &Expr, name: &str, include_non_arrow: bool) ->
 /// Collects free identifier references appearing in parameter patterns and
 /// default expressions, returning `None` if any parameter expression requires
 /// eager compilation (`eval`, `super`, `new.target`, classes, etc.).
-pub(super) fn collect_param_free_identifiers(params: &[crate::ast::Param]) -> Option<Vec<&str>> {
+pub(super) fn collect_param_free_identifiers(params: &[crate::ast::Param]) -> Option<Vec<NameId>> {
     let mut out = Vec::new();
-    let mut seen = crate::fxhash::FxHashSet::default();
-    let mut bound = crate::fxhash::FxHashSet::default();
+    let mut seen = FxHashSet::default();
+    let mut bound = FxHashSet::default();
     let mut added = Vec::new();
     for param in params {
         if !collect_pattern_free_idents(&param.pattern, &mut bound, &mut seen, &mut out) {
@@ -4493,13 +4741,14 @@ pub(super) fn collect_param_free_identifiers(params: &[crate::ast::Param]) -> Op
 /// Returns `None` if the function contains syntax that prevents safe lazy
 /// compilation (`eval`, `with`, `super`, `new.target`, classes, or module
 /// import/export syntax).
-pub(super) fn collect_free_identifiers<'a>(
-    params: &'a [crate::ast::Param],
-    body: &'a [Stmt],
-) -> Option<Vec<&'a str>> {
+pub(super) fn collect_free_identifiers(
+    params: &[crate::ast::Param],
+    body: &[Stmt],
+    names: &mut NameTable,
+) -> Option<Vec<NameId>> {
     let mut out = Vec::new();
-    let mut seen = crate::fxhash::FxHashSet::default();
-    let mut bound = crate::fxhash::FxHashSet::default();
+    let mut seen = FxHashSet::default();
+    let mut bound = FxHashSet::default();
     let mut added = Vec::new();
     for param in params {
         if !collect_pattern_free_idents(&param.pattern, &mut bound, &mut seen, &mut out) {
@@ -4514,36 +4763,32 @@ pub(super) fn collect_free_identifiers<'a>(
     }
     bind_hoisted_vars_in_stmts(body, &mut bound, &mut added);
     bind_lexical_decls_in_stmts(body, &mut bound, &mut added);
-    if !collect_stmts_free_idents(body, &mut bound, &mut seen, &mut out) {
+    if !collect_stmts_free_idents(body, names, &mut bound, &mut seen, &mut out) {
         return None;
     }
     unbind_names(&mut bound, added);
     Some(out)
 }
 
-fn bind_name<'a>(
-    name: &'a str,
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    added: &mut Vec<&'a str>,
-) {
-    if bound.insert(name) {
-        added.push(name);
+fn bind_name(id: NameId, bound: &mut FxHashSet<NameId>, added: &mut Vec<NameId>) {
+    if bound.insert(id) {
+        added.push(id);
     }
 }
 
-fn unbind_names<'a>(bound: &mut crate::fxhash::FxHashSet<&'a str>, added: Vec<&'a str>) {
-    for name in added {
-        bound.remove(name);
+fn unbind_names(bound: &mut FxHashSet<NameId>, added: Vec<NameId>) {
+    for id in added {
+        bound.remove(&id);
     }
 }
 
-fn bind_pattern_names<'a>(
-    pattern: &'a crate::ast::Pattern,
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    added: &mut Vec<&'a str>,
+fn bind_pattern_names(
+    pattern: &crate::ast::Pattern,
+    bound: &mut FxHashSet<NameId>,
+    added: &mut Vec<NameId>,
 ) {
     match pattern {
-        crate::ast::Pattern::Ident(name) => bind_name(name, bound, added),
+        crate::ast::Pattern::Ident(id) => bind_name(*id, bound, added),
         crate::ast::Pattern::Array(elems) => {
             for e in elems {
                 if let Some(p) = &e.pattern {
@@ -4557,8 +4802,8 @@ fn bind_pattern_names<'a>(
                     crate::ast::ObjectPatProp::Key { pattern, .. } => {
                         bind_pattern_names(pattern, bound, added);
                     }
-                    crate::ast::ObjectPatProp::Rest(name) => {
-                        bind_name(name, bound, added);
+                    crate::ast::ObjectPatProp::Rest(id) => {
+                        bind_name(*id, bound, added);
                     }
                 }
             }
@@ -4566,21 +4811,17 @@ fn bind_pattern_names<'a>(
     }
 }
 
-fn bind_hoisted_vars_in_stmts<'a>(
-    stmts: &'a [Stmt],
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    added: &mut Vec<&'a str>,
+fn bind_hoisted_vars_in_stmts(
+    stmts: &[Stmt],
+    bound: &mut FxHashSet<NameId>,
+    added: &mut Vec<NameId>,
 ) {
     for stmt in stmts {
         bind_hoisted_vars_in_stmt(stmt, bound, added);
     }
 }
 
-fn bind_hoisted_vars_in_stmt<'a>(
-    stmt: &'a Stmt,
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    added: &mut Vec<&'a str>,
-) {
+fn bind_hoisted_vars_in_stmt(stmt: &Stmt, bound: &mut FxHashSet<NameId>, added: &mut Vec<NameId>) {
     match stmt {
         Stmt::VarDecl {
             kind: crate::ast::VarKind::Var,
@@ -4652,10 +4893,10 @@ fn bind_hoisted_vars_in_stmt<'a>(
     }
 }
 
-fn bind_lexical_decls_in_stmts<'a>(
-    stmts: &'a [Stmt],
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    added: &mut Vec<&'a str>,
+fn bind_lexical_decls_in_stmts(
+    stmts: &[Stmt],
+    bound: &mut FxHashSet<NameId>,
+    added: &mut Vec<NameId>,
 ) {
     for stmt in stmts {
         match stmt {
@@ -4670,8 +4911,8 @@ fn bind_lexical_decls_in_stmts<'a>(
             } => bind_pattern_names(pattern, bound, added),
             Stmt::VarDeclList(ss) => bind_lexical_decls_in_stmts(ss, bound, added),
             Stmt::Function(f) => {
-                if let Some(name) = f.name.as_deref() {
-                    bind_name(name, bound, added);
+                if let Some(id) = f.name {
+                    bind_name(id, bound, added);
                 }
             }
             _ => {}
@@ -4679,68 +4920,71 @@ fn bind_lexical_decls_in_stmts<'a>(
     }
 }
 
-fn push_free_ident<'a>(
-    name: &'a str,
-    bound: &crate::fxhash::FxHashSet<&'a str>,
-    seen: &mut crate::fxhash::FxHashSet<&'a str>,
-    out: &mut Vec<&'a str>,
+fn push_free_ident(
+    id: NameId,
+    bound: &FxHashSet<NameId>,
+    seen: &mut FxHashSet<NameId>,
+    out: &mut Vec<NameId>,
 ) {
-    if !bound.contains(name) && seen.insert(name) {
-        out.push(name);
+    if !bound.contains(&id) && seen.insert(id) {
+        out.push(id);
     }
 }
 
-fn collect_stmts_free_idents<'a>(
-    stmts: &'a [Stmt],
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    seen: &mut crate::fxhash::FxHashSet<&'a str>,
-    out: &mut Vec<&'a str>,
+fn collect_stmts_free_idents(
+    stmts: &[Stmt],
+    names: &mut NameTable,
+    bound: &mut FxHashSet<NameId>,
+    seen: &mut FxHashSet<NameId>,
+    out: &mut Vec<NameId>,
 ) -> bool {
     stmts
         .iter()
-        .all(|s| collect_stmt_free_idents(s, bound, seen, out))
+        .all(|s| collect_stmt_free_idents(s, names, bound, seen, out))
 }
 
-fn collect_scoped_stmts_free_idents<'a>(
-    stmts: &'a [Stmt],
-    extra_binding: Option<&'a str>,
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    seen: &mut crate::fxhash::FxHashSet<&'a str>,
-    out: &mut Vec<&'a str>,
+fn collect_scoped_stmts_free_idents(
+    stmts: &[Stmt],
+    extra_binding: Option<NameId>,
+    names: &mut NameTable,
+    bound: &mut FxHashSet<NameId>,
+    seen: &mut FxHashSet<NameId>,
+    out: &mut Vec<NameId>,
 ) -> bool {
     let mut added = Vec::new();
-    if let Some(name) = extra_binding {
-        bind_name(name, bound, &mut added);
+    if let Some(id) = extra_binding {
+        bind_name(id, bound, &mut added);
     }
     bind_lexical_decls_in_stmts(stmts, bound, &mut added);
-    let ok = collect_stmts_free_idents(stmts, bound, seen, out);
+    let ok = collect_stmts_free_idents(stmts, names, bound, seen, out);
     unbind_names(bound, added);
     ok
 }
 
-fn collect_stmt_free_idents<'a>(
-    stmt: &'a Stmt,
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    seen: &mut crate::fxhash::FxHashSet<&'a str>,
-    out: &mut Vec<&'a str>,
+fn collect_stmt_free_idents(
+    stmt: &Stmt,
+    names: &mut NameTable,
+    bound: &mut FxHashSet<NameId>,
+    seen: &mut FxHashSet<NameId>,
+    out: &mut Vec<NameId>,
 ) -> bool {
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => true,
         Stmt::With { .. } | Stmt::Class(_) | Stmt::Import(_) | Stmt::Export(_) => false,
-        Stmt::Function(f) => collect_func_free_idents(f, bound, seen, out),
+        Stmt::Function(f) => collect_func_free_idents(f, names, bound, seen, out),
         Stmt::Expr(e, _) | Stmt::Throw(e) => collect_expr_free_idents(e, bound, seen, out),
         Stmt::Return(opt, _) => opt
             .as_ref()
             .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out)),
-        Stmt::Block(ss) => collect_scoped_stmts_free_idents(ss, None, bound, seen, out),
-        Stmt::VarDeclList(ss) => collect_stmts_free_idents(ss, bound, seen, out),
+        Stmt::Block(ss) => collect_scoped_stmts_free_idents(ss, None, names, bound, seen, out),
+        Stmt::VarDeclList(ss) => collect_stmts_free_idents(ss, names, bound, seen, out),
         Stmt::VarDecl { pattern, init, .. } => {
             collect_pattern_free_idents(pattern, bound, seen, out)
                 && init
                     .as_deref()
                     .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
         }
-        Stmt::Labeled { body, .. } => collect_stmt_free_idents(body, bound, seen, out),
+        Stmt::Labeled { body, .. } => collect_stmt_free_idents(body, names, bound, seen, out),
         Stmt::Switch(sw) => {
             if !collect_expr_free_idents(&sw.discr, bound, seen, out) {
                 return false;
@@ -4753,7 +4997,7 @@ fn collect_stmt_free_idents<'a>(
                 c.test
                     .as_ref()
                     .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
-                    && collect_stmts_free_idents(&c.body, bound, seen, out)
+                    && collect_stmts_free_idents(&c.body, names, bound, seen, out)
             });
             unbind_names(bound, added);
             ok
@@ -4764,14 +5008,14 @@ fn collect_stmt_free_idents<'a>(
             else_branch,
         } => {
             collect_expr_free_idents(cond, bound, seen, out)
-                && collect_stmt_free_idents(then_branch, bound, seen, out)
+                && collect_stmt_free_idents(then_branch, names, bound, seen, out)
                 && else_branch
                     .as_deref()
-                    .is_none_or(|s| collect_stmt_free_idents(s, bound, seen, out))
+                    .is_none_or(|s| collect_stmt_free_idents(s, names, bound, seen, out))
         }
         Stmt::While { cond, body } | Stmt::DoWhile { body, cond } => {
             collect_expr_free_idents(cond, bound, seen, out)
-                && collect_stmt_free_idents(body, bound, seen, out)
+                && collect_stmt_free_idents(body, names, bound, seen, out)
         }
         Stmt::For(f) => {
             let mut added = Vec::new();
@@ -4803,7 +5047,7 @@ fn collect_stmt_free_idents<'a>(
                 && f.update
                     .as_ref()
                     .is_none_or(|e| collect_expr_free_idents(e, bound, seen, out))
-                && collect_stmt_free_idents(&f.body, bound, seen, out);
+                && collect_stmt_free_idents(&f.body, names, bound, seen, out);
             unbind_names(bound, added);
             ok
         }
@@ -4822,7 +5066,7 @@ fn collect_stmt_free_idents<'a>(
             }
             let ok = collect_pattern_free_idents(&fo.pattern, bound, seen, out)
                 && collect_expr_free_idents(&fo.iterable, bound, seen, out)
-                && collect_stmt_free_idents(&fo.body, bound, seen, out);
+                && collect_stmt_free_idents(&fo.body, names, bound, seen, out);
             unbind_names(bound, added);
             ok
         }
@@ -4841,27 +5085,29 @@ fn collect_stmt_free_idents<'a>(
             }
             let ok = collect_pattern_free_idents(&fi.pattern, bound, seen, out)
                 && collect_expr_free_idents(&fi.object, bound, seen, out)
-                && collect_stmt_free_idents(&fi.body, bound, seen, out);
+                && collect_stmt_free_idents(&fi.body, names, bound, seen, out);
             unbind_names(bound, added);
             ok
         }
         Stmt::Try(t) => {
-            collect_scoped_stmts_free_idents(&t.block, None, bound, seen, out)
+            let catch_id = t.catch_param.as_deref().map(|s| names.intern(s));
+            collect_scoped_stmts_free_idents(&t.block, None, names, bound, seen, out)
                 && t.catch_body.as_deref().is_none_or(|ss| {
-                    collect_scoped_stmts_free_idents(ss, t.catch_param.as_deref(), bound, seen, out)
+                    collect_scoped_stmts_free_idents(ss, catch_id, names, bound, seen, out)
                 })
-                && t.finally_body
-                    .as_deref()
-                    .is_none_or(|ss| collect_scoped_stmts_free_idents(ss, None, bound, seen, out))
+                && t.finally_body.as_deref().is_none_or(|ss| {
+                    collect_scoped_stmts_free_idents(ss, None, names, bound, seen, out)
+                })
         }
     }
 }
 
-fn collect_func_free_idents<'a>(
-    func: &'a crate::ast::FuncDecl,
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    seen: &mut crate::fxhash::FxHashSet<&'a str>,
-    out: &mut Vec<&'a str>,
+fn collect_func_free_idents(
+    func: &crate::ast::FuncDecl,
+    names: &mut NameTable,
+    bound: &mut FxHashSet<NameId>,
+    seen: &mut FxHashSet<NameId>,
+    out: &mut Vec<NameId>,
 ) -> bool {
     let mut added = Vec::new();
     let mut ok = true;
@@ -4886,52 +5132,52 @@ fn collect_func_free_idents<'a>(
             {
                 ok = false;
             } else {
-                for name in pre.free_idents.iter() {
-                    if name == "eval" {
+                for &id in pre.free_idents.iter() {
+                    if id == NameId::EVAL {
                         ok = false;
                         break;
                     }
-                    push_free_ident(name.as_str(), bound, seen, out);
+                    push_free_ident(id, bound, seen, out);
                 }
                 if ok
                     && func.is_arrow
                     && (pre.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0
                 {
-                    push_free_ident("arguments", bound, seen, out);
+                    push_free_ident(NameId::ARGUMENTS, bound, seen, out);
                 }
             }
         } else {
             bind_hoisted_vars_in_stmts(&func.body, bound, &mut added);
             bind_lexical_decls_in_stmts(&func.body, bound, &mut added);
-            ok = collect_stmts_free_idents(&func.body, bound, seen, out);
+            ok = collect_stmts_free_idents(&func.body, names, bound, seen, out);
         }
     }
     unbind_names(bound, added);
     ok
 }
 
-fn collect_expr_free_idents<'a>(
-    expr: &'a Expr,
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    seen: &mut crate::fxhash::FxHashSet<&'a str>,
-    out: &mut Vec<&'a str>,
+fn collect_expr_free_idents(
+    expr: &Expr,
+    bound: &mut FxHashSet<NameId>,
+    seen: &mut FxHashSet<NameId>,
+    out: &mut Vec<NameId>,
 ) -> bool {
     expr.all_along_spine(|node| collect_node_free_idents(node, bound, seen, out))
 }
 
 /// Collects from one node of a chain, without its chain child.
-fn collect_node_free_idents<'a>(
-    expr: &'a Expr,
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    seen: &mut crate::fxhash::FxHashSet<&'a str>,
-    out: &mut Vec<&'a str>,
+fn collect_node_free_idents(
+    expr: &Expr,
+    bound: &mut FxHashSet<NameId>,
+    seen: &mut FxHashSet<NameId>,
+    out: &mut Vec<NameId>,
 ) -> bool {
     match expr {
-        Expr::Ident(name) => {
-            if name == "eval" {
+        Expr::Ident(id) => {
+            if *id == NameId::EVAL {
                 return false;
             }
-            push_free_ident(name, bound, seen, out);
+            push_free_ident(*id, bound, seen, out);
             true
         }
         Expr::NewTarget | Expr::Super | Expr::Class(_) | Expr::DynamicImport { .. } => false,
@@ -4944,7 +5190,45 @@ fn collect_node_free_idents<'a>(
         | Expr::This
         | Expr::TemplateObject(_)
         | Expr::ImportMeta => true,
-        Expr::Function(f) => collect_func_free_idents(f, bound, seen, out),
+        Expr::Function(f) => {
+            if let Some(pre) = &f.preparsed {
+                if (pre.flags
+                    & (crate::ast::PREPARSE_FLAG_HAS_DIRECT_EVAL
+                        | crate::ast::PREPARSE_FLAG_HAS_WITH))
+                    != 0
+                {
+                    return false;
+                }
+                let mut added = Vec::new();
+                for param in f.params.iter() {
+                    if !collect_pattern_free_idents(&param.pattern, bound, seen, out) {
+                        unbind_names(bound, added);
+                        return false;
+                    }
+                    if let Some(d) = &param.default
+                        && !collect_expr_free_idents(d, bound, seen, out)
+                    {
+                        unbind_names(bound, added);
+                        return false;
+                    }
+                    bind_pattern_names(&param.pattern, bound, &mut added);
+                }
+                for &id in pre.free_idents.iter() {
+                    if id == NameId::EVAL {
+                        unbind_names(bound, added);
+                        return false;
+                    }
+                    push_free_ident(id, bound, seen, out);
+                }
+                if f.is_arrow && (pre.flags & crate::ast::PREPARSE_FLAG_USES_ARGUMENTS) != 0 {
+                    push_free_ident(NameId::ARGUMENTS, bound, seen, out);
+                }
+                unbind_names(bound, added);
+                true
+            } else {
+                false
+            }
+        }
         Expr::Array(elems) => elems.iter().all(|e| match e {
             crate::ast::ArrayElem::Value(x) | crate::ast::ArrayElem::Spread(x, _) => {
                 collect_expr_free_idents(x, bound, seen, out)
@@ -4968,7 +5252,11 @@ fn collect_node_free_idents<'a>(
                 ..
             } => {
                 (!*computed || collect_expr_free_idents(key, bound, seen, out))
-                    && collect_func_free_idents(func, bound, seen, out)
+                    && func.preparsed.is_some()
+                    && {
+                        let mut dummy = NameTable::new();
+                        collect_func_free_idents(func, &mut dummy, bound, seen, out)
+                    }
             }
             crate::ast::ObjectProp::Spread(x) => collect_expr_free_idents(x, bound, seen, out),
         }),
@@ -5010,11 +5298,11 @@ fn collect_node_free_idents<'a>(
     }
 }
 
-fn collect_pattern_free_idents<'a>(
-    pattern: &'a crate::ast::Pattern,
-    bound: &mut crate::fxhash::FxHashSet<&'a str>,
-    seen: &mut crate::fxhash::FxHashSet<&'a str>,
-    out: &mut Vec<&'a str>,
+fn collect_pattern_free_idents(
+    pattern: &crate::ast::Pattern,
+    bound: &mut FxHashSet<NameId>,
+    seen: &mut FxHashSet<NameId>,
+    out: &mut Vec<NameId>,
 ) -> bool {
     match pattern {
         crate::ast::Pattern::Ident(_) => true,
@@ -5071,17 +5359,18 @@ fn is_lexical_var_kind(kind: crate::ast::VarKind) -> bool {
 
 /// Collects all identifier names bound by `pattern` into `out`.
 pub(super) fn collect_pattern_bound_names_ref<'a>(
-    pattern: &'a crate::ast::Pattern,
+    pattern: &crate::ast::Pattern,
+    table: &'a NameTable,
     out: &mut HashSet<&'a str>,
 ) {
     match pattern {
-        crate::ast::Pattern::Ident(name) => {
-            out.insert(name.as_str());
+        crate::ast::Pattern::Ident(id) => {
+            out.insert(table.resolve(*id));
         }
         crate::ast::Pattern::Array(elems) => {
             for elem in elems {
                 if let Some(pat) = &elem.pattern {
-                    collect_pattern_bound_names_ref(pat, out);
+                    collect_pattern_bound_names_ref(pat, table, out);
                 }
             }
         }
@@ -5089,10 +5378,10 @@ pub(super) fn collect_pattern_bound_names_ref<'a>(
             for prop in props {
                 match prop {
                     crate::ast::ObjectPatProp::Key { pattern, .. } => {
-                        collect_pattern_bound_names_ref(pattern, out);
+                        collect_pattern_bound_names_ref(pattern, table, out);
                     }
-                    crate::ast::ObjectPatProp::Rest(name) => {
-                        out.insert(name.as_str());
+                    crate::ast::ObjectPatProp::Rest(id) => {
+                        out.insert(table.resolve(*id));
                     }
                 }
             }
@@ -5103,15 +5392,16 @@ pub(super) fn collect_pattern_bound_names_ref<'a>(
 pub(super) fn collect_stmt_lex_names<'a>(
     stmt: &'a Stmt,
     include_funcs: bool,
+    table: &'a NameTable,
     out: &mut HashSet<&'a str>,
 ) {
     match stmt {
         Stmt::VarDecl { kind, pattern, .. } if is_lexical_var_kind(*kind) => {
-            collect_pattern_bound_names_ref(pattern, out);
+            collect_pattern_bound_names_ref(pattern, table, out);
         }
         Stmt::VarDeclList(decls) => {
             for d in decls {
-                collect_stmt_lex_names(d, include_funcs, out);
+                collect_stmt_lex_names(d, include_funcs, table, out);
             }
         }
         Stmt::Class(class) => {
@@ -5120,13 +5410,13 @@ pub(super) fn collect_stmt_lex_names<'a>(
             }
         }
         Stmt::Function(func) if include_funcs => {
-            if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) {
-                out.insert(name);
+            if let Some(id) = func.name.filter(|&id| id != NameId::EMPTY) {
+                out.insert(table.resolve(id));
             }
         }
         Stmt::Export(exp) => {
             if let crate::ast::ExportDecl::Decl(inner) = exp.as_ref() {
-                collect_stmt_lex_names(inner, include_funcs, out);
+                collect_stmt_lex_names(inner, include_funcs, table, out);
             }
         }
         _ => {}
@@ -5136,7 +5426,8 @@ pub(super) fn collect_stmt_lex_names<'a>(
 fn record_annex_b_fn<'a>(
     func: &'a crate::ast::FuncDecl,
     param_names: &HashSet<&str>,
-    outer_lex: &HashSet<&str>,
+    outer_lex: &HashSet<&'a str>,
+    table: &'a NameTable,
     ptrs: &mut HashSet<usize>,
     seen_names: &mut FxHashSet<&'a str>,
     names: &mut Vec<String>,
@@ -5144,9 +5435,10 @@ fn record_annex_b_fn<'a>(
     if func.is_async || func.is_generator {
         return;
     }
-    let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) else {
+    let Some(id) = func.name.filter(|&id| id != NameId::EMPTY) else {
         return;
     };
+    let name = table.resolve(id);
     if param_names.contains(name) || outer_lex.contains(name) {
         return;
     }
@@ -5156,25 +5448,27 @@ fn record_annex_b_fn<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_annex_b_stmts<'a>(
     stmts: &'a [Stmt],
     is_block: bool,
     param_names: &HashSet<&str>,
     outer_lex: &HashSet<&'a str>,
+    table: &'a NameTable,
     ptrs: &mut HashSet<usize>,
     seen_names: &mut FxHashSet<&'a str>,
     names: &mut Vec<String>,
 ) {
     let mut inner_lex = outer_lex.clone();
     for s in stmts {
-        collect_stmt_lex_names(s, is_block, &mut inner_lex);
+        collect_stmt_lex_names(s, is_block, table, &mut inner_lex);
     }
     for s in stmts {
         if is_block && let Stmt::Function(func) = s {
-            record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
+            record_annex_b_fn(func, param_names, outer_lex, table, ptrs, seen_names, names);
             continue;
         }
-        walk_annex_b_stmt(s, param_names, &inner_lex, ptrs, seen_names, names);
+        walk_annex_b_stmt(s, param_names, &inner_lex, table, ptrs, seen_names, names);
     }
 }
 
@@ -5182,13 +5476,23 @@ fn walk_annex_b_stmt<'a>(
     stmt: &'a Stmt,
     param_names: &HashSet<&str>,
     outer_lex: &HashSet<&'a str>,
+    table: &'a NameTable,
     ptrs: &mut HashSet<usize>,
     seen_names: &mut FxHashSet<&'a str>,
     names: &mut Vec<String>,
 ) {
     match stmt {
         Stmt::Block(stmts) => {
-            walk_annex_b_stmts(stmts, true, param_names, outer_lex, ptrs, seen_names, names);
+            walk_annex_b_stmts(
+                stmts,
+                true,
+                param_names,
+                outer_lex,
+                table,
+                ptrs,
+                seen_names,
+                names,
+            );
         }
         Stmt::If {
             then_branch,
@@ -5197,19 +5501,43 @@ fn walk_annex_b_stmt<'a>(
         } => {
             match then_branch.as_ref() {
                 Stmt::Function(func) => {
-                    record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
+                    record_annex_b_fn(func, param_names, outer_lex, table, ptrs, seen_names, names);
                 }
                 other => {
-                    walk_annex_b_stmt(other, param_names, outer_lex, ptrs, seen_names, names);
+                    walk_annex_b_stmt(
+                        other,
+                        param_names,
+                        outer_lex,
+                        table,
+                        ptrs,
+                        seen_names,
+                        names,
+                    );
                 }
             }
             if let Some(els) = else_branch {
                 match els.as_ref() {
                     Stmt::Function(func) => {
-                        record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
+                        record_annex_b_fn(
+                            func,
+                            param_names,
+                            outer_lex,
+                            table,
+                            ptrs,
+                            seen_names,
+                            names,
+                        );
                     }
                     other => {
-                        walk_annex_b_stmt(other, param_names, outer_lex, ptrs, seen_names, names);
+                        walk_annex_b_stmt(
+                            other,
+                            param_names,
+                            outer_lex,
+                            table,
+                            ptrs,
+                            seen_names,
+                            names,
+                        );
                     }
                 }
             }
@@ -5218,15 +5546,31 @@ fn walk_annex_b_stmt<'a>(
             let mut switch_lex = outer_lex.clone();
             for case in &sw.cases {
                 for s in &case.body {
-                    collect_stmt_lex_names(s, true, &mut switch_lex);
+                    collect_stmt_lex_names(s, true, table, &mut switch_lex);
                 }
             }
             for case in &sw.cases {
                 for s in &case.body {
                     if let Stmt::Function(func) = s {
-                        record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
+                        record_annex_b_fn(
+                            func,
+                            param_names,
+                            outer_lex,
+                            table,
+                            ptrs,
+                            seen_names,
+                            names,
+                        );
                     } else {
-                        walk_annex_b_stmt(s, param_names, &switch_lex, ptrs, seen_names, names);
+                        walk_annex_b_stmt(
+                            s,
+                            param_names,
+                            &switch_lex,
+                            table,
+                            ptrs,
+                            seen_names,
+                            names,
+                        );
                     }
                 }
             }
@@ -5237,39 +5581,95 @@ fn walk_annex_b_stmt<'a>(
             {
                 let mut child_lex = outer_lex.clone();
                 for (pat, _) in decls {
-                    collect_pattern_bound_names_ref(pat, &mut child_lex);
+                    collect_pattern_bound_names_ref(pat, table, &mut child_lex);
                 }
-                walk_annex_b_stmt(&f.body, param_names, &child_lex, ptrs, seen_names, names);
+                walk_annex_b_stmt(
+                    &f.body,
+                    param_names,
+                    &child_lex,
+                    table,
+                    ptrs,
+                    seen_names,
+                    names,
+                );
             } else {
-                walk_annex_b_stmt(&f.body, param_names, outer_lex, ptrs, seen_names, names);
+                walk_annex_b_stmt(
+                    &f.body,
+                    param_names,
+                    outer_lex,
+                    table,
+                    ptrs,
+                    seen_names,
+                    names,
+                );
             }
         }
         Stmt::ForIn(fi) => {
             if fi.kind.is_some_and(is_lexical_var_kind) {
                 let mut child_lex = outer_lex.clone();
-                collect_pattern_bound_names_ref(&fi.pattern, &mut child_lex);
-                walk_annex_b_stmt(&fi.body, param_names, &child_lex, ptrs, seen_names, names);
+                collect_pattern_bound_names_ref(&fi.pattern, table, &mut child_lex);
+                walk_annex_b_stmt(
+                    &fi.body,
+                    param_names,
+                    &child_lex,
+                    table,
+                    ptrs,
+                    seen_names,
+                    names,
+                );
             } else {
-                walk_annex_b_stmt(&fi.body, param_names, outer_lex, ptrs, seen_names, names);
+                walk_annex_b_stmt(
+                    &fi.body,
+                    param_names,
+                    outer_lex,
+                    table,
+                    ptrs,
+                    seen_names,
+                    names,
+                );
             }
         }
         Stmt::ForOf(fo) => {
             if fo.kind.is_some_and(is_lexical_var_kind) {
                 let mut child_lex = outer_lex.clone();
-                collect_pattern_bound_names_ref(&fo.pattern, &mut child_lex);
-                walk_annex_b_stmt(&fo.body, param_names, &child_lex, ptrs, seen_names, names);
+                collect_pattern_bound_names_ref(&fo.pattern, table, &mut child_lex);
+                walk_annex_b_stmt(
+                    &fo.body,
+                    param_names,
+                    &child_lex,
+                    table,
+                    ptrs,
+                    seen_names,
+                    names,
+                );
             } else {
-                walk_annex_b_stmt(&fo.body, param_names, outer_lex, ptrs, seen_names, names);
+                walk_annex_b_stmt(
+                    &fo.body,
+                    param_names,
+                    outer_lex,
+                    table,
+                    ptrs,
+                    seen_names,
+                    names,
+                );
             }
         }
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::With { body, .. } => {
-            walk_annex_b_stmt(body, param_names, outer_lex, ptrs, seen_names, names);
+            walk_annex_b_stmt(body, param_names, outer_lex, table, ptrs, seen_names, names);
         }
         Stmt::Labeled { body, .. } => match body.as_ref() {
             Stmt::Function(func) => {
-                record_annex_b_fn(func, param_names, outer_lex, ptrs, seen_names, names);
+                record_annex_b_fn(func, param_names, outer_lex, table, ptrs, seen_names, names);
             }
-            other => walk_annex_b_stmt(other, param_names, outer_lex, ptrs, seen_names, names),
+            other => walk_annex_b_stmt(
+                other,
+                param_names,
+                outer_lex,
+                table,
+                ptrs,
+                seen_names,
+                names,
+            ),
         },
         Stmt::Try(try_stmt) => {
             walk_annex_b_stmts(
@@ -5277,6 +5677,7 @@ fn walk_annex_b_stmt<'a>(
                 true,
                 param_names,
                 outer_lex,
+                table,
                 ptrs,
                 seen_names,
                 names,
@@ -5291,6 +5692,7 @@ fn walk_annex_b_stmt<'a>(
                     true,
                     param_names,
                     outer_lex,
+                    table,
                     ptrs,
                     seen_names,
                     names,
@@ -5302,6 +5704,7 @@ fn walk_annex_b_stmt<'a>(
                     true,
                     param_names,
                     outer_lex,
+                    table,
                     ptrs,
                     seen_names,
                     names,
@@ -5317,6 +5720,7 @@ fn walk_annex_b_stmt<'a>(
 pub(super) fn collect_annex_b_hoisted_fns(
     stmts: &[Stmt],
     param_names: &HashSet<&str>,
+    table: &NameTable,
 ) -> (HashSet<usize>, Vec<String>) {
     let outer_lex = HashSet::new();
     let mut ptrs = HashSet::new();
@@ -5327,6 +5731,7 @@ pub(super) fn collect_annex_b_hoisted_fns(
         false,
         param_names,
         &outer_lex,
+        table,
         &mut ptrs,
         &mut seen_names,
         &mut names,
