@@ -124,7 +124,10 @@ pub(crate) fn to_bigint_value(vm: &Vm, val: JsValue) -> EcmaResult<crate::bigint
     }
     if let Some(f) = val.as_f64() {
         return crate::bigint::JsBigInt::from_f64_exact(f).ok_or_else(|| {
-            EcmaError::RangeError("Cannot convert non-integer Number to BigInt".into())
+            let formatted = vm.format_value(val);
+            EcmaError::RangeError(format!(
+                "The number {formatted} cannot be converted to a BigInt because it is not an integer"
+            ))
         });
     }
     if let Some(s) = vm.heap.as_str(val) {

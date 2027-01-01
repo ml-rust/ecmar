@@ -28,6 +28,8 @@ pub(crate) struct StackFrameRecord {
     this_val: JsValue,
     /// Native/built-in callee handle when `STACK_FRAME_NATIVE` is set; traced by GC.
     native_callee: JsValue,
+    /// Outer promise of an `async` function frame, or `undefined`; traced by GC.
+    async_promise: JsValue,
 }
 
 impl StackFrameRecord {
@@ -39,6 +41,7 @@ impl StackFrameRecord {
         eval_caller: None,
         this_val: JsValue::undefined(),
         native_callee: JsValue::undefined(),
+        async_promise: JsValue::undefined(),
     };
 
     #[inline]
@@ -48,6 +51,9 @@ impl StackFrameRecord {
         }
         if self.native_callee.as_handle().is_some() {
             visitor(self.native_callee);
+        }
+        if self.async_promise.as_handle().is_some() {
+            visitor(self.async_promise);
         }
     }
 
@@ -63,6 +69,7 @@ impl StackFrameRecord {
 }
 
 /// Inline-first buffer avoiding a second heap allocation for shallow stacks.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum CapturedFrames {
     Inline {
         len: u8,
@@ -138,6 +145,7 @@ impl CapturedFrames {
 }
 
 /// Lazily formatted stack trace state shared by `Error` objects and `captureStackTrace` targets.
+#[allow(clippy::large_enum_variant)]
 enum ErrorStack {
     None,
     Lazy { frames: CapturedFrames },
@@ -377,6 +385,9 @@ fn resolve_native_frame_display(
     let h = callee_val.as_handle()?;
     let name = native_raw_name(vm, h)?;
     if is_ctor {
+        if matches!(name.as_str(), "BigInt" | "Symbol") {
+            return Some(name);
+        }
         return Some(format!("new {name}"));
     }
     match name.as_str() {
@@ -408,6 +419,14 @@ fn resolve_native_frame_display(
         }
         _ => {}
     }
+    if vm
+        .cur_realm
+        .globals
+        .get("Reflect")
+        .is_some_and(|r| *r == this_val)
+    {
+        return Some(format!("Reflect.{name}"));
+    }
     if let Some(th) = this_val.as_handle() {
         match th.kind() {
             HeapKind::Array => return Some(format!("Array.{name}")),
@@ -419,6 +438,7 @@ fn resolve_native_frame_display(
             HeapKind::BigInt => return Some(format!("BigInt.{name}")),
             HeapKind::Symbol => return Some(format!("Symbol.{name}")),
             HeapKind::TypedArray => return Some(format!("TypedArray.{name}")),
+            HeapKind::NativeFn => return Some(format!("Function.{name}")),
             _ => {}
         }
     } else if this_val.is_number() || this_val.as_int().is_some() {
@@ -460,6 +480,11 @@ pub(crate) fn append_awaited_frame(vm: &mut Vm, reason: JsValue, frame_idx: usiz
             .as_handle()
             .and_then(|ch| vm.fn_eval_origins.get(&ch).copied())
     };
+    let async_promise = vm
+        .frames
+        .extras(frame_idx)
+        .and_then(|e| e.async_promise)
+        .map_or(JsValue::undefined(), JsValue::from_handle);
     let rec = StackFrameRecord {
         proto_id: frame.proto_id,
         pc: u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(0),
@@ -468,16 +493,18 @@ pub(crate) fn append_awaited_frame(vm: &mut Vm, reason: JsValue, frame_idx: usiz
         eval_caller,
         this_val: sanitize_receiver(vm, frame.this_val),
         native_callee: JsValue::undefined(),
+        async_promise,
     };
     if let Some(brand) = vm.heap.host_data_mut::<ErrorBrand>(h)
         && let ErrorStack::Lazy { frames } = &mut brand.stack
         && frames.len() < limit
     {
-        if frames.as_slice().iter().any(|f| {
-            (f.flags & STACK_FRAME_NATIVE) == 0
-                && f.proto_id == rec.proto_id
-                && f.pc.abs_diff(rec.pc) <= 8
-        }) {
+        if !rec.async_promise.is_undefined()
+            && frames
+                .as_slice()
+                .iter()
+                .any(|f| f.async_promise == rec.async_promise)
+        {
             return;
         }
         frames.push(rec);
@@ -509,6 +536,7 @@ fn push_native_frames_above(
             eval_caller: None,
             this_val: nf.this_val,
             native_callee: JsValue::from_handle(nf.callee_handle),
+            async_promise: JsValue::undefined(),
         });
     }
 }
@@ -687,24 +715,19 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
             {
                 site_idx += pos + 1;
             }
-            let last_idx = site.len() - 1;
-            for (i, df) in site[1..].iter().enumerate().rev() {
+            for df in site[1..].iter().rev() {
                 if frames.len() >= limit {
                     return Some(frames);
                 }
-                let flags = if i + 1 == last_idx {
-                    frame.flags & !crate::vm::FRAME_JIT
-                } else {
-                    0
-                };
                 frames.push(StackFrameRecord {
                     proto_id: df.proto_id,
                     pc: df.resume_pc,
                     frame_idx: u32::MAX,
-                    flags,
+                    flags: 0,
                     eval_caller: None,
                     this_val: JsValue::undefined(),
                     native_callee: JsValue::undefined(),
+                    async_promise: JsValue::undefined(),
                 });
             }
             if frames.len() < limit {
@@ -716,6 +739,11 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                         .as_handle()
                         .and_then(|h| vm.fn_eval_origins.get(&h).copied())
                 };
+                let async_promise = vm
+                    .frames
+                    .extras(fidx)
+                    .and_then(|e| e.async_promise)
+                    .map_or(JsValue::undefined(), JsValue::from_handle);
                 frames.push(StackFrameRecord {
                     proto_id: frame.proto_id,
                     pc: site[0].resume_pc,
@@ -724,6 +752,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                     eval_caller,
                     this_val: sanitize_receiver(vm, frame.this_val),
                     native_callee: JsValue::undefined(),
+                    async_promise,
                 });
             }
             continue;
@@ -743,23 +772,19 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
         };
         #[cfg(feature = "jit")]
         if let Some((_, outer_pc, chain)) = matched_jit_site {
-            for (i, &(ip_pid, ip_pc)) in chain.iter().enumerate() {
+            for &(ip_pid, ip_pc) in chain.iter() {
                 if frames.len() >= limit {
                     return Some(frames);
                 }
-                let flags = if i == 0 {
-                    frame.flags & !crate::vm::FRAME_JIT
-                } else {
-                    0
-                };
                 frames.push(StackFrameRecord {
                     proto_id: ip_pid,
                     pc: ip_pc,
                     frame_idx: u32::MAX,
-                    flags,
+                    flags: 0,
                     eval_caller: None,
                     this_val: JsValue::undefined(),
                     native_callee: JsValue::undefined(),
+                    async_promise: JsValue::undefined(),
                 });
             }
             if frames.len() < limit {
@@ -782,6 +807,11 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                 } else {
                     JsValue::undefined()
                 };
+                let async_promise = vm
+                    .frames
+                    .extras(fidx)
+                    .and_then(|e| e.async_promise)
+                    .map_or(JsValue::undefined(), JsValue::from_handle);
                 frames.push(StackFrameRecord {
                     proto_id: frame.proto_id,
                     pc: outer_pc,
@@ -790,6 +820,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
                     eval_caller,
                     this_val: sanitize_receiver(vm, frame.this_val),
                     native_callee: js_callee,
+                    async_promise,
                 });
             }
             continue;
@@ -813,6 +844,11 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
         } else {
             JsValue::undefined()
         };
+        let async_promise = vm
+            .frames
+            .extras(fidx)
+            .and_then(|e| e.async_promise)
+            .map_or(JsValue::undefined(), JsValue::from_handle);
         frames.push(StackFrameRecord {
             proto_id: frame.proto_id,
             pc: u32::try_from(frame.ip.saturating_sub(1)).unwrap_or(0),
@@ -821,6 +857,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
             eval_caller,
             this_val: sanitize_receiver(vm, frame.this_val),
             native_callee: js_callee,
+            async_promise,
         });
     }
     Some(frames)

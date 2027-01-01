@@ -3440,7 +3440,10 @@ fn str_repeat(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValu
     };
     let n = if n.is_nan() { 0.0 } else { n };
     if n < 0.0 || n.is_infinite() {
-        return Err(EcmaError::RangeError("Invalid count value".into()));
+        let formatted = vm.format_value(JsValue::from_f64(n));
+        return Err(EcmaError::RangeError(format!(
+            "Invalid count value: {formatted}"
+        )));
     }
     let count = n.trunc() as usize;
     let this_h = string_handle(this)?;

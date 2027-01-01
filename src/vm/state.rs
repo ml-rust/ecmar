@@ -2133,6 +2133,7 @@ pub(crate) struct NativeFrameEntry {
 
 /// Captured stack frames saved at throw time before unwinding pops frames.
 #[derive(Default)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum PendingErrorFrames {
     #[default]
     None,
@@ -7065,7 +7066,7 @@ impl Vm {
                 }
                 Some(false) if strict => {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot assign to read only property '{name}' of object"
+                        "Cannot assign to read only property '{name}' of object '#<Object>'"
                     )));
                 }
                 Some(false) => return Ok(()),
@@ -7096,7 +7097,7 @@ impl Vm {
                 crate::property::PropertyKind::Data if !desc.attrs.writable => {
                     if strict {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}' of object"
+                            "Cannot assign to read only property '{name}' of object '#<Object>'"
                         )));
                     }
                     return Ok(());
@@ -7116,7 +7117,7 @@ impl Vm {
         if matches!(name, "NaN" | "Infinity" | "undefined") {
             if strict {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot assign to read only property '{name}' of object"
+                    "Cannot assign to read only property '{name}' of object '#<Object>'"
                 )));
             }
             return Ok(());
@@ -7143,7 +7144,7 @@ impl Vm {
                 super::ops::SetPropLookup::ReadOnly => {
                     if strict {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}' of object"
+                            "Cannot assign to read only property '{name}' of object '#<Object>'"
                         )));
                     }
                     return Ok(());

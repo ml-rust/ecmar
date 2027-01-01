@@ -4067,6 +4067,37 @@ fn call_compiled(
     }
 }
 
+/// On the cold non-callable error path only, locates the bytecode `pc` for
+/// `call_ic_idx` and updates the active frame's `ip` so `format_not_a_function`
+/// produces the exact same callee expression as the interpreter.
+#[cold]
+#[inline(never)]
+fn sync_jit_call_ip(vm: &mut Vm, frame_idx: usize, proto_id: u32, call_ic_idx: u32) {
+    if call_ic_idx >= u32::from(u16::MAX) {
+        return;
+    }
+    let target_ic = call_ic_idx as u16;
+    let found_pc = vm.protos.get(proto_id as usize).and_then(|proto| {
+        proto.code.iter().position(|op| {
+            matches!(
+                *op,
+                crate::bytecode::OpCode::Call { call_ic_idx, .. }
+                    | crate::bytecode::OpCode::CallMethod { call_ic_idx, .. }
+                    | crate::bytecode::OpCode::DirectCall { call_ic_idx, .. }
+                    | crate::bytecode::OpCode::CallApplyArgs { call_ic_idx, .. }
+                    | crate::bytecode::OpCode::CallSpreadArgs { call_ic_idx, .. }
+                    if call_ic_idx == target_ic
+            )
+        })
+    });
+    if let Some(pc) = found_pc {
+        let active = active_frame(vm, frame_idx);
+        if let Some(frame) = vm.frames.get_mut(active) {
+            frame.ip = pc + 1;
+        }
+    }
+}
+
 #[inline(never)]
 fn jit_call_record_ic(
     ctx: *mut JitContext,
@@ -4238,7 +4269,7 @@ pub(crate) extern "C" fn jit_call(
     with_ctx_vm_rooted(
         ctx,
         JsValue::undefined().to_bits(),
-        |vm, _frame_idx, proto_id| {
+        |vm, frame_idx, proto_id| {
             vm.fuel = saved_fuel;
             let callee = JsValue::from_bits(callee_bits);
             let prev_ic_target =
@@ -4299,6 +4330,13 @@ pub(crate) extern "C" fn jit_call(
                     {
                         vm.call_uncompiled_js_from_jit(fn_h, this_val, args)
                     } else {
+                        let is_callable_kind = matches!(
+                            callee.as_handle().map(|h| h.kind()),
+                            Some(HeapKind::NativeFn | HeapKind::Function | HeapKind::Proxy)
+                        );
+                        if !is_callable_kind {
+                            sync_jit_call_ip(vm, frame_idx, proto_id, call_ic_idx);
+                        }
                         let prev_native = if is_native_classified {
                             vm.set_jit_reentry_caller("builtin_callback")
                         } else {

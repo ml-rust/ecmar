@@ -4116,7 +4116,7 @@ impl Vm {
                     SetPropLookup::ReadOnly => {
                         if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot assign to read only property '{name}'"
+                                "Cannot assign to read only property '{name}' of object '#<Object>'"
                             )));
                         }
                         return Ok(());
@@ -4462,7 +4462,7 @@ impl Vm {
                         if !desc.attrs.writable {
                             if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot assign to read only property '{name}'"
+                                    "Cannot assign to read only property '{name}' of object '#<Object>'"
                                 )));
                             }
                             return Ok(());
@@ -4655,7 +4655,7 @@ impl Vm {
                 if read_only {
                     if self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}'"
+                            "Cannot assign to read only property '{name}' of object '#<Object>'"
                         )));
                     }
                     return Ok(());
@@ -4703,7 +4703,7 @@ impl Vm {
                         if !proto_writable {
                             if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot assign to read only property '{name}'"
+                                    "Cannot assign to read only property '{name}' of object '#<Object>'"
                                 )));
                             }
                             return Ok(());
@@ -4765,7 +4765,7 @@ impl Vm {
                     if read_only {
                         if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot assign to read only property '{name}'"
+                                "Cannot assign to read only property '{name}' of object '#<Object>'"
                             )));
                         }
                         return Ok(());
@@ -4828,7 +4828,7 @@ impl Vm {
                     {
                         if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot assign to read only property '{name}'"
+                                "Cannot assign to read only property '{name}' of object '#<Object>'"
                             )));
                         }
                         return Ok(());
@@ -4873,20 +4873,41 @@ impl Vm {
         }
     }
 
+    pub(crate) fn nullish_read_index_error(&self, obj: JsValue, key: JsValue) -> String {
+        let base = if obj.is_null() { "null" } else { "undefined" };
+        if let Some(h) = key.as_handle()
+            && let Some(sym) = self.heap.symbol(h)
+            && let Some(iter_name) = self.symbol_iterator_name()
+            && iter_name
+                .strip_prefix(SYMBOL_KEY_PREFIX)
+                .and_then(|s| s.parse::<u64>().ok())
+                == Some(sym.id)
+        {
+            return if obj.is_null() {
+                "object null is not iterable (cannot read property Symbol(Symbol.iterator))"
+                    .to_owned()
+            } else {
+                "undefined is not iterable (cannot read property Symbol(Symbol.iterator))"
+                    .to_owned()
+            };
+        }
+        if let Some(s) = self.heap.as_str(key) {
+            format!("Cannot read properties of {base} (reading '{s}')")
+        } else if let Some(i) = key.as_int() {
+            format!("Cannot read properties of {base} (reading '{i}')")
+        } else if key.is_number() || key.as_bool().is_some() || key.is_nullish() {
+            let name = self.to_property_key(key);
+            format!("Cannot read properties of {base} (reading '{name}')")
+        } else {
+            format!("Cannot read properties of {base}")
+        }
+    }
+
     pub(crate) fn get_index(&mut self, obj: JsValue, key: JsValue) -> EcmaResult<JsValue> {
         if obj.is_nullish() {
-            let base = if obj.is_null() { "null" } else { "undefined" };
-            let msg = if let Some(s) = self.heap.as_str(key) {
-                format!("Cannot read properties of {base} (reading '{s}')")
-            } else if let Some(i) = key.as_int() {
-                format!("Cannot read properties of {base} (reading '{i}')")
-            } else if key.is_number() || key.as_bool().is_some() || key.is_nullish() {
-                let name = self.to_property_key(key);
-                format!("Cannot read properties of {base} (reading '{name}')")
-            } else {
-                format!("Cannot read properties of {base}")
-            };
-            return Err(EcmaError::TypeError(msg));
+            return Err(EcmaError::TypeError(
+                self.nullish_read_index_error(obj, key),
+            ));
         }
         let key = if let Some(kh) = key.as_handle()
             && !matches!(
@@ -5231,14 +5252,14 @@ impl Vm {
                 SetPropLookup::ReadOnly => {
                     let name = self.shapes.key_name(prop_key);
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot assign to read only property '{name}'"
+                        "Cannot assign to read only property '{name}' of object '#<Object>'"
                     )));
                 }
                 SetPropLookup::OwnDataWritable => {
                     if frozen {
                         let name = self.shapes.key_name(prop_key);
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}'"
+                            "Cannot assign to read only property '{name}' of object '#<Object>'"
                         )));
                     }
                 }
@@ -5246,7 +5267,7 @@ impl Vm {
                     if frozen || !extensible {
                         let name = self.shapes.key_name(prop_key);
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}'"
+                            "Cannot assign to read only property '{name}' of object '#<Object>'"
                         )));
                     }
                 }
@@ -5274,9 +5295,10 @@ impl Vm {
             && let Some(&ArrayPropBag::Obj(bag)) = self.array_props.get(&handle)
         {
             if self.heap.obj(bag).is_some_and(|o| o.frozen()) {
-                return Err(EcmaError::TypeError(
-                    "Cannot assign to read only property of frozen array".into(),
-                ));
+                let name = self.to_property_key(key);
+                return Err(EcmaError::TypeError(format!(
+                    "Cannot assign to read only property '{name}' of object '#<Array>'"
+                )));
             }
             let name = self.to_property_key(key).into_owned();
             if let Some((_, desc)) = self.heap.get_property_descriptor(bag, &name, &self.shapes) {
@@ -5292,7 +5314,7 @@ impl Vm {
                     }
                     PropertyKind::Data if !desc.attrs.writable => {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}'"
+                            "Cannot assign to read only property '{name}' of object '#<Array>'"
                         )));
                     }
                     PropertyKind::Data => {}
@@ -5365,7 +5387,7 @@ impl Vm {
                     }
                     PropertyKind::Data if !desc.attrs.writable => {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}'"
+                            "Cannot assign to read only property '{name}' of object '#<Object>'"
                         )));
                     }
                     PropertyKind::Data => {}
@@ -5386,7 +5408,7 @@ impl Vm {
                 };
                 if read_only {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot assign to read only property '{name}'"
+                        "Cannot assign to read only property '{name}' of object '#<Object>'"
                     )));
                 }
             }
@@ -5675,7 +5697,7 @@ impl Vm {
                                 if self.is_current_frame_strict() {
                                     let name = self.shapes.key_name(prop_key);
                                     return Err(EcmaError::TypeError(format!(
-                                        "Cannot assign to read only property '{name}'"
+                                        "Cannot assign to read only property '{name}' of object '#<Object>'"
                                     )));
                                 }
                                 return Ok(());
@@ -5809,7 +5831,7 @@ impl Vm {
                         SetPropLookup::ReadOnly => {
                             if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot assign to read only property '{name}'"
+                                    "Cannot assign to read only property '{name}' of object '#<Object>'"
                                 )));
                             }
                             return Ok(());
@@ -6148,7 +6170,7 @@ impl Vm {
             if frozen || non_writable_len {
                 if self.is_current_frame_strict() {
                     return Err(EcmaError::TypeError(
-                        "Cannot assign to read only property 'length' of object".into(),
+                        "Cannot assign to read only property 'length' of object '#<Array>'".into(),
                     ));
                 }
                 return Ok(());
@@ -6207,7 +6229,7 @@ impl Vm {
             if self.heap.obj(bag).is_some_and(|o| o.frozen()) {
                 if self.is_current_frame_strict() {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot assign to read only property '{idx}' of object"
+                        "Cannot assign to read only property '{idx}' of object '#<Array>'"
                     )));
                 }
                 return Ok(());
@@ -6232,7 +6254,7 @@ impl Vm {
                     PropertyKind::Data if !desc.attrs.writable => {
                         if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot assign to read only property '{idx_str}' of object"
+                                "Cannot assign to read only property '{idx_str}' of object '#<Array>'"
                             )));
                         }
                         return Ok(());
@@ -6329,7 +6351,7 @@ impl Vm {
                         PropertyKind::Data if !desc.attrs.writable => {
                             if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot assign to read only property '{idx_str}' of object"
+                                    "Cannot assign to read only property '{idx_str}' of object '#<Array>'"
                                 )));
                             }
                             return Ok(());
@@ -7258,17 +7280,21 @@ impl Vm {
     /// dispatching `Proxy` `has` traps when a proxy is encountered on the chain.
     pub(crate) fn op_in_unified(&mut self, raw_key: JsValue, obj: JsValue) -> EcmaResult<JsValue> {
         let Some(handle) = obj.as_handle() else {
-            return Err(EcmaError::TypeError(
-                "Cannot use 'in' operator to search for property in primitive".into(),
-            ));
+            let key_s = self.format_value(raw_key);
+            let target_s = self.format_value(obj);
+            return Err(EcmaError::TypeError(format!(
+                "Cannot use 'in' operator to search for '{key_s}' in {target_s}"
+            )));
         };
         if matches!(
             handle.kind(),
             HeapKind::String | HeapKind::Symbol | HeapKind::BigInt
         ) {
-            return Err(EcmaError::TypeError(
-                "Cannot use 'in' operator to search for property in primitive".into(),
-            ));
+            let key_s = self.format_value(raw_key);
+            let target_s = self.format_value(obj);
+            return Err(EcmaError::TypeError(format!(
+                "Cannot use 'in' operator to search for '{key_s}' in {target_s}"
+            )));
         }
         let raw_key = if let Some(kh) = raw_key.as_handle()
             && !matches!(

@@ -2812,7 +2812,7 @@ fn typed_array_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<J
         };
         if ta.kind.is_bigint() != src_ta.kind.is_bigint() {
             return Err(EcmaError::TypeError(
-                "Cannot mix BigInt and other types".into(),
+                "Cannot mix BigInt and other types, use explicit conversions".into(),
             ));
         }
         if offset

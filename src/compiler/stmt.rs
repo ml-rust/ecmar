@@ -1241,7 +1241,7 @@ impl Compiler {
                 {
                     c.compile_update(target, *increment, true, *offset, tmp)
                 } else {
-                    if *stmt_offset != u32::MAX && matches!(expr, Expr::Ident(_)) {
+                    if *stmt_offset != u32::MAX {
                         c.cur_mut()?.record_offset(*stmt_offset);
                     }
                     c.compile_expr(expr, tmp)

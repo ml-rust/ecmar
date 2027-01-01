@@ -1477,7 +1477,7 @@ impl Vm {
             None
         };
         let mut flags = 0;
-        if !effective_new_target.is_undefined() {
+        if !new_target.is_undefined() {
             flags |= crate::vm::FRAME_CONSTRUCT;
         }
         if is_derived_ctor {
@@ -5463,7 +5463,7 @@ impl Vm {
                     }
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
+                            "Cannot mix BigInt and other types, use explicit conversions".into(),
                         ));
                     }
                     (None, None) => {
@@ -5481,7 +5481,7 @@ impl Vm {
                     }
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
+                            "Cannot mix BigInt and other types, use explicit conversions".into(),
                         ));
                     }
                     (None, None) => {
@@ -5502,7 +5502,7 @@ impl Vm {
                     }
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
+                            "Cannot mix BigInt and other types, use explicit conversions".into(),
                         ));
                     }
                     (None, None) => {
@@ -5523,7 +5523,7 @@ impl Vm {
                     }
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
+                            "Cannot mix BigInt and other types, use explicit conversions".into(),
                         ));
                     }
                     (None, None) => {
@@ -5547,7 +5547,7 @@ impl Vm {
                     }
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
+                            "Cannot mix BigInt and other types, use explicit conversions".into(),
                         ));
                     }
                     (None, None) => {
@@ -5566,7 +5566,7 @@ impl Vm {
                     }
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
+                            "Cannot mix BigInt and other types, use explicit conversions".into(),
                         ));
                     }
                     (None, None) => {
@@ -5585,7 +5585,7 @@ impl Vm {
                     }
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
+                            "Cannot mix BigInt and other types, use explicit conversions".into(),
                         ));
                     }
                     (None, None) => {
@@ -5607,7 +5607,7 @@ impl Vm {
                     }
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
+                            "Cannot mix BigInt and other types, use explicit conversions".into(),
                         ));
                     }
                     (None, None) => {
@@ -5629,7 +5629,7 @@ impl Vm {
                     }
                     (Some(_), None) | (None, Some(_)) => {
                         return Err(EcmaError::TypeError(
-                            "Cannot mix BigInt and other types".into(),
+                            "Cannot mix BigInt and other types, use explicit conversions".into(),
                         ));
                     }
                     (None, None) => {
@@ -5899,14 +5899,10 @@ impl Vm {
             OpCode::PrepareIndexKey { obj, key } => {
                 let obj_val = self.read_reg(frame_idx, obj);
                 if obj_val.is_null() || obj_val.is_undefined() {
-                    let base = if obj_val.is_null() {
-                        "null"
-                    } else {
-                        "undefined"
-                    };
-                    return Err(EcmaError::TypeError(format!(
-                        "Cannot read properties of {base}"
-                    )));
+                    let key_val = self.read_reg(frame_idx, key);
+                    return Err(EcmaError::TypeError(
+                        self.nullish_read_index_error(obj_val, key_val),
+                    ));
                 }
                 self.coerce_property_key_reg(frame_idx, key)?;
             }
@@ -6500,7 +6496,7 @@ impl Vm {
             match (self.heap.as_js_bigint(lnum), self.heap.as_js_bigint(rnum)) {
                 (Some(ba), Some(bb)) => self.heap.alloc_js_bigint(ba.add(&bb)),
                 (Some(_), None) | (None, Some(_)) => Err(EcmaError::TypeError(
-                    "Cannot mix BigInt and other types".into(),
+                    "Cannot mix BigInt and other types, use explicit conversions".into(),
                 )),
                 (None, None) => Ok(Self::number_to_value(
                     self.to_number(lnum) + self.to_number(rnum),
@@ -6734,22 +6730,48 @@ pub(crate) fn f64_to_i32(x: f64) -> i32 {
     }
 }
 
-/// Walks backwards from `dot_end` (index immediately after a `.` or `?.`) to
-/// find the start byte index of the receiver expression for error messages.
+/// Skips ASCII whitespace and `/* ... */` block comments backwards from `i`.
+fn skip_ws_and_comments_back(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        while i > 0 && bytes.get(i - 1).is_some_and(u8::is_ascii_whitespace) {
+            i -= 1;
+        }
+        if i >= 2 && bytes.get(i - 2..i) == Some(b"*/") {
+            let mut j = i - 2;
+            let mut found = false;
+            while j >= 2 {
+                if bytes.get(j - 2..j) == Some(b"/*") {
+                    i = j - 2;
+                    found = true;
+                    break;
+                }
+                j -= 1;
+            }
+            if found {
+                continue;
+            }
+        }
+        break;
+    }
+    i
+}
+
+/// Walks backwards from `dot_pos` (index of a `.` or immediately after a callee)
+/// to find the start byte index of the receiver/callee expression for error messages.
 fn scan_member_receiver_start(bytes: &[u8], dot_pos: usize) -> usize {
     let mut i = dot_pos;
     // Skip optional chaining `?` before `.`.
-    if i > 0 && bytes[i - 1] == b'?' {
+    if i > 0 && bytes.get(i - 1) == Some(&b'?') {
         i -= 1;
     }
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
+    i = skip_ws_and_comments_back(bytes, i);
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
     while i > 0 {
-        let b = bytes[i - 1];
+        let Some(&b) = bytes.get(i - 1) else {
+            break;
+        };
         match b {
             b')' => {
                 paren += 1;
@@ -6793,31 +6815,37 @@ fn scan_member_receiver_start(bytes: &[u8], dot_pos: usize) -> usize {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' => {
                 i -= 1;
             }
+            b'/' if i >= 2 && bytes.get(i - 2) == Some(&b'*') => {
+                let skipped = skip_ws_and_comments_back(bytes, i);
+                if skipped == i {
+                    break;
+                }
+                i = skipped;
+            }
             _ => break,
         }
     }
     i
 }
 
-/// Extracts the callee expression source text at `offset` (cold error path only).
-/// When `offset` points at the property name of a member call (e.g. `zz` in
-/// `({}).zz()`), walks backwards across the preceding `.`/`?.` to include the
-/// receiver expression.
-fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
-    let tail = src.get(offset..)?;
-    let bytes = tail.as_bytes();
-    let mut i = 0usize;
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
+/// Replaces inner call argument lists with `(...)` to match V8 error formatting
+/// (e.g. `o.a.toString().foo` -> `o.a.toString(...).foo`).
+fn elide_inner_call_args(expr: &str) -> String {
+    let bytes = expr.as_bytes();
+    if !bytes.contains(&b'(') {
+        return expr.to_owned();
     }
-    let start_in_tail = i;
-    let mut paren = 0usize;
-    let mut bracket = 0usize;
-    let mut brace = 0usize;
+    let mut out = String::with_capacity(expr.len() + 3);
+    let mut i = 0usize;
     let mut quote: Option<u8> = None;
     let mut escaped = false;
-    while let Some(&b) = bytes.get(i) {
+    let mut prev_non_ws: Option<u8> = None;
+    while i < bytes.len() {
+        let Some(&b) = bytes.get(i) else {
+            break;
+        };
         if let Some(q) = quote {
+            out.push(char::from(b));
             if escaped {
                 escaped = false;
             } else if b == b'\\' {
@@ -6828,60 +6856,157 @@ fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
             i += 1;
             continue;
         }
-        match b {
-            b'\'' | b'"' | b'`' => quote = Some(b),
-            b'(' => {
-                if paren == 0 && bracket == 0 && brace == 0 && i > start_in_tail {
-                    break;
-                }
-                paren += 1;
-            }
-            b')' => {
-                if paren == 0 {
-                    break;
-                }
-                paren -= 1;
-            }
-            b'[' => bracket += 1,
-            b']' => {
-                if bracket == 0 {
-                    break;
-                }
-                bracket -= 1;
-            }
-            b'{' => brace += 1,
-            b'}' => {
-                if brace == 0 {
-                    break;
-                }
-                brace -= 1;
-            }
-            b';' | b',' if paren == 0 && bracket == 0 && brace == 0 => break,
-            b'\n' | b'\r' if paren == 0 && bracket == 0 && brace == 0 => break,
-            _ => {}
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            prev_non_ws = Some(b);
+            out.push(char::from(b));
+            i += 1;
+            continue;
         }
+        if b == b'('
+            && prev_non_ws.is_some_and(|p| {
+                p.is_ascii_alphanumeric() || matches!(p, b'_' | b'$' | b')' | b']')
+            })
+        {
+            // Find matching closing `)`.
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            let mut inner_quote: Option<u8> = None;
+            let mut inner_esc = false;
+            while j < bytes.len() && depth > 0 {
+                let Some(&cb) = bytes.get(j) else {
+                    break;
+                };
+                if let Some(q) = inner_quote {
+                    if inner_esc {
+                        inner_esc = false;
+                    } else if cb == b'\\' {
+                        inner_esc = true;
+                    } else if cb == q {
+                        inner_quote = None;
+                    }
+                } else {
+                    match cb {
+                        b'\'' | b'"' | b'`' => inner_quote = Some(cb),
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                out.push_str("(...)");
+                prev_non_ws = Some(b')');
+                i = j;
+                continue;
+            }
+        }
+        if !b.is_ascii_whitespace() {
+            prev_non_ws = Some(b);
+        }
+        if let Some(ch) = expr.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Extracts the callee expression source text at `offset` (cold error path only).
+/// When `offset` points at the property name of a member call (e.g. `zz` in
+/// `({}).zz()`), walks backwards across the preceding `.`/`?.` to include the
+/// receiver expression. When `offset` points at `(`, walks backwards skipping
+/// whitespace and comments to recover the callee expression.
+fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
+    let tail = src.get(offset..)?;
+    let bytes = tail.as_bytes();
+    let mut i = 0usize;
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
         i += 1;
     }
-    let end = offset + i;
+    let start_in_tail = i;
     let abs_start = offset + start_in_tail;
-    let raw_start = if let Some(prefix) = src.get(..abs_start) {
-        let trimmed = prefix.trim_end();
-        if let Some(dot_pos) = trimmed.len().checked_sub(1)
-            && trimmed.as_bytes().get(dot_pos) == Some(&b'.')
-        {
-            scan_member_receiver_start(trimmed.as_bytes(), dot_pos)
+    let (raw_start, end) = if bytes.get(start_in_tail) == Some(&b'(') {
+        let src_bytes = src.as_bytes();
+        let back_end = skip_ws_and_comments_back(src_bytes, abs_start);
+        let back_start = scan_member_receiver_start(src_bytes, back_end);
+        (back_start, back_end)
+    } else {
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut escaped = false;
+        while let Some(&b) = bytes.get(i) {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' | b'"' | b'`' => quote = Some(b),
+                b'(' => {
+                    if paren == 0 && bracket == 0 && brace == 0 && i > start_in_tail {
+                        break;
+                    }
+                    paren += 1;
+                }
+                b')' => {
+                    if paren == 0 {
+                        break;
+                    }
+                    paren -= 1;
+                }
+                b'[' => bracket += 1,
+                b']' => {
+                    if bracket == 0 {
+                        break;
+                    }
+                    bracket -= 1;
+                }
+                b'{' => brace += 1,
+                b'}' => {
+                    if brace == 0 {
+                        break;
+                    }
+                    brace -= 1;
+                }
+                b';' | b',' if paren == 0 && bracket == 0 && brace == 0 => break,
+                b'\n' | b'\r' if paren == 0 && bracket == 0 && brace == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        let end = offset + i;
+        let raw_start = if let Some(prefix) = src.get(..abs_start) {
+            let trimmed_end = skip_ws_and_comments_back(prefix.as_bytes(), prefix.len());
+            if let Some(dot_pos) = trimmed_end.checked_sub(1)
+                && prefix.as_bytes().get(dot_pos) == Some(&b'.')
+            {
+                scan_member_receiver_start(prefix.as_bytes(), dot_pos)
+            } else {
+                abs_start
+            }
         } else {
             abs_start
-        }
-    } else {
-        abs_start
+        };
+        (raw_start, end)
     };
     let raw = src.get(raw_start..end)?.trim();
     if raw.is_empty() {
         return None;
     }
     // Match V8 pretty-printing: `({}).zz()` -> `{}.zz`.
-    if let Some(rest) = raw.strip_prefix("({")
+    let normalized = if let Some(rest) = raw.strip_prefix("({")
         && let Some(close) = rest.find("})")
         && rest.get(close + 2..).is_some_and(|s| s.starts_with('.'))
     {
@@ -6894,9 +7019,79 @@ fn extract_callee_expr(src: &str, offset: usize) -> Option<String> {
         if let Some(after) = rest.get(close + 2..) {
             out.push_str(after);
         }
-        return Some(out);
+        out
+    } else {
+        raw.to_owned()
+    };
+    let elided = elide_inner_call_args(&normalized);
+    Some(normalize_bracket_ident_access(&elided))
+}
+
+/// Rewrites `['ident']` and `["ident"]` where `ident` matches `[A-Za-z_$][A-Za-z0-9_$]*`
+/// to `.ident` to match V8's TypeError callee formatting (e.g. `o['zz']` -> `o.zz`).
+fn normalize_bracket_ident_access(expr: &str) -> String {
+    let bytes = expr.as_bytes();
+    if !bytes.contains(&b'[') {
+        return expr.to_owned();
     }
-    Some(raw.to_owned())
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if let Some(q) = quote {
+            out.push(char::from(b));
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            out.push(char::from(b));
+            i += 1;
+            continue;
+        }
+        if b == b'['
+            && let Some(&q @ (b'\'' | b'"')) = bytes.get(i + 1)
+        {
+            let id_start = i + 2;
+            let mut j = id_start;
+            while let Some(&cb) = bytes.get(j) {
+                if cb == q {
+                    break;
+                }
+                j += 1;
+            }
+            if bytes.get(j) == Some(&q)
+                && bytes.get(j + 1) == Some(&b']')
+                && let Some(ident) = bytes.get(id_start..j)
+                && let Some(&first) = ident.first()
+                && (first.is_ascii_alphabetic() || matches!(first, b'_' | b'$'))
+                && ident[1..]
+                    .iter()
+                    .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+                && let Ok(ident_str) = std::str::from_utf8(ident)
+            {
+                out.push('.');
+                out.push_str(ident_str);
+                i = j + 2;
+                continue;
+            }
+        }
+        if let Some(ch) = expr.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// Extracts the constructor expression source text after `new` at `offset` (cold error path only).

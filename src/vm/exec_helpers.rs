@@ -3720,7 +3720,32 @@ impl Vm {
         sent: JsValue,
         throw_val: Option<JsValue>,
     ) -> EcmaResult<(JsValue, bool)> {
-        match self.resume_generator_step(gen_h, sent, throw_val)? {
+        let gen_val = JsValue::from_handle(gen_h);
+        let pushed_nf = if throw_val.is_none()
+            && !self
+                .native_frames
+                .last()
+                .is_some_and(|nf| nf.frame_depth == self.frames.len() && nf.this_val == gen_val)
+            && let Some(next_handle) = self.sync_generator_intrinsic_next_handle(gen_h)
+        {
+            self.native_frames.push(crate::vm::NativeFrameEntry {
+                frame_depth: self.frames.len(),
+                callee_handle: next_handle,
+                this_val: gen_val,
+                is_ctor: false,
+            });
+            true
+        } else {
+            false
+        };
+        let step_res = self.resume_generator_step(gen_h, sent, throw_val);
+        if pushed_nf {
+            if let Err(err) = &step_res {
+                self.record_error_frames_if_needed(err);
+            }
+            self.native_frames.pop();
+        }
+        match step_res? {
             GeneratorStep::Value(value, done) => Ok((value, done)),
             GeneratorStep::YieldStarStep(step) => {
                 let root_mark = self.save_roots();

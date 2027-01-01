@@ -106,9 +106,10 @@ fn parse_json_internal(
     let (val, node) = parser.parse_value(vm)?;
     parser.skip_ws();
     if parser.pos < src.len() {
-        return Err(EcmaError::SyntaxError(
-            "Unexpected trailing JSON input".into(),
-        ));
+        let (pos, line, col) = parser.line_col_u16(parser.pos);
+        return Err(EcmaError::SyntaxError(format!(
+            "Unexpected non-whitespace character after JSON at position {pos} (line {line} column {col})"
+        )));
     }
     Ok((val, node))
 }
@@ -1333,6 +1334,49 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// Computes 1-based `(line, column)` and UTF-16 `pos` lazily for error messages only.
+    #[cold]
+    fn line_col_u16(&self, byte_pos: usize) -> (usize, usize, usize) {
+        let clamped = byte_pos.min(self.src.len());
+        let mut u16_pos = 0usize;
+        let mut line = 1usize;
+        let mut col = 1usize;
+        let prefix = self.src.get(..clamped).unwrap_or(self.src);
+        for c in prefix.chars() {
+            let units = c.len_utf16();
+            u16_pos += units;
+            if c == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += units;
+            }
+        }
+        (u16_pos, line, col)
+    }
+
+    #[cold]
+    fn err_at(&self, msg: &str, byte_pos: usize) -> EcmaError {
+        let (pos, line, col) = self.line_col_u16(byte_pos);
+        EcmaError::SyntaxError(format!(
+            "{msg} in JSON at position {pos} (line {line} column {col})"
+        ))
+    }
+
+    #[cold]
+    fn unexpected_token_err(&self, byte_pos: usize) -> EcmaError {
+        let Some(tok) = self.src.get(byte_pos..).and_then(|s| s.chars().next()) else {
+            return EcmaError::SyntaxError("Unexpected end of JSON input".into());
+        };
+        let mut snippet = String::new();
+        for ch in self.src.chars().take(20) {
+            snippet.push(ch);
+        }
+        EcmaError::SyntaxError(format!(
+            "Unexpected token '{tok}', \"{snippet}\" is not valid JSON"
+        ))
+    }
+
     fn slice_from(&self, start: usize) -> String {
         self.src.get(start..self.pos).unwrap_or_default().to_owned()
     }
@@ -1363,19 +1407,23 @@ impl<'a> JsonParser<'a> {
             Some(b'n') => self.expect_literal("null", JsValue::null())?,
             Some(b'-' | b'0'..=b'9') => self.parse_number()?,
             _ => {
-                let other = self.src.get(self.pos..).and_then(|s| s.chars().next());
-                return Err(EcmaError::SyntaxError(format!(
-                    "Invalid JSON token: {other:?}"
-                )));
+                return Err(self.unexpected_token_err(self.pos));
             }
         };
         Ok(self.primitive(val, start))
     }
 
     fn expect_literal(&mut self, lit: &str, val: JsValue) -> EcmaResult<JsValue> {
+        let start = self.pos;
         for &expected in lit.as_bytes() {
-            if self.advance() != Some(expected) {
-                return Err(EcmaError::SyntaxError(format!("Expected '{lit}' in JSON")));
+            match self.advance() {
+                Some(b) if b == expected => {}
+                Some(_) => return Err(self.unexpected_token_err(start)),
+                None => {
+                    return Err(EcmaError::SyntaxError(
+                        "Unexpected end of JSON input".into(),
+                    ));
+                }
             }
         }
         Ok(val)
@@ -1384,12 +1432,13 @@ impl<'a> JsonParser<'a> {
     fn parse_hex4(&mut self) -> EcmaResult<u16> {
         let mut val: u16 = 0;
         for _ in 0..4 {
+            let cur = self.pos;
             let b = self
                 .advance()
-                .ok_or_else(|| EcmaError::SyntaxError("Unterminated unicode escape".into()))?;
+                .ok_or_else(|| self.err_at("Bad Unicode escape", cur))?;
             let digit = char::from(b)
                 .to_digit(16)
-                .ok_or_else(|| EcmaError::SyntaxError("Invalid unicode escape in JSON".into()))?;
+                .ok_or_else(|| self.err_at("Bad Unicode escape", cur))?;
             val = (val << 4) | (digit as u16);
         }
         Ok(val)
@@ -1408,7 +1457,7 @@ impl<'a> JsonParser<'a> {
                 .iter()
                 .position(|&b| b == b'"' || b == b'\\' || b < 0x20)
             else {
-                return Err(EcmaError::SyntaxError("Unterminated JSON string".into()));
+                return Err(self.err_at("Unterminated string", self.src.len()));
             };
             self.pos += skip;
             let text = src.get(run..self.pos).unwrap_or_default();
@@ -1439,8 +1488,9 @@ impl<'a> JsonParser<'a> {
                     run = self.pos;
                 }
                 _ => {
-                    return Err(EcmaError::SyntaxError(
-                        "Unescaped control character in JSON string".into(),
+                    return Err(self.err_at(
+                        "Bad control character in string literal",
+                        self.pos.saturating_sub(1),
                     ));
                 }
             }
@@ -1448,9 +1498,10 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_escape(&mut self, out: &mut String, u16_buf: &mut Option<Vec<u16>>) -> EcmaResult<()> {
+        let esc_pos = self.pos;
         let esc = self
             .advance()
-            .ok_or_else(|| EcmaError::SyntaxError("Unterminated JSON escape".into()))?;
+            .ok_or_else(|| self.err_at("Unterminated string", esc_pos))?;
         let push_char = |c: char, out: &mut String, u16_buf: &mut Option<Vec<u16>>| {
             if let Some(buf) = u16_buf.as_mut() {
                 let mut tmp = [0u16; 2];
@@ -1498,9 +1549,7 @@ impl<'a> JsonParser<'a> {
                 }
             }
             _ => {
-                return Err(EcmaError::SyntaxError(
-                    "Invalid escape character in JSON string".into(),
-                ));
+                return Err(self.err_at("Bad escaped character", esc_pos));
             }
         }
         Ok(())
@@ -1515,7 +1564,6 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_number(&mut self) -> EcmaResult<JsValue> {
-        let invalid = || EcmaError::SyntaxError("Invalid JSON number".into());
         let start = self.pos;
         let negative = self.peek() == Some(b'-');
         if negative {
@@ -1527,7 +1575,7 @@ impl<'a> JsonParser<'a> {
             Some(b'1'..=b'9') => {
                 self.skip_digits();
             }
-            _ => return Err(invalid()),
+            _ => return Err(self.err_at("No number after minus sign", self.pos)),
         }
         let int_end = self.pos;
         let mut integral = true;
@@ -1535,7 +1583,7 @@ impl<'a> JsonParser<'a> {
             integral = false;
             self.pos += 1;
             if self.skip_digits() == 0 {
-                return Err(invalid());
+                return Err(self.err_at("Unterminated fractional number", self.pos));
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -1545,7 +1593,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
             if self.skip_digits() == 0 {
-                return Err(invalid());
+                return Err(self.err_at("Exponent part is missing a number", self.pos));
             }
         }
         // Fifteen digits stay exact in `f64`.
@@ -1564,7 +1612,7 @@ impl<'a> JsonParser<'a> {
         let text = self.src.get(start..self.pos).unwrap_or_default();
         let n = text
             .parse::<f64>()
-            .map_err(|_| EcmaError::SyntaxError(format!("Invalid JSON number: {text}")))?;
+            .map_err(|_| self.err_at("Invalid number", start))?;
         Ok(Vm::number_to_value(n))
     }
 
@@ -1601,10 +1649,13 @@ impl<'a> JsonParser<'a> {
                     src_elems.push(n);
                 }
                 self.skip_ws();
+                let sep_pos = self.pos;
                 match self.advance() {
                     Some(b',') => {}
                     Some(b']') => break,
-                    _ => return Err(EcmaError::SyntaxError("Expected ',' or ']' in JSON".into())),
+                    _ => {
+                        return Err(self.err_at("Expected ',' or ']' after array element", sep_pos));
+                    }
                 }
             }
         }
@@ -1675,7 +1726,7 @@ impl<'a> JsonParser<'a> {
             count += 1;
             self.skip_ws();
             if self.peek() != Some(b'"') {
-                return Err(EcmaError::SyntaxError("Expected JSON string key".into()));
+                return Err(self.err_at("Expected property name or '}'", self.pos));
             }
             let cached = match self.edges.get(&shape.0).copied() {
                 Some(edge) if obj.is_none() && self.match_key(edge.key) => Some(edge),
@@ -1686,8 +1737,9 @@ impl<'a> JsonParser<'a> {
                 None => self.parse_string()?,
             };
             self.skip_ws();
+            let colon_pos = self.pos;
             if self.advance() != Some(b':') {
-                return Err(EcmaError::SyntaxError("Expected ':' in JSON object".into()));
+                return Err(self.err_at("Expected ':' after property name", colon_pos));
             }
             let (val, val_node) = self.parse_value(vm)?;
             if self.track_source && val.as_handle().is_some() {
@@ -1745,10 +1797,13 @@ impl<'a> JsonParser<'a> {
                 src_entries.push((key.into_owned(), n));
             }
             self.skip_ws();
+            let sep_pos = self.pos;
             match self.advance() {
                 Some(b',') => {}
                 Some(b'}') => more = false,
-                _ => return Err(EcmaError::SyntaxError("Expected ',' or '}' in JSON".into())),
+                _ => {
+                    return Err(self.err_at("Expected ',' or '}' after property value", sep_pos));
+                }
             }
         }
         let h = match obj {

@@ -414,7 +414,14 @@ impl Vm {
                 .get(proto_id as usize)
                 .is_some_and(|p| p.is_strict)
         {
-            return Err(EcmaError::TypeError("Cannot delete property".into()));
+            let prop = self.format_value(k);
+            let tag = match o.as_handle().map(|h| h.kind()) {
+                Some(crate::value::HeapKind::Array) => "#<Array>",
+                _ => "#<Object>",
+            };
+            return Err(EcmaError::TypeError(format!(
+                "Cannot delete property '{prop}' of {tag}"
+            )));
         }
         Ok(JsValue::from_bool(ok))
     }
@@ -458,7 +465,7 @@ impl Vm {
                 self.heap.alloc_js_bigint(res)
             }
             (Some(_), None) | (None, Some(_)) => Err(EcmaError::TypeError(
-                "Cannot mix BigInt and other types".into(),
+                "Cannot mix BigInt and other types, use explicit conversions".into(),
             )),
             (None, None) => {
                 let res = js_pow(self.to_number(lnum), self.to_number(rnum));

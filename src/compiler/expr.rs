@@ -1116,7 +1116,7 @@ impl Compiler {
         &mut self,
         op: UnaryOp,
         arg: &Expr,
-        unary_offset: u32,
+        _unary_offset: u32,
         dst: u16,
     ) -> EcmaResult<()> {
         if op == UnaryOp::Typeof
@@ -1208,12 +1208,6 @@ impl Compiler {
                         dst: key_reg,
                         idx: key_idx,
                     });
-                    let rec_off = if unary_offset != u32::MAX {
-                        unary_offset
-                    } else {
-                        *offset
-                    };
-                    self.cur_mut()?.record_offset(rec_off);
                     self.cur_mut()?.emit(OpCode::DeleteProp {
                         dst,
                         obj: obj_reg,
@@ -1238,12 +1232,6 @@ impl Compiler {
                     self.compile_expr(object, obj_reg)?;
                     let key_reg = self.alloc_temp()?;
                     self.compile_expr(index, key_reg)?;
-                    let rec_off = if unary_offset != u32::MAX {
-                        unary_offset
-                    } else {
-                        *offset
-                    };
-                    self.cur_mut()?.record_offset(rec_off);
                     self.cur_mut()?.emit(OpCode::DeleteProp {
                         dst,
                         obj: obj_reg,
@@ -3772,6 +3760,7 @@ impl Compiler {
                 object,
                 property,
                 optional: mem_opt,
+                offset: mem_offset,
                 ..
             } => {
                 let this_reg = self.alloc_temp()?;
@@ -3792,6 +3781,7 @@ impl Compiler {
                     let fn_reg = self.alloc_temp()?;
                     let key_idx = self.cur_mut()?.add_string_const(property)?;
                     let ic_idx = self.cur_mut()?.add_ic()?;
+                    self.cur_mut()?.record_offset(*mem_offset);
                     self.cur_mut()?.emit(OpCode::GetSuperPropIc {
                         dst: fn_reg,
                         home: home_reg,
@@ -3821,6 +3811,7 @@ impl Compiler {
                         None
                     };
                     let fn_reg = self.alloc_temp()?;
+                    self.cur_mut()?.record_offset(*mem_offset);
                     if property.starts_with('#') {
                         self.emit_get_private(fn_reg, lookup_reg, property)?;
                     } else {
@@ -3911,6 +3902,7 @@ impl Compiler {
                     Expr::Member {
                         property,
                         optional: mem_opt,
+                        offset: mem_offset,
                         ..
                     } => {
                         if *mem_opt {
@@ -3919,6 +3911,7 @@ impl Compiler {
                                 target: 0,
                             }));
                         }
+                        self.cur_mut()?.record_offset(*mem_offset);
                         if property.starts_with('#') {
                             self.emit_get_private(fn_reg, this_reg, property)?;
                         } else {
@@ -3996,9 +3989,6 @@ impl Compiler {
                     if self.cur()?.rest_forward_param.as_deref() == Some(r.as_str())
             );
         let fn_reg = self.alloc_temp()?;
-        if matches!(callee, Expr::Ident(_)) {
-            self.cur_mut()?.record_offset(offset);
-        }
         self.compile_expr(callee, fn_reg)?;
         let j_null = if optional {
             Some(self.cur_mut()?.emit(OpCode::JumpIfNullish {
@@ -4406,6 +4396,7 @@ impl Compiler {
                     Expr::Member {
                         property,
                         optional: mem_opt,
+                        offset: mem_offset,
                         ..
                     } => {
                         if *mem_opt {
@@ -4414,6 +4405,7 @@ impl Compiler {
                                 target: 0,
                             }));
                         }
+                        self.cur_mut()?.record_offset(*mem_offset);
                         if property.starts_with('#') {
                             self.emit_get_private(fn_reg, this_reg, property)?;
                         } else {

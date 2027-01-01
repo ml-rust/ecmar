@@ -617,7 +617,12 @@ pub(crate) fn make_builtin_iterator(vm: &mut Vm, h: Handle) -> EcmaResult<Handle
                 .unwrap_or_default(),
             index: 0,
         },
-        _ => return Err(EcmaError::TypeError("Value is not iterable".into())),
+        _ => {
+            return Err(EcmaError::TypeError(format!(
+                "{} is not iterable",
+                vm.format_value(JsValue::from_handle(h))
+            )));
+        }
     };
     vm.heap.alloc(HeapObject::Iterator(JsIterator { source }))
 }
@@ -681,7 +686,20 @@ fn wrap_record_handle(vm: &mut Vm, iter: JsValue) -> EcmaResult<Handle> {
 pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Handle> {
     vm.ensure_iteration_guard();
     let Some(h) = val.as_handle() else {
-        return Err(EcmaError::TypeError("Value is not iterable".into()));
+        if val.is_null() {
+            return Err(EcmaError::TypeError(
+                "object null is not iterable (cannot read property Symbol(Symbol.iterator))".into(),
+            ));
+        }
+        if val.is_undefined() {
+            return Err(EcmaError::TypeError(
+                "undefined is not iterable (cannot read property Symbol(Symbol.iterator))".into(),
+            ));
+        }
+        return Err(EcmaError::TypeError(format!(
+            "{} is not iterable",
+            vm.format_value(val)
+        )));
     };
     if h.kind() == HeapKind::Iterator {
         return wrap_record_handle(vm, val);
@@ -692,12 +710,18 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
                 IteratorSource::Array { array: h, index: 0 }
             } else {
                 let Some(key) = vm.symbol_iterator_name() else {
-                    return Err(EcmaError::TypeError("Object is not iterable".into()));
+                    return Err(EcmaError::TypeError(format!(
+                        "{} is not iterable",
+                        vm.format_value(val)
+                    )));
                 };
                 // Walk the array's REAL prototype chain (never hardcoded `array_proto`).
                 let method = vm.get_prop_ic(val, &key, u32::MAX, 0)?;
                 if method.is_nullish() {
-                    return Err(EcmaError::TypeError("Object is not iterable".into()));
+                    return Err(EcmaError::TypeError(format!(
+                        "{} is not iterable",
+                        vm.format_value(val)
+                    )));
                 }
                 if !Vm::is_callable_value(method) {
                     return Err(EcmaError::TypeError(
@@ -738,14 +762,20 @@ pub(crate) fn make_iterator_handle(vm: &mut Vm, val: JsValue) -> EcmaResult<Hand
             {
                 return wrap_record_handle(vm, val);
             } else {
-                return Err(EcmaError::TypeError("Object is not iterable".into()));
+                return Err(EcmaError::TypeError(format!(
+                    "{} is not iterable",
+                    vm.format_value(val)
+                )));
             }
         }
         _ => {
             if let Some(iter) = vm.lookup_symbol_iterator(val, false)? {
                 return wrap_record_handle(vm, iter);
             }
-            return Err(EcmaError::TypeError("Value is not iterable".into()));
+            return Err(EcmaError::TypeError(format!(
+                "{} is not iterable",
+                vm.format_value(val)
+            )));
         }
     };
     vm.heap.alloc(HeapObject::Iterator(JsIterator { source }))
@@ -1674,11 +1704,17 @@ fn iterator_concat(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
                 ));
             }
             let Some(key) = sym_key.as_deref() else {
-                return Err(EcmaError::TypeError("Object is not iterable".into()));
+                return Err(EcmaError::TypeError(format!(
+                    "{} is not iterable",
+                    vm.format_value(item)
+                )));
             };
             let method = vm.get_prop_ic(item, key, u32::MAX, 0)?;
             if method.is_nullish() {
-                return Err(EcmaError::TypeError("Object is not iterable".into()));
+                return Err(EcmaError::TypeError(format!(
+                    "{} is not iterable",
+                    vm.format_value(item)
+                )));
             }
             if !Vm::is_callable_value(method) {
                 return Err(EcmaError::TypeError(

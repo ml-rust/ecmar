@@ -2288,7 +2288,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                             }
                             crate::vm::SetPropLookup::ReadOnly => {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot assign to read only property '{k}' of object"
+                                    "Cannot assign to read only property '{k}' of object '#<Object>'"
                                 )));
                             }
                             crate::vm::SetPropLookup::Absent => {
@@ -2389,7 +2389,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     crate::vm::SetPropLookup::ReadOnly => {
                         vm.restore_roots(iter_mark);
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{k}' of object"
+                            "Cannot assign to read only property '{k}' of object '#<Object>'"
                         )));
                     }
                     crate::vm::SetPropLookup::Absent => {
@@ -5442,9 +5442,7 @@ fn set_ordinary_prototype(vm: &mut Vm, th: Handle, proto: Option<Handle>) -> Ecm
             ));
         }
         if non_extensible {
-            return Err(EcmaError::TypeError(
-                "Cannot change prototype of non-extensible object".into(),
-            ));
+            return Err(EcmaError::TypeError("#<Object> is not extensible".into()));
         }
         let mut walk = proto;
         let mut guard = 0usize;
