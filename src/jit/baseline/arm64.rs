@@ -597,6 +597,7 @@ const OFF_RESUME_PC: usize = offset_of!(JitContext, resume_pc);
 const OFF_CONTEXT_BITS: usize = offset_of!(JitContext, context_bits);
 const OFF_HELPERS: usize = offset_of!(JitContext, helpers);
 const OFF_FAST_STATUS: usize = offset_of!(JitContext, fast_status);
+const OFF_JIT_FP: usize = offset_of!(JitContext, jit_fp);
 const OFF_ARENA_BASE: usize = offset_of!(JitContext, arena_base);
 const OFF_ARENA_MASK: usize = offset_of!(JitContext, arena_mask);
 
@@ -720,6 +721,7 @@ impl Arm64BaselineEmitter {
         // Reserve 64-byte inline call argument buffer `[sp + 0..64]`.
         self.a.sub_sp_imm12(64);
         self.a.mov_rr(CTX, Reg::X0);
+        self.a.str_u64(Reg::X29, CTX, OFF_JIT_FP);
         if proto_id != u32::MAX {
             self.a.mov_imm64(Reg::X9, u64::from(proto_id));
             self.a.str_u32(Reg::X9, CTX, OFF_PROTO_ID);
@@ -730,6 +732,8 @@ impl Arm64BaselineEmitter {
     }
 
     fn emit_epilogue_restore_ret(&mut self) {
+        self.a.ldr_u64(Reg::X9, Reg::X29, 0);
+        self.a.str_u64(Reg::X9, CTX, OFF_JIT_FP);
         self.a.add_sp_imm12(64);
         self.a.ldp_post(Reg::X23, Reg::X24, Reg::Sp, 16);
         self.a.ldp_post(Reg::X21, Reg::X22, Reg::Sp, 16);
@@ -763,6 +767,9 @@ impl Arm64BaselineEmitter {
         for p in err_patches {
             self.patch_b26(p, err_pos);
         }
+        self.a.mov_imm64(Reg::X9, 1);
+        self.a
+            .str_u32(Reg::X9, CTX, offset_of!(JitContext, resume_pc_is_next));
         self.a.str_u64(FUEL, CTX, OFF_FUEL);
         self.a.mov_imm64(Reg::X0, JIT_STATUS_ERROR as u64);
         self.emit_epilogue_restore_ret();

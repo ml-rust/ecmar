@@ -542,15 +542,37 @@ fn push_native_frames_above(
 }
 
 #[cfg(feature = "jit")]
-type JitStackCallSite<'a> = (u32, u32, &'a [(u32, u32)]);
+#[derive(Clone, Copy)]
+enum JitFramePos<'a> {
+    CallSite {
+        outer_pc: u32,
+        chain: &'a [(u32, u32)],
+    },
+    InlineDeopt {
+        frames: &'a [crate::jit::DeoptFrame],
+    },
+    ResumePc(u32),
+}
+
+#[cfg(feature = "jit")]
+struct JitEntrySegment {
+    entry_fidx: usize,
+    fp: usize,
+    resume_pc: u32,
+    deopt_site_id: u32,
+    active_compiled: *const crate::jit::CompiledNativeFn,
+    child_frame_exited: u8,
+    caller_call_pc: u32,
+}
 
 #[cfg(feature = "jit")]
 #[inline(never)]
 #[allow(unsafe_code)]
-fn collect_jit_call_sites(vm: &Vm) -> Vec<JitStackCallSite<'_>> {
-    const MAX_STACK_SCAN_BYTES: usize = 256 * 1024;
-    if vm.jit_ctx_depth == 0 || vm.jit_stack_top == 0 {
-        return Vec::new();
+fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
+    let frame_count = vm.frames.len();
+    let mut positions: Vec<Option<JitFramePos<'_>>> = vec![None; frame_count];
+    if vm.jit_ctx_depth == 0 || vm.jit_stack_top == 0 || frame_count == 0 {
+        return positions;
     }
     let mut jit_pids: Vec<u32> = Vec::new();
     for f in vm.frames.iter() {
@@ -559,7 +581,59 @@ fn collect_jit_call_sites(vm: &Vm) -> Vec<JitStackCallSite<'_>> {
         }
     }
     if jit_pids.is_empty() {
-        return Vec::new();
+        return positions;
+    }
+    let mut segments: Vec<JitEntrySegment> =
+        Vec::with_capacity(vm.saved_jit_entries.len().saturating_add(1));
+    let resolve_entry_fidx = |vm_frames_depth: u32| -> usize {
+        (vm_frames_depth as usize)
+            .saturating_sub(1)
+            .min(frame_count - 1)
+    };
+    for s in &vm.saved_jit_entries {
+        segments.push(JitEntrySegment {
+            entry_fidx: resolve_entry_fidx(s.vm_frames_depth),
+            fp: s.jit_fp,
+            resume_pc: s.resume_pc,
+            deopt_site_id: s.deopt_site_id,
+            active_compiled: s.active_compiled,
+            child_frame_exited: s.child_frame_exited,
+            caller_call_pc: s.caller_call_pc,
+        });
+    }
+    if let Some(ctx) = vm.jit_ctx.as_deref()
+        && ctx.jit_fp != 0
+    {
+        segments.push(JitEntrySegment {
+            entry_fidx: resolve_entry_fidx(ctx.vm_frames_depth),
+            fp: ctx.jit_fp,
+            resume_pc: ctx.resume_pc,
+            deopt_site_id: ctx.deopt_site_id,
+            active_compiled: ctx.active_compiled,
+            child_frame_exited: ctx.child_frame_exited,
+            caller_call_pc: ctx.caller_call_pc,
+        });
+    }
+    for &fctx_ptr in &vm.active_fast_jit_ctxs {
+        if !fctx_ptr.is_null() {
+            // SAFETY: `fctx_ptr` points to a live `FastJsComparator::ctx` on the active call stack.
+            let fctx = unsafe { &*fctx_ptr };
+            if fctx.jit_fp != 0 {
+                segments.push(JitEntrySegment {
+                    entry_fidx: resolve_entry_fidx(fctx.vm_frames_depth),
+                    fp: fctx.jit_fp,
+                    resume_pc: fctx.resume_pc,
+                    deopt_site_id: fctx.deopt_site_id,
+                    active_compiled: fctx.active_compiled,
+                    child_frame_exited: fctx.child_frame_exited,
+                    caller_call_pc: fctx.caller_call_pc,
+                });
+            }
+        }
+    }
+    segments.sort_by_key(|s| s.entry_fidx);
+    if segments.is_empty() {
+        return positions;
     }
     let mut active: Vec<&crate::jit::CompiledNativeFn> = Vec::new();
     fn push_unique<'a>(
@@ -601,14 +675,14 @@ fn collect_jit_call_sites(vm: &Vm) -> Vec<JitStackCallSite<'_>> {
             push_unique(&mut active, c);
         }
     }
-    if let Some(ctx) = vm.jit_ctx.as_deref()
-        && !ctx.active_compiled.is_null()
-    {
-        // SAFETY: `active_compiled` is kept alive by `Vm::jit_retired_code` while `jit_ctx_depth > 0`.
-        push_unique(&mut active, unsafe { &*ctx.active_compiled });
+    for seg in &segments {
+        if !seg.active_compiled.is_null() {
+            // SAFETY: `active_compiled` is retained in `Vm::jit_retired_code` while `jit_ctx_depth > 0`.
+            push_unique(&mut active, unsafe { &*seg.active_compiled });
+        }
     }
     if active.is_empty() {
-        return Vec::new();
+        return positions;
     }
     let mut min_addr = usize::MAX;
     let mut max_addr = 0usize;
@@ -630,33 +704,155 @@ fn collect_jit_call_sites(vm: &Vm) -> Vec<JitStackCallSite<'_>> {
         }
     }
     if min_addr > max_addr {
-        return Vec::new();
+        return positions;
     }
     let sp_anchor: usize = 0;
     let align = std::mem::align_of::<usize>();
+    let word_size = std::mem::size_of::<usize>();
     let low_sp = ((&raw const sp_anchor) as usize + (align - 1)) & !(align - 1);
     let high_sp = vm.jit_stack_top;
     if low_sp >= high_sp {
-        return Vec::new();
+        return positions;
     }
-    let scan_end = high_sp.min(low_sp.saturating_add(MAX_STACK_SCAN_BYTES));
-    let mut sites = Vec::new();
-    let mut p = low_sp;
-    while p.saturating_add(std::mem::size_of::<usize>()) <= scan_end {
-        // SAFETY: `[low_sp, scan_end)` lies strictly within the current thread's live
-        // native stack frame chain between `sp_anchor` and `vm.jit_stack_top`.
-        let word = unsafe { (p as *const usize).read() };
-        if word >= min_addr && word <= max_addr {
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        let entry_fidx = seg.entry_fidx;
+        let seg_end = if seg_idx + 1 < segments.len() {
+            segments[seg_idx + 1].entry_fidx.min(frame_count)
+        } else {
+            frame_count
+        };
+        if entry_fidx >= seg_end {
+            continue;
+        }
+        let Some(seg_top_fidx) = (entry_fidx..seg_end)
+            .rev()
+            .find(|&i| (vm.frames[i].flags & crate::vm::FRAME_JIT) != 0)
+            .or_else(|| (seg.fp != 0).then_some(entry_fidx))
+        else {
+            continue;
+        };
+
+        // When a direct JIT child has already exited and `jit_resume_child_in_place` runs,
+        // `seg.fp` belongs to the caller (`seg_top_fidx - 1`), and `seg_top_fidx` already has
+        // its exact `ip` populated by `resume_direct_child_error`.
+        let fast_child_bailout = seg.child_frame_exited == 2;
+        let child_exited = seg.child_frame_exited == 1;
+        let child_still_jit = seg_top_fidx + 1 == seg_end && seg_top_fidx > entry_fidx;
+        let fp_owner_fidx = if child_exited && child_still_jit {
+            seg_top_fidx - 1
+        } else {
+            seg_top_fidx
+        };
+        if !fast_child_bailout {
+            let owner_frame = &vm.frames[fp_owner_fidx];
+            let mut set_inline = false;
+            if seg.deopt_site_id != u32::MAX && !seg.active_compiled.is_null() {
+                // SAFETY: `active_compiled` is retained in `Vm::jit_retired_code` while `jit_ctx_depth > 0`.
+                let sites = unsafe { (*seg.active_compiled).deopt_sites() };
+                if let Some(site) = sites.get(seg.deopt_site_id as usize)
+                    && site.frames.len() > 1
+                    && site.frames[0].proto_id == owner_frame.proto_id
+                {
+                    positions[fp_owner_fidx] = Some(JitFramePos::InlineDeopt {
+                        frames: site.frames.as_slice(),
+                    });
+                    set_inline = true;
+                }
+            }
+            let owner_pc = if child_exited {
+                seg.caller_call_pc
+            } else {
+                seg.resume_pc
+            };
+            if !set_inline
+                && owner_pc != u32::MAX
+                && vm
+                    .protos
+                    .get(owner_frame.proto_id as usize)
+                    .is_some_and(|p| (owner_pc as usize) < p.code.len())
+            {
+                positions[fp_owner_fidx] = Some(JitFramePos::ResumePc(owner_pc));
+            }
+        }
+
+        // Walk the real native frame-pointer chain for callers inside this JIT entry segment.
+        let stubs_range = crate::jit::baseline::shared_baseline_stubs_range();
+        type CallerSite<'a> = (u32, u32, &'a [(u32, u32)]);
+        let mut caller_sites: Vec<CallerSite<'_>> = Vec::new();
+        let max_steps = (fp_owner_fidx - entry_fidx).saturating_add(16);
+        let mut cur_fp = seg.fp;
+        let mut steps = 0usize;
+        while cur_fp != 0 && steps < max_steps {
+            if cur_fp % align != 0
+                || cur_fp < low_sp
+                || cur_fp.saturating_add(2 * word_size) > high_sp
+            {
+                break;
+            }
+            // SAFETY: `cur_fp` is a live frame pointer saved by JIT prologues and
+            // lies strictly within `[low_sp, high_sp)` with pointer alignment.
+            let (next_fp, ret_addr) = unsafe {
+                let next_fp = (cur_fp as *const usize).read();
+                let ret_addr = ((cur_fp + word_size) as *const usize).read();
+                (next_fp, ret_addr)
+            };
+            if stubs_range.is_some_and(|(s, e)| ret_addr >= s && ret_addr <= e) {
+                if next_fp <= cur_fp {
+                    break;
+                }
+                cur_fp = next_fp;
+                steps += 1;
+                continue;
+            }
+            if ret_addr < min_addr || ret_addr > max_addr {
+                break;
+            }
+            let mut matched = None;
+            let mut skip_trampoline = false;
             for c in &active {
-                if let Some((pc, chain)) = c.lookup_call_site(word) {
-                    sites.push((c.proto_id(), pc, chain));
+                if let Some((pc, chain)) = c.lookup_call_site(ret_addr) {
+                    if pc == u32::MAX {
+                        skip_trampoline = true;
+                    } else {
+                        matched = Some((c.proto_id(), pc, chain));
+                    }
                     break;
                 }
             }
+            if skip_trampoline {
+                if next_fp <= cur_fp {
+                    break;
+                }
+                cur_fp = next_fp;
+                steps += 1;
+                continue;
+            }
+            let Some(site) = matched else {
+                break;
+            };
+            caller_sites.push(site);
+            if next_fp <= cur_fp {
+                break;
+            }
+            cur_fp = next_fp;
+            steps += 1;
         }
-        p += std::mem::size_of::<usize>();
+        let caller_offset = usize::from(!fast_child_bailout);
+        for (k, (site_pid, outer_pc, chain)) in caller_sites.into_iter().enumerate() {
+            let Some(caller_fidx) = fp_owner_fidx.checked_sub(caller_offset + k) else {
+                break;
+            };
+            if caller_fidx < entry_fidx {
+                break;
+            }
+            if vm.frames[caller_fidx].proto_id == site_pid {
+                positions[caller_fidx] = Some(JitFramePos::CallSite { outer_pc, chain });
+            } else {
+                break;
+            }
+        }
     }
-    sites
+    positions
 }
 
 fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<CapturedFrames> {
@@ -665,19 +861,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
         return Some(CapturedFrames::empty());
     }
     #[cfg(feature = "jit")]
-    let mut inline_site: Option<&[crate::jit::DeoptFrame]> =
-        vm.jit_ctx.as_deref().and_then(|ctx| {
-            if vm.jit_ctx_depth == 0 {
-                return None;
-            }
-            ctx.active_deopt_site()
-                .filter(|s| s.frames.len() > 1)
-                .map(|s| s.frames.as_slice())
-        });
-    #[cfg(feature = "jit")]
-    let jit_call_sites = collect_jit_call_sites(vm);
-    #[cfg(feature = "jit")]
-    let mut site_idx = 0usize;
+    let jit_positions = collect_jit_frame_positions(vm);
 
     let mut frames = CapturedFrames::empty();
     let mut skipping = skip_until_callee.is_some();
@@ -687,14 +871,6 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
             push_native_frames_above(vm, &mut nf_idx, fidx, skipping, limit, &mut frames);
         }
         if skipping {
-            #[cfg(feature = "jit")]
-            if (frame.flags & crate::vm::FRAME_JIT) != 0
-                && let Some(pos) = jit_call_sites[site_idx..]
-                    .iter()
-                    .position(|&(pid, _, _)| pid == frame.proto_id)
-            {
-                site_idx += pos + 1;
-            }
             if Some(frame.callee) == skip_until_callee {
                 skipping = false;
             }
@@ -704,126 +880,145 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
             break;
         }
         #[cfg(feature = "jit")]
-        if (frame.flags & crate::vm::FRAME_JIT) != 0
-            && let Some(site) = inline_site
-            && site.first().is_some_and(|f| f.proto_id == frame.proto_id)
-        {
-            inline_site = None;
-            if let Some(pos) = jit_call_sites[site_idx..]
-                .iter()
-                .position(|&(pid, _, _)| pid == frame.proto_id)
-            {
-                site_idx += pos + 1;
-            }
-            for df in site[1..].iter().rev() {
-                if frames.len() >= limit {
-                    return Some(frames);
+        if let Some(pos) = jit_positions.get(fidx).copied().flatten() {
+            match pos {
+                JitFramePos::InlineDeopt { frames: site } => {
+                    for df in site[1..].iter().rev() {
+                        if frames.len() >= limit {
+                            return Some(frames);
+                        }
+                        frames.push(StackFrameRecord {
+                            proto_id: df.proto_id,
+                            pc: df.resume_pc,
+                            frame_idx: u32::MAX,
+                            flags: 0,
+                            eval_caller: None,
+                            this_val: JsValue::undefined(),
+                            native_callee: JsValue::undefined(),
+                            async_promise: JsValue::undefined(),
+                        });
+                    }
+                    if frames.len() < limit {
+                        let eval_caller = if vm.fn_eval_origins.is_empty() {
+                            None
+                        } else {
+                            frame
+                                .callee
+                                .as_handle()
+                                .and_then(|h| vm.fn_eval_origins.get(&h).copied())
+                        };
+                        let async_promise = vm
+                            .frames
+                            .extras(fidx)
+                            .and_then(|e| e.async_promise)
+                            .map_or(JsValue::undefined(), JsValue::from_handle);
+                        frames.push(StackFrameRecord {
+                            proto_id: frame.proto_id,
+                            pc: site[0].resume_pc,
+                            frame_idx: fidx as u32,
+                            flags: frame.flags,
+                            eval_caller,
+                            this_val: sanitize_receiver(vm, frame.this_val),
+                            native_callee: JsValue::undefined(),
+                            async_promise,
+                        });
+                    }
+                    continue;
                 }
-                frames.push(StackFrameRecord {
-                    proto_id: df.proto_id,
-                    pc: df.resume_pc,
-                    frame_idx: u32::MAX,
-                    flags: 0,
-                    eval_caller: None,
-                    this_val: JsValue::undefined(),
-                    native_callee: JsValue::undefined(),
-                    async_promise: JsValue::undefined(),
-                });
-            }
-            if frames.len() < limit {
-                let eval_caller = if vm.fn_eval_origins.is_empty() {
-                    None
-                } else {
-                    frame
-                        .callee
-                        .as_handle()
-                        .and_then(|h| vm.fn_eval_origins.get(&h).copied())
-                };
-                let async_promise = vm
-                    .frames
-                    .extras(fidx)
-                    .and_then(|e| e.async_promise)
-                    .map_or(JsValue::undefined(), JsValue::from_handle);
-                frames.push(StackFrameRecord {
-                    proto_id: frame.proto_id,
-                    pc: site[0].resume_pc,
-                    frame_idx: fidx as u32,
-                    flags: frame.flags,
-                    eval_caller,
-                    this_val: sanitize_receiver(vm, frame.this_val),
-                    native_callee: JsValue::undefined(),
-                    async_promise,
-                });
-            }
-            continue;
-        }
-        #[cfg(feature = "jit")]
-        let matched_jit_site = if (frame.flags & crate::vm::FRAME_JIT) != 0 {
-            jit_call_sites[site_idx..]
-                .iter()
-                .position(|&(pid, _, _)| pid == frame.proto_id)
-                .map(|pos| {
-                    let entry = jit_call_sites[site_idx + pos];
-                    site_idx += pos + 1;
-                    entry
-                })
-        } else {
-            None
-        };
-        #[cfg(feature = "jit")]
-        if let Some((_, outer_pc, chain)) = matched_jit_site {
-            for &(ip_pid, ip_pc) in chain.iter() {
-                if frames.len() >= limit {
-                    return Some(frames);
+                JitFramePos::CallSite { outer_pc, chain } => {
+                    for &(ip_pid, ip_pc) in chain.iter() {
+                        if frames.len() >= limit {
+                            return Some(frames);
+                        }
+                        frames.push(StackFrameRecord {
+                            proto_id: ip_pid,
+                            pc: ip_pc,
+                            frame_idx: u32::MAX,
+                            flags: 0,
+                            eval_caller: None,
+                            this_val: JsValue::undefined(),
+                            native_callee: JsValue::undefined(),
+                            async_promise: JsValue::undefined(),
+                        });
+                    }
+                    if frames.len() < limit {
+                        let eval_caller = if vm.fn_eval_origins.is_empty() {
+                            None
+                        } else {
+                            frame
+                                .callee
+                                .as_handle()
+                                .and_then(|h| vm.fn_eval_origins.get(&h).copied())
+                        };
+                        let need_callee_name =
+                            vm.protos.get(frame.proto_id as usize).is_some_and(|p| {
+                                p.name
+                                    .as_deref()
+                                    .is_none_or(|s| s.is_empty() || s == "<anonymous>")
+                                    && p.display_name.as_deref().is_none_or(str::is_empty)
+                            });
+                        let js_callee = if need_callee_name {
+                            frame.callee
+                        } else {
+                            JsValue::undefined()
+                        };
+                        let async_promise = vm
+                            .frames
+                            .extras(fidx)
+                            .and_then(|e| e.async_promise)
+                            .map_or(JsValue::undefined(), JsValue::from_handle);
+                        frames.push(StackFrameRecord {
+                            proto_id: frame.proto_id,
+                            pc: outer_pc,
+                            frame_idx: fidx as u32,
+                            flags: frame.flags,
+                            eval_caller,
+                            this_val: sanitize_receiver(vm, frame.this_val),
+                            native_callee: js_callee,
+                            async_promise,
+                        });
+                    }
+                    continue;
                 }
-                frames.push(StackFrameRecord {
-                    proto_id: ip_pid,
-                    pc: ip_pc,
-                    frame_idx: u32::MAX,
-                    flags: 0,
-                    eval_caller: None,
-                    this_val: JsValue::undefined(),
-                    native_callee: JsValue::undefined(),
-                    async_promise: JsValue::undefined(),
-                });
+                JitFramePos::ResumePc(rpc) => {
+                    let eval_caller = if vm.fn_eval_origins.is_empty() {
+                        None
+                    } else {
+                        frame
+                            .callee
+                            .as_handle()
+                            .and_then(|h| vm.fn_eval_origins.get(&h).copied())
+                    };
+                    let need_callee_name =
+                        vm.protos.get(frame.proto_id as usize).is_some_and(|p| {
+                            p.name
+                                .as_deref()
+                                .is_none_or(|s| s.is_empty() || s == "<anonymous>")
+                                && p.display_name.as_deref().is_none_or(str::is_empty)
+                        });
+                    let js_callee = if need_callee_name {
+                        frame.callee
+                    } else {
+                        JsValue::undefined()
+                    };
+                    let async_promise = vm
+                        .frames
+                        .extras(fidx)
+                        .and_then(|e| e.async_promise)
+                        .map_or(JsValue::undefined(), JsValue::from_handle);
+                    frames.push(StackFrameRecord {
+                        proto_id: frame.proto_id,
+                        pc: rpc,
+                        frame_idx: fidx as u32,
+                        flags: frame.flags,
+                        eval_caller,
+                        this_val: sanitize_receiver(vm, frame.this_val),
+                        native_callee: js_callee,
+                        async_promise,
+                    });
+                    continue;
+                }
             }
-            if frames.len() < limit {
-                let eval_caller = if vm.fn_eval_origins.is_empty() {
-                    None
-                } else {
-                    frame
-                        .callee
-                        .as_handle()
-                        .and_then(|h| vm.fn_eval_origins.get(&h).copied())
-                };
-                let need_callee_name = vm.protos.get(frame.proto_id as usize).is_some_and(|p| {
-                    p.name
-                        .as_deref()
-                        .is_none_or(|s| s.is_empty() || s == "<anonymous>")
-                        && p.display_name.as_deref().is_none_or(str::is_empty)
-                });
-                let js_callee = if need_callee_name {
-                    frame.callee
-                } else {
-                    JsValue::undefined()
-                };
-                let async_promise = vm
-                    .frames
-                    .extras(fidx)
-                    .and_then(|e| e.async_promise)
-                    .map_or(JsValue::undefined(), JsValue::from_handle);
-                frames.push(StackFrameRecord {
-                    proto_id: frame.proto_id,
-                    pc: outer_pc,
-                    frame_idx: fidx as u32,
-                    flags: frame.flags,
-                    eval_caller,
-                    this_val: sanitize_receiver(vm, frame.this_val),
-                    native_callee: js_callee,
-                    async_promise,
-                });
-            }
-            continue;
         }
         let eval_caller = if vm.fn_eval_origins.is_empty() {
             None

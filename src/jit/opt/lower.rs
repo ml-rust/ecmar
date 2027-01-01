@@ -808,6 +808,13 @@ fn lower_to_cranelift_inner(
     builder.switch_to_block(entry_cl);
     let entry_params: Vec<Value> = builder.block_params(entry_cl).to_vec();
     let ctx_ptr = entry_params[0];
+    let entry_fp = builder.ins().get_frame_pointer(ptr_ty);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        entry_fp,
+        ctx_ptr,
+        offset_of!(JitContext, jit_fp) as i32,
+    );
 
     let (regs_ptr, this_bits, fast_call_params) = if fast_call_abi {
         // Fast-call entry check: verify call depth and fuel BEFORE mutating any state.
@@ -877,6 +884,14 @@ fn lower_to_cranelift_inner(
         let ok_blk = builder.create_block();
         builder.ins().brif(entry_ok, ok_blk, &[], fallback_blk, &[]);
         builder.switch_to_block(fallback_blk);
+        let fp = builder.ins().get_frame_pointer(ptr_ty);
+        let caller_fp = builder.ins().load(ptr_ty, MemFlagsData::trusted(), fp, 0);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_fp,
+            ctx_ptr,
+            offset_of!(JitContext, jit_fp) as i32,
+        );
         let empty_v = builder.ins().iconst(types::I64, TAG_EMPTY);
         builder.ins().return_(&[empty_v]);
 
@@ -2163,6 +2178,14 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, deopt_site_id) as i32,
         );
+        let one_exact = builder.ins().iconst(types::I32, 1);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            one_exact,
+            self.ctx_ptr,
+            offset_of!(JitContext, resume_pc_is_next) as i32,
+        );
+        self.restore_jit_fp(builder);
         let err_st = builder
             .ins()
             .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
@@ -2297,6 +2320,7 @@ impl<'a> LowerState<'a> {
             ],
         );
         let res = builder.inst_results(call)[0];
+        self.restore_jit_fp(builder);
         builder.ins().return_(&[res]);
     }
 
@@ -2651,19 +2675,30 @@ impl<'a> LowerState<'a> {
         }
     }
 
-    /// When lowering inside an inlined frame, records a [`DeoptSite`] and stores its index
-    /// in `ctx.deopt_site_id` so stack trace capture observes the full inline frame chain.
+    /// Stores `ctx.resume_pc` from `frame` and, when inside an inlined callee, records a
+    /// [`DeoptSite`] and stores its index in `ctx.deopt_site_id` so stack trace capture
+    /// observes the exact position and full inline frame chain.
     fn emit_push_inline_site(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
         frame: u32,
     ) -> Option<Value> {
-        if !self
-            .graph
-            .frames
-            .get(frame as usize)
-            .is_some_and(|fs| fs.caller.is_some())
-        {
+        let fs = self.graph.frames.get(frame as usize)?;
+        let pc_v = builder.ins().iconst(types::I32, i64::from(fs.pc));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            pc_v,
+            self.ctx_ptr,
+            offset_of!(JitContext, resume_pc) as i32,
+        );
+        if fs.caller.is_none() {
+            let no_site = builder.ins().iconst(types::I32, i64::from(u32::MAX));
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                no_site,
+                self.ctx_ptr,
+                offset_of!(JitContext, deopt_site_id) as i32,
+            );
             return None;
         }
         let (site_idx, _resume_pc) = self.record_deopt_site(frame, DeoptKind::Other);
@@ -2681,6 +2716,35 @@ impl<'a> LowerState<'a> {
             offset_of!(JitContext, deopt_site_id) as i32,
         );
         Some(prev)
+    }
+
+    /// Stores `ctx.resume_pc` from `frame` before calling a slow-path Rust helper.
+    #[inline]
+    fn store_resume_pc_for_frame(&self, builder: &mut FunctionBuilder<'_>, frame: u32) {
+        if let Some(fs) = self.graph.frames.get(frame as usize) {
+            let pc_v = builder.ins().iconst(types::I32, i64::from(fs.pc));
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                pc_v,
+                self.ctx_ptr,
+                offset_of!(JitContext, resume_pc) as i32,
+            );
+        }
+    }
+
+    /// Restores `ctx.jit_fp` to this frame's caller frame pointer (`*(fp + 0)`).
+    #[inline]
+    fn restore_jit_fp(&self, builder: &mut FunctionBuilder<'_>) {
+        let fp = builder.ins().get_frame_pointer(self.ptr_ty);
+        let caller_fp = builder
+            .ins()
+            .load(self.ptr_ty, MemFlagsData::trusted(), fp, 0);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_fp,
+            self.ctx_ptr,
+            offset_of!(JitContext, jit_fp) as i32,
+        );
     }
 
     /// Restores `ctx.deopt_site_id` saved by [`Self::emit_push_inline_site`].
@@ -2792,6 +2856,7 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, deopt_site_id) as i32,
         );
+        self.restore_jit_fp(builder);
         let status = builder
             .ins()
             .iconst(types::I32, i64::from(JIT_STATUS_BAILOUT));
@@ -2864,6 +2929,7 @@ impl<'a> LowerState<'a> {
                 ],
             );
             let res = builder.inst_results(call)[0];
+            self.restore_jit_fp(builder);
             builder.ins().return_(&[res]);
             return;
         }
@@ -2896,6 +2962,7 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, deopt_site_id) as i32,
         );
+        self.restore_jit_fp(builder);
         let status = builder
             .ins()
             .iconst(types::I32, i64::from(JIT_STATUS_FUEL_EXHAUSTED));
@@ -3760,6 +3827,7 @@ impl<'a> LowerState<'a> {
         if self.has_fuel_limit {
             self.flush_fuel(builder);
         }
+        self.restore_jit_fp(builder);
         let bail_code = builder
             .ins()
             .iconst(types::I32, i64::from(JIT_STATUS_BAILOUT));
@@ -3779,6 +3847,7 @@ impl<'a> LowerState<'a> {
         if self.has_fuel_limit {
             self.flush_fuel(builder);
         }
+        self.restore_jit_fp(builder);
         let ok_code = builder
             .ins()
             .iconst(types::I32, i64::from(JIT_STATUS_OK_INT));
@@ -6074,6 +6143,15 @@ impl<'a> LowerState<'a> {
             offset_of!(JitContext, regs_ptr) as i32,
         );
         self.emit_frame_flush(builder, frame);
+        if let Some(fs) = self.graph.frames.get(frame as usize) {
+            let caller_pc_v = builder.ins().iconst(types::I32, i64::from(fs.pc));
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                caller_pc_v,
+                self.ctx_ptr,
+                offset_of!(JitContext, caller_call_pc) as i32,
+            );
+        }
         let resume_fn = builder.ins().load(
             self.ptr_ty,
             MemFlagsData::trusted().with_readonly(),
@@ -6147,6 +6225,7 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, deopt_site_id) as i32,
         );
+        self.restore_jit_fp(builder);
         let err_status = builder
             .ins()
             .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
@@ -8247,6 +8326,7 @@ impl<'a> LowerState<'a> {
                         if self.has_fuel_limit {
                             self.flush_fuel(builder);
                         }
+                        self.store_resume_pc_for_frame(builder, *frame);
                         let fn_ptr = builder.ins().load(
                             self.ptr_ty,
                             MemFlagsData::trusted().with_readonly(),
@@ -9263,6 +9343,7 @@ impl<'a> LowerState<'a> {
                 } else {
                     self.flush_promoted_globals(builder);
                     self.flush_fuel(builder);
+                    self.store_resume_pc_for_frame(builder, *frame);
                     let fn_ptr = builder.ins().load(
                         self.ptr_ty,
                         MemFlagsData::trusted().with_readonly(),
@@ -10482,6 +10563,7 @@ impl<'a> LowerState<'a> {
                     }
                     self.flush_promoted_globals(builder);
                     self.flush_fuel(builder);
+                    self.store_resume_pc_for_frame(builder, *frame);
                     let gg_fn = builder.ins().load(
                         self.ptr_ty,
                         MemFlagsData::trusted().with_readonly(),
@@ -10538,6 +10620,7 @@ impl<'a> LowerState<'a> {
                         self.ctx_ptr,
                         offset_of!(JitContext, deopt_site_id) as i32,
                     );
+                    self.restore_jit_fp(builder);
                     let err_st = builder.ins().iconst(
                         types::I32,
                         i64::from(crate::jit::cranelift::JIT_STATUS_ERROR),
@@ -11107,6 +11190,7 @@ impl<'a> LowerState<'a> {
                 }
                 self.flush_promoted_globals(builder);
                 self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -11139,6 +11223,7 @@ impl<'a> LowerState<'a> {
                 let out_param = builder.append_block_param(done_blk, types::I64);
                 self.flush_promoted_globals(builder);
                 self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -11574,6 +11659,7 @@ impl<'a> LowerState<'a> {
                 builder.switch_to_block(miss_blk);
                 self.flush_promoted_globals(builder);
                 self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -11603,6 +11689,7 @@ impl<'a> LowerState<'a> {
                 let done_blk = builder.create_block();
                 let out_param = builder.append_block_param(done_blk, types::I64);
                 self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -12627,6 +12714,7 @@ impl<'a> LowerState<'a> {
                     builder.switch_to_block(miss_blk);
                     self.flush_promoted_globals(builder);
                     self.flush_fuel(builder);
+                    self.store_resume_pc_for_frame(builder, *frame);
                     let fn_ptr = builder.ins().load(
                         self.ptr_ty,
                         MemFlagsData::trusted().with_readonly(),
@@ -12949,6 +13037,7 @@ impl<'a> LowerState<'a> {
                 builder.switch_to_block(miss_blk);
                 self.flush_promoted_globals(builder);
                 self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -13237,6 +13326,7 @@ impl<'a> LowerState<'a> {
                 builder.switch_to_block(miss_blk);
                 self.flush_promoted_globals(builder);
                 self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -13358,6 +13448,7 @@ impl<'a> LowerState<'a> {
                 } else {
                     offset_of!(JitHelpers, set_prop)
                 };
+                self.store_resume_pc_for_frame(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -13711,6 +13802,7 @@ impl<'a> LowerState<'a> {
 
                 builder.switch_to_block(miss_blk);
                 self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -13969,6 +14061,7 @@ impl<'a> LowerState<'a> {
                             builder.ins().jump(done_blk, &[]);
 
                             builder.switch_to_block(ov_call_blk);
+                            self.store_resume_pc_for_frame(builder, *frame);
                             let t_fn = builder.ins().load(
                                 self.ptr_ty,
                                 MemFlagsData::trusted().with_readonly(),
@@ -14009,6 +14102,7 @@ impl<'a> LowerState<'a> {
                 } else {
                     offset_of!(JitHelpers, set_prop)
                 };
+                self.store_resume_pc_for_frame(builder, *frame);
                 let fn_ptr = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -14236,6 +14330,7 @@ impl<'a> LowerState<'a> {
                         builder.ins().jump(done_blk, &[]);
 
                         builder.switch_to_block(ov_call_blk);
+                        self.store_resume_pc_for_frame(builder, *frame);
                         let t_fn = builder.ins().load(
                             self.ptr_ty,
                             MemFlagsData::trusted().with_readonly(),
@@ -14280,6 +14375,7 @@ impl<'a> LowerState<'a> {
                 } else {
                     offset_of!(JitHelpers, set_prop)
                 };
+                self.store_resume_pc_for_frame(builder, *frame);
                 let sp_fn = builder.ins().load(
                     self.ptr_ty,
                     MemFlagsData::trusted().with_readonly(),
@@ -14829,6 +14925,7 @@ impl<'a> LowerState<'a> {
                 builder.switch_to_block(str_slow_blk);
                 self.flush_promoted_globals(builder);
                 self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
                 let boxed_idx = self.box_i32(builder, idx_i32);
                 let get_idx_fn = builder.ins().load(
                     self.ptr_ty,
@@ -15678,6 +15775,7 @@ impl<'a> LowerState<'a> {
                 let (val, repr) = self.get_val(val_id)?;
                 let boxed = self.box_to_i64(builder, val, repr);
                 self.flush_fuel(builder);
+                self.restore_jit_fp(builder);
                 if self.fast_call_abi {
                     self.emit_fast_call_depth_dec(builder);
                     builder.ins().return_(&[boxed]);

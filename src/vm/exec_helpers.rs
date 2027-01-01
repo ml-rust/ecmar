@@ -9715,6 +9715,9 @@ impl Vm {
         if ctx.pending_error.is_some() {
             ctx.pending_error = None;
         }
+        ctx.jit_fp = 0;
+        ctx.child_frame_exited = 0;
+        ctx.caller_call_pc = u32::MAX;
         if force_write || ctx.baseline_osr_budget != baseline_osr_budget {
             ctx.baseline_osr_budget = baseline_osr_budget;
         }
@@ -9732,6 +9735,9 @@ impl Vm {
         }
         let (fuel, ic_hits, deopt_site_id, baseline_osr_budget, pending_error) =
             if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                if at_outermost {
+                    ctx.jit_fp = 0;
+                }
                 (
                     ctx.fuel,
                     ctx.ic_hits,
@@ -9796,6 +9802,7 @@ impl Vm {
             let cur_fuel = self.fuel;
             if let Some(ctx) = self.jit_ctx.as_deref_mut() {
                 ctx.restore_entry(saved);
+                // `restore_entry` already restored `ctx.jit_fp = saved.jit_fp`.
                 ctx.fuel = cur_fuel;
                 if ctx.fast_meta_ptr != fast_meta_ptr {
                     ctx.fast_meta_ptr = fast_meta_ptr;
@@ -10557,7 +10564,7 @@ impl Vm {
             reg_count,
             this_val.to_bits(),
             context.map_or(0, |h| JsValue::from_handle(h).to_bits()),
-            0,
+            u32::MAX,
             u64::MAX,
         );
         let (omit_try_ops, used_opt) = self
@@ -10822,29 +10829,20 @@ impl Vm {
             let reg_stack_base_ptr = self.reg_stack.as_mut_ptr().cast::<u64>();
             let cur_fuel = self.fuel;
             let cur_native_limit = self.native_stack_limit;
+            let next_vm_frames_depth = (self.frames.len() + 1) as u32;
+            let compiled_ptr = self
+                .jit_table
+                .get(proto_id as usize)
+                .and_then(Option::as_ref)
+                .and_then(|e| e.compiled.as_deref())
+                .map_or(std::ptr::null(), std::ptr::from_ref);
 
-            let (ctx_ptr, saved) = if let Some(ctx) = self.jit_ctx.as_deref_mut() {
-                let saved = if was_nested {
-                    let saved_err = if ctx.has_error != 0 {
-                        ctx.pending_error.take()
-                    } else {
-                        None
-                    };
-                    Some((
-                        ctx.proto_id,
-                        ctx.reg_base,
-                        ctx.regs_ptr,
-                        ctx.reg_count,
-                        ctx.this_bits,
-                        ctx.context_bits,
-                        ctx.global_ics_ptr,
-                        ctx.global_ics_len,
-                        ctx.cur_argc,
-                        ctx.has_error,
-                        saved_err,
-                        ctx.deopt_site_id,
-                        ctx.fast_call_depth,
-                    ))
+            let (ctx_ptr, saved_ptrs) = if let Some(ctx) = self.jit_ctx.as_deref_mut() {
+                let saved_ptrs = if was_nested {
+                    let saved_entry = ctx.save_entry();
+                    let ptrs = (ctx.regs_ptr, ctx.global_ics_ptr, ctx.global_ics_len);
+                    self.saved_jit_entries.push(saved_entry);
+                    Some(ptrs)
                 } else {
                     None
                 };
@@ -10869,11 +10867,18 @@ impl Vm {
                 ctx.global_ics_ptr = global_ics_ptr;
                 ctx.global_ics_len = global_ics_len;
                 ctx.cur_argc = args.len() as u32;
+                ctx.vm_frames_depth = next_vm_frames_depth;
+                ctx.jit_fp = 0;
+                ctx.child_frame_exited = 0;
+                ctx.resume_pc_is_next = 0;
+                ctx.caller_call_pc = u32::MAX;
+                ctx.resume_pc = u32::MAX;
+                ctx.active_compiled = compiled_ptr;
                 ctx.fuel = cur_fuel;
                 ctx.has_error = 0;
                 ctx.deopt_site_id = u32::MAX;
                 ctx.native_stack_limit = cur_native_limit;
-                (std::ptr::from_mut(ctx), saved)
+                (std::ptr::from_mut(ctx), saved_ptrs)
             } else {
                 return self.call_value(callee, this_val, args);
             };
@@ -10893,6 +10898,11 @@ impl Vm {
             self.jit_stack_top = prev_stack_top;
             self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
             let at_outermost = self.jit_ctx_depth == 0;
+            let saved_entry = if saved_ptrs.is_some() {
+                self.saved_jit_entries.pop()
+            } else {
+                None
+            };
 
             let (out_fuel, out_ic_hits, out_has_error, out_pending_error) =
                 if let Some(ctx) = self.jit_ctx.as_deref_mut() {
@@ -10904,37 +10914,16 @@ impl Vm {
                     };
                     let vals = (ctx.fuel, ctx.ic_hits, err_flag, pending_err);
                     ctx.ic_hits = 0;
-                    if let Some((
-                        s_proto_id,
-                        s_reg_base,
-                        s_regs_ptr,
-                        s_reg_count,
-                        s_this_bits,
-                        s_context_bits,
-                        s_global_ics_ptr,
-                        s_global_ics_len,
-                        s_cur_argc,
-                        s_has_error,
-                        s_pending_error,
-                        s_deopt_site_id,
-                        s_fast_call_depth,
-                    )) = saved
+                    if let (Some(entry), Some((s_regs_ptr, s_global_ics_ptr, s_global_ics_len))) =
+                        (saved_entry, saved_ptrs)
                     {
-                        ctx.proto_id = s_proto_id;
-                        ctx.reg_base = s_reg_base;
+                        ctx.restore_entry(entry);
                         ctx.regs_ptr = s_regs_ptr;
-                        ctx.reg_count = s_reg_count;
-                        ctx.this_bits = s_this_bits;
-                        ctx.context_bits = s_context_bits;
                         ctx.global_ics_ptr = s_global_ics_ptr;
                         ctx.global_ics_len = s_global_ics_len;
-                        ctx.cur_argc = s_cur_argc;
-                        ctx.has_error = s_has_error;
-                        if s_has_error != 0 || s_pending_error.is_some() {
-                            ctx.pending_error = s_pending_error;
-                        }
-                        ctx.deopt_site_id = s_deopt_site_id;
-                        ctx.fast_call_depth = s_fast_call_depth;
+                    } else if at_outermost {
+                        ctx.jit_fp = 0;
+                        ctx.active_compiled = std::ptr::null();
                     }
                     vals
                 } else {
@@ -11062,7 +11051,7 @@ impl Vm {
             reg_count,
             this_bits,
             context_bits,
-            0,
+            u32::MAX,
             u64::MAX,
         );
         if let Some(ctx) = self.jit_ctx.as_deref_mut() {
@@ -11086,6 +11075,10 @@ impl Vm {
         if let crate::jit::JitOutcome::Value(bits) = outcome {
             let _ = self.pop_frame();
             return Ok(JsValue::from_bits(bits));
+        }
+
+        if let Some(f) = self.frames.get_mut(frame_idx) {
+            f.flags &= !crate::vm::FRAME_JIT;
         }
 
         let result = match outcome {
@@ -11397,6 +11390,10 @@ impl Vm {
             fuel: self.fuel,
             out_bits: JsValue::undefined().to_bits(),
             resume_pc: 0,
+            jit_fp: 0,
+            child_frame_exited: 0,
+            resume_pc_is_next: 0,
+            caller_call_pc: u32::MAX,
             helpers: std::ptr::addr_of!(crate::jit::DEFAULT_JIT_HELPERS),
             this_bits,
             fast_meta_ptr,
@@ -11609,10 +11606,15 @@ impl Vm {
         fast.ctx.fuel = self.fuel;
         fast.ctx.has_error = 0;
         fast.ctx.out_bits = JsValue::undefined().to_bits();
-        fast.ctx.resume_pc = 0;
+        fast.ctx.resume_pc = u32::MAX;
         fast.ctx.deopt_site_id = u32::MAX;
         fast.ctx.ic_hits = 0;
         fast.ctx.pending_error = None;
+        fast.ctx.jit_fp = 0;
+        fast.ctx.child_frame_exited = 0;
+        fast.ctx.resume_pc_is_next = 0;
+        fast.ctx.caller_call_pc = u32::MAX;
+        fast.ctx.vm_frames_depth = self.frames.len() as u32;
 
         let Some(compiled) = fast.compiled.as_ref() else {
             return self.call_fast_callback_slow(fast, cb_fn, args);
@@ -11630,8 +11632,12 @@ impl Vm {
         if prev_stack_top == 0 {
             self.jit_stack_top = (&raw const stack_anchor) as usize;
         }
+        self.jit_ctx_depth += 1;
+        self.active_fast_jit_ctxs.push(&raw const fast.ctx);
         let (outcome, effective_pc, check_pc, inlined_protos) =
             crate::jit::runtime::exec_compiled_raw(compiled_ptr, &mut fast.ctx);
+        self.active_fast_jit_ctxs.pop();
+        self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
         self.jit_stack_top = prev_stack_top;
         self.fuel = fast.ctx.fuel;
         self.stats.ic_hits += fast.ctx.ic_hits;
@@ -11655,18 +11661,23 @@ impl Vm {
                 let pending = fast.ctx.pending_error.take();
                 let frame_idx = fast.saved_frames_len;
                 let prev_top = self.reg_top;
+                if let Some(f) = self.frames.get_mut(frame_idx) {
+                    f.flags &= !crate::vm::FRAME_JIT;
+                }
+                let is_legacy_cranelift =
+                    !used_opt && entry_tier != crate::vm::JitCodeTier::Baseline;
                 if omit_try_ops {
-                    let try_pc = if used_opt {
-                        effective_pc
-                    } else {
+                    let try_pc = if is_legacy_cranelift {
                         effective_pc.saturating_sub(1)
+                    } else {
+                        effective_pc
                     };
                     self.sync_omitted_try_stack(frame_idx, fast.proto_id, try_pc);
                 }
                 let res = self.handle_jit_error(
                     frame_idx,
                     effective_pc,
-                    !used_opt,
+                    is_legacy_cranelift,
                     fast.this_arg,
                     inlined_protos,
                     pending,

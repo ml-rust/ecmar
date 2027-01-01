@@ -2482,6 +2482,9 @@ pub struct Vm {
     /// Stack of saved outer `JitContext` frames for nested JIT re-entries.
     #[cfg(feature = "jit")]
     pub(crate) saved_jit_entries: Vec<crate::jit::SavedJitEntry>,
+    /// Active standalone `FastJsComparator` `JitContext` pointers for exact stack walking.
+    #[cfg(feature = "jit")]
+    pub(crate) active_fast_jit_ctxs: Vec<*const crate::jit::JitContext>,
     /// Cached `Vm` pointer last written into `jit_ctx`.
     #[cfg(feature = "jit")]
     pub(crate) jit_cache_vm_ptr: usize,
@@ -3007,6 +3010,8 @@ impl Vm {
             jit_stack_top: 0,
             #[cfg(feature = "jit")]
             saved_jit_entries: Vec::new(),
+            #[cfg(feature = "jit")]
+            active_fast_jit_ctxs: Vec::new(),
             #[cfg(feature = "jit")]
             jit_cache_vm_ptr: 0,
             #[cfg(feature = "jit")]

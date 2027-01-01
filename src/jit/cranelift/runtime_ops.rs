@@ -96,6 +96,7 @@ pub(super) fn call_helper(
 ) -> Option<Value> {
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc);
     let mark = if state.current_deopt_rewind_pc.get().is_some() {
         let vals = window_values(builder, state, pc)?;
         let ptr = if vals.is_empty() {
@@ -2095,6 +2096,7 @@ fn emit_construct(
         builder.switch_to_block(map_blk);
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_map_0));
         let call_inst =
             builder
@@ -2125,6 +2127,7 @@ fn emit_construct(
         builder.switch_to_block(arr_blk);
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, new_array_1));
         let call_inst = builder.ins().call_indirect(
             state.sigs.typeof_val,

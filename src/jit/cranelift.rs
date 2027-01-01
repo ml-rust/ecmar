@@ -865,6 +865,9 @@ fn build_host_isa(triple: &Triple, opt_level: &str) -> Result<Arc<dyn TargetIsa>
             },
         )
         .map_err(|err| format!("failed to configure Cranelift enable_verifier: {err}"))?;
+    flag_builder
+        .set("preserve_frame_pointers", "true")
+        .map_err(|err| format!("failed to configure Cranelift preserve_frame_pointers: {err}"))?;
     let flags = settings::Flags::new(flag_builder);
     isa_builder.finish(flags).map_err(|err| {
         format!("failed to initialize Cranelift ISA ({opt_level}) for {triple}: {err}")
@@ -2959,6 +2962,22 @@ impl<'a> IrState<'a> {
             offset_of!(JitContext, resume_pc) as i32,
         );
     }
+    fn store_resume_pc_imm(&self, builder: &mut FunctionBuilder<'_>, pc: u32) {
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+        self.store_resume_pc(builder, pc_v);
+    }
+    fn restore_jit_fp(&self, builder: &mut FunctionBuilder<'_>) {
+        let fp = builder.ins().get_frame_pointer(self.ptr_ty);
+        let caller_fp = builder
+            .ins()
+            .load(self.ptr_ty, MemFlagsData::trusted(), fp, 0);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            caller_fp,
+            self.ctx_ptr,
+            offset_of!(JitContext, jit_fp) as i32,
+        );
+    }
 
     fn collect_flush_vals(
         &self,
@@ -5048,6 +5067,13 @@ fn build_ir<'a>(
     };
     builder.switch_to_block(entry_block);
     let ctx_ptr = *builder.block_params(entry_block).first()?;
+    let entry_fp = builder.ins().get_frame_pointer(ptr_ty);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        entry_fp,
+        ctx_ptr,
+        offset_of!(JitContext, jit_fp) as i32,
+    );
     // Populate this function's compile-time-constant per-frame identity on the shared JitContext.
     // Skip `proto_id` for standalone unit-test compilations where `caller_proto_id == u32::MAX`.
     if caller_proto_id != u32::MAX {
@@ -5937,6 +5963,7 @@ fn build_ir<'a>(
     let fuel_pc = *builder.block_params(fuel_exhausted_block).first()?;
     state.flush_exit_state(builder);
     state.store_resume_pc(builder, fuel_pc);
+    state.restore_jit_fp(builder);
     let fuel_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_FUEL_EXHAUSTED));
@@ -5946,6 +5973,7 @@ fn build_ir<'a>(
     let bail_pc = *builder.block_params(bailout_block).first()?;
     state.flush_exit_state(builder);
     state.store_resume_pc(builder, bail_pc);
+    state.restore_jit_fp(builder);
     let bail_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_BAILOUT));
@@ -5955,6 +5983,14 @@ fn build_ir<'a>(
     let err_pc = *builder.block_params(error_block).first()?;
     state.flush_exit_state(builder);
     state.store_resume_pc(builder, err_pc);
+    let zero_i32 = builder.ins().iconst(types::I32, 0);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        zero_i32,
+        state.ctx_ptr,
+        offset_of!(JitContext, resume_pc_is_next) as i32,
+    );
+    state.restore_jit_fp(builder);
     let err_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_ERROR));
@@ -5999,6 +6035,7 @@ fn build_ir<'a>(
 
     builder.switch_to_block(so_ret_bb);
     state.flush_exit_state(builder);
+    state.restore_jit_fp(builder);
     let ok_code = builder
         .ins()
         .iconst(types::I32, i64::from(JIT_STATUS_OK_INT));
@@ -6403,6 +6440,7 @@ fn emit_op(
                 state.ctx_ptr,
                 offset_of!(JitContext, out_bits) as i32,
             );
+            state.restore_jit_fp(builder);
             let status = builder
                 .ins()
                 .iconst(types::I32, i64::from(JIT_STATUS_OK_INT));
@@ -6600,6 +6638,7 @@ fn emit_op(
 
             builder.switch_to_block(slow_blk);
             state.emit_flush_regs(builder, state.live_mask(pc));
+            state.store_resume_pc_imm(builder, pc);
             let helper_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call_apply_args));
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
             let call_inst = builder.ins().call_indirect(
@@ -6686,6 +6725,7 @@ fn emit_op(
 
             builder.switch_to_block(slow_blk);
             state.emit_flush_regs(builder, state.live_mask(pc));
+            state.store_resume_pc_imm(builder, pc);
             let helper_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call_spread_args));
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
             let call_inst = builder.ins().call_indirect(
@@ -7994,6 +8034,7 @@ fn emit_get_global(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
+    state.store_resume_pc_imm(builder, pc);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_global));
     let idx_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let allow_v = builder
@@ -8268,6 +8309,7 @@ fn emit_set_global(
     builder.ins().jump(done_block, &[]);
 
     builder.switch_to_block(slow_block);
+    state.store_resume_pc_imm(builder, pc);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_global));
     let idx_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let _ =
@@ -14689,6 +14731,13 @@ fn emit_direct_call_sequence_ext(
         offset_of!(JitContext, regs_ptr) as i32,
     );
     state.emit_flush_regs(builder, state.live_mask(pc));
+    let caller_pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        caller_pc_v,
+        state.ctx_ptr,
+        offset_of!(JitContext, caller_call_pc) as i32,
+    );
     let resume_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, resume_child_in_place));
     let resume_inst = builder.ins().call_indirect(
         state.sigs.resume_child_in_place,
@@ -15071,6 +15120,7 @@ fn emit_get_prop(
         builder.switch_to_block(slow_block);
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
         let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
         let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -15134,6 +15184,7 @@ fn emit_get_prop(
             builder.switch_to_block(slow_block);
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
             let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
             let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -15249,6 +15300,7 @@ fn emit_get_prop(
             builder.switch_to_block(slow_block);
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
             let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
             let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -15271,6 +15323,7 @@ fn emit_get_prop(
         }
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
         let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
         let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -15707,6 +15760,7 @@ fn emit_get_prop(
             if entry.getter.is_some()
                 && let Some(fg_id) = entry.fast_getter_id
             {
+                state.store_resume_pc_imm(builder, pc);
                 let fg_id_v = builder.ins().iconst(types::I32, i64::from(fg_id));
                 let fn_ptr =
                     state.load_helper_fn(builder, offset_of!(JitHelpers, call_fast_getter));
@@ -15982,6 +16036,7 @@ fn emit_get_prop(
                 let fg_ok_blk = builder.create_block();
                 builder.ins().brif(fgid_ok, fg_ok_blk, &[], slow_block, &[]);
                 builder.switch_to_block(fg_ok_blk);
+                state.store_resume_pc_imm(builder, pc);
                 let fg_id_v = builder.ins().iconst(types::I32, i64::from(fg_id));
                 let fn_ptr =
                     state.load_helper_fn(builder, offset_of!(JitHelpers, call_fast_getter));
@@ -16575,6 +16630,7 @@ fn emit_get_prop(
                 builder.ins().brif(fgid_ok, fg_ok_blk, &[], slow_block, &[]);
                 builder.switch_to_block(fg_ok_blk);
             }
+            state.store_resume_pc_imm(builder, pc);
             let fg_id_v = builder.ins().iconst(types::I32, i64::from(fg_id));
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call_fast_getter));
             let inst = builder.ins().call_indirect(
@@ -17004,6 +17060,7 @@ fn emit_get_prop(
     }
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
     let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -17455,6 +17512,7 @@ fn emit_set_prop(
         builder.switch_to_block(slow_block);
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let fn_ptr = state.load_helper_fn(builder, helper_off);
         let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
         let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -17712,6 +17770,7 @@ fn emit_set_prop(
     {
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let fn_ptr = state.load_helper_fn(builder, helper_off);
         let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
         let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -17958,6 +18017,7 @@ fn emit_set_prop(
                     builder.ins().jump(done_block, &[]);
 
                     builder.switch_to_block(tr_call_block);
+                    state.store_resume_pc_imm(builder, pc);
                     let fn_ptr =
                         state.load_helper_fn(builder, offset_of!(JitHelpers, set_prop_transition));
                     let new_shape_v = builder.ins().iconst(types::I32, i64::from(tr.new_shape.0));
@@ -18086,6 +18146,7 @@ fn emit_set_prop(
     builder.switch_to_block(slow_block);
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc);
     let fn_ptr = state.load_helper_fn(builder, helper_off);
     let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -19104,6 +19165,7 @@ fn emit_get_index(
         let key_v = state.read_reg(builder, key, pc)?;
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_index));
         let inst = builder.ins().call_indirect(
             state.sigs.get_index,
@@ -19552,6 +19614,7 @@ fn emit_get_index(
     }
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, get_index));
     let inst =
         builder
@@ -19637,6 +19700,7 @@ fn emit_define_own_index(
     let val_v = state.read_reg(builder, val, pc)?;
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, define_own_index));
     let _ = builder.ins().call_indirect(
         state.sigs.set_index,
@@ -19922,6 +19986,7 @@ fn emit_set_index(
         let val_v = state.read_reg(builder, val, pc)?;
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_index));
         builder.ins().call_indirect(
             state.sigs.set_index,
@@ -20403,6 +20468,7 @@ fn emit_set_index(
     }
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc);
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, set_index));
     let _ = builder.ins().call_indirect(
         state.sigs.set_index,
@@ -20531,6 +20597,7 @@ fn emit_fused_string_slice_length(
     };
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc);
     let call_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
     let argc_v = builder.ins().iconst(types::I32, i64::from(2u16));
     let call_ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -20548,6 +20615,7 @@ fn emit_fused_string_slice_length(
     state.write_reg(builder, dst, sliced_val, pc + 1)?;
     state.emit_flush_regs(builder, state.live_mask(pc + 1));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc + 1);
     let prop_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
     let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -20683,6 +20751,7 @@ fn emit_fused_string_char_at_char_code_at(
         .store(MemFlagsData::trusted(), arg0_v, args_ptr, 0);
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc);
     let call_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
     let argc_v = builder.ins().iconst(types::I32, 1);
     let call_ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -20699,6 +20768,7 @@ fn emit_fused_string_char_at_char_code_at(
     state.write_reg(builder, dst, ch_val, pc + 1)?;
     state.emit_flush_regs(builder, state.live_mask(pc + 1));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc + 1);
     let prop_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, get_prop));
     let name_v = builder.ins().iconst(types::I32, i64::from(name_idx));
     let ic_v = builder.ins().iconst(types::I32, i64::from(ic_idx));
@@ -20720,6 +20790,7 @@ fn emit_fused_string_char_at_char_code_at(
         .store(MemFlagsData::trusted(), zero_smi, args_ptr, 0);
     state.emit_flush_regs(builder, state.live_mask(pc + 3));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc + 3);
     let cc_call_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
     let cc_call_ic_v = builder.ins().iconst(types::I32, i64::from(cc_call_ic_idx));
     let cc_call_inst = builder.ins().call_indirect(
@@ -20894,6 +20965,7 @@ fn emit_call(
             };
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
             let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -21024,6 +21096,7 @@ fn emit_call(
             };
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
             let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -21083,6 +21156,7 @@ fn emit_call(
             let args_ptr = builder.ins().iconst(state.ptr_ty, 0);
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
             let argc_v = builder.ins().iconst(types::I32, 0);
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -21157,6 +21231,7 @@ fn emit_call(
             };
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
             let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -21218,6 +21293,7 @@ fn emit_call(
             };
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
             let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -21279,6 +21355,7 @@ fn emit_call(
             };
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
             let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -21640,6 +21717,7 @@ fn emit_call(
             };
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
             let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -22506,6 +22584,7 @@ fn emit_call(
             };
             state.emit_flush_regs(builder, state.live_mask(pc));
             state.flush_fuel(builder);
+            state.store_resume_pc_imm(builder, pc);
             let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
             let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
             let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
@@ -22670,6 +22749,7 @@ fn emit_call(
         } else {
             builder.ins().iconst(state.ptr_ty, 0)
         };
+        state.store_resume_pc_imm(builder, pc);
         let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
         let ic_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
         let call_fn = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
@@ -22812,6 +22892,7 @@ fn emit_call(
         };
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
         let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
@@ -22969,6 +23050,7 @@ fn emit_call(
         builder.ins().store(MemFlagsData::trusted(), arg0, ptr, 0);
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let argc_v = builder.ins().iconst(types::I32, 1);
         let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
@@ -23060,6 +23142,7 @@ fn emit_call(
         };
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
         let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
@@ -23351,6 +23434,7 @@ fn emit_call(
         };
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
         let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
@@ -23427,6 +23511,7 @@ fn emit_call(
         } else {
             builder.ins().iconst(state.ptr_ty, 0)
         };
+        state.store_resume_pc_imm(builder, pc);
         let fast_id_v = builder.ins().iconst(types::I32, i64::from(fast_id));
         let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call_fast_host));
@@ -23464,6 +23549,7 @@ fn emit_call(
         };
         state.emit_flush_regs(builder, state.live_mask(pc));
         state.flush_fuel(builder);
+        state.store_resume_pc_imm(builder, pc);
         let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
         let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
@@ -23520,6 +23606,7 @@ fn emit_call(
         builder.switch_to_block(fast_blk);
         #[cfg(feature = "ic-check")]
         emit_ic_check_host_call(builder, state, callee_v, native_id, call_ic_idx, 0);
+        state.store_resume_pc_imm(builder, pc);
         let native_id_v = builder.ins().iconst(types::I32, i64::from(native_id));
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call_host_method));
         let inst = builder.ins().call_indirect(
@@ -23531,6 +23618,7 @@ fn emit_call(
         builder.ins().jump(done_blk, &[BlockArg::Value(fast_ret)]);
 
         builder.switch_to_block(slow_blk);
+        state.store_resume_pc_imm(builder, pc);
         let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
         let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
         let inst = builder.ins().call_indirect(
@@ -23570,6 +23658,7 @@ fn emit_call(
     };
     state.emit_flush_regs(builder, state.live_mask(pc));
     state.flush_fuel(builder);
+    state.store_resume_pc_imm(builder, pc);
     let argc_v = builder.ins().iconst(types::I32, i64::from(argc));
     let call_ic_idx_v = builder.ins().iconst(types::I32, i64::from(call_ic_idx));
     let fn_ptr = state.load_helper_fn(builder, offset_of!(JitHelpers, call));
@@ -25810,6 +25899,10 @@ mod tests {
             fuel: 1000,
             out_bits: 0,
             resume_pc: 0,
+            jit_fp: 0,
+            child_frame_exited: 0,
+            resume_pc_is_next: 0,
+            caller_call_pc: u32::MAX,
             helpers: &DEFAULT_JIT_HELPERS,
             this_bits: this_val.to_bits(),
             fast_meta_ptr,
@@ -26300,6 +26393,10 @@ mod tests {
             fuel: 1000,
             out_bits: 0,
             resume_pc: 0,
+            jit_fp: 0,
+            child_frame_exited: 0,
+            resume_pc_is_next: 0,
+            caller_call_pc: u32::MAX,
             helpers: &DEFAULT_JIT_HELPERS,
             this_bits: JsValue::undefined().to_bits(),
             fast_meta_ptr,

@@ -204,6 +204,14 @@ pub struct JitContext {
     pub deopt_site_id: u32,
     /// Pointer to the active `CompiledNativeFn` while inside `exec_compiled_raw` (null otherwise).
     pub active_compiled: *const crate::jit::CompiledNativeFn,
+    /// Frame pointer (`rbp`/`x29`) of the innermost active JIT native frame in this entry segment (`0` when none).
+    pub jit_fp: usize,
+    /// Non-zero while `jit_resume_child_in_place` runs after a direct child exited (`jit_fp` belongs to the caller).
+    pub child_frame_exited: u8,
+    /// Set to `1` by legacy Cranelift `error_block` (where `resume_pc` is `throw_pc + 1`).
+    pub resume_pc_is_next: u32,
+    /// Caller bytecode PC of the in-flight direct JIT->JIT call saved before `jit_resume_child_in_place`.
+    pub caller_call_pc: u32,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
     /// Synthetic iteration budget for Baseline OSR tier-up (`u64::MAX` = unlimited).
@@ -313,6 +321,12 @@ pub struct SavedJitEntry {
     pub deopt_site_id: u32,
     /// Pointer to the active `CompiledNativeFn` saved across nested JIT entry.
     pub active_compiled: *const crate::jit::CompiledNativeFn,
+    /// Saved frame pointer of the outermost-active JIT frame in the outer entry segment.
+    pub jit_fp: usize,
+    /// Saved `child_frame_exited` flag across nested JIT entry.
+    pub child_frame_exited: u8,
+    /// Saved `caller_call_pc` across nested JIT entry.
+    pub caller_call_pc: u32,
     /// Pending ECMAScript error produced by a runtime trampoline.
     pub pending_error: Option<EcmaError>,
     /// Synthetic iteration budget for Baseline OSR tier-up (`u64::MAX` = unlimited).
@@ -407,6 +421,10 @@ impl JitContext {
             fast_status: 0,
             deopt_site_id: u32::MAX,
             active_compiled: std::ptr::null(),
+            jit_fp: 0,
+            child_frame_exited: 0,
+            resume_pc_is_next: 0,
+            caller_call_pc: u32::MAX,
             pending_error: None,
             baseline_osr_budget: u64::MAX,
             arena_base,
@@ -444,6 +462,9 @@ impl JitContext {
             fast_status: self.fast_status,
             deopt_site_id: self.deopt_site_id,
             active_compiled: self.active_compiled,
+            jit_fp: self.jit_fp,
+            child_frame_exited: self.child_frame_exited,
+            caller_call_pc: self.caller_call_pc,
             pending_error: self.pending_error.take(),
             baseline_osr_budget: self.baseline_osr_budget,
         }
@@ -469,19 +490,11 @@ impl JitContext {
         self.fast_status = saved.fast_status;
         self.deopt_site_id = saved.deopt_site_id;
         self.active_compiled = saved.active_compiled;
+        self.jit_fp = saved.jit_fp;
+        self.child_frame_exited = saved.child_frame_exited;
+        self.caller_call_pc = saved.caller_call_pc;
         self.pending_error = saved.pending_error;
         self.baseline_osr_budget = saved.baseline_osr_budget;
-    }
-
-    /// Returns the active [`crate::jit::DeoptSite`] while inside compiled code, if any.
-    #[inline]
-    pub(crate) fn active_deopt_site(&self) -> Option<&crate::jit::DeoptSite> {
-        if self.deopt_site_id == u32::MAX || self.active_compiled.is_null() {
-            return None;
-        }
-        // SAFETY: `active_compiled` is retained in `Vm::jit_retired_code` while `jit_ctx_depth > 0`.
-        let sites = unsafe { (*self.active_compiled).deopt_sites() };
-        sites.get(self.deopt_site_id as usize)
     }
 }
 
@@ -1656,7 +1669,10 @@ fn with_ctx_vm_op<R>(
         return default;
     }
     // SAFETY: `ctx` is non-null and exclusively accessed for this call.
-    let fuel = unsafe { (*ctx).fuel };
+    let fuel = unsafe {
+        (*ctx).resume_pc = pc;
+        (*ctx).fuel
+    };
     with_ctx_vm_rooted(ctx, default, |vm, frame_idx, proto_id| {
         let active = active_frame(vm, frame_idx);
         if let Some(frame) = vm.frames.get_mut(active) {
@@ -5252,12 +5268,15 @@ pub extern "C" fn jit_resume_child_in_place(
     vm.stats.ic_hits += child_ic_hits;
     // SAFETY: Reset `ic_hits` and `deopt_site_id` so the child's exit state does not leak
     // into the caller's subsequent exit.
-    unsafe {
+    let prev_child_exited = unsafe {
         (*ctx).ic_hits = 0;
         (*ctx).deopt_site_id = u32::MAX;
-    }
+        let prev = (*ctx).child_frame_exited;
+        (*ctx).child_frame_exited = 1;
+        prev
+    };
 
-    match status {
+    let ret_bits = match status {
         crate::jit::JIT_STATUS_ERROR => {
             let top_match = vm.frames.len().checked_sub(1).filter(|&i| {
                 vm.frames.get(i).is_some_and(|f| {
@@ -5277,13 +5296,19 @@ pub extern "C" fn jit_resume_child_in_place(
                         (omit, opt, e.tier == crate::vm::JitCodeTier::Baseline)
                     });
                 // SAFETY: `ctx` is valid and exclusively accessed.
-                let child_resume_pc = unsafe { (*ctx).resume_pc };
+                let (child_resume_pc, pc_is_next) = unsafe {
+                    let rpc = (*ctx).resume_pc;
+                    let is_next = (*ctx).resume_pc_is_next;
+                    (*ctx).resume_pc_is_next = 0;
+                    (rpc, is_next)
+                };
                 let at_pop_try = vm
                     .protos
                     .get(child_proto_id as usize)
                     .and_then(|p| p.code.get(child_resume_pc as usize))
                     .is_some_and(|op| matches!(op, crate::bytecode::OpCode::PopTry));
-                let throw_pc = if child_is_baseline || (child_used_opt && !at_pop_try) {
+                let child_actually_baseline = child_is_baseline || pc_is_next != 0;
+                let throw_pc = if child_actually_baseline || (child_used_opt && !at_pop_try) {
                     child_resume_pc
                 } else {
                     child_resume_pc.saturating_sub(1)
@@ -5427,7 +5452,12 @@ pub extern "C" fn jit_resume_child_in_place(
                 }
             }
         }
+    };
+    // SAFETY: `ctx` remains valid after the helper body returns.
+    unsafe {
+        (*ctx).child_frame_exited = prev_child_exited;
     }
+    ret_bits
 }
 /// Handles a cold exit (bailout, fuel exhaustion, or error) from a register-passing
 /// fast direct call.
@@ -5531,12 +5561,15 @@ pub extern "C" fn jit_fast_call_exit(
             let rs_base = vm.reg_stack.as_mut_ptr().cast::<u64>();
             let rs_cap = vm.reg_stack.len();
             // SAFETY: Refresh buffer pointers and set child bailout metadata.
-            unsafe {
+            let prev_child_exited = unsafe {
                 (*ctx).resume_pc = resume_pc;
                 (*ctx).deopt_site_id = deopt_site_id;
                 (*ctx).reg_stack_base_ptr = rs_base;
                 (*ctx).reg_stack_cap = rs_cap;
-            }
+                let prev = (*ctx).child_frame_exited;
+                (*ctx).child_frame_exited = 2;
+                prev
+            };
             let res = vm.resume_direct_child_bailout(
                 child_proto_id,
                 child_base,
@@ -5544,6 +5577,10 @@ pub extern "C" fn jit_fast_call_exit(
                 resume_pc,
                 JsValue::from_bits(child_this_bits),
             );
+            // SAFETY: Restore `child_frame_exited`.
+            unsafe {
+                (*ctx).child_frame_exited = prev_child_exited;
+            }
             vm.reg_top = child_base;
             let (fm_ptr, fm_len) = vm.heap.fast_meta_raw();
             let inline_slots_ptr = vm.heap.inline_slots_raw();
