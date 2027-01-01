@@ -4530,6 +4530,27 @@ fn obj_get_own_property_symbols(
     Ok(JsValue::from_handle(out))
 }
 
+fn own_symbol_keys(vm: &Vm, h: Handle) -> Vec<String> {
+    let Some(o) = existing_prop_bag(vm, h).and_then(|bag| vm.heap.obj(bag)) else {
+        return Vec::new();
+    };
+    let name = |k| vm.shapes.key_name(k).into_owned();
+    let mut keys: Vec<String> = if let Some(dict) = o.dict() {
+        dict.iter()
+            .filter(|(k, _, _)| k.is_symbol())
+            .map(|(k, _, _)| name(k))
+            .collect()
+    } else {
+        let keys = vm.shapes.keys(o.shape());
+        keys.iter()
+            .filter(|k| k.is_symbol())
+            .map(|k| name(*k))
+            .collect()
+    };
+    keys.retain(|k| k != SPARSE_LEN_KEY);
+    keys
+}
+
 fn collect_define_properties(
     vm: &mut Vm,
     props: JsValue,
@@ -4559,6 +4580,7 @@ fn collect_define_properties(
     }
     let mut keys = own_enumerable_keys_for(vm, props_h);
     sort_ordinary_string_keys(&mut keys);
+    keys.extend(own_symbol_keys(vm, props_h));
     let mut pairs = Vec::with_capacity(keys.len());
     for key in keys {
         let Some((_, desc)) = get_own_descriptor_for(vm, props_h, &key, 0)? else {

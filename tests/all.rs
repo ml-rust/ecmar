@@ -5545,3 +5545,38 @@ fn regexp_v_flag_dash_after_range_syntax_error() -> ecmar::EcmaResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn define_properties_and_create_use_symbol_keys() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let result = realm.eval(
+        r#"
+        var tag = Symbol("tag"), props = { [tag]: { value: 1 }, b: { value: 2 } };
+        var list = Object.create({}, {
+            [Symbol.iterator]: { value: function* () { yield 3; yield 4; } },
+        });
+        class Named {}
+        Object.defineProperties(Named.prototype, { [Symbol.toStringTag]: { value: "Zed" } });
+        var hidden = Object.defineProperty({}, tag, { value: { value: 5 }, enumerable: false });
+        var sparse = Array(70000);
+        sparse[tag] = { value: 6 };
+        var error = "none";
+        try { Object.defineProperties({}, { [tag]: 3 }); } catch (e) { error = e.name; }
+        [
+            Object.defineProperties({}, props)[tag],
+            Object.defineProperties([], props)[tag],
+            Object.defineProperties(function () {}, props)[tag],
+            Object.defineProperties(new Proxy({}, {}), props)[tag],
+            Object.defineProperties({}, sparse)[tag],
+            tag in Object.defineProperties({}, hidden),
+            Reflect.ownKeys(Object.create(null, props)).map(String).join(" "),
+            [...list].join(" "), String(new Named()), error,
+        ].join();
+        "#,
+    )?;
+    assert_eq!(
+        realm.format_value(result),
+        "1,1,1,1,6,false,b Symbol(tag),3 4,[object Zed],TypeError"
+    );
+    Ok(())
+}
