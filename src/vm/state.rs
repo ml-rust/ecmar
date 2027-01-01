@@ -2470,6 +2470,9 @@ pub struct Vm {
     /// Retired native JIT code objects kept alive until no direct JIT frames remain on the stack.
     #[cfg(feature = "jit")]
     pub(crate) jit_retired_code: Vec<std::sync::Arc<crate::jit::CompiledNativeFn>>,
+    /// Sorted native code address index for O(log N) stack-walk return address lookup.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_code_ranges: std::cell::RefCell<JitCodeRangeIndex>,
     /// Persistent heap-allocated `JitContext` reused across native JIT and OSR entries.
     #[cfg(feature = "jit")]
     pub(crate) jit_ctx: Option<Box<crate::jit::JitContext>>,
@@ -2634,6 +2637,47 @@ pub(crate) enum JitCodeTier {
     CraneliftFast,
     /// Cranelift `opt_level = "speed"` (optimizing compile).
     CraneliftSpeed,
+}
+
+/// Sorted native code address range entry for binary-search stack unwinding.
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JitCodeRange {
+    /// Inclusive start address of the native code region.
+    pub(crate) start: usize,
+    /// Inclusive end address (`start + size`) of the native code region.
+    pub(crate) end: usize,
+    /// Borrowed pointer to the owning `CompiledNativeFn` (valid while live in VM tables or retired list).
+    pub(crate) compiled: *const crate::jit::CompiledNativeFn,
+}
+
+/// Lazily-maintained sorted index over all live and retired JIT code ranges in a `Vm`.
+#[cfg(feature = "jit")]
+pub(crate) struct JitCodeRangeIndex {
+    pub(crate) ranges: Vec<JitCodeRange>,
+    pub(crate) min_addr: usize,
+    pub(crate) max_addr: usize,
+    pub(crate) jit_table_len: usize,
+    pub(crate) osr_unboxed_len: usize,
+    pub(crate) osr_boxed_len: usize,
+    pub(crate) retired_len: usize,
+    pub(crate) dirty: bool,
+}
+
+#[cfg(feature = "jit")]
+impl Default for JitCodeRangeIndex {
+    fn default() -> Self {
+        Self {
+            ranges: Vec::new(),
+            min_addr: usize::MAX,
+            max_addr: 0,
+            jit_table_len: 0,
+            osr_unboxed_len: 0,
+            osr_boxed_len: 0,
+            retired_len: 0,
+            dirty: true,
+        }
+    }
 }
 
 /// Entry in `Vm::jit_table` tracking compiled native code and deoptimization state.
@@ -3003,6 +3047,8 @@ impl Vm {
             #[cfg(feature = "jit")]
             jit_retired_code: Vec::new(),
             #[cfg(feature = "jit")]
+            jit_code_ranges: std::cell::RefCell::new(JitCodeRangeIndex::default()),
+            #[cfg(feature = "jit")]
             jit_ctx: None,
             #[cfg(feature = "jit")]
             jit_ctx_depth: 0,
@@ -3145,6 +3191,7 @@ impl Vm {
                 self.opt_refusals.clear();
                 self.jit_direct_targets.clear();
                 self.jit_direct_promote_queue.clear();
+                self.invalidate_jit_code_ranges();
             }
         }
         #[cfg(not(feature = "jit"))]
@@ -3205,6 +3252,80 @@ impl Vm {
         }
     }
 
+    /// Marks the sorted JIT code range index dirty so the next stack walk rebuilds it.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn invalidate_jit_code_ranges(&self) {
+        self.jit_code_ranges.borrow_mut().dirty = true;
+    }
+
+    /// Rebuilds the sorted JIT code range index if marked dirty or if table lengths changed.
+    #[cfg(feature = "jit")]
+    pub(crate) fn ensure_jit_code_ranges(&self) {
+        let jt_len = self.jit_table.len();
+        let ou_len = self.osr_unboxed_cache.len();
+        let ob_len = self.osr_boxed_cache.len();
+        let ret_len = self.jit_retired_code.len();
+        {
+            let idx = self.jit_code_ranges.borrow();
+            if !idx.dirty
+                && idx.jit_table_len == jt_len
+                && idx.osr_unboxed_len == ou_len
+                && idx.osr_boxed_len == ob_len
+                && idx.retired_len == ret_len
+            {
+                return;
+            }
+        }
+        let mut idx = self.jit_code_ranges.borrow_mut();
+        idx.ranges.clear();
+        let push_fn = |ranges: &mut Vec<JitCodeRange>, c: &crate::jit::CompiledNativeFn| {
+            let compiled = std::ptr::from_ref(c);
+            let (s, e) = c.code_range();
+            ranges.push(JitCodeRange {
+                start: s,
+                end: e,
+                compiled,
+            });
+            if let Some((fs, fe)) = c.fast_code_range() {
+                ranges.push(JitCodeRange {
+                    start: fs,
+                    end: fe,
+                    compiled,
+                });
+            }
+        };
+        for entry in self.jit_table.iter().flatten() {
+            if let Some(c) = entry.compiled.as_deref() {
+                push_fn(&mut idx.ranges, c);
+            }
+        }
+        for c in &self.jit_retired_code {
+            push_fn(&mut idx.ranges, c.as_ref());
+        }
+        for entry in self.osr_unboxed_cache.values() {
+            if let Some(c) = entry.compiled.as_deref() {
+                push_fn(&mut idx.ranges, c);
+            }
+        }
+        for entry in self.osr_boxed_cache.values() {
+            if let Some(c) = entry.compiled.as_deref() {
+                push_fn(&mut idx.ranges, c);
+            }
+        }
+        idx.ranges
+            .sort_unstable_by_key(|r| (r.start, r.end, r.compiled as usize));
+        idx.ranges
+            .dedup_by_key(|r| (r.start, r.end, r.compiled as usize));
+        idx.min_addr = idx.ranges.first().map_or(usize::MAX, |r| r.start);
+        idx.max_addr = idx.ranges.iter().map(|r| r.end).max().unwrap_or(0);
+        idx.jit_table_len = jt_len;
+        idx.osr_unboxed_len = ou_len;
+        idx.osr_boxed_len = ob_len;
+        idx.retired_len = ret_len;
+        idx.dirty = false;
+    }
+
     /// Releases retired JIT code objects once no native JIT frame or entry remains active.
     #[cfg(feature = "jit")]
     #[inline]
@@ -3213,6 +3334,7 @@ impl Vm {
             let bytes_before = self.code_arena.allocated_bytes();
             let slabs_before = self.code_arena.slab_count();
             self.jit_retired_code.clear();
+            self.invalidate_jit_code_ranges();
             self.code_arena.release_unused_slab();
             let bytes_after = self.code_arena.allocated_bytes();
             let slabs_after = self.code_arena.slab_count();
@@ -3235,6 +3357,7 @@ impl Vm {
     fn clear_retired_jit_if_idle_raw(&mut self) {
         if !self.jit_code_active() && !self.jit_retired_code.is_empty() {
             self.jit_retired_code.clear();
+            self.invalidate_jit_code_ranges();
         }
     }
 
@@ -3282,6 +3405,7 @@ impl Vm {
                 slot.construct_fn_ptr = std::ptr::null();
                 slot.fast_fn_ptr = std::ptr::null();
             }
+            self.invalidate_jit_code_ranges();
         }
         #[cfg(not(feature = "jit"))]
         let _ = prev;
@@ -8807,6 +8931,7 @@ impl Vm {
     #[cfg(feature = "jit")]
     pub(crate) fn update_direct_call_target(&mut self, proto_id: u32) {
         use crate::jit::runtime::DirectCallTarget;
+        self.invalidate_jit_code_ranges();
         let idx = proto_id as usize;
         if self.jit_direct_targets.len() <= idx {
             self.jit_direct_targets
@@ -9234,7 +9359,10 @@ impl Vm {
                 self.reg_stack.truncate(8192);
             }
             #[cfg(feature = "jit")]
-            self.jit_retired_code.clear();
+            if !self.jit_retired_code.is_empty() {
+                self.jit_retired_code.clear();
+                self.invalidate_jit_code_ranges();
+            }
         }
     }
 
@@ -11231,6 +11359,9 @@ impl Vm {
                         keep
                     });
                 }
+            }
+            if reclaimed_any || (!jit_active && !self.jit_retired_code.is_empty()) {
+                self.invalidate_jit_code_ranges();
             }
             if !jit_active && !self.jit_retired_code.is_empty() {
                 self.jit_retired_code.clear();
@@ -14721,9 +14852,9 @@ mod tests {
             ..VmConfig::default()
         };
         let mut realm = crate::Realm::with_config(config)?;
-        realm.vm_mut().reg_stack = Vec::with_capacity(8);
+        let base_ptr = realm.vm().reg_stack.as_ptr();
 
-        // Warm up a function whose nested calls cross multiple reg_stack reallocations from capacity 8.
+        // Warm up a function whose nested calls grow reg_stack within its reserved capacity.
         let val = realm.eval(
             r#"
             function grow(n) {
@@ -14748,9 +14879,14 @@ mod tests {
         // grow(0) = 19; each step adds (n + 19). sum(1..=30) = 465; 30 * 19 = 570; + 19 = 1054.
         assert_eq!(val.as_number(), Some(1_054.0));
         assert_eq!(realm.vm().reg_top, 0, "reg_top must be zero after unwind");
+        assert_eq!(
+            realm.vm().reg_stack.as_ptr(),
+            base_ptr,
+            "reg_stack base pointer must never move during nested calls"
+        );
         assert!(
-            realm.vm().reg_stack.capacity() > 8,
-            "expected reg_stack to reallocate past initial 8 capacity"
+            realm.vm().reg_stack.len() > 64,
+            "expected reg_stack initialized length to grow during nested calls"
         );
         Ok(())
     }

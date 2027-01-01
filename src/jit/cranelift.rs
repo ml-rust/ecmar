@@ -978,6 +978,26 @@ impl JitCompiler {
         if !crate::jit::opt::lower::is_graph_fast_call_eligible(&fast_graph) {
             return None;
         }
+        let mut op_count = 0usize;
+        let mut has_self_call = false;
+        for bb in &fast_graph.blocks {
+            op_count += bb.insts.len();
+            if !has_self_call {
+                has_self_call = bb.insts.iter().any(|inst| {
+                    matches!(
+                        &inst.op,
+                        crate::jit::opt::Op::Call {
+                            expected_proto: Some(pid),
+                            args,
+                            ..
+                        } if *pid == caller_proto_id && args.len() <= 4
+                    )
+                });
+            }
+        }
+        if !has_self_call && (proto.code.len() > 96 || op_count > 160) {
+            return None;
+        }
         let mut fast_ctx = Context::new();
         let mut fast_fb_ctx = FunctionBuilderContext::new();
         let mut sig = Signature::new(call_conv);
@@ -1012,7 +1032,25 @@ impl JitCompiler {
                 let idx = bits.checked_sub(1)? as usize;
                 srclocs.entries.get(idx).copied()
             });
-            (c.code_buffer().to_vec(), sites)
+            let mut bytes = c.code_buffer().to_vec();
+            #[cfg(target_arch = "x86_64")]
+            for reloc in c.buffer.relocs() {
+                if reloc.kind == cranelift_codegen::binemit::Reloc::X86CallPCRel4
+                    && matches!(
+                        reloc.target,
+                        cranelift_codegen::RelocTarget::ExternalName(
+                            cranelift_codegen::ir::ExternalName::User(_)
+                        )
+                    )
+                {
+                    let off = reloc.offset as usize;
+                    let disp = (reloc.addend - off as i64) as i32;
+                    if let Some(slot) = bytes.get_mut(off..off + 4) {
+                        slot.copy_from_slice(&disp.to_le_bytes());
+                    }
+                }
+            }
+            (bytes, sites)
         })
     }
 
@@ -1467,6 +1505,7 @@ impl JitCompiler {
                         self.last_inline_call_chains = srclocs.inline_chains;
                         if osr_entry.is_none()
                             && caller_proto_id != u32::MAX
+                            && main.proto.code.len() <= 192
                             && proto_fast_call_eligible(main.proto)
                             && let Some((fast_bytes, fast_sites)) = Self::compile_opt_fast_call(
                                 main.proto,

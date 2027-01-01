@@ -555,6 +555,7 @@ enum JitFramePos<'a> {
 }
 
 #[cfg(feature = "jit")]
+#[derive(Clone, Copy)]
 struct JitEntrySegment {
     entry_fidx: usize,
     fp: usize,
@@ -566,32 +567,150 @@ struct JitEntrySegment {
 }
 
 #[cfg(feature = "jit")]
-#[inline(never)]
-#[allow(unsafe_code)]
-fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
-    let frame_count = vm.frames.len();
-    let mut positions: Vec<Option<JitFramePos<'_>>> = vec![None; frame_count];
-    if vm.jit_ctx_depth == 0 || vm.jit_stack_top == 0 || frame_count == 0 {
-        return positions;
-    }
-    let mut jit_pids: Vec<u32> = Vec::new();
-    for f in vm.frames.iter() {
-        if (f.flags & crate::vm::FRAME_JIT) != 0 && !jit_pids.contains(&f.proto_id) {
-            jit_pids.push(f.proto_id);
+const JIT_POS_INLINE_CAP: usize = 16;
+
+#[cfg(feature = "jit")]
+#[allow(clippy::large_enum_variant)]
+enum JitFramePositions<'a> {
+    Inline {
+        base: usize,
+        len: usize,
+        slots: [Option<JitFramePos<'a>>; JIT_POS_INLINE_CAP],
+    },
+    Heap {
+        base: usize,
+        slots: Vec<Option<JitFramePos<'a>>>,
+    },
+}
+
+#[cfg(feature = "jit")]
+impl<'a> JitFramePositions<'a> {
+    #[inline]
+    fn empty() -> Self {
+        Self::Inline {
+            base: 0,
+            len: 0,
+            slots: [None; JIT_POS_INLINE_CAP],
         }
     }
-    if jit_pids.is_empty() {
-        return positions;
+
+    #[inline]
+    fn new(base: usize, len: usize) -> Self {
+        if len <= JIT_POS_INLINE_CAP {
+            Self::Inline {
+                base,
+                len,
+                slots: [None; JIT_POS_INLINE_CAP],
+            }
+        } else {
+            Self::Heap {
+                base,
+                slots: vec![None; len],
+            }
+        }
     }
-    let mut segments: Vec<JitEntrySegment> =
-        Vec::with_capacity(vm.saved_jit_entries.len().saturating_add(1));
+
+    #[inline]
+    fn get(&self, fidx: usize) -> Option<JitFramePos<'a>> {
+        match self {
+            Self::Inline { base, len, slots } => {
+                let off = fidx.checked_sub(*base)?;
+                if off < *len { slots[off] } else { None }
+            }
+            Self::Heap { base, slots } => slots.get(fidx.checked_sub(*base)?).copied().flatten(),
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, fidx: usize, pos: JitFramePos<'a>) {
+        match self {
+            Self::Inline { base, len, slots } => {
+                if let Some(off) = fidx.checked_sub(*base)
+                    && off < *len
+                {
+                    slots[off] = Some(pos);
+                }
+            }
+            Self::Heap { base, slots } => {
+                if let Some(off) = fidx.checked_sub(*base)
+                    && let Some(slot) = slots.get_mut(off)
+                {
+                    *slot = Some(pos);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "jit")]
+const JIT_SEG_INLINE_CAP: usize = 8;
+
+#[cfg(feature = "jit")]
+#[inline(never)]
+#[allow(unsafe_code)]
+fn collect_jit_frame_positions(
+    vm: &Vm,
+    min_fidx: usize,
+    top_needed: usize,
+) -> JitFramePositions<'_> {
+    let frame_count = vm.frames.len();
+    if vm.jit_ctx_depth == 0 || vm.jit_stack_top == 0 || frame_count == 0 || min_fidx >= top_needed
+    {
+        return JitFramePositions::empty();
+    }
+    let window_end = top_needed.min(frame_count);
+    let window_start = min_fidx.min(window_end);
+    if window_start >= window_end {
+        return JitFramePositions::empty();
+    }
+    let mut has_jit_in_window = false;
+    for i in window_start..window_end {
+        if (vm.frames[i].flags & crate::vm::FRAME_JIT) != 0 {
+            has_jit_in_window = true;
+            break;
+        }
+    }
+    if !has_jit_in_window {
+        return JitFramePositions::empty();
+    }
+
     let resolve_entry_fidx = |vm_frames_depth: u32| -> usize {
         (vm_frames_depth as usize)
             .saturating_sub(1)
             .min(frame_count - 1)
     };
+    let est_segs = vm
+        .saved_jit_entries
+        .len()
+        .saturating_add(vm.active_fast_jit_ctxs.len())
+        .saturating_add(1);
+    let empty_seg = JitEntrySegment {
+        entry_fidx: 0,
+        fp: 0,
+        resume_pc: u32::MAX,
+        deopt_site_id: u32::MAX,
+        active_compiled: std::ptr::null(),
+        child_frame_exited: 0,
+        caller_call_pc: u32::MAX,
+    };
+    let mut inline_segs = [empty_seg; JIT_SEG_INLINE_CAP];
+    let mut inline_seg_len = 0usize;
+    let mut heap_segs: Vec<JitEntrySegment> = if est_segs > JIT_SEG_INLINE_CAP {
+        Vec::with_capacity(est_segs)
+    } else {
+        Vec::new()
+    };
+    let use_heap_segs = est_segs > JIT_SEG_INLINE_CAP;
+    let mut push_seg = |seg: JitEntrySegment| {
+        if use_heap_segs {
+            heap_segs.push(seg);
+        } else {
+            inline_segs[inline_seg_len] = seg;
+            inline_seg_len += 1;
+        }
+    };
     for s in &vm.saved_jit_entries {
-        segments.push(JitEntrySegment {
+        push_seg(JitEntrySegment {
             entry_fidx: resolve_entry_fidx(s.vm_frames_depth),
             fp: s.jit_fp,
             resume_pc: s.resume_pc,
@@ -604,7 +723,7 @@ fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
     if let Some(ctx) = vm.jit_ctx.as_deref()
         && ctx.jit_fp != 0
     {
-        segments.push(JitEntrySegment {
+        push_seg(JitEntrySegment {
             entry_fidx: resolve_entry_fidx(ctx.vm_frames_depth),
             fp: ctx.jit_fp,
             resume_pc: ctx.resume_pc,
@@ -619,7 +738,7 @@ fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
             // SAFETY: `fctx_ptr` points to a live `FastJsComparator::ctx` on the active call stack.
             let fctx = unsafe { &*fctx_ptr };
             if fctx.jit_fp != 0 {
-                segments.push(JitEntrySegment {
+                push_seg(JitEntrySegment {
                     entry_fidx: resolve_entry_fidx(fctx.vm_frames_depth),
                     fp: fctx.jit_fp,
                     resume_pc: fctx.resume_pc,
@@ -631,89 +750,39 @@ fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
             }
         }
     }
-    segments.sort_by_key(|s| s.entry_fidx);
+    let segments: &mut [JitEntrySegment] = if use_heap_segs {
+        heap_segs.as_mut_slice()
+    } else {
+        &mut inline_segs[..inline_seg_len]
+    };
     if segments.is_empty() {
-        return positions;
+        return JitFramePositions::empty();
     }
-    let mut active: Vec<&crate::jit::CompiledNativeFn> = Vec::new();
-    fn push_unique<'a>(
-        active: &mut Vec<&'a crate::jit::CompiledNativeFn>,
-        c: &'a crate::jit::CompiledNativeFn,
-    ) {
-        let addr = std::ptr::from_ref(c) as usize;
-        if !active
-            .iter()
-            .any(|existing| std::ptr::from_ref(*existing) as usize == addr)
-        {
-            active.push(c);
-        }
+    if segments.len() > 1 {
+        segments.sort_unstable_by_key(|s| s.entry_fidx);
     }
-    for &pid in &jit_pids {
-        if let Some(c) = vm
-            .jit_table
-            .get(pid as usize)
-            .and_then(Option::as_ref)
-            .and_then(|e| e.compiled.as_deref())
-        {
-            push_unique(&mut active, c);
-        }
+
+    vm.ensure_jit_code_ranges();
+    let code_idx = vm.jit_code_ranges.borrow();
+    if code_idx.ranges.is_empty() || code_idx.min_addr > code_idx.max_addr {
+        return JitFramePositions::empty();
     }
-    for retired in &vm.jit_retired_code {
-        push_unique(&mut active, retired.as_ref());
-    }
-    for (&(pid, _), entry) in &vm.osr_unboxed_cache {
-        if jit_pids.contains(&pid)
-            && let Some(c) = entry.compiled.as_deref()
-        {
-            push_unique(&mut active, c);
-        }
-    }
-    for (&(pid, _, _), entry) in &vm.osr_boxed_cache {
-        if jit_pids.contains(&pid)
-            && let Some(c) = entry.compiled.as_deref()
-        {
-            push_unique(&mut active, c);
-        }
-    }
-    for seg in &segments {
-        if !seg.active_compiled.is_null() {
-            // SAFETY: `active_compiled` is retained in `Vm::jit_retired_code` while `jit_ctx_depth > 0`.
-            push_unique(&mut active, unsafe { &*seg.active_compiled });
-        }
-    }
-    if active.is_empty() {
-        return positions;
-    }
-    let mut min_addr = usize::MAX;
-    let mut max_addr = 0usize;
-    for c in &active {
-        let (s, e) = c.code_range();
-        if s < min_addr {
-            min_addr = s;
-        }
-        if e > max_addr {
-            max_addr = e;
-        }
-        if let Some((fs, fe)) = c.fast_code_range() {
-            if fs < min_addr {
-                min_addr = fs;
-            }
-            if fe > max_addr {
-                max_addr = fe;
-            }
-        }
-    }
-    if min_addr > max_addr {
-        return positions;
-    }
+    let min_addr = code_idx.min_addr;
+    let max_addr = code_idx.max_addr;
+    let ranges = code_idx.ranges.as_slice();
+
     let sp_anchor: usize = 0;
     let align = std::mem::align_of::<usize>();
     let word_size = std::mem::size_of::<usize>();
     let low_sp = ((&raw const sp_anchor) as usize + (align - 1)) & !(align - 1);
     let high_sp = vm.jit_stack_top;
     if low_sp >= high_sp {
-        return positions;
+        return JitFramePositions::empty();
     }
+
+    let mut positions = JitFramePositions::new(window_start, window_end - window_start);
+    let stubs_range = crate::jit::baseline::shared_baseline_stubs_range();
+
     for (seg_idx, seg) in segments.iter().enumerate() {
         let entry_fidx = seg.entry_fidx;
         let seg_end = if seg_idx + 1 < segments.len() {
@@ -721,7 +790,7 @@ fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
         } else {
             frame_count
         };
-        if entry_fidx >= seg_end {
+        if entry_fidx >= seg_end || seg_end <= window_start || entry_fidx >= window_end {
             continue;
         }
         let Some(seg_top_fidx) = (entry_fidx..seg_end)
@@ -743,7 +812,7 @@ fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
         } else {
             seg_top_fidx
         };
-        if !fast_child_bailout {
+        if !fast_child_bailout && fp_owner_fidx >= window_start && fp_owner_fidx < window_end {
             let owner_frame = &vm.frames[fp_owner_fidx];
             let mut set_inline = false;
             if seg.deopt_site_id != u32::MAX && !seg.active_compiled.is_null() {
@@ -753,9 +822,12 @@ fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
                     && site.frames.len() > 1
                     && site.frames[0].proto_id == owner_frame.proto_id
                 {
-                    positions[fp_owner_fidx] = Some(JitFramePos::InlineDeopt {
-                        frames: site.frames.as_slice(),
-                    });
+                    positions.set(
+                        fp_owner_fidx,
+                        JitFramePos::InlineDeopt {
+                            frames: site.frames.as_slice(),
+                        },
+                    );
                     set_inline = true;
                 }
             }
@@ -771,18 +843,24 @@ fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
                     .get(owner_frame.proto_id as usize)
                     .is_some_and(|p| (owner_pc as usize) < p.code.len())
             {
-                positions[fp_owner_fidx] = Some(JitFramePos::ResumePc(owner_pc));
+                positions.set(fp_owner_fidx, JitFramePos::ResumePc(owner_pc));
             }
         }
 
-        // Walk the real native frame-pointer chain for callers inside this JIT entry segment.
-        let stubs_range = crate::jit::baseline::shared_baseline_stubs_range();
-        type CallerSite<'a> = (u32, u32, &'a [(u32, u32)]);
-        let mut caller_sites: Vec<CallerSite<'_>> = Vec::new();
+        // Walk the real native frame-pointer chain for callers inside this JIT entry segment,
+        // stopping as soon as we pass `window_start` or `entry_fidx`.
+        let caller_offset = usize::from(!fast_child_bailout);
         let max_steps = (fp_owner_fidx - entry_fidx).saturating_add(16);
         let mut cur_fp = seg.fp;
         let mut steps = 0usize;
+        let mut k = 0usize;
         while cur_fp != 0 && steps < max_steps {
+            let Some(caller_fidx) = fp_owner_fidx.checked_sub(caller_offset + k) else {
+                break;
+            };
+            if caller_fidx < entry_fidx || caller_fidx < window_start {
+                break;
+            }
             if cur_fp % align != 0
                 || cur_fp < low_sp
                 || cur_fp.saturating_add(2 * word_size) > high_sp
@@ -804,19 +882,40 @@ fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
                 steps += 1;
                 continue;
             }
-            if ret_addr < min_addr || ret_addr > max_addr {
-                break;
-            }
             let mut matched = None;
             let mut skip_trampoline = false;
-            for c in &active {
+            if ret_addr >= min_addr && ret_addr <= max_addr {
+                let idx = ranges.partition_point(|r| r.start <= ret_addr);
+                let mut j = idx;
+                while j > 0 {
+                    let r = ranges[j - 1];
+                    if ret_addr <= r.end {
+                        // SAFETY: `r.compiled` points to a live `CompiledNativeFn` in
+                        // `vm.jit_table`, `vm.osr_*_cache`, or `vm.jit_retired_code`.
+                        let c = unsafe { &*r.compiled };
+                        if let Some((pc, chain)) = c.lookup_call_site(ret_addr) {
+                            if pc == u32::MAX {
+                                skip_trampoline = true;
+                            } else {
+                                matched = Some((c.proto_id(), pc, chain));
+                            }
+                            break;
+                        }
+                        j -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if matched.is_none() && !skip_trampoline && !seg.active_compiled.is_null() {
+                // SAFETY: `active_compiled` is retained in `Vm::jit_retired_code` while `jit_ctx_depth > 0`.
+                let c = unsafe { &*seg.active_compiled };
                 if let Some((pc, chain)) = c.lookup_call_site(ret_addr) {
                     if pc == u32::MAX {
                         skip_trampoline = true;
                     } else {
                         matched = Some((c.proto_id(), pc, chain));
                     }
-                    break;
                 }
             }
             if skip_trampoline {
@@ -827,29 +926,20 @@ fn collect_jit_frame_positions(vm: &Vm) -> Vec<Option<JitFramePos<'_>>> {
                 steps += 1;
                 continue;
             }
-            let Some(site) = matched else {
+            let Some((site_pid, outer_pc, chain)) = matched else {
                 break;
             };
-            caller_sites.push(site);
+            if vm.frames[caller_fidx].proto_id == site_pid {
+                positions.set(caller_fidx, JitFramePos::CallSite { outer_pc, chain });
+                k += 1;
+            } else {
+                break;
+            }
             if next_fp <= cur_fp {
                 break;
             }
             cur_fp = next_fp;
             steps += 1;
-        }
-        let caller_offset = usize::from(!fast_child_bailout);
-        for (k, (site_pid, outer_pc, chain)) in caller_sites.into_iter().enumerate() {
-            let Some(caller_fidx) = fp_owner_fidx.checked_sub(caller_offset + k) else {
-                break;
-            };
-            if caller_fidx < entry_fidx {
-                break;
-            }
-            if vm.frames[caller_fidx].proto_id == site_pid {
-                positions[caller_fidx] = Some(JitFramePos::CallSite { outer_pc, chain });
-            } else {
-                break;
-            }
         }
     }
     positions
@@ -861,7 +951,25 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
         return Some(CapturedFrames::empty());
     }
     #[cfg(feature = "jit")]
-    let jit_positions = collect_jit_frame_positions(vm);
+    let jit_positions = if let Some(skip_callee) = skip_until_callee {
+        match vm
+            .frames
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, f)| f.callee == skip_callee)
+        {
+            Some((skip_fidx, _)) => {
+                let min_fidx = skip_fidx.saturating_sub(limit);
+                collect_jit_frame_positions(vm, min_fidx, skip_fidx)
+            }
+            None => JitFramePositions::empty(),
+        }
+    } else {
+        let top_needed = vm.frames.len();
+        let min_fidx = top_needed.saturating_sub(limit);
+        collect_jit_frame_positions(vm, min_fidx, top_needed)
+    };
 
     let mut frames = CapturedFrames::empty();
     let mut skipping = skip_until_callee.is_some();
@@ -880,7 +988,7 @@ fn capture_stack_frames(vm: &Vm, skip_until_callee: Option<JsValue>) -> Option<C
             break;
         }
         #[cfg(feature = "jit")]
-        if let Some(pos) = jit_positions.get(fidx).copied().flatten() {
+        if let Some(pos) = jit_positions.get(fidx) {
             match pos {
                 JitFramePos::InlineDeopt { frames: site } => {
                     for df in site[1..].iter().rev() {
