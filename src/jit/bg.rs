@@ -360,6 +360,7 @@ fn worker_loop(state: Arc<(Mutex<Vec<BgCompileJob>>, Condvar)>, mut compiler: Ji
         let lookup = |pid: u32| {
             job.callees
                 .get(&pid)
+                .filter(|(proto, _, _, _, _)| proto.lazy_body.is_none())
                 .map(|(proto, _, base, len, global_ics)| ProtoView {
                     proto,
                     live_proto_ics_base: *base,

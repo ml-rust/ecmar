@@ -10777,8 +10777,6 @@ impl Vm {
         let reg_count = target.reg_count as usize;
         let param_count = target.param_count as usize;
         let skip_local_init = (target.has_rest & crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT) != 0;
-        let global_ics_ptr = target.global_ics_ptr;
-        let global_ics_len = target.global_ics_len;
 
         let (entry_tier, should_tier_up) = {
             let Some(Some(entry)) = self.jit_table.get_mut(proto_id as usize) else {
@@ -10889,12 +10887,13 @@ impl Vm {
                 .and_then(|e| e.compiled.as_deref())
                 .map_or(std::ptr::null(), std::ptr::from_ref);
 
+            let (global_ics_ptr, global_ics_len) = self.global_ic_raw(proto_id);
             let (ctx_ptr, saved_ptrs) = if let Some(ctx) = self.jit_ctx.as_deref_mut() {
                 let saved_ptrs = if was_nested {
                     let saved_entry = ctx.save_entry();
-                    let ptrs = (ctx.regs_ptr, ctx.global_ics_ptr, ctx.global_ics_len);
+                    let regs_ptr = ctx.regs_ptr;
                     self.saved_jit_entries.push(saved_entry);
-                    Some(ptrs)
+                    Some(regs_ptr)
                 } else {
                     None
                 };
@@ -10955,32 +10954,36 @@ impl Vm {
             } else {
                 None
             };
+            let restored_global_ic = saved_entry
+                .as_ref()
+                .map(|entry| self.global_ic_raw(entry.proto_id));
 
-            let (out_fuel, out_ic_hits, out_has_error, out_pending_error) =
-                if let Some(ctx) = self.jit_ctx.as_deref_mut() {
-                    let err_flag = ctx.has_error;
-                    let pending_err = if res_bits == TAG_EMPTY && err_flag != 0 {
-                        ctx.pending_error.take()
-                    } else {
-                        None
-                    };
-                    let vals = (ctx.fuel, ctx.ic_hits, err_flag, pending_err);
-                    ctx.ic_hits = 0;
-                    if let (Some(entry), Some((s_regs_ptr, s_global_ics_ptr, s_global_ics_len))) =
-                        (saved_entry, saved_ptrs)
-                    {
-                        ctx.restore_entry(entry);
-                        ctx.regs_ptr = s_regs_ptr;
-                        ctx.global_ics_ptr = s_global_ics_ptr;
-                        ctx.global_ics_len = s_global_ics_len;
-                    } else if at_outermost {
-                        ctx.jit_fp = 0;
-                        ctx.active_compiled = std::ptr::null();
-                    }
-                    vals
+            let (out_fuel, out_ic_hits, out_has_error, out_pending_error) = if let Some(ctx) =
+                self.jit_ctx.as_deref_mut()
+            {
+                let err_flag = ctx.has_error;
+                let pending_err = if res_bits == TAG_EMPTY && err_flag != 0 {
+                    ctx.pending_error.take()
                 } else {
-                    (self.fuel, 0, 0, None)
+                    None
                 };
+                let vals = (ctx.fuel, ctx.ic_hits, err_flag, pending_err);
+                ctx.ic_hits = 0;
+                if let (Some(entry), Some(s_regs_ptr), Some((s_global_ics_ptr, s_global_ics_len))) =
+                    (saved_entry, saved_ptrs, restored_global_ic)
+                {
+                    ctx.restore_entry(entry);
+                    ctx.regs_ptr = s_regs_ptr;
+                    ctx.global_ics_ptr = s_global_ics_ptr;
+                    ctx.global_ics_len = s_global_ics_len;
+                } else if at_outermost {
+                    ctx.jit_fp = 0;
+                    ctx.active_compiled = std::ptr::null();
+                }
+                vals
+            } else {
+                (self.fuel, 0, 0, None)
+            };
             self.fuel = out_fuel;
             self.stats.ic_hits += out_ic_hits;
             self.stats.native_jit_executions += 1;
@@ -11105,8 +11108,6 @@ impl Vm {
         );
         if let Some(ctx) = self.jit_ctx.as_deref_mut() {
             ctx.cur_argc = args.len() as u32;
-            ctx.global_ics_ptr = global_ics_ptr;
-            ctx.global_ics_len = global_ics_len;
         }
         let stack_anchor = 0u64;
         let prev_stack_top = self.jit_stack_top;

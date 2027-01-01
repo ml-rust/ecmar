@@ -1096,13 +1096,16 @@ impl JitCompiler {
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
         let lookup = |pid: u32| {
-            protos.get(pid as usize).map(|p| {
-                let gics = proto_global_ic
-                    .get(pid as usize)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                ProtoView::from_live_with_globals(p, gics)
-            })
+            protos
+                .get(pid as usize)
+                .filter(|p| p.lazy_body.is_none())
+                .map(|p| {
+                    let gics = proto_global_ic
+                        .get(pid as usize)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    ProtoView::from_live_with_globals(p, gics)
+                })
         };
         let main_gics = proto_global_ic
             .get(caller_proto_id as usize)
@@ -1231,13 +1234,16 @@ impl JitCompiler {
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
         let lookup = |pid: u32| {
-            protos.get(pid as usize).map(|p| {
-                let gics = proto_global_ic
-                    .get(pid as usize)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                ProtoView::from_live_with_globals(p, gics)
-            })
+            protos
+                .get(pid as usize)
+                .filter(|p| p.lazy_body.is_none())
+                .map(|p| {
+                    let gics = proto_global_ic
+                        .get(pid as usize)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    ProtoView::from_live_with_globals(p, gics)
+                })
         };
         let main_gics = proto_global_ic
             .get(caller_proto_id as usize)
@@ -7813,6 +7819,8 @@ fn emit_get_global(
         cell_ptr,
         offset_of!(crate::ic::GlobalLexCell, value_bits) as i32,
     );
+    #[cfg(feature = "ic-check")]
+    emit_ic_check_global_hit(builder, state, name_idx, lex_val);
     builder.def_var(state.tmp_i64, lex_val);
     builder.ins().jump(done_block, &[]);
 
@@ -13141,7 +13149,8 @@ fn emit_direct_call_sequence_ext(
 
     let known_callee = expected_proto_id
         .and_then(|pid| (state.lookup_callee)(pid))
-        .map(|v| v.proto);
+        .map(|v| v.proto)
+        .filter(|p| p.lazy_body.is_none());
     let callee_has_rest = known_callee.map(|p| p.has_rest);
     let callee_is_strict = known_callee.map(|p| p.is_strict);
     let callee_uses_new_target = known_callee.and_then(|p| {

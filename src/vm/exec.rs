@@ -2586,6 +2586,11 @@ impl Vm {
             let row = &mut self.proto_global_ic[p_idx];
             if row.len() < min_len {
                 row.resize(min_len, crate::ic::GlobalIcSlot::EMPTY);
+                #[cfg(feature = "jit")]
+                if let Some(target) = self.jit_direct_targets.get_mut(p_idx) {
+                    target.global_ics_ptr = row.as_ptr();
+                    target.global_ics_len = row.len();
+                }
             }
             let slot = &mut row[n_idx];
             #[cfg(feature = "jit")]

@@ -6864,6 +6864,14 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
         // A direct callee has no `frame_idx`: its `FRAME_JIT` record is the top frame.
         let frame_idx = active_frame(vm, frame_idx);
         if let Some(frame) = vm.frames.get_mut(frame_idx) {
+            debug_assert_eq!(
+                frame.reg_count,
+                vm.protos
+                    .get(frame.proto_id as usize)
+                    .map_or(frame.reg_count, |p| p.reg_count as usize),
+                "FRAME_JIT reg_count mismatch for proto_id={}",
+                frame.proto_id
+            );
             frame.ip = next_pc;
         }
         if vm.jit_stats_enabled {

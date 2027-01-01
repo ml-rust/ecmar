@@ -2245,6 +2245,8 @@ mod x86_64_impl {
             let s_lex_tdz = self.a.jcc_rel32(Cond::E);
             self.a.mov_rm(Reg::Rax, Reg::Rcx, OFF_LEX_VALUE);
             self.a.mov_mr(REGS, reg_off(dst), Reg::Rax);
+            #[cfg(feature = "ic-check")]
+            self.emit_ic_check_global_hit(name_idx);
             let j_done_lex = self.a.jmp_rel32();
 
             let global_this_pos = self.a.pos();
