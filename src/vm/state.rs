@@ -3279,6 +3279,8 @@ impl Vm {
             }
             for slot in &mut self.jit_direct_targets {
                 slot.fn_ptr = std::ptr::null();
+                slot.construct_fn_ptr = std::ptr::null();
+                slot.fast_fn_ptr = std::ptr::null();
             }
         }
         #[cfg(not(feature = "jit"))]
@@ -9035,6 +9037,7 @@ impl Vm {
         if let Some(slot) = self.jit_direct_targets.get_mut(proto_id as usize) {
             slot.fn_ptr = std::ptr::null();
             slot.construct_fn_ptr = std::ptr::null();
+            slot.fast_fn_ptr = std::ptr::null();
         }
     }
 
@@ -12745,6 +12748,7 @@ impl Vm {
         for slot in &mut self.jit_direct_targets {
             slot.fn_ptr = std::ptr::null();
             slot.construct_fn_ptr = std::ptr::null();
+            slot.fast_fn_ptr = std::ptr::null();
         }
         for entry in self.jit_table.iter_mut().flatten() {
             entry.used = false;
