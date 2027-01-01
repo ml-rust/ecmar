@@ -2418,7 +2418,10 @@ impl<'a> LowerState<'a> {
     }
 
     #[inline]
-    fn emit_fast_call_save_proto_id(&self, builder: &mut FunctionBuilder<'_>) -> Option<Value> {
+    fn emit_fast_call_save_proto_id(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+    ) -> Option<(Value, Value, Value)> {
         if !self.fast_call_abi {
             return None;
         }
@@ -2427,6 +2430,18 @@ impl<'a> LowerState<'a> {
             MemFlagsData::trusted(),
             self.ctx_ptr,
             offset_of!(JitContext, proto_id) as i32,
+        );
+        let old_gic_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_ics_ptr) as i32,
+        );
+        let old_gic_len = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_ics_len) as i32,
         );
         let my_pid = builder
             .ins()
@@ -2437,21 +2452,33 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, proto_id) as i32,
         );
-        Some(old_pid)
+        Some((old_pid, old_gic_ptr, old_gic_len))
     }
 
     #[inline]
     fn emit_fast_call_restore_proto_id(
         &self,
         builder: &mut FunctionBuilder<'_>,
-        old_pid: Option<Value>,
+        saved: Option<(Value, Value, Value)>,
     ) {
-        if let Some(pid) = old_pid {
+        if let Some((pid, gic_ptr, gic_len)) = saved {
             builder.ins().store(
                 MemFlagsData::trusted(),
                 pid,
                 self.ctx_ptr,
                 offset_of!(JitContext, proto_id) as i32,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                gic_ptr,
+                self.ctx_ptr,
+                offset_of!(JitContext, global_ics_ptr) as i32,
+            );
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                gic_len,
+                self.ctx_ptr,
+                offset_of!(JitContext, global_ics_len) as i32,
             );
         }
     }
@@ -6031,8 +6058,9 @@ impl<'a> LowerState<'a> {
 
         // Save caller dynamic fields before swapping JitContext.
         // `proto_id` and `reg_count` are compile-time constants except standalone unit-test
-        // compilations where `self.graph.proto_id == u32::MAX`.
-        let saved_caller_proto_id = if self.graph.proto_id == u32::MAX {
+        // compilations (`u32::MAX`) and `fast_call_abi` frames (where `ctx` still holds the
+        // enclosing non-fast-call caller's `proto_id` and `reg_count`).
+        let saved_caller_proto_id = if self.graph.proto_id == u32::MAX || self.fast_call_abi {
             Some(builder.ins().load(
                 types::I32,
                 MemFlagsData::trusted(),
@@ -6042,7 +6070,7 @@ impl<'a> LowerState<'a> {
         } else {
             None
         };
-        let saved_caller_reg_count = if self.graph.proto_id == u32::MAX {
+        let saved_caller_reg_count = if self.graph.proto_id == u32::MAX || self.fast_call_abi {
             Some(builder.ins().load(
                 self.ptr_ty,
                 MemFlagsData::trusted(),
@@ -10556,16 +10584,20 @@ impl<'a> LowerState<'a> {
                 let hit1_blk = builder.create_block();
                 builder.set_cold_block(hit1_blk);
 
-                let (ics_ptr, ics_len) = if self.fast_call_abi {
+                let op_proto_id = self
+                    .graph
+                    .frames
+                    .get(*frame as usize)
+                    .map_or(self.graph.proto_id, |fs| fs.proto_id);
+                let inlined_global = op_proto_id != self.graph.proto_id;
+                let (ics_ptr, ics_len) = if self.fast_call_abi || inlined_global {
                     let dt_len = builder.ins().load(
                         self.ptr_ty,
                         MemFlagsData::trusted(),
                         self.ctx_ptr,
                         offset_of!(JitContext, direct_targets_len) as i32,
                     );
-                    let pid_c = builder
-                        .ins()
-                        .iconst(self.ptr_ty, i64::from(self.graph.proto_id));
+                    let pid_c = builder.ins().iconst(self.ptr_ty, i64::from(op_proto_id));
                     let dt_ok = builder.ins().icmp(IntCC::UnsignedLessThan, pid_c, dt_len);
                     let load_dt_blk = builder.create_block();
                     builder.ins().brif(dt_ok, load_dt_blk, &[], deopt_blk, &[]);
@@ -10581,7 +10613,9 @@ impl<'a> LowerState<'a> {
                         .iconst(self.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
                     let dt_off = builder.ins().imul(pid_c, dt_stride);
                     let dt_entry = builder.ins().iadd(dt_ptr, dt_off);
-                    self.bb_dt_entry_cache = Some((self.graph.proto_id, dt_entry));
+                    if !inlined_global {
+                        self.bb_dt_entry_cache = Some((self.graph.proto_id, dt_entry));
+                    }
                     let len = builder.ins().load(
                         self.ptr_ty,
                         MemFlagsData::trusted(),
@@ -10892,7 +10926,10 @@ impl<'a> LowerState<'a> {
                 builder.ins().jump(done_blk, &[BlockArg::Value(v1)]);
 
                 builder.set_cold_block(deopt_blk);
-                if self.fast_call_abi || self.pure_for_in_by_bb.contains_key(&self.cur_bb) {
+                if self.fast_call_abi
+                    || inlined_global
+                    || self.pure_for_in_by_bb.contains_key(&self.cur_bb)
+                {
                     self.fill_cold_deopt_block_kind(builder, deopt_blk, *frame, DeoptKind::Other);
                 } else {
                     builder.switch_to_block(deopt_blk);

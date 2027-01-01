@@ -27,8 +27,8 @@ s
 
 // Regression locks: down from 10,788 B (baseline) and 24,880 B (tier 2).
 #[cfg(not(feature = "ic-check"))]
-const MAX_BASELINE_CODE_BYTES: usize = 4250;
-const MAX_TIER2_CODE_BYTES: usize = 22_000;
+const MAX_BASELINE_CODE_BYTES: usize = 4400;
+const MAX_TIER2_CODE_BYTES: usize = 22_200;
 #[cfg(not(debug_assertions))]
 const MAX_TIER2_COMPILE_NS: u64 = 10_000_000;
 

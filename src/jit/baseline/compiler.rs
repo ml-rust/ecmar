@@ -904,28 +904,36 @@ mod x86_64_impl {
         a.cmp_rr(Reg::Rax, Reg::R11);
         let j_grow_reg = a.jcc_rel32(Cond::A);
         a.mov_rm(Reg::R11, CTX, OFF_FRAME_STACK);
-        a.mov_rm(Reg::R9, Reg::R11, OFF_FS_LEN);
+        a.mov_rm(Reg::Rax, Reg::R11, OFF_FS_LEN);
         a.mov_rm(Reg::R11, Reg::R11, OFF_FS_CAP);
-        a.cmp_rr(Reg::R9, Reg::R11);
+        a.cmp_rr(Reg::Rax, Reg::R11);
         let j_cap_ok = a.jcc_rel32(Cond::B);
         let grow_pos = a.pos();
         a.patch_rel32(j_grow_reg, grow_pos);
-        // Save live caller-saved regs (`rcx`, `rdx`, `r8`, `r10`, `rdi`); `rsp` is 16-byte aligned
-        // on stub entry (`rsp % 16 == 8`, 5 pushes -> `rsp % 16 == 0`).
+        // Save all live caller-saved regs (`rdi`, `rsi`, `rcx`, `rdx`, `r8`, `r9`, `r10`);
+        // stub entry has `rsp % 16 == 8`, 7 pushes -> `rsp % 16 == 0`.
         a.push(Reg::Rdi);
+        a.push(Reg::Rsi);
         a.push(Reg::Rcx);
         a.push(Reg::Rdx);
         a.push(Reg::R8);
+        a.push(Reg::R9);
         a.push(Reg::R10);
-        a.mov_rr(Reg::Rsi, Reg::Rax);
+        // Recompute `needed_reg_top = *ctx.reg_top_ptr + target.reg_count` into `rsi`.
+        a.mov_rm(Reg::R11, CTX, OFF_REG_TOP_PTR);
+        a.mov_rm(Reg::R11, Reg::R11, 0);
+        a.mov_rm32(Reg::Rsi, Reg::R10, OFF_DT_REG_COUNT);
+        a.add_rr(Reg::Rsi, Reg::R11);
         a.mov_rr(Reg::Rdi, CTX);
         a.mov_rm(Reg::Rax, CTX, OFF_HELPERS);
         a.mov_rm(Reg::Rax, Reg::Rax, OFF_GROW_CALL_BUFFERS);
         a.call_r(Reg::Rax);
         a.pop(Reg::R10);
+        a.pop(Reg::R9);
         a.pop(Reg::R8);
         a.pop(Reg::Rdx);
         a.pop(Reg::Rcx);
+        a.pop(Reg::Rsi);
         a.pop(Reg::Rdi);
         a.test_rr32(Reg::Rax, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::E));
