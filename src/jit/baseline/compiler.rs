@@ -936,8 +936,6 @@ mod x86_64_impl {
         a.pop(Reg::Rcx);
         a.pop(Reg::Rsi);
         a.pop(Reg::Rdi);
-        // Refresh `REGS` from `ctx.regs_ptr` in case `reg_stack` reallocated.
-        a.mov_rm(REGS, CTX, OFF_REGS_PTR);
         a.test_rr32(Reg::Rax, Reg::Rax);
         miss.push(a.jcc_rel32(Cond::E));
         let cap_ok_pos = a.pos();

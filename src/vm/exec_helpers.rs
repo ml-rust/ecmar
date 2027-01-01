@@ -2931,13 +2931,10 @@ impl Vm {
                 "Maximum call stack size exceeded".to_owned(),
             ));
         };
-        if new_top > crate::vm::state::MAX_REG_STACK {
+        if new_top > crate::vm::state::MAX_REG_STACK || !self.grow_reg_stack(new_top) {
             return Err(EcmaError::RangeError(
                 "Maximum call stack size exceeded".to_owned(),
             ));
-        }
-        if new_top > self.reg_stack.len() {
-            self.reg_stack.resize(new_top, JsValue::undefined());
         }
         self.reg_top = new_top;
         frame.reg_base = base;
@@ -10206,14 +10203,11 @@ impl Vm {
                     "Maximum call stack size exceeded".to_owned(),
                 ));
             };
-            if new_top > crate::vm::state::MAX_REG_STACK {
+            if new_top > crate::vm::state::MAX_REG_STACK || !self.grow_reg_stack(new_top) {
                 let _ = self.pop_frame();
                 return Err(EcmaError::RangeError(
                     "Maximum call stack size exceeded".to_owned(),
                 ));
-            }
-            if new_top > self.reg_stack.len() {
-                self.reg_stack.resize(new_top, JsValue::undefined());
             }
             if let Some(dst) = self.reg_stack.get_mut(args_base..new_top) {
                 dst.copy_from_slice(&args[..argc]);
@@ -11065,11 +11059,8 @@ impl Vm {
         };
         let base = self.reg_top;
         let new_top = base.saturating_add(reg_count);
-        if new_top > crate::vm::state::MAX_REG_STACK {
+        if new_top > crate::vm::state::MAX_REG_STACK || !self.grow_reg_stack(new_top) {
             return self.call_value(callee, this_val, args);
-        }
-        if new_top > self.reg_stack.len() {
-            self.reg_stack.resize(new_top, JsValue::undefined());
         }
         let copy_len = args.len().min(param_count);
         if let Some(regs) = self.reg_stack.get_mut(base..new_top) {

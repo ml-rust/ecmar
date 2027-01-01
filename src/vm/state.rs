@@ -2893,9 +2893,9 @@ impl Vm {
             proxy_depth: 0,
             stop_word: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1 << 1)),
             stop_turn: 1,
-            frames: FrameStack::with_capacity(64),
+            frames: FrameStack::with_reserved(64, config.max_call_depth),
             arg_pool: Vec::new(),
-            reg_stack: Vec::with_capacity(4096),
+            reg_stack: Vec::with_capacity(MAX_REG_STACK),
             reg_top: 0,
             typeof_strings: [None; 8],
             ascii_chars: [None; 128],
@@ -8750,13 +8750,56 @@ impl Vm {
         Ok(())
     }
 
+    /// Updates `max_call_depth`.
+    ///
+    /// While compiled JIT code is active (`jit_ctx_depth > 0`), the frame buffer is never
+    /// reallocated, so the effective limit is capped at its reserved capacity.
+    #[allow(dead_code)]
+    pub fn set_max_call_depth(&mut self, new_limit: usize) {
+        let limit = new_limit.clamp(1, crate::vm::frame::MAX_FRAME_STACK);
+        #[cfg(feature = "jit")]
+        let jit_active = self.jit_ctx_depth > 0;
+        #[cfg(not(feature = "jit"))]
+        let jit_active = false;
+        if !jit_active {
+            self.frames.reserve_idle(limit);
+        }
+        self.max_call_depth = limit.min(self.frames.reserved_capacity());
+    }
+
+    /// Extends the initialized prefix of `reg_stack` to at least `needed` slots.
+    ///
+    /// `reg_stack` is reserved once for `MAX_REG_STACK` slots at VM creation, so this never
+    /// reallocates. Returns `false` if `needed` exceeds the reserved capacity.
+    #[inline]
+    pub(crate) fn grow_reg_stack(&mut self, needed: usize) -> bool {
+        if needed <= self.reg_stack.len() {
+            return true;
+        }
+        if needed > self.reg_stack.capacity() {
+            return false;
+        }
+        let old_ptr = self.reg_stack.as_ptr();
+        self.reg_stack.resize(needed, JsValue::undefined());
+        debug_assert_eq!(
+            old_ptr,
+            self.reg_stack.as_ptr(),
+            "Vm::reg_stack must never reallocate"
+        );
+        true
+    }
+
     /// Ensures `reg_stack` has initialized headroom for direct native-to-native JIT frames.
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn ensure_jit_reg_headroom(&mut self) {
-        let target = self.reg_top.saturating_add(4096).min(MAX_REG_STACK);
+        let target = self
+            .reg_top
+            .saturating_add(4096)
+            .min(MAX_REG_STACK)
+            .min(self.reg_stack.capacity());
         if self.reg_stack.len() < target {
-            self.reg_stack.resize(target, JsValue::undefined());
+            let _ = self.grow_reg_stack(target);
         }
     }
 
@@ -9112,7 +9155,11 @@ impl Vm {
             ));
         }
         if new_top > self.reg_stack.len() {
-            self.reg_stack.resize(new_top, JsValue::undefined());
+            if !self.grow_reg_stack(new_top) {
+                return Err(EcmaError::RangeError(
+                    "Maximum call stack size exceeded".to_owned(),
+                ));
+            }
         } else if let Some(slice) = self.reg_stack.get_mut(base..new_top) {
             slice.fill(JsValue::undefined());
         }
@@ -9134,13 +9181,10 @@ impl Vm {
                 "Maximum call stack size exceeded".to_owned(),
             ));
         };
-        if new_top > MAX_REG_STACK {
+        if new_top > MAX_REG_STACK || !self.grow_reg_stack(new_top) {
             return Err(EcmaError::RangeError(
                 "Maximum call stack size exceeded".to_owned(),
             ));
-        }
-        if new_top > self.reg_stack.len() {
-            self.reg_stack.resize(new_top, JsValue::undefined());
         }
         if let Some(slice) = self.reg_stack.get_mut(base..new_top) {
             slice.copy_from_slice(regs);
@@ -13781,9 +13825,9 @@ impl Vm {
                                     JsValue::undefined(),
                                 );
                             }
-                            if !Self::ic_check_values_match(hit_val, *val) {
+                            if !Self::ic_check_values_match(hit_val, val) {
                                 self.ic_check_abort(
-                                    "MISMATCH", site, op, cache_kind, name, hit_val, *val,
+                                    "MISMATCH", site, op, cache_kind, name, hit_val, val,
                                 );
                             }
                             return;

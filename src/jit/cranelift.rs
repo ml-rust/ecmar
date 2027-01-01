@@ -14683,7 +14683,7 @@ fn emit_direct_call_sequence_ext(
     builder
         .ins()
         .store(MemFlagsData::trusted(), caller_top, reg_top_ptr, 0);
-    // Recompute `regs_ptr` from the live `reg_stack_base_ptr` in case the callee grew `reg_stack`.
+    // Restore caller's `regs_ptr` from `reg_stack_base_ptr + caller_reg_base * 8`.
     let new_rs_base = builder.ins().load(
         state.ptr_ty,
         MemFlagsData::trusted(),

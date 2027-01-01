@@ -5549,8 +5549,12 @@ pub extern "C" fn jit_fast_call_exit(
             let rc = reg_count as usize;
             let child_base = vm.reg_top;
             let needed = child_base.saturating_add(rc);
-            if vm.reg_stack.len() < needed {
-                vm.reg_stack.resize(needed, JsValue::undefined());
+            if !vm.grow_reg_stack(needed) {
+                record_error(
+                    ctx,
+                    EcmaError::RangeError("Maximum call stack size exceeded".to_owned()),
+                );
+                return TAG_EMPTY_BITS;
             }
             if !regs_buf_ptr.is_null() && rc > 0 {
                 // SAFETY: Caller guarantees `regs_buf_ptr` points to `rc` valid `u64` slots.
@@ -5678,21 +5682,27 @@ pub extern "C" fn jit_grow_call_buffers(ctx: *mut JitContext, needed_reg_top: us
         return 0;
     }
     if needed_reg_top > vm.reg_stack.len() {
+        let cap = vm.reg_stack.capacity();
+        if needed_reg_top > cap {
+            return 0;
+        }
         let new_len = vm
             .reg_stack
             .len()
             .max(1)
             .saturating_mul(2)
             .max(needed_reg_top)
-            .min(crate::vm::MAX_REG_STACK);
-        vm.reg_stack.resize(new_len, JsValue::undefined());
+            .min(crate::vm::MAX_REG_STACK)
+            .min(cap);
+        if !vm.grow_reg_stack(new_len) {
+            return 0;
+        }
     }
-    // SAFETY: `ctx` is live and `vm.reg_stack` has been resized to cover `(*ctx).reg_base`.
+    // `reg_stack` never reallocates, so `reg_stack_base_ptr` and `regs_ptr` stay valid;
+    // only the initialized slot count changes.
+    // SAFETY: `ctx` is live and exclusively accessed for this call.
     unsafe {
-        let base = vm.reg_stack.as_mut_ptr().cast::<u64>();
-        (*ctx).reg_stack_base_ptr = base;
         (*ctx).reg_stack_cap = vm.reg_stack.len();
-        (*ctx).regs_ptr = base.add((*ctx).reg_base);
     }
     1
 }

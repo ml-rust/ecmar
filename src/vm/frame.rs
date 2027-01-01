@@ -14,6 +14,9 @@ pub const NO_EXTRAS: u32 = u32::MAX;
 /// `Frame::context` value for a frame without a lexical context.
 pub const NO_CONTEXT: u32 = u32::MAX;
 
+/// Upper bound on reserved call-frame slots for [`FrameStack`].
+pub(crate) const MAX_FRAME_STACK: usize = 1_048_576;
+
 /// Frame flag: derived class constructor frame.
 pub(crate) const FRAME_DERIVED_CTOR: u16 = 1 << 0;
 /// Frame flag: `async` function frame.
@@ -245,11 +248,13 @@ impl SavedFrame {
 /// Raw view of the frame stack shared with JIT code.
 ///
 /// JIT code pushes only while `len < cap`: it writes a `Frame` at `ptr[len]` and bumps `len`.
-/// On return it stores the saved `len` back. Rust code updates `ptr` whenever the buffer grows.
+/// On return it stores the saved `len` back. The backing buffer is reserved once for the
+/// VM's lifetime (and only grown while no JIT code is active), so `ptr` stays stable during
+/// every JIT call.
 #[repr(C)]
 #[derive(Debug)]
 pub struct FrameStackRaw {
-    /// Base of the frame buffer. Every slot of the buffer is initialized.
+    /// Base of the frame buffer. Every slot in `0..buf.len()` is initialized.
     pub(crate) ptr: *mut Frame,
     /// Number of active frames.
     pub(crate) len: usize,
@@ -273,9 +278,21 @@ pub(crate) struct FrameStack {
 }
 
 impl FrameStack {
-    /// Creates a stack with `cap` preallocated frame slots.
+    /// Creates a stack with `cap` initialized and reserved frame slots.
+    #[cfg(test)]
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        let mut buf = vec![Frame::default(); cap.max(1)];
+        Self::with_reserved(cap, cap)
+    }
+
+    /// Creates a stack reserving virtual address space for `max_cap` frames while
+    /// initializing only `initial_len` slots up front.
+    ///
+    /// Growth up to `reserved_capacity()` only extends `buf.len()` and never reallocates.
+    pub(crate) fn with_reserved(initial_len: usize, max_cap: usize) -> Self {
+        let reserved = max_cap.clamp(1, MAX_FRAME_STACK);
+        let init = initial_len.clamp(1, reserved);
+        let mut buf = Vec::with_capacity(reserved);
+        buf.resize(init, Frame::default());
         let raw = FrameStackRaw {
             ptr: buf.as_mut_ptr(),
             len: 0,
@@ -284,9 +301,27 @@ impl FrameStack {
         Self {
             buf,
             raw,
-            max_depth: usize::MAX,
+            max_depth: reserved,
             extras: Vec::new(),
             free_extras: Vec::new(),
+        }
+    }
+
+    /// Returns the fixed reserved capacity of the backing frame buffer.
+    #[inline]
+    pub(crate) fn reserved_capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Increases the reserved backing buffer capacity while no JIT code is running.
+    ///
+    /// Callers must ensure `Vm::jit_ctx_depth == 0` before calling this method.
+    pub(crate) fn reserve_idle(&mut self, new_cap: usize) {
+        let target = new_cap.clamp(1, MAX_FRAME_STACK);
+        if target > self.buf.capacity() {
+            self.buf
+                .reserve_exact(target.saturating_sub(self.buf.len()));
+            self.raw.ptr = self.buf.as_mut_ptr();
         }
     }
 
@@ -355,10 +390,23 @@ impl FrameStack {
         if let Some(slot) = self.buf.get_mut(idx) {
             *slot = frame;
         } else {
-            self.buf.push(frame);
-            self.buf.resize(self.buf.capacity(), Frame::default());
-            self.raw.ptr = self.buf.as_mut_ptr();
-            self.raw.cap = self.buf.len().min(self.max_depth);
+            let cap = self.buf.capacity();
+            debug_assert!(idx < cap, "FrameStack::buf reserved capacity exceeded");
+            if idx >= cap {
+                return idx;
+            }
+            let old_ptr = self.buf.as_ptr();
+            let new_len = self.buf.len().saturating_mul(2).max(idx + 1).min(cap);
+            self.buf.resize(new_len, Frame::default());
+            debug_assert_eq!(
+                old_ptr,
+                self.buf.as_ptr(),
+                "FrameStack::buf must never reallocate"
+            );
+            if let Some(slot) = self.buf.get_mut(idx) {
+                *slot = frame;
+            }
+            self.raw.cap = self.buf.len().min(self.max_depth).min(cap);
         }
         self.raw.len = idx + 1;
         idx
@@ -476,8 +524,9 @@ impl FrameStack {
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     #[inline]
     pub(crate) fn prepare_jit(&mut self, max_depth: usize) -> *mut FrameStackRaw {
-        self.max_depth = max_depth;
-        self.raw.cap = max_depth.min(self.buf.len());
+        let effective_max = max_depth.min(self.buf.capacity());
+        self.max_depth = effective_max;
+        self.raw.cap = effective_max.min(self.buf.len());
         std::ptr::addr_of_mut!(self.raw)
     }
 
@@ -488,20 +537,33 @@ impl FrameStack {
         self.raw.cap
     }
 
-    /// Grows the backing buffer so JIT direct calls can push up to `min_len` frames
-    /// without exceeding `max_depth`. Returns `false` if `min_len > max_depth`.
+    /// Extends the initialized prefix of the backing buffer so JIT direct calls can push
+    /// up to `min_len` frames without exceeding `max_depth` or the reserved capacity.
+    ///
+    /// Never reallocates. Returns `false` if `min_len` exceeds `max_depth` or reserved capacity.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     pub(crate) fn grow_for_jit(&mut self, min_len: usize, max_depth: usize) -> bool {
-        self.max_depth = max_depth;
-        if min_len > max_depth {
+        let effective_max = max_depth.min(self.buf.capacity());
+        self.max_depth = effective_max;
+        if min_len > effective_max {
             return false;
         }
         if self.buf.len() < min_len {
-            let new_len = self.buf.len().saturating_mul(2).max(min_len).min(max_depth);
+            let old_ptr = self.buf.as_ptr();
+            let new_len = self
+                .buf
+                .len()
+                .saturating_mul(2)
+                .max(min_len)
+                .min(effective_max);
             self.buf.resize(new_len, Frame::default());
-            self.raw.ptr = self.buf.as_mut_ptr();
+            debug_assert_eq!(
+                old_ptr,
+                self.buf.as_ptr(),
+                "FrameStack::buf must never reallocate"
+            );
         }
-        self.raw.cap = self.buf.len().min(max_depth);
+        self.raw.cap = self.buf.len().min(effective_max);
         true
     }
 
@@ -597,7 +659,7 @@ mod tests {
 
     #[test]
     fn push_pop_tracks_len_and_order() {
-        let mut s = FrameStack::with_capacity(2);
+        let mut s = FrameStack::with_reserved(2, 4);
         assert!(s.is_empty());
         assert_eq!(s.push(frame(1)), 0);
         assert_eq!(s.push(frame(2)), 1);
@@ -613,17 +675,20 @@ mod tests {
 
     #[test]
     fn growth_updates_raw_view() {
-        let mut s = FrameStack::with_capacity(1);
+        let mut s = FrameStack::with_reserved(1, 64);
+        let initial_ptr = s.raw.ptr;
         for i in 0..64 {
             s.push(frame(i));
         }
         assert_eq!(s.raw.len, 64);
-        assert!(s.buf.len() >= 64);
+        assert_eq!(s.buf.len(), 64);
+        assert_eq!(s.raw.ptr, initial_ptr);
         assert_eq!(s.raw.ptr, s.buf.as_mut_ptr());
         s.prepare_jit(16);
         assert_eq!(s.raw.cap, 16);
         s.prepare_jit(usize::MAX);
         assert_eq!(s.raw.cap, s.buf.len());
+        assert!(!s.grow_for_jit(65, 128));
     }
 
     #[test]
