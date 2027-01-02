@@ -1482,6 +1482,7 @@ impl Vm {
                     key_str_bits: JsValue::from_handle(key_h).to_bits(),
                 },
             );
+            self.sync_proto_external_bytes(proto_id as usize);
         }
     }
 
