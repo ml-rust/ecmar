@@ -6760,6 +6760,100 @@ impl Vm {
         out
     }
 
+    /// ES262 `[[GetOwnProperty]](src, key)` + enumerable check + `[[Get]](src, key)`.
+    ///
+    /// Returns `Ok(None)` if `key` is absent or non-enumerable on `src`; otherwise reads
+    /// its value via `[[Get]]` and returns `Ok(Some(val))`. Works uniformly for every
+    /// object kind (including `Proxy`, `HostCollection`, `Array`, `Function`, `NativeFn`,
+    /// `TypedArray`, `String`, and symbol keys).
+    pub(crate) fn get_enumerable_own_property(
+        &mut self,
+        src: JsValue,
+        key: &str,
+    ) -> EcmaResult<Option<JsValue>> {
+        let Some(src_h) = src.as_handle() else {
+            return Ok(None);
+        };
+        if src_h.kind() == HeapKind::Proxy {
+            let iter_mark = self.save_roots();
+            let key_val = match crate::builtins::object_math::key_string_to_js_value(self, key) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            self.push_root(key_val);
+            let desc = match crate::builtins::proxy_get_own_descriptor(self, src_h, key_val) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            if desc.is_undefined() {
+                self.restore_roots(iter_mark);
+                return Ok(None);
+            }
+            self.push_root(desc);
+            let en = match self.get_property(desc, "enumerable") {
+                Ok(v) => v,
+                Err(e) => {
+                    self.restore_roots(iter_mark);
+                    return Err(e);
+                }
+            };
+            let is_enum = self.is_truthy(en);
+            self.restore_roots(iter_mark);
+            if !is_enum {
+                return Ok(None);
+            }
+            return self.get_property(src, key).map(Some);
+        }
+        let Some((_, desc)) =
+            crate::builtins::object_math::get_own_descriptor_for(self, src_h, key, 0)?
+        else {
+            return Ok(None);
+        };
+        if !desc.attrs.enumerable {
+            return Ok(None);
+        }
+        self.get_property(src, key).map(Some)
+    }
+
+    /// Collects own enumerable string/index keys followed by own enumerable symbol keys
+    /// (matching `[[OwnPropertyKeys]]` order) for any non-proxy object.
+    pub(crate) fn own_enumerable_keys_with_symbols(
+        &mut self,
+        src_val: JsValue,
+        src_h: Handle,
+    ) -> EcmaResult<Vec<String>> {
+        let mut keys = self.own_keys_checked(src_val)?;
+        if let Some(bag) = self.existing_prop_bag(src_h)
+            && let Some(o) = self.heap.obj(bag)
+        {
+            if let Some(dict) = o.dict() {
+                for (k, _, desc) in dict.iter() {
+                    if k.is_symbol() && desc.is_none_or(|d| d.attrs.enumerable) {
+                        keys.push(self.shapes.key_name(k).into_owned());
+                    }
+                }
+            } else {
+                for (k, a) in self
+                    .shapes
+                    .keys(o.shape())
+                    .iter()
+                    .zip(self.shapes.attrs(o.shape()))
+                {
+                    if k.is_symbol() && a.enumerable() {
+                        keys.push(self.shapes.key_name(*k).into_owned());
+                    }
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     /// ES2024 `CopyDataProperties(target, source, excludedItems)` for object spread/rest.
     pub(crate) fn copy_data_properties(
         &mut self,
@@ -6777,59 +6871,18 @@ impl Vm {
                         if excluded.contains(&k) {
                             continue;
                         }
-                        let iter_mark = vm.save_roots();
-                        let key_val = if Self::is_symbol_key(&k) {
-                            if let Ok(id) = k[SYMBOL_KEY_PREFIX.len()..].parse::<u64>() {
-                                let desc = vm.symbol_description(id);
-                                let sym_h = vm.symbol_for_id(id, desc)?;
-                                JsValue::from_handle(sym_h)
-                            } else {
-                                vm.heap.alloc_string(k.clone())?
-                            }
-                        } else {
-                            vm.heap.alloc_string_from_key(&k)?
+                        let Some(v) = vm.get_enumerable_own_property(src, &k)? else {
+                            continue;
                         };
-                        vm.push_root(key_val);
-                        let desc_res = crate::builtins::proxy_get_own_descriptor(vm, sh, key_val);
-                        let desc = match desc_res {
-                            Ok(d) => d,
-                            Err(e) => {
-                                vm.restore_roots(iter_mark);
-                                return Err(e);
-                            }
-                        };
-                        if !desc.is_undefined() {
-                            vm.push_root(desc);
-                            let en = match vm.get_property(desc, "enumerable") {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    vm.restore_roots(iter_mark);
-                                    return Err(e);
-                                }
-                            };
-                            if vm.is_truthy(en) {
-                                let v = match vm.get_property(src, &k) {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        vm.restore_roots(iter_mark);
-                                        return Err(e);
-                                    }
-                                };
-                                let def_res = vm.heap.define_property(
-                                    dst,
-                                    &k,
-                                    v,
-                                    crate::property::PropertyDescriptor::data_default(),
-                                    &mut vm.shapes,
-                                );
-                                vm.restore_roots(iter_mark);
-                                let _ = def_res?;
-                                continue;
-                            }
-                        }
-                        vm.restore_roots(iter_mark);
+                        let _ = vm.heap.define_property(
+                            dst,
+                            &k,
+                            v,
+                            crate::property::PropertyDescriptor::data_default(),
+                            &mut vm.shapes,
+                        )?;
                     }
-                    Ok(())
+                    EcmaResult::Ok(())
                 })?;
             }
             HeapKind::String => {
@@ -6859,29 +6912,16 @@ impl Vm {
                             if excluded.contains(&k) {
                                 continue;
                             }
-                            if let Some((val, desc)) =
-                                vm.host_collection_own_descriptor_checked(sh, &k)?
-                            {
-                                if !desc.attrs.enumerable {
-                                    continue;
-                                }
-                                let prop_val = match desc.kind {
-                                    PropertyKind::Data => val,
-                                    PropertyKind::Accessor {
-                                        getter: Some(g), ..
-                                    } => vm.call_compiled_direct(g, src, &[])?,
-                                    PropertyKind::Accessor { getter: None, .. } => {
-                                        JsValue::undefined()
-                                    }
-                                };
-                                let _ = vm.heap.define_property(
-                                    dst,
-                                    &k,
-                                    prop_val,
-                                    crate::property::PropertyDescriptor::data_default(),
-                                    &mut vm.shapes,
-                                )?;
-                            }
+                            let Some(prop_val) = vm.get_enumerable_own_property(src, &k)? else {
+                                continue;
+                            };
+                            let _ = vm.heap.define_property(
+                                dst,
+                                &k,
+                                prop_val,
+                                crate::property::PropertyDescriptor::data_default(),
+                                &mut vm.shapes,
+                            )?;
                         }
                         Ok(())
                     });
@@ -6951,43 +6991,61 @@ impl Vm {
                 } else {
                     None
                 };
-                for k in keys {
-                    if excluded.contains(&k) {
-                        continue;
-                    }
-                    let Some((val, desc)) = self.heap.get_property_descriptor(sh, &k, &self.shapes)
-                    else {
-                        continue;
-                    };
-                    if !desc.attrs.enumerable {
-                        continue;
-                    }
-                    let prop_val = match desc.kind {
-                        PropertyKind::Data => val,
-                        PropertyKind::Accessor {
-                            getter: Some(g), ..
-                        } => match self.call_compiled_direct(g, src, &[]) {
-                            Ok(v) => v,
+                if has_getter {
+                    for k in keys {
+                        if excluded.contains(&k) {
+                            continue;
+                        }
+                        let prop_val = match self.get_enumerable_own_property(src, &k) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => continue,
                             Err(e) => {
                                 if let Some(m) = root_mark {
                                     self.restore_roots(m);
                                 }
                                 return Err(e);
                             }
-                        },
-                        PropertyKind::Accessor { getter: None, .. } => JsValue::undefined(),
-                    };
-                    if let Err(e) = self.heap.define_property(
-                        dst,
-                        &k,
-                        prop_val,
-                        crate::property::PropertyDescriptor::data_default(),
-                        &mut self.shapes,
-                    ) {
-                        if let Some(m) = root_mark {
-                            self.restore_roots(m);
+                        };
+                        if let Err(e) = self.heap.define_property(
+                            dst,
+                            &k,
+                            prop_val,
+                            crate::property::PropertyDescriptor::data_default(),
+                            &mut self.shapes,
+                        ) {
+                            if let Some(m) = root_mark {
+                                self.restore_roots(m);
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
+                    }
+                } else {
+                    for k in keys {
+                        if excluded.contains(&k) {
+                            continue;
+                        }
+                        let Some((val, desc)) =
+                            self.heap.get_property_descriptor(sh, &k, &self.shapes)
+                        else {
+                            continue;
+                        };
+                        if !desc.attrs.enumerable {
+                            continue;
+                        }
+                        let prop_val = match desc.kind {
+                            PropertyKind::Data => val,
+                            PropertyKind::Accessor { getter: None, .. } => JsValue::undefined(),
+                            PropertyKind::Accessor {
+                                getter: Some(_), ..
+                            } => continue,
+                        };
+                        let _ = self.heap.define_property(
+                            dst,
+                            &k,
+                            prop_val,
+                            crate::property::PropertyDescriptor::data_default(),
+                            &mut self.shapes,
+                        )?;
                     }
                 }
                 if let Some(m) = root_mark {
@@ -6996,11 +7054,13 @@ impl Vm {
             }
             _ => {
                 self.with_temp_roots(&[JsValue::from_handle(dst), src], |vm| {
-                    for k in vm.own_keys(src) {
+                    for k in vm.own_enumerable_keys_with_symbols(src, sh)? {
                         if excluded.contains(&k) {
                             continue;
                         }
-                        let v = vm.get_property(src, &k)?;
+                        let Some(v) = vm.get_enumerable_own_property(src, &k)? else {
+                            continue;
+                        };
                         let _ = vm.heap.define_property(
                             dst,
                             &k,
@@ -7068,7 +7128,7 @@ impl Vm {
     }
 
     /// Resolves `[[GetPrototypeOf]]` for a `Proxy` handle during `for..in` enumeration.
-    fn proxy_proto_for_for_in(
+    pub(super) fn proxy_proto_for_for_in(
         &mut self,
         proxy_h: Handle,
         depth: usize,

@@ -681,6 +681,50 @@ impl Vm {
         self.op_for_in_has_key(obj, key)
     }
 
+    /// Checks whether `key_str` is still present and enumerable on `proxy_h` or its
+    /// prototype chain during `for..in` enumeration (ES262 `EnumerateObjectProperties`).
+    fn proxy_for_in_has_key(&mut self, proxy_h: Handle, key_str: &str) -> bool {
+        let mut cur = Some(proxy_h);
+        for depth in 0..64 {
+            let Some(h) = cur else {
+                return false;
+            };
+            if h.kind() == HeapKind::Proxy {
+                let iter_mark = self.save_roots();
+                self.push_root(JsValue::from_handle(h));
+                let key_val = match self.heap.alloc_string_from_key(key_str) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.restore_roots(iter_mark);
+                        return false;
+                    }
+                };
+                self.push_root(key_val);
+                let desc = match crate::builtins::proxy_get_own_descriptor(self, h, key_val) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        self.restore_roots(iter_mark);
+                        return false;
+                    }
+                };
+                if !desc.is_undefined() {
+                    self.push_root(desc);
+                    let is_enum = self
+                        .get_property(desc, "enumerable")
+                        .is_ok_and(|v| self.is_truthy(v));
+                    self.restore_roots(iter_mark);
+                    return is_enum;
+                }
+                let next = self.proxy_proto_for_for_in(h, depth).ok().flatten();
+                self.restore_roots(iter_mark);
+                cur = next;
+            } else {
+                return self.has_property_str_unified(JsValue::from_handle(h), key_str);
+            }
+        }
+        false
+    }
+
     /// Checks whether string `key` still exists on `obj` or its prototype chain.
     pub(super) fn op_for_in_has_key(&mut self, obj: JsValue, key: JsValue) -> bool {
         if obj.is_nullish() {
@@ -703,7 +747,11 @@ impl Vm {
         };
         if let Some(h) = obj.as_handle() {
             return match h.kind() {
-                HeapKind::Proxy => true,
+                HeapKind::Proxy => {
+                    let small = crate::vm::ops::SmallKeyName::from_str(key_str.as_ref());
+                    drop(key_str);
+                    self.proxy_for_in_has_key(h, small.as_str())
+                }
                 HeapKind::String => {
                     if let Some(len) = str_len
                         && let Ok(idx) = key_str.parse::<usize>()

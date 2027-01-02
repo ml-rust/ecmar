@@ -1955,22 +1955,9 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 if k.starts_with("\u{0001}__sym_") {
                     continue;
                 }
-                let iter_mark = vm.save_roots();
-                let key_val = key_string_to_js_value(vm, &k)?;
-                vm.push_root(key_val);
-                let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
-                vm.push_root(desc);
-                let is_enum = if desc.is_undefined() {
-                    false
-                } else {
-                    let enum_val = vm.get_property(desc, "enumerable")?;
-                    vm.is_truthy(enum_val)
-                };
-                if is_enum {
-                    let v = vm.get_property(target, &k)?;
+                if let Some(v) = vm.get_enumerable_own_property(target, &k)? {
                     vals.push(vm, v);
                 }
-                vm.restore_roots(iter_mark);
             }
         } else if h.kind() == HeapKind::String {
             let chars: Vec<char> = vm
@@ -1992,26 +1979,15 @@ fn obj_values(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             if h.kind() == HeapKind::Object && vm.heap.is_host_collection(h) {
                 let raw_keys = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
                 for k in raw_keys {
-                    if vm
-                        .host_collection_own_descriptor_checked(h, &k)?
-                        .is_some_and(|(_, d)| d.attrs.enumerable)
-                    {
-                        let v = vm.get_property(target, &k)?;
+                    if let Some(v) = vm.get_enumerable_own_property(target, &k)? {
                         vals.push(vm, v);
                     }
                 }
             } else {
                 for k in keys {
-                    if h.kind() == HeapKind::Object
-                        && !vm
-                            .heap
-                            .get_property_descriptor(h, &k, &vm.shapes)
-                            .is_some_and(|(_, d)| d.attrs.enumerable)
-                    {
-                        continue;
+                    if let Some(v) = vm.get_enumerable_own_property(target, &k)? {
+                        vals.push(vm, v);
                     }
-                    let v = vm.get_property(target, &k)?;
-                    vals.push(vm, v);
                 }
             }
         }
@@ -2057,18 +2033,7 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                     continue;
                 }
                 let iter_mark = vm.save_roots();
-                let key_val = key_string_to_js_value(vm, &k)?;
-                vm.push_root(key_val);
-                let desc = crate::builtins::proxy_get_own_descriptor(vm, h, key_val)?;
-                vm.push_root(desc);
-                let is_enum = if desc.is_undefined() {
-                    false
-                } else {
-                    let enum_val = vm.get_property(desc, "enumerable")?;
-                    vm.is_truthy(enum_val)
-                };
-                if is_enum {
-                    let v = vm.get_property(target, &k)?;
+                if let Some(v) = vm.get_enumerable_own_property(target, &k)? {
                     vm.push_root(v);
                     let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?);
                     let mut pair_vec = vm.heap.take_reusable_array_vec(2);
@@ -2105,12 +2070,8 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
             if h.kind() == HeapKind::Object && vm.heap.is_host_collection(h) {
                 let raw_keys = vm.host_collection_own_keys_checked(h)?.unwrap_or_default();
                 for k in raw_keys {
-                    if vm
-                        .host_collection_own_descriptor_checked(h, &k)?
-                        .is_some_and(|(_, d)| d.attrs.enumerable)
-                    {
-                        let iter_mark = vm.save_roots();
-                        let v = vm.get_property(target, &k)?;
+                    let iter_mark = vm.save_roots();
+                    if let Some(v) = vm.get_enumerable_own_property(target, &k)? {
                         vm.push_root(v);
                         let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?);
                         let mut pair_vec = vm.heap.take_reusable_array_vec(2);
@@ -2118,28 +2079,21 @@ fn obj_entries(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
                         pair_vec.push(v);
                         let pair = vm.heap.alloc_array(pair_vec)?;
                         pairs.push(vm, JsValue::from_handle(pair));
-                        vm.restore_roots(iter_mark);
                     }
+                    vm.restore_roots(iter_mark);
                 }
             } else {
                 for k in keys {
-                    if h.kind() == HeapKind::Object
-                        && !vm
-                            .heap
-                            .get_property_descriptor(h, &k, &vm.shapes)
-                            .is_some_and(|(_, d)| d.attrs.enumerable)
-                    {
-                        continue;
-                    }
                     let iter_mark = vm.save_roots();
-                    let v = vm.get_property(target, &k)?;
-                    vm.push_root(v);
-                    let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?);
-                    let mut pair_vec = vm.heap.take_reusable_array_vec(2);
-                    pair_vec.push(kv);
-                    pair_vec.push(v);
-                    let pair = vm.heap.alloc_array(pair_vec)?;
-                    pairs.push(vm, JsValue::from_handle(pair));
+                    if let Some(v) = vm.get_enumerable_own_property(target, &k)? {
+                        vm.push_root(v);
+                        let kv = JsValue::from_handle(vm.heap.alloc_str_from_key(&k)?);
+                        let mut pair_vec = vm.heap.take_reusable_array_vec(2);
+                        pair_vec.push(kv);
+                        pair_vec.push(v);
+                        let pair = vm.heap.alloc_array(pair_vec)?;
+                        pairs.push(vm, JsValue::from_handle(pair));
+                    }
                     vm.restore_roots(iter_mark);
                 }
             }
@@ -2203,37 +2157,6 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
             .set_host_data(obj, Box::new(crate::builtins::bigint::BigIntData(bi)))?;
     }
     Ok(JsValue::from_handle(obj))
-}
-
-fn own_enumerable_keys_with_symbols(
-    vm: &mut Vm,
-    src_val: JsValue,
-    src_h: Handle,
-) -> EcmaResult<Vec<String>> {
-    let mut keys = vm.own_keys_checked(src_val)?;
-    if let Some(bag) = existing_prop_bag(vm, src_h)
-        && let Some(o) = vm.heap.obj(bag)
-    {
-        if let Some(dict) = o.dict() {
-            for (k, _, desc) in dict.iter() {
-                if k.is_symbol() && desc.is_none_or(|d| d.attrs.enumerable) {
-                    keys.push(vm.shapes.key_name(k).into_owned());
-                }
-            }
-        } else {
-            for (k, a) in vm
-                .shapes
-                .keys(o.shape())
-                .iter()
-                .zip(vm.shapes.attrs(o.shape()))
-            {
-                if k.is_symbol() && a.enumerable() {
-                    keys.push(vm.shapes.key_name(*k).into_owned());
-                }
-            }
-        }
-    }
-    Ok(keys)
 }
 
 fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
@@ -2407,42 +2330,25 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         }
         // Slow source may execute getters/proxies and mutate target shape or prototype.
         target_is_plain = false;
-        let src_is_proxy = src_h.kind() == HeapKind::Proxy;
-        let keys = if src_is_proxy {
+        let keys = if src_h.kind() == HeapKind::Proxy {
             crate::builtins::proxy_own_keys(vm, src_h)?
         } else {
-            own_enumerable_keys_with_symbols(vm, *src, src_h)?
+            vm.own_enumerable_keys_with_symbols(*src, src_h)?
         };
         for k in keys {
             let iter_mark = vm.save_roots();
             // ES262 §20.1.2.1 step 4.c.ii: re-check [[GetOwnProperty]] before [[Get]]
             // because an earlier getter or trap may have deleted or changed this key.
-            let still_enum = if src_is_proxy {
-                let key_val = key_string_to_js_value(vm, &k)?;
-                vm.push_root(key_val);
-                let desc = crate::builtins::proxy_get_own_descriptor(vm, src_h, key_val)?;
-                vm.push_root(desc);
-                if !desc.is_undefined() {
-                    let enumerable = vm.get_property(desc, "enumerable")?;
-                    vm.is_truthy(enumerable)
-                } else {
-                    false
+            let Some(v) = (match vm.get_enumerable_own_property(*src, &k) {
+                Ok(opt) => opt,
+                Err(e) => {
+                    vm.restore_roots(iter_mark);
+                    return Err(e);
                 }
-            } else if src_h.kind() == HeapKind::Object
-                && !vm.heap.is_host_collection(src_h)
-                && k.parse::<u32>().is_err()
-            {
-                vm.heap
-                    .get_property_descriptor(src_h, &k, &vm.shapes)
-                    .is_some_and(|(_, d)| d.attrs.enumerable)
-            } else {
-                true
-            };
-            if !still_enum {
+            }) else {
                 vm.restore_roots(iter_mark);
                 continue;
-            }
-            let v = vm.get_property(*src, &k)?;
+            };
             vm.push_root(v);
             if target_h.kind() == HeapKind::Object {
                 let prop_key = vm.shapes.atoms.key(&k);
@@ -5136,7 +5042,7 @@ pub(crate) fn is_extensible_value(vm: &mut Vm, val: JsValue) -> EcmaResult<bool>
     }
 }
 
-fn key_string_to_js_value(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
+pub(crate) fn key_string_to_js_value(vm: &mut Vm, key: &str) -> EcmaResult<JsValue> {
     if let Some(id_str) = key.strip_prefix("\u{0001}__sym_")
         && let Ok(id) = id_str.parse::<u64>()
     {
