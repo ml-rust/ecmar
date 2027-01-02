@@ -106,7 +106,7 @@ impl Vm {
             }
             RuntimeOp::GetIterator => return self.iterator_for(a, imm != 0, false),
             RuntimeOp::ObjectKeys => return self.op_object_keys(a),
-            RuntimeOp::ForInHasKey => return Ok(JsValue::from_bool(self.op_for_in_has_key(a, b))),
+            RuntimeOp::ForInHasKey => return Ok(JsValue::from_bool(self.op_for_in_has_key(a, b)?)),
             RuntimeOp::NewRegExp => {
                 return self.op_new_regexp(proto_id, imm as u16, (imm >> 16) as u16);
             }
@@ -655,7 +655,7 @@ impl Vm {
         snap: u16,
         obj: JsValue,
         key: JsValue,
-    ) -> bool {
+    ) -> EcmaResult<bool> {
         if let Some(shape_i32) = self.read_reg(frame_idx, snap).as_int()
             && let Some(packed_f) = self.read_reg(frame_idx, snap + 1).as_f64()
             && let Some(obj_h) = obj.as_handle()
@@ -675,7 +675,7 @@ impl Vm {
                 Some(_) => return self.op_for_in_has_key(obj, key),
             };
             if packed_f.to_bits() == (expected_packed as f64).to_bits() {
-                return true;
+                return Ok(true);
             }
         }
         self.op_for_in_has_key(obj, key)
@@ -683,52 +683,62 @@ impl Vm {
 
     /// Checks whether `key_str` is still present and enumerable on `proxy_h` or its
     /// prototype chain during `for..in` enumeration (ES262 `EnumerateObjectProperties`).
-    fn proxy_for_in_has_key(&mut self, proxy_h: Handle, key_str: &str) -> bool {
+    fn proxy_for_in_has_key(&mut self, proxy_h: Handle, key_str: &str) -> EcmaResult<bool> {
         let mut cur = Some(proxy_h);
         for depth in 0..64 {
             let Some(h) = cur else {
-                return false;
+                return Ok(false);
             };
             if h.kind() == HeapKind::Proxy {
                 let iter_mark = self.save_roots();
                 self.push_root(JsValue::from_handle(h));
                 let key_val = match self.heap.alloc_string_from_key(key_str) {
                     Ok(v) => v,
-                    Err(_) => {
+                    Err(e) => {
                         self.restore_roots(iter_mark);
-                        return false;
+                        return Err(e);
                     }
                 };
                 self.push_root(key_val);
                 let desc = match crate::builtins::proxy_get_own_descriptor(self, h, key_val) {
                     Ok(d) => d,
-                    Err(_) => {
+                    Err(e) => {
                         self.restore_roots(iter_mark);
-                        return false;
+                        return Err(e);
                     }
                 };
                 if !desc.is_undefined() {
                     self.push_root(desc);
-                    let is_enum = self
-                        .get_property(desc, "enumerable")
-                        .is_ok_and(|v| self.is_truthy(v));
+                    let is_enum = match self.get_property(desc, "enumerable") {
+                        Ok(v) => self.is_truthy(v),
+                        Err(e) => {
+                            self.restore_roots(iter_mark);
+                            return Err(e);
+                        }
+                    };
                     self.restore_roots(iter_mark);
-                    return is_enum;
+                    return Ok(is_enum);
                 }
-                let next = self.proxy_proto_for_for_in(h, depth).ok().flatten();
+                let next = match self.proxy_proto_for_for_in(h, depth) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.restore_roots(iter_mark);
+                        return Err(e);
+                    }
+                };
                 self.restore_roots(iter_mark);
                 cur = next;
             } else {
-                return self.has_property_str_unified(JsValue::from_handle(h), key_str);
+                return Ok(self.has_property_str_unified(JsValue::from_handle(h), key_str));
             }
         }
-        false
+        Ok(false)
     }
 
     /// Checks whether string `key` still exists on `obj` or its prototype chain.
-    pub(super) fn op_for_in_has_key(&mut self, obj: JsValue, key: JsValue) -> bool {
+    pub(super) fn op_for_in_has_key(&mut self, obj: JsValue, key: JsValue) -> EcmaResult<bool> {
         if obj.is_nullish() {
-            return false;
+            return Ok(false);
         }
         let str_len = obj
             .as_handle()
@@ -743,7 +753,7 @@ impl Vm {
                 })
             });
         let Some(key_str) = self.heap.as_str(key) else {
-            return false;
+            return Ok(false);
         };
         if let Some(h) = obj.as_handle() {
             return match h.kind() {
@@ -757,20 +767,20 @@ impl Vm {
                         && let Ok(idx) = key_str.parse::<usize>()
                         && idx < len
                     {
-                        return true;
+                        return Ok(true);
                     }
-                    self.has_property_str_unified(obj, &key_str)
+                    Ok(self.has_property_str_unified(obj, &key_str))
                 }
                 _ if self.heap.is_host_collection(h) => {
                     let small = crate::vm::ops::SmallKeyName::from_str(key_str.as_ref());
                     drop(key_str);
                     match self.host_collection_has_prop_checked(h, small.as_str()) {
-                        Ok(Some(has)) => has,
-                        Ok(None) => self.has_property_str_unified(obj, small.as_str()),
-                        Err(_) => false,
+                        Ok(Some(has)) => Ok(has),
+                        Ok(None) => Ok(self.has_property_str_unified(obj, small.as_str())),
+                        Err(_) => Ok(false),
                     }
                 }
-                _ => self.has_property_str_unified(obj, &key_str),
+                _ => Ok(self.has_property_str_unified(obj, &key_str)),
             };
         }
         let proto = if obj.is_number() {
@@ -780,7 +790,7 @@ impl Vm {
         } else {
             None
         };
-        proto.is_some_and(|p| self.has_property_str_unified(JsValue::from_handle(p), &key_str))
+        Ok(proto.is_some_and(|p| self.has_property_str_unified(JsValue::from_handle(p), &key_str)))
     }
 
     /// Allocates the `RegExp` of a literal.

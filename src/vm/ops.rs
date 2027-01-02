@@ -7242,38 +7242,8 @@ impl Vm {
                         if Self::is_symbol_key(&key) || visited.contains(&key) {
                             continue;
                         }
-                        let iter_mark = vm.save_roots();
-                        let key_val = match vm.heap.alloc_string_from_key(&key) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                vm.restore_roots(iter_mark);
-                                return Err(e);
-                            }
-                        };
-                        vm.push_root(key_val);
-                        let desc = match crate::builtins::proxy_get_own_descriptor(vm, h, key_val) {
-                            Ok(d) => d,
-                            Err(e) => {
-                                vm.restore_roots(iter_mark);
-                                return Err(e);
-                            }
-                        };
-                        if !desc.is_undefined() {
-                            vm.push_root(desc);
-                            let enumerable = match vm.get_property(desc, "enumerable") {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    vm.restore_roots(iter_mark);
-                                    return Err(e);
-                                }
-                            };
-                            let is_enum = vm.is_truthy(enumerable);
-                            visited.insert(key.clone());
-                            if is_enum {
-                                out.push(key);
-                            }
-                        }
-                        vm.restore_roots(iter_mark);
+                        visited.insert(key.clone());
+                        out.push(key);
                     }
                     vm.proxy_proto_for_for_in(h, 0)
                 })?;

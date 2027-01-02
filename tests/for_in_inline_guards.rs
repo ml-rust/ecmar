@@ -347,7 +347,7 @@ fn for_in_proxy_guards() {
         PROXY_GUARDS_JS,
         "\
 proxy_res y:20,z:9,x:10
-proxy_log ownKeys|desc:y|desc:hidden|desc:z|desc:x|get:y|get:z|get:x",
+proxy_log ownKeys|desc:y|get:y|desc:hidden|desc:z|get:z|desc:x|get:x",
     );
 }
 

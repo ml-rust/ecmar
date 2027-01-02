@@ -5409,9 +5409,9 @@ impl Vm {
                 let o = self.read_reg(frame_idx, obj);
                 let k = self.read_reg(frame_idx, key);
                 let has = if snap != u16::MAX {
-                    self.op_for_in_has_key_cached(frame_idx, snap, o, k)
+                    self.op_for_in_has_key_cached(frame_idx, snap, o, k)?
                 } else {
-                    self.op_for_in_has_key(o, k)
+                    self.op_for_in_has_key(o, k)?
                 };
                 self.write_reg(frame_idx, dst, JsValue::from_bool(has));
             }
