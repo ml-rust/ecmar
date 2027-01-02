@@ -2716,17 +2716,41 @@ impl OptGraph {
             Ok(())
         };
 
-        let check_frame =
-            |frame_idx: u32, use_bb: BlockId, use_pos: usize, ctx: &str| -> Result<(), String> {
-                let mut cur = self.frames.get(frame_idx as usize);
-                while let Some(frame) = cur {
-                    for &(_, val) in &frame.live_regs {
-                        check_val(val, use_bb, use_pos, true, ctx)?;
-                    }
-                    cur = frame.caller.as_deref();
-                }
-                Ok(())
+        let check_frame = |frame_idx: u32,
+                           use_bb: BlockId,
+                           use_pos: usize,
+                           ctx: &str|
+         -> Result<(), String> {
+            let Some(mut frame) = self.frames.get(frame_idx as usize) else {
+                return Err(format!(
+                    "{ctx} in {use_bb:?} references invalid frame {frame_idx}"
+                ));
             };
+            loop {
+                for &(_, val) in &frame.live_regs {
+                    check_val(val, use_bb, use_pos, true, ctx)?;
+                }
+                if let Some(caller) = frame.caller.as_deref() {
+                    frame = caller;
+                } else {
+                    if frame.proto_id != self.proto_id {
+                        return Err(format!(
+                            "{ctx} in {use_bb:?} outermost frame {frame_idx} has proto {} != graph proto {}",
+                            frame.proto_id, self.proto_id
+                        ));
+                    }
+                    if frame.live_regs.len() != self.reg_count as usize {
+                        return Err(format!(
+                            "{ctx} in {use_bb:?} outermost frame {frame_idx} has {} live_regs != graph reg_count {}",
+                            frame.live_regs.len(),
+                            self.reg_count
+                        ));
+                    }
+                    break;
+                }
+            }
+            Ok(())
+        };
 
         // 3. Check phi predecessor matching and phi operand dominance.
         for &bb in &dom.rpo {

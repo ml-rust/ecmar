@@ -11055,7 +11055,13 @@ fn emit_inlined_pure_callee_inner(
             }
             OpCode::IncLocal { dst } => {
                 let v = read_local(builder, dst);
-                let ia = unbox_i32_or_slow(builder, v);
+                let tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+                let masked = builder.ins().band(v, tag_mask);
+                let is_int = builder.ins().icmp_imm_s(IntCC::Equal, masked, TAG_INT);
+                let int_blk = builder.create_block();
+                builder.ins().brif(is_int, int_blk, &[], slow_blk, &[]);
+                builder.switch_to_block(int_blk);
+                let ia = builder.ins().ireduce(types::I32, v);
                 let one = builder.ins().iconst(types::I32, 1);
                 let (res, overflow) = builder.ins().sadd_overflow(ia, one);
                 let ok_blk = builder.create_block();
@@ -11066,7 +11072,13 @@ fn emit_inlined_pure_callee_inner(
             }
             OpCode::DecLocal { dst } => {
                 let v = read_local(builder, dst);
-                let ia = unbox_i32_or_slow(builder, v);
+                let tag_mask = builder.ins().iconst(types::I64, TAG_PREFIX_MASK);
+                let masked = builder.ins().band(v, tag_mask);
+                let is_int = builder.ins().icmp_imm_s(IntCC::Equal, masked, TAG_INT);
+                let int_blk = builder.create_block();
+                builder.ins().brif(is_int, int_blk, &[], slow_blk, &[]);
+                builder.switch_to_block(int_blk);
+                let ia = builder.ins().ireduce(types::I32, v);
                 let one = builder.ins().iconst(types::I32, 1);
                 let (res, overflow) = builder.ins().ssub_overflow(ia, one);
                 let ok_blk = builder.create_block();
@@ -11090,7 +11102,7 @@ fn emit_inlined_pure_callee_inner(
                     write_local(builder, dst, v);
                 }
             }
-            OpCode::Lt { dst, a, b } => {
+            OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
                 let va = read_local(builder, a);
                 let fa = unbox_num_or_slow(builder, va);
                 let vb = read_local(builder, b);
@@ -11123,15 +11135,6 @@ fn emit_inlined_pure_callee_inner(
                 let vb = read_local(builder, b);
                 let fb = unbox_num_or_slow(builder, vb);
                 let cond = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, fa, fb);
-                let boxed = box_bool(builder, cond);
-                write_local(builder, dst, boxed);
-            }
-            OpCode::LessInt { dst, a, b } => {
-                let va = read_local(builder, a);
-                let ia = unbox_i32_or_slow(builder, va);
-                let vb = read_local(builder, b);
-                let ib = unbox_i32_or_slow(builder, vb);
-                let cond = builder.ins().icmp(IntCC::SignedLessThan, ia, ib);
                 let boxed = box_bool(builder, cond);
                 write_local(builder, dst, boxed);
             }

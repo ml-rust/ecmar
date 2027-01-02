@@ -5914,35 +5914,45 @@ fn inline_straight_line_callee<'a>(
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Lt { dst, a, b } | OpCode::LessInt { dst, a, b } => {
-                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Lt, a, b, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_cmp_frame(graph, bb, caller_pc, CmpKind::Lt, a, b, &regs, frame);
                 set_reg(&mut regs, dst, id);
             }
             OpCode::LtEq { dst, a, b } => {
-                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Le, a, b, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_cmp_frame(graph, bb, caller_pc, CmpKind::Le, a, b, &regs, frame);
                 set_reg(&mut regs, dst, id);
             }
             OpCode::Gt { dst, a, b } => {
-                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Gt, a, b, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_cmp_frame(graph, bb, caller_pc, CmpKind::Gt, a, b, &regs, frame);
                 set_reg(&mut regs, dst, id);
             }
             OpCode::GtEq { dst, a, b } => {
-                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Ge, a, b, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_cmp_frame(graph, bb, caller_pc, CmpKind::Ge, a, b, &regs, frame);
                 set_reg(&mut regs, dst, id);
             }
             OpCode::EqEq { dst, a, b } => {
-                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Eq, a, b, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_cmp_frame(graph, bb, caller_pc, CmpKind::Eq, a, b, &regs, frame);
                 set_reg(&mut regs, dst, id);
             }
             OpCode::BangEq { dst, a, b } => {
-                let id = emit_cmp(graph, bb, caller_pc, CmpKind::Ne, a, b, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id = emit_cmp_frame(graph, bb, caller_pc, CmpKind::Ne, a, b, &regs, frame);
                 set_reg(&mut regs, dst, id);
             }
             OpCode::StrictEq { dst, a, b } => {
-                let id = emit_cmp(graph, bb, caller_pc, CmpKind::StrictEq, a, b, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id =
+                    emit_cmp_frame(graph, bb, caller_pc, CmpKind::StrictEq, a, b, &regs, frame);
                 set_reg(&mut regs, dst, id);
             }
             OpCode::StrictNe { dst, a, b } => {
-                let id = emit_cmp(graph, bb, caller_pc, CmpKind::StrictNe, a, b, &regs);
+                let frame = make_frame(graph, pc, &regs);
+                let id =
+                    emit_cmp_frame(graph, bb, caller_pc, CmpKind::StrictNe, a, b, &regs, frame);
                 set_reg(&mut regs, dst, id);
             }
             OpCode::NewObject { dst } => {
@@ -7180,35 +7190,61 @@ fn emit_inline_callee_nonbranch_op<'a>(
             set_reg(regs, dst, id);
         }
         OpCode::Lt { dst, a, b } => {
-            let id = emit_cmp(graph, cur_bb, caller_pc, CmpKind::Lt, a, b, regs);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_cmp_frame(graph, cur_bb, caller_pc, CmpKind::Lt, a, b, regs, frame);
             set_reg(regs, dst, id);
         }
         OpCode::LtEq { dst, a, b } => {
-            let id = emit_cmp(graph, cur_bb, caller_pc, CmpKind::Le, a, b, regs);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_cmp_frame(graph, cur_bb, caller_pc, CmpKind::Le, a, b, regs, frame);
             set_reg(regs, dst, id);
         }
         OpCode::Gt { dst, a, b } => {
-            let id = emit_cmp(graph, cur_bb, caller_pc, CmpKind::Gt, a, b, regs);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_cmp_frame(graph, cur_bb, caller_pc, CmpKind::Gt, a, b, regs, frame);
             set_reg(regs, dst, id);
         }
         OpCode::GtEq { dst, a, b } => {
-            let id = emit_cmp(graph, cur_bb, caller_pc, CmpKind::Ge, a, b, regs);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_cmp_frame(graph, cur_bb, caller_pc, CmpKind::Ge, a, b, regs, frame);
             set_reg(regs, dst, id);
         }
         OpCode::EqEq { dst, a, b } => {
-            let id = emit_cmp(graph, cur_bb, caller_pc, CmpKind::Eq, a, b, regs);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_cmp_frame(graph, cur_bb, caller_pc, CmpKind::Eq, a, b, regs, frame);
             set_reg(regs, dst, id);
         }
         OpCode::BangEq { dst, a, b } => {
-            let id = emit_cmp(graph, cur_bb, caller_pc, CmpKind::Ne, a, b, regs);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_cmp_frame(graph, cur_bb, caller_pc, CmpKind::Ne, a, b, regs, frame);
             set_reg(regs, dst, id);
         }
         OpCode::StrictEq { dst, a, b } => {
-            let id = emit_cmp(graph, cur_bb, caller_pc, CmpKind::StrictEq, a, b, regs);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_cmp_frame(
+                graph,
+                cur_bb,
+                caller_pc,
+                CmpKind::StrictEq,
+                a,
+                b,
+                regs,
+                frame,
+            );
             set_reg(regs, dst, id);
         }
         OpCode::StrictNe { dst, a, b } => {
-            let id = emit_cmp(graph, cur_bb, caller_pc, CmpKind::StrictNe, a, b, regs);
+            let frame = make_frame(graph, pc, regs);
+            let id = emit_cmp_frame(
+                graph,
+                cur_bb,
+                caller_pc,
+                CmpKind::StrictNe,
+                a,
+                b,
+                regs,
+                frame,
+            );
             set_reg(regs, dst, id);
         }
         OpCode::Not { dst, src } => {
@@ -8488,9 +8524,23 @@ fn emit_cmp(
     b: u16,
     cur_regs: &[ValId],
 ) -> ValId {
+    let frame = push_frame(graph, pc, cur_regs);
+    emit_cmp_frame(graph, bb, pc, kind, a, b, cur_regs, frame)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_cmp_frame(
+    graph: &mut OptGraph,
+    bb: BlockId,
+    pc: u32,
+    kind: CmpKind,
+    a: u16,
+    b: u16,
+    cur_regs: &[ValId],
+    frame: u32,
+) -> ValId {
     let lhs = get_reg(cur_regs, a);
     let rhs = get_reg(cur_regs, b);
-    let frame = push_frame(graph, pc, cur_regs);
     emit_inst(
         graph,
         bb,

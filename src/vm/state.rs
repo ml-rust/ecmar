@@ -9063,11 +9063,12 @@ impl Vm {
             | if !is_baseline
                 && !unescaped_args
                 && !proto.has_rest
-                && jit_entry
-                    .and_then(|e| e.compiled.as_ref())
-                    .is_some_and(|c| {
-                        c.used_opt() || (proto.reg_count <= 64 && proto.code.len() <= 512)
+                && jit_entry.is_some_and(|e| {
+                    e.compiled.as_ref().is_some_and(|c| {
+                        c.used_opt()
+                            || (e.optimized && proto.reg_count <= 64 && proto.code.len() <= 512)
                     })
+                })
             {
                 crate::jit::runtime::DT_FLAG_SKIP_LOCAL_INIT
             } else {

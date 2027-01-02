@@ -2930,6 +2930,12 @@ impl<'a> LowerState<'a> {
                     if let Some(slot) = written.get_mut(reg as usize) {
                         *slot = true;
                     }
+                } else {
+                    debug_assert!(
+                        false,
+                        "emit_frame_flush: live reg r{reg} has no SSA value for {vid:?} (proto={}, pc={})",
+                        fs.proto_id, fs.pc
+                    );
                 }
             }
         }
@@ -3355,6 +3361,12 @@ impl<'a> LowerState<'a> {
                         builder
                             .ins()
                             .stack_store(types::I64, boxed, slot, (reg as i32) * 8);
+                    } else {
+                        debug_assert!(
+                            false,
+                            "emit_fast_call_cold_exit: live reg r{reg} has no SSA value for {vid:?} (proto={}, resume_pc={resume_pc})",
+                            self.graph.proto_id
+                        );
                     }
                 }
             }
@@ -3941,12 +3953,26 @@ impl<'a> LowerState<'a> {
                 offset_of!(JitContext, regs_ptr) as i32,
             );
             let live: Vec<(u16, ValId)> = fs.live_regs.clone();
+            let fs_proto_id = fs.proto_id;
+            let fs_pc = fs.pc;
             for (reg, vid) in live {
                 if let Some((val, repr)) = self.get_val(vid) {
                     let boxed = self.box_to_i64(builder, val, repr);
                     builder
                         .ins()
                         .store(MemFlagsData::trusted(), boxed, regs_ptr, (reg as i32) * 8);
+                } else {
+                    debug_assert!(
+                        false,
+                        "fill_cold_deopt_block_kind: live reg r{reg} has no SSA value for {vid:?} (proto={fs_proto_id}, pc={fs_pc})"
+                    );
+                    let undef_v = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                    builder.ins().store(
+                        MemFlagsData::trusted(),
+                        undef_v,
+                        regs_ptr,
+                        (reg as i32) * 8,
+                    );
                 }
             }
         }
