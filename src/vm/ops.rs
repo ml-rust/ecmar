@@ -6574,6 +6574,80 @@ impl Vm {
         Ok(self.own_keys(obj))
     }
 
+    /// Materializes `length`, `name`, and `prototype` onto a class constructor's property bag
+    /// before the first static method/accessor is attached, so `Reflect.ownKeys` and
+    /// `Object.getOwnPropertyNames` observe ES2024 creation order (`length`, `name`, `prototype`,
+    /// then static elements).
+    pub(super) fn ensure_fn_intrinsic_props_order(&mut self, ctor_v: JsValue) -> EcmaResult<()> {
+        let Some(ch) = ctor_v.as_handle() else {
+            return Ok(());
+        };
+        if ch.kind() != HeapKind::Function {
+            return Ok(());
+        }
+        let (has_props, proto_id, is_class_ctor) = match self.heap.func(ch) {
+            Some(f) => (
+                f.props().is_some(),
+                f.proto_id(),
+                self.protos
+                    .get(f.proto_id() as usize)
+                    .is_some_and(|p| p.is_class_ctor),
+            ),
+            None => return Ok(()),
+        };
+        if has_props || !is_class_ctor {
+            return Ok(());
+        }
+        let (fn_name, arity) = self
+            .protos
+            .get(proto_id as usize)
+            .map_or((String::new(), 0i32), |p| {
+                (p.name.clone().unwrap_or_default(), i32::from(p.param_count))
+            });
+        let root_mark = self.save_roots();
+        let proto_obj = self.ensure_fn_prototype(ch)?;
+        if let Some(p) = proto_obj {
+            self.push_root(JsValue::from_handle(p));
+        }
+        let bag = self.heap.alloc_object(self.cur_realm.object_proto)?;
+        self.push_root(JsValue::from_handle(bag));
+        let name_val = self.heap.alloc_string(fn_name)?;
+        self.push_root(name_val);
+        let len_attrs = crate::property::PropertyAttributes::new(false, false, true);
+        let proto_attrs = crate::property::PropertyAttributes::new(false, false, false);
+        let _ = self.heap.define_property(
+            bag,
+            "length",
+            JsValue::from_int(arity),
+            crate::property::PropertyDescriptor::data(len_attrs),
+            &mut self.shapes,
+        )?;
+        let _ = self.heap.define_property(
+            bag,
+            "name",
+            name_val,
+            crate::property::PropertyDescriptor::data(len_attrs),
+            &mut self.shapes,
+        )?;
+        if let Some(p) = proto_obj {
+            let _ = self.heap.define_property(
+                bag,
+                "prototype",
+                JsValue::from_handle(p),
+                crate::property::PropertyDescriptor::data(proto_attrs),
+                &mut self.shapes,
+            )?;
+        }
+        if let Some(mut f) = self.heap.func_mut(ch) {
+            f.set_props(Some(bag));
+        }
+        if self.heap.is_prototype_cell(ch) {
+            self.heap.mark_as_prototype(bag);
+        }
+        self.restore_roots(root_mark);
+        Ok(())
+    }
+
     /// Collects all own property keys (array indices ascending, then string keys in insertion
     /// order, then symbol keys in insertion order) for an ordinary `Object` handle.
     fn collect_object_own_keys_ordered(&self, handle: Handle) -> Vec<String> {

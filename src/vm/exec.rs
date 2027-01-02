@@ -5347,6 +5347,10 @@ impl Vm {
                 is_static,
                 is_setter,
             } => {
+                if is_static {
+                    let ctor_v = self.read_reg(frame_idx, ctor);
+                    self.ensure_fn_intrinsic_props_order(ctor_v)?;
+                }
                 self.exec_attach_accessor(
                     frame_idx, proto_id, ctor, name_idx, func, is_static, is_setter,
                 )?;
@@ -5359,6 +5363,10 @@ impl Vm {
                 is_setter,
             } => {
                 self.coerce_property_key_reg(frame_idx, key)?;
+                if is_static {
+                    let ctor_v = self.read_reg(frame_idx, ctor);
+                    self.ensure_fn_intrinsic_props_order(ctor_v)?;
+                }
                 self.exec_attach_accessor_key(frame_idx, ctor, key, func, is_static, is_setter)?;
             }
             OpCode::ObjectKeys { dst, obj, snap } => {
@@ -5389,7 +5397,13 @@ impl Vm {
                 name_idx,
                 func,
                 is_static,
-            } => self.exec_attach_method(frame_idx, proto_id, ctor, name_idx, func, is_static)?,
+            } => {
+                if is_static {
+                    let ctor_v = self.read_reg(frame_idx, ctor);
+                    self.ensure_fn_intrinsic_props_order(ctor_v)?;
+                }
+                self.exec_attach_method(frame_idx, proto_id, ctor, name_idx, func, is_static)?;
+            }
             OpCode::AttachMethodKey {
                 ctor,
                 key,
@@ -5397,6 +5411,10 @@ impl Vm {
                 is_static,
             } => {
                 self.coerce_property_key_reg(frame_idx, key)?;
+                if is_static {
+                    let ctor_v = self.read_reg(frame_idx, ctor);
+                    self.ensure_fn_intrinsic_props_order(ctor_v)?;
+                }
                 self.exec_attach_method_key(frame_idx, ctor, key, func, is_static)?;
             }
             OpCode::InheritClass {

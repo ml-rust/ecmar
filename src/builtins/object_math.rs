@@ -4557,7 +4557,8 @@ fn collect_define_properties(
         }
         return Ok(pairs);
     }
-    let keys = own_enumerable_keys_for(vm, props_h);
+    let mut keys = own_enumerable_keys_for(vm, props_h);
+    sort_ordinary_string_keys(&mut keys);
     let mut pairs = Vec::with_capacity(keys.len());
     for key in keys {
         let Some((_, desc)) = get_own_descriptor_for(vm, props_h, &key, 0)? else {
