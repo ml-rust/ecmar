@@ -1478,3 +1478,575 @@ fn self_rec_seeds_6_to_9() {
 fn self_rec_seeds_9_to_12() {
     run_self_rec_seed_batch(9, 12);
 }
+
+fn plan56_modes() -> [Mode; 5] {
+    [
+        Mode {
+            name: "hot8_sync",
+            cfg: hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "hot50_sync",
+            cfg: hot50_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "base_hot8_sync",
+            cfg: base_hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "nobase_hot8_sync",
+            cfg: nobase_hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "bg_hot30",
+            cfg: bg_hot30,
+            runs: 3,
+        },
+    ]
+}
+
+fn call_graph_modes() -> [Mode; 5] {
+    [
+        Mode {
+            name: "hot8_sync",
+            cfg: hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "hot50_sync",
+            cfg: hot50_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "base_hot8_sync",
+            cfg: base_hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "nobase_hot8_sync",
+            cfg: nobase_hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "bg_hot30",
+            cfg: bg_hot30,
+            runs: 2,
+        },
+    ]
+}
+
+fn assert_plan56_differential(name: &str, script: &str) {
+    assert_differential_modes(name, script, &plan56_modes());
+}
+
+// Inline regression copy of .agents/prep/56-repro/reduced-100.js.
+const REDUCED_100: &str = r##"const out=[];let hook=null,hc=0,G=0,W=0;const H=x=>{try{return typeof x==='object'&&x?JSON.stringify():typeof x==='function'?'fn':String()}catch(e){}}
+class C0{p(n){if((n>0))(n);if(n===3&&hook)throw new Q().w+n}}var I0=new C0
+let f2=(n)=>{if(++W>800||!(n>0))return n;const h=x=>x<n;return h(I0.p(n-1))}
+function t(l,f){try{r=H(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r+' '+G+' '+hc)}const t2=x=>f2(x)
+for(let i=0;i<60;i++)t('w22',()=>t2(i%7))
+console.log(out.join("\n"))"##;
+
+// Inline regression copy of .agents/prep/56-repro/reduced-62.js.
+const REDUCED_62: &str = r##"const out=[];let hook=null,hc=0,G=0,W=0;const H=x=>{try{return typeof x==='object'&&x?JSON.stringify():typeof x==='function'?'fn':String(x)}catch(e){}};function esc(n){(n)}var f0=function(n){if(++W>800||!(n>0));esc();const h=x=>x<n;return h(f2(n-1))}
+let f1=()=>{if((n>0))switch(n%3){case 0:return O.m4()}return new K3(...[n-1,'s'])}
+function f2(n){if((n>0))return f2(0.5)===1}function t(l,f){try{r=H(f())}catch(e){}out.push(l+' '+r+' '+G+' '+hc)}const t0=x=>f0.apply(null,[x,true])
+for(let i=0;i<60;i++)t('w20',()=>t0(i%7))
+for(let i=0;i<60;i++)('w22',()=>t2())
+{('s23',()=>t3());('u23',()=>t3())}console.log(out.join())"##;
+
+// Inline regression copy of .agents/prep/56-repro/reduced-374.js.
+const REDUCED_374: &str = r##"const out=[];let hook=null,hc=0,G=0,W=0;const H=x=>{try{return typeof x==='object'&&x?JSON.stringify():typeof x==='function'?'fn':String(x)}catch(e){}};function esc(){(hook)()}class K2{constructor(n){this.w=(()=>{if((n>0))(n);var z={get y(){return I3.p(n-1,G)}};return z.y*n})()}}class C3{p(n){if((n>0))G++;const h=x=>x<n;return h(I4.p())}}var I3=new C3
+class C4{p(n){((n>0));const h=x=>x+n;return h((n-1))}}var I4=new C4
+const O={m0(){if((n>0))var z={get y(){(n-1|0)}};try{(n-2)}finally{(n)}}}
+function t(l,f){try{r=H(f())}catch(e){}out.push(l+' '+r+' '+G+' '+hc)}const t2=x=>new K2(x).w
+for(let i=0;i<60;i++)t('w22',()=>t2(i%7))
+console.log(out.join("\n"))"##;
+
+// Inline regression copy of .agents/prep/56-repro/seed-234.js.
+const SEED_234: &str = r##"'use strict';
+const out=[];let hook=null,hc=0,G=0,W=0;const H=x=>{try{return typeof x==='object'&&x?JSON.stringify(x):typeof x==='function'?'fn':String(x)}catch(e){return e.name}};
+class Q extends Error{};function esc(n){if(hook)hook(n);return n}
+class C0{x=1;p(n,a,b){if(++W>800||!(n>0))return undefined;G=n;try{var r=f3(n-2)}finally{G=n;hc++}return r===undefined}};var I0=new C0;
+class C1{x=1;p(n,a,b,c){if(++W>800||!(n>0))return 1;G++;try{var r=f2(n>>1,2147483647,a,G)}finally{G++;hc++}return r||[n]}};var I1=new C1;
+let f2=(n,a,b)=>{if(++W>800||!(n>0))return n;return [1,2].map(x=>x===f2.call(O,n-1,{v:n})).length+null};
+var f3=function(n,a,b,c){if(++W>800||!(n>0))return a;esc(n);try{var r=f3.apply(null,[n-1,n])}finally{esc(n);hc++}return r<null};
+function f4(n,a,b){if(++W>800||!(n>0))return 0.5;esc(n);const h=x=>x<n;return h(I0.p(n-1,undefined,n))}
+const O={};
+function t(l,f){let r;W=0;try{r=H(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r+' '+G+' '+hc)}
+const t0=x=>I0.p(x,{v:x},[x],2147483647);
+const t1=x=>I1.p(x);
+const t2=x=>f2.apply(null,[x,x]);
+const t3=x=>f3(x);
+const t4=x=>f4.call(O,x);
+for(let i=0;i<40;i++)t('w00',()=>t0(i%7));
+for(let i=0;i<40;i++)t('w01',()=>t1(i%7));
+for(let i=0;i<40;i++)t('w02',()=>t2(i%7));
+for(let i=0;i<40;i++)t('w03',()=>t3(i%7));
+for(let i=0;i<40;i++)t('w04',()=>t4(i%7));
+hook=n=>{throw new Q('hk'+n)};t('e00',()=>t4(3));hook=null;
+hook=n=>{throw new Q('hk'+n)};t('e01',()=>t3(5));hook=null;
+{const sv=f4;hook=n=>{hook=null;f4=()=>100};t('h02',()=>t0(5));hook=null;t('i02',()=>t0(5));f4=sv;t('j02',()=>t0(5))}
+{const sv=f4;hook=n=>{hook=null;f4=(a,b)=>b};t('h03',()=>t2(7));hook=null;t('i03',()=>t2(7));f4=sv;t('j03',()=>t2(7))}
+hook=n=>{throw new Q('hk'+n)};t('e04',()=>t3(3));hook=null;
+for(let i=0;i<25;i++)t('w10',()=>t0(i%7));
+for(let i=0;i<25;i++)t('w11',()=>t1(i%7));
+for(let i=0;i<25;i++)t('w12',()=>t2(i%7));
+for(let i=0;i<25;i++)t('w13',()=>t3(i%7));
+for(let i=0;i<25;i++)t('w14',()=>t4(i%7));
+{const sv=f3;hook=n=>{hook=null;f3=null};t('h10',()=>t4(5));hook=null;t('i10',()=>t4(5));f3=sv;t('j10',()=>t4(5))}
+hook=n=>{throw new Q('hk'+n)};t('e11',()=>t2(5));hook=null;
+{const sv=C0.prototype.p;hook=n=>{hook=null;C0.prototype.p=()=>100};t('h12',()=>t2(5));hook=null;t('i12',()=>t2(5));delete I0.p;C0.prototype.p=sv;t('j12',()=>t2(5))}
+{const sv=C1.prototype.p;I1.p=sv;t('s13',()=>t0(3));delete I1.p;C1.prototype.p=sv;t('u13',()=>t0(3))}
+{const sv=C1.prototype.p;hook=n=>{hook=null;C1.prototype.p=null};t('h14',()=>t1(3));hook=null;t('i14',()=>t1(3));delete I1.p;C1.prototype.p=sv;t('j14',()=>t1(3))}
+for(let i=0;i<60;i++)t('w20',()=>t0(i%7));
+for(let i=0;i<60;i++)t('w21',()=>t1(i%7));
+for(let i=0;i<60;i++)t('w22',()=>t2(i%7));
+for(let i=0;i<60;i++)t('w23',()=>t3(i%7));
+for(let i=0;i<60;i++)t('w24',()=>t4(i%7));
+{const sv=f4;hook=n=>{hook=null;f4=sv};t('h20',()=>t1('3'));hook=null;t('i20',()=>t1('3'));f4=sv;t('j20',()=>t1('3'))}
+t('d21',()=>t0(undefined));
+hook=n=>{throw new Q('hk'+n)};t('e22',()=>t2(7));hook=null;
+t('d23',()=>t1(-0));
+{const sv=f4;f4=sv;t('s24',()=>t0(4.5));f4=sv;t('u24',()=>t0(4.5))}
+console.log(out.join('\n'));"##;
+
+// Inline regression copy of .agents/prep/56-repro/seed-457.js.
+const SEED_457: &str = r##"'use strict';
+const out=[];let hook=null,hc=0,G=0,W=0;const H=x=>{try{return typeof x==='object'&&x?JSON.stringify(x):typeof x==='function'?'fn':String(x)}catch(e){return e.name}};
+class Q extends Error{};function esc(n){if(hook)hook(n);return n}
+class C0{x=1;p(n,a,b){if(++W>800||!(n>0))return '';if(n===2)esc(n);try{return f1(n>>1,true,n,1)}catch(e){if(n===2)esc(n);return e.message.length}}};var I0=new C0;
+var f1=function(n,a,b){if(++W>800||!(n>0))return n;hc++;let r=I0.p(n>>1);hc++;return r===I0.p(n>>1,-0,n)};
+class K2{constructor(n,a){this.w=(()=>{if(++W>800||!(n>0))return undefined;hc++;try{return f4(n-1,[n],0.5,{v:n})}catch(e){hc++;return e.message.length}})()}}
+var f3=function(n,a,b,c){if(++W>800||!(n>0))return n;const h=x=>x<n;return h(new K2(n>>1,2147483647).w)};
+var f4=function(n,a,b){if(++W>800||!(n>0))return b;esc(n);const h=x=>x&&n;return h(new K2(n-1|0,null,1,'s').w)};
+const O={};
+function t(l,f){let r;W=0;try{r=H(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r+' '+G+' '+hc)}
+const t0=x=>I0.p(...[x,[x]]);
+const t1=x=>f1.apply(null,[x,[x]]);
+const t2=x=>new K2(x,2147483647).w;
+const t3=x=>f3.call(O,x);
+const t4=x=>f4.call(O,x);
+for(let i=0;i<40;i++)t('w00',()=>t0(i%7));
+for(let i=0;i<40;i++)t('w01',()=>t1(i%7));
+for(let i=0;i<40;i++)t('w02',()=>t2(i%7));
+for(let i=0;i<40;i++)t('w03',()=>t3(i%7));
+for(let i=0;i<40;i++)t('w04',()=>t4(i%7));
+{const sv=f3;hook=n=>{hook=null;f3=()=>100};t('h00',()=>t4(4.5));hook=null;t('i00',()=>t4(4.5));f3=sv;t('j00',()=>t4(4.5))}
+hook=n=>{throw new Q('hk'+n)};t('e01',()=>t2(6));hook=null;
+{const sv=f1;f1=sv;t('s02',()=>t0(4.5));f1=sv;t('u02',()=>t0(4.5))}
+t('d03',()=>t4(90));
+{const sv=K2;hook=n=>{hook=null;K2=class{constructor(n){this.w=n}}};t('h04',()=>t0(4.5));hook=null;t('i04',()=>t0(4.5));K2=sv;t('j04',()=>t0(4.5))}
+for(let i=0;i<25;i++)t('w10',()=>t0(i%7));
+for(let i=0;i<25;i++)t('w11',()=>t1(i%7));
+for(let i=0;i<25;i++)t('w12',()=>t2(i%7));
+for(let i=0;i<25;i++)t('w13',()=>t3(i%7));
+for(let i=0;i<25;i++)t('w14',()=>t4(i%7));
+hook=n=>{throw new Q('hk'+n)};t('e10',()=>t2(6));hook=null;
+{const sv=f1;f1=null;t('s11',()=>t1(4.5));f1=sv;t('u11',()=>t1(4.5))}
+{const sv=f4;hook=n=>{hook=null;f4=function(n){return n+1}};t('h12',()=>t2(5));hook=null;t('i12',()=>t2(5));f4=sv;t('j12',()=>t2(5))}
+{const sv=f1;f1=function(n){return n+1};t('s13',()=>t3(5));f1=sv;t('u13',()=>t3(5))}
+{const sv=f4;f4=null;t('s14',()=>t0(5));f4=sv;t('u14',()=>t0(5))}
+for(let i=0;i<60;i++)t('w20',()=>t0(i%7));
+for(let i=0;i<60;i++)t('w21',()=>t1(i%7));
+for(let i=0;i<60;i++)t('w22',()=>t2(i%7));
+for(let i=0;i<60;i++)t('w23',()=>t3(i%7));
+for(let i=0;i<60;i++)t('w24',()=>t4(i%7));
+t('d20',()=>t0({valueOf(){return 4}}));
+t('d21',()=>t1('x'));
+t('d22',()=>t1(1e9));
+{const sv=f4;f4=()=>100;t('s23',()=>t1(5));f4=sv;t('u23',()=>t1(5))}
+hook=n=>{throw new Q('hk'+n)};t('e24',()=>t2(5));hook=null;
+console.log(out.join('\n'));"##;
+
+// Inline regression copy of .agents/prep/56-repro/local-arrow.js.
+// Warmup loop is scaled from 20000 to 500 to stay fast in debug mode while
+// still exceeding all tested JIT hot thresholds.
+const LOCAL_ARROW: &str = r##"// A local arrow function gets the result of another call. The result changes its type after the code is compiled.
+const out=[];const t=(l,f)=>{let r;try{r=String(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r)};
+let mode=0;
+function v(n){return mode===0?n-1:mode===1?undefined:mode===2?n-0.5:mode===3?'x':mode===4?null:{valueOf(){return n-1}}}
+function lt(n){const h=x=>x<n;return h(v(n))}
+function add(n){const h=x=>x+n;return h(v(n))}
+function two(n,k){const h=x=>x+n+k;return h(v(n))+h(v(k))}
+function obj(n){const o={a:n,f:x=>x+n};return o.f(v(n))+o.a}
+function mut(n){let c=n;const h=x=>{c+=1;return x+c};const r=h(v(n));return r+'/'+c}
+function arr(n){const a=[n,n+1];const h=x=>x+a[1];return h(v(n))}
+function rec(n){if(!(n>0))return n;const h=x=>x<n;return h(rec(n-1))}
+function cond(n){const h=x=>x<n;return n>1?h(v(n)):h(n)}
+const F={lt,add,two,obj,mut,arr,rec,cond};
+for(const k in F){mode=0;for(let i=0;i<500;i++)F[k](i%7+1,3);
+ for(mode=1;mode<6;mode++)for(const n of [1,5,9])t(k+' mode '+mode+' n '+n,()=>F[k](n,3));mode=0;t(k+' again',()=>F[k](6,3))}
+for(const k in F){const f=F[k];for(let i=0;i<60;i++){mode=0;t(k+' mixed '+i%7,()=>f(i%7,3))}}
+const g={};for(const l of out)g[l]=(g[l]||0)+1;
+const L=Object.entries(g).map(x=>x.join(' x'));for(let i=0;i<L.length;i+=40)console.log(L.slice(i,i+40).join('\n'));"##;
+
+#[test]
+fn reduced_100() {
+    assert_plan56_differential("reduced_100", REDUCED_100);
+}
+
+#[test]
+fn reduced_62() {
+    assert_plan56_differential("reduced_62", REDUCED_62);
+}
+
+#[test]
+fn reduced_374() {
+    assert_plan56_differential("reduced_374", REDUCED_374);
+}
+
+#[test]
+fn seed_234() {
+    assert_plan56_differential("seed_234", SEED_234);
+}
+
+#[test]
+fn seed_457() {
+    assert_plan56_differential("seed_457", SEED_457);
+}
+
+#[test]
+fn local_arrow() {
+    assert_plan56_differential("local_arrow", LOCAL_ARROW);
+}
+
+fn replace_ident_n(expr: &str, replacement: &str) -> String {
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'n'
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            && (i + 1 == bytes.len()
+                || !bytes[i + 1].is_ascii_alphanumeric() && bytes[i + 1] != b'_')
+        {
+            out.push_str(replacement);
+        } else {
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn cg_val<'a>(rng: &mut Rng, ps: &[&'a str]) -> &'a str {
+    const LITERALS: [&str; 12] = [
+        "n",
+        "1",
+        "0.5",
+        "'s'",
+        "undefined",
+        "null",
+        "-0",
+        "2147483647",
+        "G",
+        "[n]",
+        "{v:n}",
+        "true",
+    ];
+    let idx = rng.range(0, ps.len() + LITERALS.len() - 1);
+    if idx < ps.len() {
+        ps[idx]
+    } else {
+        LITERALS[idx - ps.len()]
+    }
+}
+
+fn cg_call(rng: &mut Rng, ks: &[usize], target: usize, d: &str, ps: &[&str]) -> String {
+    let k = ks[target];
+    let extra_cnt = rng.range(0, 3);
+    let mut args = Vec::with_capacity(1 + extra_cnt);
+    args.push(d.to_string());
+    for _ in 0..extra_cnt {
+        args.push(cg_val(rng, ps).to_string());
+    }
+    let a = args.join(",");
+    let sp = if rng.chance(1, 8) {
+        format!("...[{a}]")
+    } else {
+        a.clone()
+    };
+    if k < 3 {
+        match rng.range(0, 3) {
+            0 | 1 => format!("f{target}({sp})"),
+            2 => format!("f{target}.call(O,{a})"),
+            _ => format!("f{target}.apply(null,[{a}])"),
+        }
+    } else if k == 3 {
+        if rng.chance(1, 2) {
+            format!("O.m{target}({sp})")
+        } else {
+            format!("O['m{target}']({sp})")
+        }
+    } else if k == 4 {
+        format!("I{target}.p({sp})")
+    } else {
+        format!("new K{target}({sp}).w")
+    }
+}
+
+/// Deterministic call-graph generator modeled on `.agents/prep/56-repro/calls/make.mjs`.
+/// Covers calls between functions, methods, local arrow closures capturing locals,
+/// classes, getters, array callbacks, replacing functions during/between calls,
+/// throws, try/finally, and switch.
+fn generate_call_graph_program(seed: u64) -> String {
+    const PARAMS: [&str; 4] = ["n", "a", "b", "c"];
+    const DECS: [&str; 5] = ["n-1", "n-1", "n-2", "n-1|0", "n>>1"];
+    const OPS: [&str; 9] = ["+", "+", "-", "*", "&&", "||", "|", "<", "==="];
+    const GUARDS: [&str; 7] = [
+        "",
+        "",
+        "G=n;",
+        "G++;",
+        "esc(n);",
+        "hc++;",
+        "if(n===2)esc(n);",
+    ];
+    const BASE_LITS: [&str; 5] = ["n", "1", "0.5", "''", "undefined"];
+    const NEW_FNS: [&str; 5] = [
+        "()=>100",
+        "function(n){return n+1}",
+        "null",
+        "(a,b)=>b",
+        "orig",
+    ];
+    const CALL_XS: [&str; 6] = ["3", "5", "6", "4.5", "'3'", "7"];
+    const EDGE_XS: [&str; 9] = [
+        "40",
+        "90",
+        "-0",
+        "undefined",
+        "NaN",
+        "1e9",
+        "[5]",
+        "{valueOf(){return 4}}",
+        "'x'",
+    ];
+    const WARMUPS: [usize; 3] = [40, 25, 60];
+
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xca11_6a4a_0056_b00d);
+    let mut o = String::with_capacity(4096);
+
+    if rng.chance(1, 2) {
+        o.push_str("'use strict';\n");
+    }
+    o.push_str(
+        "const out=[];let hook=null,hc=0,G=0,W=0;const H=x=>{try{return typeof x==='object'&&x?JSON.stringify(x):typeof x==='function'?'fn':String(x)}catch(e){return e.name}};\n\
+         class Q extends Error{};function esc(n){if(hook)hook(n);return n}\n",
+    );
+
+    let n_fns = rng.range(4, 6);
+    let mut ks = Vec::with_capacity(n_fns);
+    let mut nps = Vec::with_capacity(n_fns);
+    for _ in 0..n_fns {
+        ks.push(rng.range(0, 5));
+        nps.push(rng.range(1, 4));
+    }
+
+    let mut methods = Vec::new();
+    for i in 0..n_fns {
+        let ps = &PARAMS[..nps[i]];
+        let ps_joined = ps.join(",");
+        let g = pick(&mut rng, &GUARDS);
+        let base_idx = rng.range(0, BASE_LITS.len() + (ps.len() - 1) - 1);
+        let base = if base_idx < BASE_LITS.len() {
+            BASE_LITS[base_idx]
+        } else {
+            ps[1 + (base_idx - BASE_LITS.len())]
+        };
+
+        let make_call = |rng: &mut Rng| -> String {
+            let target = rng.range(0, n_fns - 1);
+            let dec = pick(rng, &DECS);
+            cg_call(rng, &ks, target, dec, ps)
+        };
+
+        let b = match rng.range(0, 9) {
+            0 => {
+                let c = make_call(&mut rng);
+                let op = pick(&mut rng, &OPS);
+                let v = cg_val(&mut rng, ps);
+                format!("return {c}{op}{v}")
+            }
+            1 => {
+                let c1 = make_call(&mut rng);
+                let op = pick(&mut rng, &OPS);
+                let c2 = make_call(&mut rng);
+                format!("let r={c1};{g}return r{op}{c2}")
+            }
+            2 => {
+                let limit = rng.range(1, 3);
+                let c = make_call(&mut rng);
+                format!("let r=0;for(let i=0;i<{limit};i++)r+={c};return r")
+            }
+            3 => {
+                let c = make_call(&mut rng);
+                format!("try{{return {c}}}catch(e){{{g}return e.message.length}}")
+            }
+            4 => {
+                let c = make_call(&mut rng);
+                let op = pick(&mut rng, &OPS);
+                let v = cg_val(&mut rng, ps);
+                format!("try{{var r={c}}}finally{{{g}hc++}}return r{op}{v}")
+            }
+            5 => {
+                let op = pick(&mut rng, &OPS);
+                let c = make_call(&mut rng);
+                format!("const h=x=>x{op}n;return h({c})")
+            }
+            6 => {
+                let c = make_call(&mut rng);
+                let op = pick(&mut rng, &OPS);
+                format!("if(n===3&&hook)throw new Q('q'+n);return {c}{op}n")
+            }
+            7 => {
+                let c1 = make_call(&mut rng);
+                let v = cg_val(&mut rng, ps);
+                let c2 = make_call(&mut rng);
+                let op = pick(&mut rng, &OPS);
+                format!("switch(n%3){{case 0:return {c1};case 1:{g}return {v}}}return {c2}{op}1")
+            }
+            8 => {
+                let op = pick(&mut rng, &OPS);
+                let c = make_call(&mut rng);
+                let v = cg_val(&mut rng, ps);
+                format!("return [1,2].map(x=>x{op}{c}).length+{v}")
+            }
+            _ => {
+                let c = make_call(&mut rng);
+                let op = pick(&mut rng, &OPS);
+                format!("var z={{get y(){{return {c}}}}};return z.y{op}n")
+            }
+        };
+
+        let body = format!("if(++W>800||!(n>0))return {base};{g}{b}");
+        match ks[i] {
+            0 => o.push_str(&format!("function f{i}({ps_joined}){{{body}}}\n")),
+            1 => o.push_str(&format!("let f{i}=({ps_joined})=>{{{body}}};\n")),
+            2 => o.push_str(&format!("var f{i}=function({ps_joined}){{{body}}};\n")),
+            3 => methods.push(format!("m{i}({ps_joined}){{{body}}}")),
+            4 => o.push_str(&format!(
+                "class C{i}{{x=1;p({ps_joined}){{{body}}}}};var I{i}=new C{i};\n"
+            )),
+            _ => o.push_str(&format!(
+                "class K{i}{{constructor({ps_joined}){{this.w=(()=>{{{body}}})()}}}}\n"
+            )),
+        }
+    }
+
+    o.push_str(&format!("const O={{{}}};\n", methods.join(",")));
+    o.push_str(
+        "function t(l,f){let r;W=0;try{r=H(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r+' '+G+' '+hc)}\n",
+    );
+
+    for i in 0..n_fns {
+        let top_call = cg_call(&mut rng, &ks, i, "x", &["x"]);
+        o.push_str(&format!(
+            "const t{i}=x=>{};\n",
+            replace_ident_n(&top_call, "x")
+        ));
+    }
+
+    for (r, &warmup) in WARMUPS.iter().enumerate() {
+        for i in 0..n_fns {
+            o.push_str(&format!(
+                "for(let i=0;i<{warmup};i++)t('w{r}{i}',()=>t{i}(i%7));\n"
+            ));
+        }
+        for q in 0..5 {
+            let i = rng.range(0, n_fns - 1);
+            let k = ks[i];
+            let nf = pick(&mut rng, &NEW_FNS);
+            let nv = if nf == "orig" { "sv" } else { nf };
+            let get = if k < 3 {
+                format!("f{i}")
+            } else if k == 3 {
+                format!("O.m{i}")
+            } else if k == 4 {
+                format!("C{i}.prototype.p")
+            } else {
+                format!("K{i}")
+            };
+            let set = if k < 3 {
+                format!("f{i}={nv}")
+            } else if k == 3 {
+                format!("O.m{i}={nv}")
+            } else if k == 4 {
+                if rng.chance(1, 2) {
+                    format!("I{i}.p={nv}")
+                } else {
+                    format!("C{i}.prototype.p={nv}")
+                }
+            } else if nv == "null" {
+                format!("K{i}=null")
+            } else {
+                format!("K{i}=class{{constructor(n){{this.w=n}}}}")
+            };
+            let hook_set = if k == 5 {
+                format!("K{i}=class{{constructor(n){{this.w=n}}}}")
+            } else {
+                set.clone()
+            };
+            let und = if k == 4 {
+                format!("delete I{i}.p;C{i}.prototype.p=sv")
+            } else {
+                format!("{get}=sv")
+            };
+            let j = rng.range(0, n_fns - 1);
+            let x = pick(&mut rng, &CALL_XS);
+
+            match rng.range(0, 3) {
+                0 => o.push_str(&format!(
+                    "{{const sv={get};hook=n=>{{hook=null;{hook_set}}};t('h{r}{q}',()=>t{j}({x}));hook=null;t('i{r}{q}',()=>t{j}({x}));{und};t('j{r}{q}',()=>t{j}({x}))}}\n"
+                )),
+                1 => o.push_str(&format!(
+                    "{{const sv={get};{set};t('s{r}{q}',()=>t{j}({x}));{und};t('u{r}{q}',()=>t{j}({x}))}}\n"
+                )),
+                2 => o.push_str(&format!(
+                    "hook=n=>{{throw new Q('hk'+n)}};t('e{r}{q}',()=>t{j}({x}));hook=null;\n"
+                )),
+                _ => {
+                    let ex = pick(&mut rng, &EDGE_XS);
+                    o.push_str(&format!("t('d{r}{q}',()=>t{j}({ex}));\n"));
+                }
+            }
+        }
+    }
+
+    o.push_str("console.log(out.join('\\n'));\n");
+    o
+}
+
+fn run_call_graph_seed_batch(start: u64, end: u64) {
+    let modes = call_graph_modes();
+    for seed in start..end {
+        let script = generate_call_graph_program(seed);
+        assert_differential_modes(&format!("call_graph_seed_{seed}"), &script, &modes);
+    }
+}
+
+#[test]
+fn call_graph_seeds_0_to_2() {
+    run_call_graph_seed_batch(0, 2);
+}
+
+#[test]
+fn call_graph_seeds_2_to_4() {
+    run_call_graph_seed_batch(2, 4);
+}
+
+#[test]
+fn call_graph_seeds_4_to_6() {
+    run_call_graph_seed_batch(4, 6);
+}
+
+#[test]
+fn call_graph_seeds_6_to_8() {
+    run_call_graph_seed_batch(6, 8);
+}
