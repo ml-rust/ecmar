@@ -2666,6 +2666,68 @@ impl Vm {
         Ok(val)
     }
 
+    /// Records a writable own data property of realm 0's `globalThis` into
+    /// `proto_global_ic[proto_id][name_idx]` when written via `globalThis.<name> = val`
+    /// (`OpCode::SetPropIc` / `jit_set_prop`). Never clobbers a lexical (`let`/`const`) slot.
+    #[cfg(feature = "jit")]
+    pub(crate) fn record_global_this_set_ic(
+        &mut self,
+        proto_id: u32,
+        name_idx: u16,
+        obj_bits: u64,
+        name: &str,
+    ) {
+        if self.current_realm.index() != 0
+            || self.proxy_global_this().is_some()
+            || obj_bits != self.cur_realm.global_this.to_bits()
+        {
+            return;
+        }
+        let Some(info) = self.global_var_cell_info(name) else {
+            return;
+        };
+        let p_idx = proto_id as usize;
+        let n_idx = name_idx as usize;
+        let struct_epoch = self.heap.global_struct_epoch;
+        if self.proto_global_ic.len() <= p_idx {
+            self.proto_global_ic.resize_with(p_idx + 1, Vec::new);
+        }
+        let const_len = self
+            .protos
+            .get(p_idx)
+            .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+        let row = &mut self.proto_global_ic[p_idx];
+        if row.len() < const_len {
+            row.resize(const_len, crate::ic::GlobalIcSlot::EMPTY);
+            if let Some(target) = self.jit_direct_targets.get_mut(p_idx) {
+                target.global_ics_ptr = row.as_ptr();
+                target.global_ics_len = row.len();
+            }
+        }
+        if let Some(slot) = row.get_mut(n_idx)
+            && slot.lex_slot == u32::MAX
+        {
+            match info {
+                crate::vm::state::GlobalVarSlot::ArenaPtr(ptr, prop_slot, writable) => {
+                    slot.var_cell_ptr = ptr;
+                    slot.var_slot_idx = prop_slot;
+                    slot.var_dict_idx = u32::MAX;
+                    slot.var_writable = writable;
+                }
+                crate::vm::state::GlobalVarSlot::DictIdx(idx, writable) => {
+                    slot.var_cell_ptr = std::ptr::null_mut();
+                    slot.var_slot_idx = u32::MAX;
+                    slot.var_dict_idx = idx;
+                    slot.var_writable = writable;
+                }
+            }
+            slot.missing_typeof = 0;
+            slot.var_struct_epoch = struct_epoch;
+            slot.e0.epoch = 0;
+            slot.e1.epoch = 0;
+        }
+    }
+
     #[inline(never)]
     fn exec_set_global_fast(
         &mut self,
@@ -5134,6 +5196,8 @@ impl Vm {
                     let name = name_arc.as_deref().unwrap_or("");
                     let key = self.const_key(proto_id, name_idx);
                     self.set_prop_ic_keyed(receiver, name, Some(key), v, proto_id, ic_idx)?;
+                    #[cfg(feature = "jit")]
+                    self.record_global_this_set_ic(proto_id, name_idx, receiver.to_bits(), name);
                 }
             }
             OpCode::DefineOwnPropIc {

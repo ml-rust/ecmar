@@ -2462,6 +2462,18 @@ pub struct OptGraph {
     pub promoted_global_loops: Vec<PromotedGlobalLoop>,
 }
 
+/// Metadata for a promoted `globalThis.<prop> = v` write inside a [`PromotedGlobalLoop`].
+#[derive(Debug, Clone, Copy)]
+pub struct PromotedGlobalThisWrite {
+    /// Constant-pool name index of the written property (e.g. `"zz"`).
+    pub prop_name_idx: u16,
+    /// Constant-pool name index of the receiver `GetGlobal` (e.g. `"globalThis"`), when the
+    /// receiver is fetched inside the loop body; `None` when `obj_val` dominates the preheader.
+    pub recv_global_name_idx: Option<u16>,
+    /// SSA value of the receiver object (used when `recv_global_name_idx` is `None`).
+    pub obj_val: ValId,
+}
+
 /// A natural loop where one or more numeric global variables are promoted to unboxed
 /// `f64` Cranelift variables for the duration of the loop, guarded once in the preheader
 /// and written back on every exit/deopt/return.
@@ -2477,6 +2489,14 @@ pub struct PromotedGlobalLoop {
     pub preheader_frame: u32,
     /// Constant-pool name indices of promoted globals (read and written in the loop).
     pub name_idxs: Vec<u16>,
+    /// Promoted `globalThis.<prop> = v` writes inside this loop.
+    /// Promoted `name_idxs` listed here require `lex_slot == u32::MAX` (no lexical binding)
+    /// and a writable global data cell.
+    pub global_this_writes: Vec<PromotedGlobalThisWrite>,
+    /// Constant-pool name indices of `GetGlobal` reads inside the loop that are guarded in the
+    /// preheader to equal `ctx.global_this_bits` (so their loads inside the loop collapse to
+    /// `ctx.global_this_bits`).
+    pub global_this_get_name_idxs: Vec<u16>,
 }
 
 impl OptGraph {
@@ -3763,6 +3783,8 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
         let mut get_globals: HashSet<u16> = HashSet::new();
         let mut set_globals: HashSet<u16> = HashSet::new();
         let mut set_non_numeric: HashSet<u16> = HashSet::new();
+        let mut in_loop_get_globals: HashMap<ValId, u16> = HashMap::new();
+        let mut gt_write_candidates: Vec<(u16, ValId)> = Vec::new();
         let mut ok = true;
         let mut candidate_frame: Option<u32> = None;
         let mut header_frame: Option<u32> = None;
@@ -3777,13 +3799,21 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
                         | Op::Call { .. }
                         | Op::DirectNativeCall { .. }
                         | Op::GenericCall { .. }
-                        | Op::SetProp { .. }
+                        | Op::SetProp {
+                            define_own: true,
+                            ..
+                        }
+                        | Op::SetPropPoly {
+                            define_own: true,
+                            ..
+                        }
                 ) {
                     ok = false;
                     break;
                 }
                 // `GetGlobal`, `SetGlobal`, `GenericArith`, `GetIndex`, `GetProp`,
-                // `GetPropPoly`, `ObjectKeys`, etc. are conservatively marked `CALLS_JS`
+                // `GetPropPoly`, `ObjectKeys`, and eligible `SetProp*` (checked below as
+                // `globalThis.<prop> = v` writes) are conservatively marked `CALLS_JS`
                 // in `op_effects`; `lower.rs` flushes and reloads promoted globals around
                 // their slow paths so fast paths stay completely in registers.
                 if op_effects(&inst.op).intersects(Effects::CALLS_JS)
@@ -3798,6 +3828,15 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
                             | Op::GetProp { .. }
                             | Op::GetPropPoly { .. }
                             | Op::LoadField { .. }
+                            | Op::SetProp {
+                                define_own: false,
+                                ..
+                            }
+                            | Op::SetPropPoly {
+                                define_own: false,
+                                ..
+                            }
+                            | Op::SetPropMega { .. }
                     )
                 {
                     ok = false;
@@ -3828,8 +3867,35 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
                         ..
                     } => {
                         get_globals.insert(name_idx);
+                        in_loop_get_globals.insert(inst.id, name_idx);
                     }
                     Op::SetGlobal { name_idx, val, .. } => {
+                        set_globals.insert(name_idx);
+                        if !matches!(
+                            val_repr.get(&val).copied(),
+                            Some(Repr::I32 | Repr::U32 | Repr::F64)
+                        ) {
+                            set_non_numeric.insert(name_idx);
+                        }
+                    }
+                    Op::SetProp {
+                        obj,
+                        name_idx,
+                        val,
+                        define_own: false,
+                        ..
+                    }
+                    | Op::SetPropPoly {
+                        obj,
+                        name_idx,
+                        val,
+                        define_own: false,
+                        ..
+                    }
+                    | Op::SetPropMega {
+                        obj, name_idx, val, ..
+                    } => {
+                        gt_write_candidates.push((name_idx, obj));
                         set_globals.insert(name_idx);
                         if !matches!(
                             val_repr.get(&val).copied(),
@@ -3844,6 +3910,40 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
             if !ok {
                 break;
             }
+        }
+        if !ok {
+            continue;
+        }
+
+        // Resolve every `SetProp*` candidate as a `globalThis.<prop> = v` write.
+        // Reject the loop if any property write targets a non-`globalThis`-eligible receiver
+        // or overwrites one of the receiver globals.
+        let mut global_this_writes: Vec<PromotedGlobalThisWrite> = Vec::new();
+        let mut global_this_get_name_idxs: Vec<u16> = Vec::new();
+        for (prop_name_idx, obj_val) in gt_write_candidates {
+            let recv_global_name_idx = if let Some(&g_name) = in_loop_get_globals.get(&obj_val) {
+                if g_name == prop_name_idx || set_globals.contains(&g_name) {
+                    ok = false;
+                    break;
+                }
+                if !global_this_get_name_idxs.contains(&g_name) {
+                    global_this_get_name_idxs.push(g_name);
+                }
+                Some(g_name)
+            } else if let Some(&def_bb) = def_block.get(&obj_val)
+                && !lp.body_set.contains(&def_bb)
+                && dom.dominates(def_bb, preheader)
+            {
+                None
+            } else {
+                ok = false;
+                break;
+            };
+            global_this_writes.push(PromotedGlobalThisWrite {
+                prop_name_idx,
+                recv_global_name_idx,
+                obj_val,
+            });
         }
         if !ok {
             continue;
@@ -3864,6 +3964,16 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
         }
         name_idxs.sort_unstable();
         name_idxs.truncate(MAX_PROMOTED_PER_LOOP);
+        // Only keep `global_this_writes` metadata for actually promoted `name_idxs`.
+        // If any `SetProp*` candidate's `prop_name_idx` was dropped (e.g. non-numeric or
+        // truncated), drop the loop so we never leave an unguarded `SetProp*` inside a
+        // promoted loop.
+        if !global_this_writes
+            .iter()
+            .all(|w| name_idxs.contains(&w.prop_name_idx))
+        {
+            continue;
+        }
 
         let Some(base_frame_idx) = header_frame.or(candidate_frame) else {
             continue;
@@ -3918,6 +4028,8 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
             body: lp.body.clone(),
             preheader_frame,
             name_idxs,
+            global_this_writes,
+            global_this_get_name_idxs,
         });
     }
 
