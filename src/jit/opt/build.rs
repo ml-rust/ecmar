@@ -1403,19 +1403,19 @@ fn match_collection_method_sites(
         else {
             continue;
         };
-        let Some(CallTarget::NativeBuiltin { id }) =
-            proto.call_ics.get(call_ic_idx as usize).map(|ic| ic.target)
-        else {
-            continue;
-        };
-        let (method_name, expected_kind) = match (id, argc) {
-            (BuiltinId::MapGet, 1) => ("get", HeapKind::Map),
-            (BuiltinId::MapSet, 2) => ("set", HeapKind::Map),
-            (BuiltinId::MapHas, 1) => ("has", HeapKind::Map),
-            (BuiltinId::SetHas, 1) => ("has", HeapKind::Set),
-            (BuiltinId::SetAdd, 1) => ("add", HeapKind::Set),
-            _ => continue,
-        };
+        let (method_name, expected_kind, builtin_id) =
+            match proto.call_ics.get(call_ic_idx as usize).map(|ic| ic.target) {
+                Some(CallTarget::NativeBuiltin { id }) => match (id, argc) {
+                    (BuiltinId::MapGet, 1) => ("get", HeapKind::Map, id.index() as u8),
+                    (BuiltinId::MapSet, 2) => ("set", HeapKind::Map, id.index() as u8),
+                    (BuiltinId::MapHas, 1) => ("has", HeapKind::Map, id.index() as u8),
+                    (BuiltinId::SetHas, 1) => ("has", HeapKind::Set, id.index() as u8),
+                    (BuiltinId::SetAdd, 1) => ("add", HeapKind::Set, id.index() as u8),
+                    _ => continue,
+                },
+                _ if argc == 1 => ("get", HeapKind::WeakMap, super::WEAKMAP_GET_BUILTIN_ID),
+                _ => continue,
+            };
         let win_start = i.saturating_sub(8);
         let mut found: Option<(usize, u16)> = None;
         for j in (win_start..i).rev() {
@@ -1504,7 +1504,7 @@ fn match_collection_method_sites(
                 holder_idx,
                 proto_shape,
                 holder_slot,
-                builtin_id: id.index() as u8,
+                builtin_id,
             });
         }
     }
@@ -1809,8 +1809,120 @@ fn match_array_cb_sites<'a>(
     sites
 }
 
-fn match_scalar_ctx_for_cb(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> Option<(u16, u32)> {
-    if cb_sites.len() != 1 {
+/// Matched `MakeClosure { dst: r_cb, proto_id }` immediately invoked by
+/// `Call { dst, callee: r_cb, base, argc }` in the same basic block where `r_cb`
+/// does not escape or live past the call.
+#[derive(Debug, Clone, Copy)]
+struct ImmediateClosureCallSite {
+    cb_pc: u32,
+    cb_reg: u16,
+    cb_proto_id: u32,
+    call_pc: u32,
+    dst_reg: u16,
+    base: u16,
+    argc: u16,
+}
+
+fn match_immediate_closure_call_sites(
+    proto: &FunctionProto,
+    cb_sites: &[ArrayCbSite],
+) -> Vec<ImmediateClosureCallSite> {
+    let mut sites = Vec::new();
+    let code = &proto.code;
+    for (i, &op) in code.iter().enumerate() {
+        let OpCode::Call {
+            dst,
+            callee,
+            base,
+            argc,
+            ..
+        } = op
+        else {
+            continue;
+        };
+        if cb_sites.iter().any(|s| s.call_pc == i as u32) {
+            continue;
+        }
+        // Reject if closure is also passed as an argument to itself.
+        if (base..base.saturating_add(argc)).contains(&callee) {
+            continue;
+        }
+        let win_start = i.saturating_sub(8);
+        let mut found: Option<(usize, u32)> = None;
+        for j in (win_start..i).rev() {
+            if let OpCode::MakeClosure {
+                dst: cb_dst,
+                proto_id,
+            } = code[j]
+                && cb_dst == callee
+            {
+                found = Some((j, proto_id));
+                break;
+            }
+            if op_defs(code[j]) == Some(callee) {
+                break;
+            }
+        }
+        let Some((cb_pc, cb_proto_id)) = found else {
+            continue;
+        };
+        if cb_sites.iter().any(|s| s.cb_pc == cb_pc as u32) {
+            continue;
+        }
+        if !span_pure_for_cb_skip(code, cb_pc + 1, i, usize::MAX, cb_pc) {
+            continue;
+        }
+        let cb_used_between = ((cb_pc + 1)..i).any(|k| op_uses(code[k]).any(|r| r == callee));
+        if cb_used_between {
+            continue;
+        }
+        let mut cb_used_after = false;
+        if dst != callee {
+            for &kop in &code[(i + 1)..] {
+                if op_uses(kop).any(|r| r == callee) {
+                    cb_used_after = true;
+                    break;
+                }
+                if op_defs(kop) == Some(callee) {
+                    break;
+                }
+                if matches!(
+                    kop,
+                    OpCode::Jump { .. }
+                        | OpCode::JumpIfFalse { .. }
+                        | OpCode::JumpIfTrue { .. }
+                        | OpCode::JumpIfNullish { .. }
+                        | OpCode::LoopBack { .. }
+                        | OpCode::Return { .. }
+                        | OpCode::Throw { .. }
+                        | OpCode::ThrowTypeError { .. }
+                ) {
+                    break;
+                }
+            }
+        }
+        if cb_used_after {
+            continue;
+        }
+        sites.push(ImmediateClosureCallSite {
+            cb_pc: cb_pc as u32,
+            cb_reg: callee,
+            cb_proto_id,
+            call_pc: i as u32,
+            dst_reg: dst,
+            base,
+            argc,
+        });
+    }
+    sites
+}
+
+fn match_scalar_ctx_for_cb(
+    proto: &FunctionProto,
+    cb_sites: &[ArrayCbSite],
+    imm_closure_sites: &[ImmediateClosureCallSite],
+) -> Option<(u16, u32)> {
+    if cb_sites.len() + imm_closure_sites.len() != 1 {
         return None;
     }
     let mut push_count = 0usize;
@@ -1830,7 +1942,10 @@ fn match_scalar_ctx_for_cb(proto: &FunctionProto, cb_sites: &[ArrayCbSite]) -> O
                 pop_pc = Some(i);
             }
             OpCode::CopyContext => return None,
-            OpCode::MakeClosure { .. } if !cb_sites.iter().any(|s| s.cb_pc == i as u32) => {
+            OpCode::MakeClosure { .. }
+                if !cb_sites.iter().any(|s| s.cb_pc == i as u32)
+                    && !imm_closure_sites.iter().any(|s| s.cb_pc == i as u32) =>
+            {
                 return None;
             }
             OpCode::LoadCtx { depth, slot, .. }
@@ -2422,8 +2537,15 @@ pub fn build_graph_with_lookup<'a>(
     } else {
         Vec::new()
     };
-    let scalar_ctx_info = if !cb_sites.is_empty() {
-        match_scalar_ctx_for_cb(proto, &cb_sites)
+    let imm_closure_sites = if (proto.call_flags & CALL_FLAG_HAS_TRY_OR_WITH) == 0 {
+        let mut sites = match_immediate_closure_call_sites(proto, &cb_sites);
+        sites.retain(|s| !deopted_pcs.contains(&s.cb_pc) && !deopted_pcs.contains(&s.call_pc));
+        sites
+    } else {
+        Vec::new()
+    };
+    let scalar_ctx_info = if !cb_sites.is_empty() || !imm_closure_sites.is_empty() {
+        match_scalar_ctx_for_cb(proto, &cb_sites, &imm_closure_sites)
     } else {
         None
     };
@@ -2790,6 +2912,7 @@ pub fn build_graph_with_lookup<'a>(
         let mut bb = bb;
         let mut block_terminated = false;
         let mut val_defs_in_block: HashMap<ValId, usize> = HashMap::new();
+        let mut skipped_imm_closures: HashSet<u32> = HashSet::new();
 
         for pc in start..end {
             let op = code[pc as usize];
@@ -2801,6 +2924,101 @@ pub fn build_graph_with_lookup<'a>(
                 && (scalar_ctx_slots_count.is_some() || site.can_skip_closure)
             {
                 continue;
+            }
+            // Skip `MakeClosure` when it is immediately invoked in the same basic block
+            // and never escapes; any deopt in the inlined callee resumes at `site.cb_pc`.
+            if let Some(site) = imm_closure_sites
+                .iter()
+                .copied()
+                .find(|s| s.cb_pc == pc && s.call_pc < end)
+            {
+                skipped_imm_closures.insert(site.cb_pc);
+                continue;
+            }
+            if let Some(site) = imm_closure_sites.iter().copied().find(|s| s.call_pc == pc)
+                && skipped_imm_closures.remove(&site.cb_pc)
+            {
+                let mut inline_res: Option<(BlockId, ValId)> = None;
+                if let Some(callee_view) = lookup_callee(site.cb_proto_id) {
+                    let is_arrow = callee_view.proto.is_arrow;
+                    let uses_this = callee_view
+                        .proto
+                        .code
+                        .iter()
+                        .any(|o| matches!(o, OpCode::LoadThis { .. }));
+                    if is_arrow || !uses_this {
+                        let saved_blocks = graph.blocks.len();
+                        let saved_insts = graph.blocks[bb.idx()].insts.len();
+                        let saved_frames = graph.frames.len();
+                        let saved_next_val = graph.next_val;
+                        let saved_scalar_ctx = scalar_ctx_vals.clone();
+                        let caller_frame = push_frame(&mut graph, site.cb_pc, &cur_regs);
+                        let caller_fs = graph.frames[caller_frame as usize].clone();
+                        let this_v = if is_arrow {
+                            emit_inst(&mut graph, bb, pc, Op::This, Repr::Boxed, Facts::unknown())
+                        } else {
+                            emit_inst(
+                                &mut graph,
+                                bb,
+                                pc,
+                                Op::ConstUndef,
+                                Repr::Boxed,
+                                Facts::undef(),
+                            )
+                        };
+                        let args: Vec<ValId> = (0..site.argc)
+                            .map(|i| get_reg(&cur_regs, site.base + i))
+                            .collect();
+                        if let Some((ret_bb, ret_v)) = inline_straight_line_callee(
+                            &mut graph,
+                            bb,
+                            pc,
+                            site.cb_proto_id,
+                            callee_view.proto,
+                            None,
+                            this_v,
+                            &args,
+                            Some(caller_fs),
+                            scalar_ctx_vals.as_mut(),
+                            1,
+                            lookup_callee,
+                        ) {
+                            inline_res = Some((ret_bb, ret_v));
+                        } else {
+                            graph.blocks.truncate(saved_blocks);
+                            graph.blocks[bb.idx()].insts.truncate(saved_insts);
+                            graph.block_mut(bb).term = Terminator::Unreachable;
+                            graph.frames.truncate(saved_frames);
+                            graph.next_val = saved_next_val;
+                            scalar_ctx_vals = saved_scalar_ctx;
+                        }
+                    }
+                }
+                if let Some((ret_bb, ret_v)) = inline_res {
+                    if ret_bb != bb {
+                        bb = ret_bb;
+                        val_defs_in_block.clear();
+                        scalar_ctx_vals = None;
+                    }
+                    set_reg(&mut cur_regs, site.dst_reg, ret_v);
+                    continue;
+                }
+                // Inlining failed after skipping `MakeClosure`: materialize the closure now
+                // so the fallback `Call` sees a valid callee register.
+                let cb_frame = push_frame(&mut graph, site.cb_pc, &cur_regs);
+                let cb_val = emit_inst(
+                    &mut graph,
+                    bb,
+                    site.cb_pc,
+                    Op::BytecodeOp {
+                        pc: site.cb_pc,
+                        dst: Some(site.cb_reg),
+                        frame: cb_frame,
+                    },
+                    Repr::Boxed,
+                    Facts::unknown(),
+                );
+                set_reg(&mut cur_regs, site.cb_reg, cb_val);
             }
             // Skip `GetPropIc` for an array callback method when `emit_array_cb_loop`
             // guards the receiver directly (pre-loop deopts resume at `min(cb_pc, fn_pc)`).
@@ -3619,10 +3837,17 @@ pub fn build_graph_with_lookup<'a>(
                         }
                         if let Some(cs) = collection_sites.iter().copied().find(|s| s.call_pc == pc)
                         {
+                            // Resume at `cs.fn_pc` on deopt because `GetPropIc` at `fn_pc` was
+                            // skipped; resuming at `call_pc` would leave `callee` undefined.
+                            let deopt_frame = if cs.builtin_id == super::WEAKMAP_GET_BUILTIN_ID {
+                                push_frame(&mut graph, cs.fn_pc, &cur_regs)
+                            } else {
+                                frame
+                            };
                             // Re-verify at `call_pc` in case argument evaluation mutated
-                            // Map.prototype / Set.prototype; GVN removes this duplicate
-                            // whenever arguments are pure (e.g. dense array GetIndex).
-                            let _ = emit_inst(
+                            // Map.prototype / Set.prototype / WeakMap.prototype; GVN removes
+                            // this duplicate whenever arguments are pure (e.g. dense GetIndex).
+                            let check_id = emit_inst(
                                 &mut graph,
                                 bb,
                                 pc,
@@ -3633,11 +3858,16 @@ pub fn build_graph_with_lookup<'a>(
                                     proto_shape: cs.proto_shape,
                                     holder_slot: cs.holder_slot,
                                     builtin_id: cs.builtin_id,
-                                    frame,
+                                    frame: deopt_frame,
                                 },
                                 Repr::Boxed,
                                 Facts::unknown(),
                             );
+                            let arg1 = if cs.builtin_id == super::WEAKMAP_GET_BUILTIN_ID {
+                                Some(check_id)
+                            } else {
+                                args.get(1).copied()
+                            };
                             return emit_inst(
                                 &mut graph,
                                 bb,
@@ -3645,9 +3875,9 @@ pub fn build_graph_with_lookup<'a>(
                                 Op::CollectionCall {
                                     recv: this_v,
                                     arg0: args[0],
-                                    arg1: args.get(1).copied(),
+                                    arg1,
                                     builtin_id: cs.builtin_id,
-                                    frame,
+                                    frame: deopt_frame,
                                 },
                                 Repr::Boxed,
                                 Facts::unknown(),

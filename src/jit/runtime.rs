@@ -3029,6 +3029,51 @@ pub extern "C" fn jit_set_prop(
                 vm.record_jit_prop_miss(proto_id, ic_idx as u16, crate::vm::PropAccessKind::Set);
             }
             res?;
+            if vm.current_realm.index() == 0
+                && vm.proxy_global_this().is_none()
+                && obj_bits == vm.cur_realm.global_this.to_bits()
+                && let Some(info) = vm.global_var_cell_info(name)
+            {
+                let p_idx = proto_id as usize;
+                let n_idx = name_idx as usize;
+                let struct_epoch = vm.heap.global_struct_epoch;
+                if vm.proto_global_ic.len() <= p_idx {
+                    vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
+                }
+                let const_len = vm
+                    .protos
+                    .get(p_idx)
+                    .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
+                if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
+                    if row.len() < const_len {
+                        row.resize(const_len, GlobalIcSlot::EMPTY);
+                    }
+                    // Never clobber a lexical (`let`/`const`) binding slot; `globalThis.x`
+                    // targets the global object property, not the lexical environment.
+                    if let Some(slot) = row.get_mut(n_idx)
+                        && slot.lex_slot == u32::MAX
+                    {
+                        match info {
+                            crate::vm::GlobalVarSlot::ArenaPtr(ptr, prop_slot, writable) => {
+                                slot.var_cell_ptr = ptr;
+                                slot.var_slot_idx = prop_slot;
+                                slot.var_dict_idx = u32::MAX;
+                                slot.var_writable = writable;
+                            }
+                            crate::vm::GlobalVarSlot::DictIdx(idx, writable) => {
+                                slot.var_cell_ptr = std::ptr::null_mut();
+                                slot.var_slot_idx = u32::MAX;
+                                slot.var_dict_idx = idx;
+                                slot.var_writable = writable;
+                            }
+                        }
+                        slot.missing_typeof = 0;
+                        slot.var_struct_epoch = struct_epoch;
+                        slot.e0.epoch = 0;
+                        slot.e1.epoch = 0;
+                    }
+                }
+            }
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
             {

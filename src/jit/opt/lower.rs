@@ -66,6 +66,7 @@ const OBJECT_HANDLE_PREFIX: i64 = 0xfffd_0001_u32 as i64;
 const ARRAY_HANDLE_PREFIX: i64 = 0xfffd_0002_u32 as i64;
 const MAP_HANDLE_PREFIX: i64 = 0xfffd_0006_u32 as i64;
 const SET_HANDLE_PREFIX: i64 = 0xfffd_0007_u32 as i64;
+const WEAKMAP_HANDLE_PREFIX: i64 = 0xfffd_000e_u32 as i64;
 const TYPED_ARRAY_HANDLE_PREFIX: i64 =
     0xfffd_0000_u32 as i64 | (crate::value::HeapKind::TypedArray as u8 as i64);
 const STRING_HANDLE_PREFIX: i64 = 0xfffd_0000_u32 as i64;
@@ -5621,6 +5622,196 @@ impl<'a> LowerState<'a> {
         }
     }
 
+    /// Fast path for `globalThis.<name> = val` via `ctx.global_ics_ptr`.
+    /// Branches to `done_blk` after storing `val_bits` directly when `ob == global_this`,
+    /// `realm_index == 0`, `name_idx` is a non-lexical writable data property on the global
+    /// object, and `global_struct_epoch` matches. Otherwise jumps to `not_global_blk`.
+    fn emit_try_global_this_set_fast(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        ob: Value,
+        name_idx: u16,
+        val_bits: Value,
+        done_blk: Block,
+        not_global_blk: Block,
+    ) {
+        let check_ics_blk = builder.create_block();
+        let check_slot_blk = builder.create_block();
+        let check_var_blk = builder.create_block();
+        let var_arena_blk = builder.create_block();
+        let var_dict_blk = builder.create_block();
+        let var_dict_addr_blk = builder.create_block();
+        let var_store_blk = builder.create_block();
+        let var_ptr_param = builder.append_block_param(var_store_blk, self.ptr_ty);
+
+        let global_this = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_this_bits) as i32,
+        );
+        let is_global = builder.ins().icmp(IntCC::Equal, ob, global_this);
+        let realm_idx = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, realm_index) as i32,
+        );
+        let is_realm0 = builder.ins().icmp_imm_s(IntCC::Equal, realm_idx, 0);
+        let g_ok = builder.ins().band(is_global, is_realm0);
+        builder
+            .ins()
+            .brif(g_ok, check_ics_blk, &[], not_global_blk, &[]);
+
+        builder.switch_to_block(check_ics_blk);
+        let ics_len = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_ics_len) as i32,
+        );
+        let idx_c = builder.ins().iconst(self.ptr_ty, i64::from(name_idx));
+        let in_b = builder.ins().icmp(IntCC::UnsignedLessThan, idx_c, ics_len);
+        let ics_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_ics_ptr) as i32,
+        );
+        let ics_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, ics_ptr, 0);
+        let both = builder.ins().band(in_b, ics_ok);
+        builder
+            .ins()
+            .brif(both, check_slot_blk, &[], not_global_blk, &[]);
+
+        builder.switch_to_block(check_slot_blk);
+        let byte_off = builder.ins().iconst(
+            self.ptr_ty,
+            (usize::from(name_idx) * std::mem::size_of::<GlobalIcSlot>()) as i64,
+        );
+        let slot_ptr = builder.ins().iadd(ics_ptr, byte_off);
+        // Must NOT be a lexical binding (`let`/`const`): `globalThis.x` accesses the global object.
+        let lex_slot = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            slot_ptr,
+            offset_of!(GlobalIcSlot, lex_slot) as i32,
+        );
+        let not_lex = builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, lex_slot, i64::from(u32::MAX as i32));
+        let var_writable = builder.ins().load(
+            types::I8,
+            MemFlagsData::trusted(),
+            slot_ptr,
+            offset_of!(GlobalIcSlot, var_writable) as i32,
+        );
+        let var_writable_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_writable, 0);
+        let ok0 = builder.ins().band(not_lex, var_writable_ok);
+        builder
+            .ins()
+            .brif(ok0, check_var_blk, &[], not_global_blk, &[]);
+
+        builder.switch_to_block(check_var_blk);
+        let struct_epoch_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_struct_epoch_ptr) as i32,
+        );
+        let cur_struct_epoch =
+            builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), struct_epoch_ptr, 0);
+        let var_struct_epoch = builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            slot_ptr,
+            offset_of!(GlobalIcSlot, var_struct_epoch) as i32,
+        );
+        let se_nz = builder
+            .ins()
+            .icmp_imm_s(IntCC::NotEqual, cur_struct_epoch, 0);
+        let se_eq = builder
+            .ins()
+            .icmp(IntCC::Equal, var_struct_epoch, cur_struct_epoch);
+        let se_ok = builder.ins().band(se_nz, se_eq);
+        builder
+            .ins()
+            .brif(se_ok, var_arena_blk, &[], not_global_blk, &[]);
+
+        builder.switch_to_block(var_arena_blk);
+        let var_cell_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            slot_ptr,
+            offset_of!(GlobalIcSlot, var_cell_ptr) as i32,
+        );
+        let var_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_cell_ptr, 0);
+        builder.ins().brif(
+            var_ptr_ok,
+            var_store_blk,
+            &[BlockArg::Value(var_cell_ptr)],
+            var_dict_blk,
+            &[],
+        );
+
+        builder.switch_to_block(var_dict_blk);
+        let var_dict_idx = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            slot_ptr,
+            offset_of!(GlobalIcSlot, var_dict_idx) as i32,
+        );
+        let dict_idx_ok =
+            builder
+                .ins()
+                .icmp_imm_s(IntCC::NotEqual, var_dict_idx, i64::from(u32::MAX as i32));
+        let dict_ptr = builder.ins().load(
+            self.ptr_ty,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_dict_entries_ptr) as i32,
+        );
+        let dict_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, dict_ptr, 0);
+        let dict_len = builder.ins().load(
+            types::I32,
+            MemFlagsData::trusted(),
+            self.ctx_ptr,
+            offset_of!(JitContext, global_dict_entries_len) as i32,
+        );
+        let dict_ib = builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, var_dict_idx, dict_len);
+        let dict_ok = builder.ins().band(dict_idx_ok, dict_ptr_ok);
+        let dict_ok = builder.ins().band(dict_ok, dict_ib);
+        builder
+            .ins()
+            .brif(dict_ok, var_dict_addr_blk, &[], not_global_blk, &[]);
+
+        builder.switch_to_block(var_dict_addr_blk);
+        let dict_idx_ext = self.idx_to_ptr(builder, var_dict_idx);
+        let stride = builder.ins().iconst(
+            self.ptr_ty,
+            crate::heap::DictProperties::ENTRY_STRIDE as i64,
+        );
+        let entry_off = builder.ins().imul(dict_idx_ext, stride);
+        let entry_ptr = builder.ins().iadd(dict_ptr, entry_off);
+        let dict_val_ptr = builder.ins().iadd_imm_s(
+            entry_ptr,
+            crate::heap::DictProperties::ENTRY_VALUE_OFFSET as i64,
+        );
+        builder
+            .ins()
+            .jump(var_store_blk, &[BlockArg::Value(dict_val_ptr)]);
+
+        builder.switch_to_block(var_store_blk);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), val_bits, var_ptr_param, 0);
+        builder.ins().jump(done_blk, &[]);
+    }
+
     /// Writes back all promoted globals active at `self.cur_bb` to their global slot cells.
     fn flush_promoted_globals(&self, builder: &mut FunctionBuilder<'_>) {
         for pg in &self.active_promoted_globals {
@@ -10859,6 +11050,8 @@ impl<'a> LowerState<'a> {
                 let rb = self.box_to_i64(builder, rv, rr);
                 let want_prefix = if *expected_kind == crate::value::HeapKind::Map as u8 {
                     MAP_HANDLE_PREFIX
+                } else if *expected_kind == crate::value::HeapKind::WeakMap as u8 {
+                    WEAKMAP_HANDLE_PREFIX
                 } else {
                     SET_HANDLE_PREFIX
                 };
@@ -10883,10 +11076,29 @@ impl<'a> LowerState<'a> {
                 let flags_mem = MemFlagsData::trusted();
                 let hdr = self.emit_arena_hdr(builder, cell_off);
                 let r_shape = builder.ins().load(types::I32, flags_mem, hdr, 0);
-                let no_own = builder.ins().icmp_imm_s(IntCC::Equal, r_shape, 0);
+                let no_own = if *expected_kind == crate::value::HeapKind::WeakMap as u8 {
+                    // Own properties on `WeakMap` live in `vm.array_props`, not `hdr + 0`.
+                    let props_len_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        flags_mem,
+                        self.ctx_ptr,
+                        offset_of!(JitContext, array_props_len_ptr) as i32,
+                    );
+                    let props_len = builder.ins().load(types::I64, flags_mem, props_len_ptr, 0);
+                    builder.ins().icmp_imm_s(IntCC::Equal, props_len, 0)
+                } else {
+                    builder.ins().icmp_imm_s(IntCC::Equal, r_shape, 0)
+                };
                 let r_proto = builder.ins().load(types::I32, flags_mem, hdr, 8);
                 let h_off = builder.ins().iconst(types::I32, i64::from(*holder_idx));
-                let proto_eq = builder.ins().icmp(IntCC::Equal, r_proto, h_off);
+                let proto_eq = if *expected_kind == crate::value::HeapKind::WeakMap as u8 {
+                    // `wm_ctor` leaves `r_proto == 0` for default `WeakMap.prototype`.
+                    let is_default = builder.ins().icmp_imm_s(IntCC::Equal, r_proto, 0);
+                    let is_holder = builder.ins().icmp(IntCC::Equal, r_proto, h_off);
+                    builder.ins().bor(is_default, is_holder)
+                } else {
+                    builder.ins().icmp(IntCC::Equal, r_proto, h_off)
+                };
 
                 let h_hdr = self.emit_arena_hdr(builder, h_off);
                 let h_flags = builder.ins().load(types::I8, flags_mem, h_hdr, 7);
@@ -10925,19 +11137,29 @@ impl<'a> LowerState<'a> {
                 let loaded = builder
                     .ins()
                     .load(types::I64, flags_mem, slot_hdr, slot_off);
-                let off =
-                    (offset_of!(JitContext, builtin_fn_bits) + usize::from(*builtin_id) * 8) as i32;
-                let expected = builder.ins().load(types::I64, flags_mem, self.ctx_ptr, off);
-                let expected_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected, 0);
-                let method_eq = builder.ins().icmp(IntCC::Equal, loaded, expected);
-                let ok_final = builder.ins().band(expected_nz, method_eq);
-                builder.ins().brif(ok_final, done_blk, &[], fail_blk, &[]);
+                if *builtin_id == super::WEAKMAP_GET_BUILTIN_ID {
+                    // Callee identity is verified live in `jit_weakmap_get_direct` so this
+                    // stays multi-realm safe without extending `JitContext`.
+                    builder.ins().jump(done_blk, &[]);
+                } else {
+                    let off = (offset_of!(JitContext, builtin_fn_bits)
+                        + usize::from(*builtin_id) * 8) as i32;
+                    let expected = builder.ins().load(types::I64, flags_mem, self.ctx_ptr, off);
+                    let expected_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected, 0);
+                    let method_eq = builder.ins().icmp(IntCC::Equal, loaded, expected);
+                    let ok_final = builder.ins().band(expected_nz, method_eq);
+                    builder.ins().brif(ok_final, done_blk, &[], fail_blk, &[]);
+                }
 
                 builder.switch_to_block(fail_blk);
                 self.fill_cold_deopt_block_kind(builder, fail_blk, *frame, DeoptKind::Other);
 
                 builder.switch_to_block(done_blk);
-                self.set_val(id, rb, Repr::Boxed);
+                if *builtin_id == super::WEAKMAP_GET_BUILTIN_ID {
+                    self.set_val(id, loaded, Repr::Boxed);
+                } else {
+                    self.set_val(id, rb, Repr::Boxed);
+                }
             }
             Op::CollectionCall {
                 recv,
@@ -10993,6 +11215,34 @@ impl<'a> LowerState<'a> {
                         &[self.ctx_ptr, rb, a0b],
                     );
                     builder.inst_results(call)[0]
+                } else if b_id == super::WEAKMAP_GET_BUILTIN_ID {
+                    let Some(callee_id) = arg1 else {
+                        return false;
+                    };
+                    let Some((cv, cr)) = self.get_val(*callee_id) else {
+                        return false;
+                    };
+                    let cb = self.box_to_i64(builder, cv, cr);
+                    let fn_ptr = builder.ins().load(
+                        self.ptr_ty,
+                        flags_mem,
+                        self.helpers_ptr,
+                        offset_of!(JitHelpers, weakmap_get) as i32,
+                    );
+                    let call = builder.ins().call_indirect(
+                        self.ctx_val_3_sig,
+                        fn_ptr,
+                        &[self.ctx_ptr, cb, rb, a0b],
+                    );
+                    let res = builder.inst_results(call)[0];
+                    let ok_blk = builder.create_block();
+                    let fail_blk = builder.create_block();
+                    builder.set_cold_block(fail_blk);
+                    let fast_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, res, TAG_EMPTY);
+                    builder.ins().brif(fast_ok, ok_blk, &[], fail_blk, &[]);
+                    self.fill_cold_deopt_block_kind(builder, fail_blk, *frame, DeoptKind::Other);
+                    builder.switch_to_block(ok_blk);
+                    res
                 } else if b_id == BuiltinId::MapSet.index() as u8 {
                     let Some(a1_id) = arg1 else {
                         return false;
@@ -15079,6 +15329,14 @@ impl<'a> LowerState<'a> {
                 let ob = self.box_to_i64(builder, ov, or);
                 let vb = self.box_to_i64(builder, vv, vr);
                 let done_blk = builder.create_block();
+                if !*define_own {
+                    let slow_blk = builder.create_block();
+                    builder.set_cold_block(slow_blk);
+                    self.emit_try_global_this_set_fast(
+                        builder, ob, *name_idx, vb, done_blk, slow_blk,
+                    );
+                    builder.switch_to_block(slow_blk);
+                }
                 self.flush_fuel(builder);
                 let helper_off = if *define_own {
                     offset_of!(JitHelpers, define_own_prop)
@@ -15122,6 +15380,17 @@ impl<'a> LowerState<'a> {
                 let done_blk = builder.create_block();
                 let miss_blk = builder.create_block();
                 builder.set_cold_block(miss_blk);
+
+                let non_global_blk = builder.create_block();
+                self.emit_try_global_this_set_fast(
+                    builder,
+                    ob,
+                    *name_idx,
+                    vb,
+                    done_blk,
+                    non_global_blk,
+                );
+                builder.switch_to_block(non_global_blk);
 
                 let (cell_off, hdr) = if let Some(&cached) = self.known_obj_hdr.get(obj) {
                     cached
@@ -15479,6 +15748,19 @@ impl<'a> LowerState<'a> {
                 let done_blk = builder.create_block();
                 let miss_blk = builder.create_block();
                 builder.set_cold_block(miss_blk);
+
+                if !*define_own {
+                    let non_global_blk = builder.create_block();
+                    self.emit_try_global_this_set_fast(
+                        builder,
+                        ob,
+                        *name_idx,
+                        vb,
+                        done_blk,
+                        non_global_blk,
+                    );
+                    builder.switch_to_block(non_global_blk);
+                }
 
                 let (cell_off, hdr) = if let Some(&cached) = self.known_obj_hdr.get(obj) {
                     cached

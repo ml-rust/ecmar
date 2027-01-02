@@ -1452,18 +1452,19 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
-    /// Direct `Map`/`Set` method call after [`Op::CheckCollectionProtoMethod`].
+    /// Direct `Map`/`Set`/`WeakMap` method call after [`Op::CheckCollectionProtoMethod`].
     ///
-    /// For `MapGet`, `MapHas`, and `SetHas`, this lowers to a pure leaf C call with no
-    /// frame flush, fuel sync, or error check.
+    /// For `MapGet`, `MapHas`, `SetHas`, and [`WEAKMAP_GET_BUILTIN_ID`], this lowers to a
+    /// pure leaf C call with no frame flush, fuel sync, or error check.
     CollectionCall {
-        /// Receiver `Map` or `Set` value.
+        /// Receiver `Map`, `Set`, or `WeakMap` value.
         recv: ValId,
         /// First argument (key/value).
         arg0: ValId,
-        /// Optional second argument (value for `Map.prototype.set`).
+        /// Optional second argument (value for `Map.prototype.set`, or guarded callee for
+        /// [`WEAKMAP_GET_BUILTIN_ID`]).
         arg1: Option<ValId>,
-        /// [`crate::ic::BuiltinId`] index.
+        /// [`crate::ic::BuiltinId`] index, or [`WEAKMAP_GET_BUILTIN_ID`].
         builtin_id: u8,
         /// Deopt frame state index.
         frame: u32,
@@ -1642,6 +1643,9 @@ pub fn op_effects(op: &Op) -> Effects {
         {
             Effects::NONE
         }
+        Op::CollectionCall { builtin_id, .. } if *builtin_id == WEAKMAP_GET_BUILTIN_ID => {
+            Effects::NONE
+        }
         Op::CollectionCall { .. } => Effects::ELEMENTS | Effects::MAY_GC,
         Op::Typeof { .. } => Effects::NONE,
         Op::PushTry { .. } | Op::PopTry => Effects::ALL,
@@ -1719,6 +1723,9 @@ pub fn op_reads_effects(op: &Op) -> Effects {
             || *builtin_id == crate::ic::BuiltinId::MapHas.index() as u8
             || *builtin_id == crate::ic::BuiltinId::SetHas.index() as u8 =>
         {
+            Effects::ELEMENTS | Effects::CALLS_JS
+        }
+        Op::CollectionCall { builtin_id, .. } if *builtin_id == WEAKMAP_GET_BUILTIN_ID => {
             Effects::ELEMENTS | Effects::CALLS_JS
         }
         Op::GetPropPoly {
@@ -3699,8 +3706,13 @@ fn hoist_outer_object_keys(graph: &mut OptGraph, dom: &DomTree, loops: &LoopInfo
     }
 }
 
+/// Sentinel `builtin_id` used by [`Op::CheckCollectionProtoMethod`] and
+/// [`Op::CollectionCall`] for `WeakMap.prototype.get(key)`.
+pub(super) const WEAKMAP_GET_BUILTIN_ID: u8 = u8::MAX;
+
 /// Identifies natural loops (outermost-first) where numeric globals are read and written
-/// with no JS calls or opaque bytecode ops, eligible for loop-carried `f64` promotion.
+/// (or written only with known numeric values) with no JS calls or opaque bytecode ops,
+/// eligible for loop-carried `f64` promotion.
 fn find_promoted_global_loops(graph: &mut OptGraph) {
     const MAX_PROMOTED_PER_LOOP: usize = 4;
 
@@ -3711,12 +3723,15 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
     }
 
     let mut def_block: HashMap<ValId, BlockId> = HashMap::new();
+    let mut val_repr: HashMap<ValId, Repr> = HashMap::new();
     for b in &graph.blocks {
         for phi in &b.phis {
             def_block.insert(phi.id, b.id);
+            val_repr.insert(phi.id, phi.repr);
         }
         for inst in &b.insts {
             def_block.insert(inst.id, b.id);
+            val_repr.insert(inst.id, inst.repr);
         }
     }
 
@@ -3744,6 +3759,7 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
 
         let mut get_globals: HashSet<u16> = HashSet::new();
         let mut set_globals: HashSet<u16> = HashSet::new();
+        let mut set_non_numeric: HashSet<u16> = HashSet::new();
         let mut ok = true;
         let mut candidate_frame: Option<u32> = None;
         let mut header_frame: Option<u32> = None;
@@ -3810,8 +3826,14 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
                     } => {
                         get_globals.insert(name_idx);
                     }
-                    Op::SetGlobal { name_idx, .. } => {
+                    Op::SetGlobal { name_idx, val, .. } => {
                         set_globals.insert(name_idx);
+                        if !matches!(
+                            val_repr.get(&val).copied(),
+                            Some(Repr::I32 | Repr::U32 | Repr::F64)
+                        ) {
+                            set_non_numeric.insert(name_idx);
+                        }
                     }
                     _ => {}
                 }
@@ -3824,10 +3846,10 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
             continue;
         }
 
-        let mut name_idxs: Vec<u16> = get_globals
+        let mut name_idxs: Vec<u16> = set_globals
             .into_iter()
             .filter(|g| {
-                set_globals.contains(g)
+                (get_globals.contains(g) || !set_non_numeric.contains(g))
                     && !lp
                         .body
                         .iter()
