@@ -1989,7 +1989,7 @@ fn lower_to_cranelift_inner(
         pure_for_in_by_bb: HashMap::new(),
         pure_for_in_dead_keys: crate::fxhash::FxHashSet::default(),
         active_promoted_globals: Vec::new(),
-        active_promoted_global_this_gets: Vec::new(),
+        active_sunk_store_fields: Vec::new(),
         already_lowered_bbs: HashSet::new(),
         extra_exit_params: HashMap::new(),
         cur_bb: graph.entry,
@@ -2118,6 +2118,11 @@ fn lower_to_cranelift_inner(
                     state.emit_promoted_global_preheader_guard(builder, pg_lp);
                 }
             }
+            for sf_lp in &graph.sunk_store_field_loops {
+                if sf_lp.preheader == bb_id && target == sf_lp.header {
+                    state.emit_sunk_store_field_preheader_init(builder, sf_lp);
+                }
+            }
         }
 
         // Emit preheader guards for any pure `for..in` loops entering from `bb_id`.
@@ -2174,7 +2179,16 @@ struct ActivePromotedGlobal {
     slot_ptr_var: Variable,
     val_var: Variable,
     body_set: HashSet<BlockId>,
-    is_global_this_write: bool,
+}
+
+struct ActiveSunkStoreField {
+    store_id: ValId,
+    slot: u32,
+    repr: Repr,
+    obj_var: Variable,
+    val_var: Variable,
+    written_var: Variable,
+    body_set: HashSet<BlockId>,
 }
 
 struct LowerState<'a> {
@@ -2245,7 +2259,7 @@ struct LowerState<'a> {
     pure_for_in_by_bb: HashMap<BlockId, (ValId, ValId, ValId, Option<Variable>, Value)>,
     pure_for_in_dead_keys: crate::fxhash::FxHashSet<ValId>,
     active_promoted_globals: Vec<ActivePromotedGlobal>,
-    active_promoted_global_this_gets: Vec<(u16, HashSet<BlockId>)>,
+    active_sunk_store_fields: Vec<ActiveSunkStoreField>,
     already_lowered_bbs: HashSet<BlockId>,
     extra_exit_params: HashMap<BlockId, Vec<(ValId, Repr)>>,
     cur_bb: BlockId,
@@ -5818,7 +5832,97 @@ impl<'a> LowerState<'a> {
         builder.ins().jump(done_blk, &[]);
     }
 
-    /// Writes back all promoted globals active at `self.cur_bb` to their global slot cells.
+    /// Initializes Cranelift variables in the preheader for a sunk `Op::StoreField` loop.
+    fn emit_sunk_store_field_preheader_init(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        sf: &super::SunkStoreFieldLoop,
+    ) {
+        let Some((ov, or)) = self.get_val(sf.obj) else {
+            return;
+        };
+        let ob = self.box_to_i64(builder, ov, or);
+        let obj_var = builder.declare_var(types::I64);
+        let cl_ty = match sf.repr {
+            Repr::I32 | Repr::U32 => types::I32,
+            Repr::F64 => types::F64,
+            Repr::Bool => types::I8,
+            Repr::Boxed => types::I64,
+        };
+        let val_var = builder.declare_var(cl_ty);
+        let init_val = match cl_ty {
+            types::I32 => builder.ins().iconst(types::I32, 0),
+            types::F64 => builder.ins().f64const(0.0),
+            types::I8 => builder.ins().iconst(types::I8, 0),
+            _ => builder.ins().iconst(types::I64, TAG_UNDEFINED),
+        };
+        let written_var = builder.declare_var(types::I8);
+        let zero = builder.ins().iconst(types::I8, 0);
+        builder.def_var(obj_var, ob);
+        builder.def_var(val_var, init_val);
+        builder.def_var(written_var, zero);
+        self.active_sunk_store_fields.push(ActiveSunkStoreField {
+            store_id: sf.store_id,
+            slot: sf.slot,
+            repr: sf.repr,
+            obj_var,
+            val_var,
+            written_var,
+            body_set: sf.body.iter().copied().collect(),
+        });
+    }
+
+    /// Emits a conditional store (`if written != 0`) for a single sunk `Op::StoreField`.
+    fn emit_sunk_store_field_flush(
+        &self,
+        builder: &mut FunctionBuilder<'_>,
+        sf: &ActiveSunkStoreField,
+    ) {
+        let written = builder.use_var(sf.written_var);
+        let is_written = builder.ins().icmp_imm_s(IntCC::NotEqual, written, 0);
+        let store_blk = builder.create_block();
+        let after_blk = builder.create_block();
+        builder
+            .ins()
+            .brif(is_written, store_blk, &[], after_blk, &[]);
+        builder.switch_to_block(store_blk);
+        let obj_bits = builder.use_var(sf.obj_var);
+        let raw_val = builder.use_var(sf.val_var);
+        let boxed = self.box_to_i64(builder, raw_val, sf.repr);
+        let cell_off = builder.ins().ireduce(types::I32, obj_bits);
+        let hdr = self.emit_arena_hdr(builder, cell_off);
+        if (sf.slot as usize) < INLINE_PROP_SLOTS {
+            builder.ins().store(
+                MemFlagsData::trusted(),
+                boxed,
+                hdr,
+                (16 + sf.slot * 8) as i32,
+            );
+            if matches!(sf.repr, Repr::Boxed) {
+                self.emit_arena_write_barrier(builder, cell_off, hdr, boxed);
+            }
+        } else {
+            let ov_done = builder.create_block();
+            let ov_miss = builder.create_block();
+            builder.set_cold_block(ov_miss);
+            let (slot_cell, slot_hdr, slot_off) =
+                self.emit_arena_slot_addr_checked(builder, cell_off, hdr, sf.slot, ov_miss);
+            builder
+                .ins()
+                .store(MemFlagsData::trusted(), boxed, slot_hdr, slot_off);
+            if matches!(sf.repr, Repr::Boxed) {
+                self.emit_arena_write_barrier(builder, slot_cell, slot_hdr, boxed);
+            }
+            builder.ins().jump(ov_done, &[]);
+            builder.switch_to_block(ov_miss);
+            builder.ins().jump(ov_done, &[]);
+            builder.switch_to_block(ov_done);
+        }
+        builder.ins().jump(after_blk, &[]);
+        builder.switch_to_block(after_blk);
+    }
+
+    /// Writes back all promoted globals and sunk store fields active at `self.cur_bb`.
     fn flush_promoted_globals(&self, builder: &mut FunctionBuilder<'_>) {
         for pg in &self.active_promoted_globals {
             if pg.body_set.contains(&self.cur_bb) {
@@ -5830,9 +5934,14 @@ impl<'a> LowerState<'a> {
                     .store(MemFlagsData::trusted(), boxed, slot_ptr, 0);
             }
         }
+        for sf in &self.active_sunk_store_fields {
+            if sf.body_set.contains(&self.cur_bb) {
+                self.emit_sunk_store_field_flush(builder, sf);
+            }
+        }
     }
 
-    /// Writes back any promoted globals whose loop is exited by the edge `src_bb -> dst_bb`.
+    /// Writes back any promoted globals or sunk store fields whose loop is exited by `src_bb -> dst_bb`.
     fn flush_promoted_globals_on_edge(
         &self,
         builder: &mut FunctionBuilder<'_>,
@@ -5847,6 +5956,11 @@ impl<'a> LowerState<'a> {
                 builder
                     .ins()
                     .store(MemFlagsData::trusted(), boxed, slot_ptr, 0);
+            }
+        }
+        for sf in &self.active_sunk_store_fields {
+            if sf.body_set.contains(&src_bb) && !sf.body_set.contains(&dst_bb) {
+                self.emit_sunk_store_field_flush(builder, sf);
             }
         }
     }
@@ -5899,50 +6013,6 @@ impl<'a> LowerState<'a> {
             .any(|pg| pg.body_set.contains(&src_bb) && !pg.body_set.contains(&dst_bb))
     }
 
-    /// Fast path for a promoted `globalThis.<prop> = v` write inside a promoted-global loop.
-    /// Returns `None` when `name_idx` is not promoted as a `globalThis` write at `self.cur_bb`.
-    fn try_emit_promoted_global_this_set(
-        &mut self,
-        builder: &mut FunctionBuilder<'_>,
-        id: ValId,
-        name_idx: u16,
-        val: ValId,
-        frame: u32,
-    ) -> Option<bool> {
-        let val_var = self
-            .active_promoted_globals
-            .iter()
-            .find(|pg| {
-                pg.name_idx == name_idx
-                    && pg.is_global_this_write
-                    && pg.body_set.contains(&self.cur_bb)
-            })
-            .map(|pg| pg.val_var)?;
-        let Some((vv, vr)) = self.get_val(val) else {
-            return Some(false);
-        };
-        if matches!(vr, Repr::F64 | Repr::I32 | Repr::U32 | Repr::Bool) {
-            let fval = self.unbox_to_f64(builder, vv, vr);
-            builder.def_var(val_var, fval);
-        } else {
-            let is_i = self.is_int(builder, vv);
-            let is_f = self.is_f64(builder, vv);
-            let is_num = builder.ins().bor(is_i, is_f);
-            let num_blk = builder.create_block();
-            let slow_blk = builder.create_block();
-            builder.ins().brif(is_num, num_blk, &[], slow_blk, &[]);
-            self.fill_cold_deopt_block_kind(builder, slow_blk, frame, DeoptKind::Other);
-            builder.switch_to_block(num_blk);
-            let vi = builder.ins().ireduce(types::I32, vv);
-            let vf_i = builder.ins().fcvt_from_sint(types::F64, vi);
-            let vf_f = builder.ins().bitcast(types::F64, MemFlagsData::new(), vv);
-            let fval = builder.ins().select(is_i, vf_i, vf_f);
-            builder.def_var(val_var, fval);
-        }
-        self.set_val(id, vv, vr);
-        Some(true)
-    }
-
     /// Emits preheader guards for every global in `lp.name_idxs`, resolving each global's
     /// writable data slot address and initial unboxed `f64` value into Cranelift variables.
     fn emit_promoted_global_preheader_guard(
@@ -5950,206 +6020,10 @@ impl<'a> LowerState<'a> {
         builder: &mut FunctionBuilder<'_>,
         lp: &super::PromotedGlobalLoop,
     ) {
-        // Pre-resolve any dominating receiver values before emitting IR.
-        let mut dom_recvs: Vec<(ValId, Value, Repr)> = Vec::new();
-        for w in &lp.global_this_writes {
-            if w.recv_global_name_idx.is_none()
-                && !dom_recvs.iter().any(|(v, _, _)| *v == w.obj_val)
-            {
-                let Some((ov, or)) = self.get_val(w.obj_val) else {
-                    return;
-                };
-                dom_recvs.push((w.obj_val, ov, or));
-            }
-        }
-
         let fail_blk = builder.create_block();
-        let mut resolved: Vec<(u16, Value, Value, bool)> = Vec::with_capacity(lp.name_idxs.len());
-
-        // Guard `globalThis` receivers for any promoted `globalThis.<prop> = v` writes.
-        if !lp.global_this_writes.is_empty() {
-            let global_this = builder.ins().load(
-                types::I64,
-                MemFlagsData::trusted(),
-                self.ctx_ptr,
-                offset_of!(JitContext, global_this_bits) as i32,
-            );
-            for (_val_id, ov, or) in dom_recvs {
-                let ob = self.box_to_i64(builder, ov, or);
-                let is_gt = builder.ins().icmp(IntCC::Equal, ob, global_this);
-                let ok_blk = builder.create_block();
-                builder.ins().brif(is_gt, ok_blk, &[], fail_blk, &[]);
-                builder.switch_to_block(ok_blk);
-            }
-            for &gt_name_idx in &lp.global_this_get_name_idxs {
-                let check_ics_blk = builder.create_block();
-                let check_slot_blk = builder.create_block();
-                let check_var_blk = builder.create_block();
-                let var_arena_blk = builder.create_block();
-                let var_dict_blk = builder.create_block();
-                let var_dict_addr_blk = builder.create_block();
-                let ready_blk = builder.create_block();
-                let gt_val_ptr_param = builder.append_block_param(ready_blk, self.ptr_ty);
-                let ok_blk = builder.create_block();
-
-                let realm_idx = builder.ins().load(
-                    types::I32,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, realm_index) as i32,
-                );
-                let is_realm0 = builder.ins().icmp_imm_s(IntCC::Equal, realm_idx, 0);
-                builder
-                    .ins()
-                    .brif(is_realm0, check_ics_blk, &[], fail_blk, &[]);
-
-                builder.switch_to_block(check_ics_blk);
-                let ics_len = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, global_ics_len) as i32,
-                );
-                let idx_c = builder.ins().iconst(self.ptr_ty, i64::from(gt_name_idx));
-                let in_b = builder.ins().icmp(IntCC::UnsignedLessThan, idx_c, ics_len);
-                let ics_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, global_ics_ptr) as i32,
-                );
-                let ics_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, ics_ptr, 0);
-                let both = builder.ins().band(in_b, ics_ok);
-                builder.ins().brif(both, check_slot_blk, &[], fail_blk, &[]);
-
-                builder.switch_to_block(check_slot_blk);
-                let byte_off = builder.ins().iconst(
-                    self.ptr_ty,
-                    (usize::from(gt_name_idx) * std::mem::size_of::<GlobalIcSlot>()) as i64,
-                );
-                let slot_ptr = builder.ins().iadd(ics_ptr, byte_off);
-                let lex_slot = builder.ins().load(
-                    types::I32,
-                    MemFlagsData::trusted(),
-                    slot_ptr,
-                    offset_of!(GlobalIcSlot, lex_slot) as i32,
-                );
-                let not_lex =
-                    builder
-                        .ins()
-                        .icmp_imm_s(IntCC::Equal, lex_slot, i64::from(u32::MAX as i32));
-                builder
-                    .ins()
-                    .brif(not_lex, check_var_blk, &[], fail_blk, &[]);
-
-                builder.switch_to_block(check_var_blk);
-                let struct_epoch_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, global_struct_epoch_ptr) as i32,
-                );
-                let cur_struct_epoch =
-                    builder
-                        .ins()
-                        .load(types::I64, MemFlagsData::trusted(), struct_epoch_ptr, 0);
-                let var_struct_epoch = builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted(),
-                    slot_ptr,
-                    offset_of!(GlobalIcSlot, var_struct_epoch) as i32,
-                );
-                let se_nz = builder
-                    .ins()
-                    .icmp_imm_s(IntCC::NotEqual, cur_struct_epoch, 0);
-                let se_eq = builder
-                    .ins()
-                    .icmp(IntCC::Equal, var_struct_epoch, cur_struct_epoch);
-                let se_ok = builder.ins().band(se_nz, se_eq);
-                builder.ins().brif(se_ok, var_arena_blk, &[], fail_blk, &[]);
-
-                builder.switch_to_block(var_arena_blk);
-                let var_cell_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted(),
-                    slot_ptr,
-                    offset_of!(GlobalIcSlot, var_cell_ptr) as i32,
-                );
-                let var_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, var_cell_ptr, 0);
-                builder.ins().brif(
-                    var_ptr_ok,
-                    ready_blk,
-                    &[BlockArg::Value(var_cell_ptr)],
-                    var_dict_blk,
-                    &[],
-                );
-
-                builder.switch_to_block(var_dict_blk);
-                let var_dict_idx = builder.ins().load(
-                    types::I32,
-                    MemFlagsData::trusted(),
-                    slot_ptr,
-                    offset_of!(GlobalIcSlot, var_dict_idx) as i32,
-                );
-                let dict_idx_ok = builder.ins().icmp_imm_s(
-                    IntCC::NotEqual,
-                    var_dict_idx,
-                    i64::from(u32::MAX as i32),
-                );
-                let dict_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, global_dict_entries_ptr) as i32,
-                );
-                let dict_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, dict_ptr, 0);
-                let dict_len = builder.ins().load(
-                    types::I32,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, global_dict_entries_len) as i32,
-                );
-                let dict_ib = builder
-                    .ins()
-                    .icmp(IntCC::UnsignedLessThan, var_dict_idx, dict_len);
-                let dict_ok = builder.ins().band(dict_idx_ok, dict_ptr_ok);
-                let dict_ok = builder.ins().band(dict_ok, dict_ib);
-                builder
-                    .ins()
-                    .brif(dict_ok, var_dict_addr_blk, &[], fail_blk, &[]);
-
-                builder.switch_to_block(var_dict_addr_blk);
-                let dict_idx_ext = self.idx_to_ptr(builder, var_dict_idx);
-                let stride = builder.ins().iconst(
-                    self.ptr_ty,
-                    crate::heap::DictProperties::ENTRY_STRIDE as i64,
-                );
-                let entry_off = builder.ins().imul(dict_idx_ext, stride);
-                let entry_ptr = builder.ins().iadd(dict_ptr, entry_off);
-                let dict_val_ptr = builder.ins().iadd_imm_s(
-                    entry_ptr,
-                    crate::heap::DictProperties::ENTRY_VALUE_OFFSET as i64,
-                );
-                builder
-                    .ins()
-                    .jump(ready_blk, &[BlockArg::Value(dict_val_ptr)]);
-
-                builder.switch_to_block(ready_blk);
-                let gt_val_bits =
-                    builder
-                        .ins()
-                        .load(types::I64, MemFlagsData::trusted(), gt_val_ptr_param, 0);
-                let is_gt = builder.ins().icmp(IntCC::Equal, gt_val_bits, global_this);
-                builder.ins().brif(is_gt, ok_blk, &[], fail_blk, &[]);
-                builder.switch_to_block(ok_blk);
-            }
-        }
+        let mut resolved: Vec<(u16, Value, Value)> = Vec::with_capacity(lp.name_idxs.len());
 
         for &name_idx in &lp.name_idxs {
-            let is_gt_write = lp
-                .global_this_writes
-                .iter()
-                .any(|w| w.prop_name_idx == name_idx);
             let check_lex_blk = builder.create_block();
             let lex_slot_blk = builder.create_block();
             let check_var_blk = builder.create_block();
@@ -6196,78 +6070,71 @@ impl<'a> LowerState<'a> {
                 builder
                     .ins()
                     .icmp_imm_s(IntCC::NotEqual, lex_slot, i64::from(u32::MAX as i32));
-            if is_gt_write {
-                // `globalThis.x = v` writes the global object property, never a lexical binding.
-                builder
-                    .ins()
-                    .brif(is_lex, fail_blk, &[], check_var_blk, &[]);
-            } else {
-                let lex_probe_blk = builder.create_block();
-                let lex_cell_blk = builder.create_block();
-                let lex_ready_blk = builder.create_block();
-                builder
-                    .ins()
-                    .brif(is_lex, lex_probe_blk, &[], check_var_blk, &[]);
+            let lex_probe_blk = builder.create_block();
+            let lex_cell_blk = builder.create_block();
+            let lex_ready_blk = builder.create_block();
+            builder
+                .ins()
+                .brif(is_lex, lex_probe_blk, &[], check_var_blk, &[]);
 
-                builder.switch_to_block(lex_probe_blk);
-                let realm_idx = builder.ins().load(
-                    types::I32,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, realm_index) as i32,
-                );
-                let is_realm0 = builder.ins().icmp_imm_s(IntCC::Equal, realm_idx, 0);
-                let lex_ptr = builder.ins().load(
-                    self.ptr_ty,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, global_lex_ptr) as i32,
-                );
-                let lex_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, lex_ptr, 0);
-                let lex_len = builder.ins().load(
-                    types::I32,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, global_lex_len) as i32,
-                );
-                let lex_ib = builder
-                    .ins()
-                    .icmp(IntCC::UnsignedLessThan, lex_slot, lex_len);
-                let lex_ok = builder.ins().band(is_realm0, lex_ptr_ok);
-                let lex_ok = builder.ins().band(lex_ok, lex_ib);
-                builder.ins().brif(lex_ok, lex_cell_blk, &[], fail_blk, &[]);
+            builder.switch_to_block(lex_probe_blk);
+            let realm_idx = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, realm_index) as i32,
+            );
+            let is_realm0 = builder.ins().icmp_imm_s(IntCC::Equal, realm_idx, 0);
+            let lex_ptr = builder.ins().load(
+                self.ptr_ty,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, global_lex_ptr) as i32,
+            );
+            let lex_ptr_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, lex_ptr, 0);
+            let lex_len = builder.ins().load(
+                types::I32,
+                MemFlagsData::trusted(),
+                self.ctx_ptr,
+                offset_of!(JitContext, global_lex_len) as i32,
+            );
+            let lex_ib = builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, lex_slot, lex_len);
+            let lex_ok = builder.ins().band(is_realm0, lex_ptr_ok);
+            let lex_ok = builder.ins().band(lex_ok, lex_ib);
+            builder.ins().brif(lex_ok, lex_cell_blk, &[], fail_blk, &[]);
 
-                builder.switch_to_block(lex_cell_blk);
-                let lex_slot_ext = self.idx_to_ptr(builder, lex_slot);
-                let lex_off = builder.ins().ishl_imm_s(lex_slot_ext, 4);
-                let cell_ptr = builder.ins().iadd(lex_ptr, lex_off);
-                let init_b = builder.ins().load(
-                    types::I8,
-                    MemFlagsData::trusted(),
-                    cell_ptr,
-                    offset_of!(GlobalLexCell, initialized) as i32,
-                );
-                let is_const = builder.ins().load(
-                    types::I8,
-                    MemFlagsData::trusted(),
-                    cell_ptr,
-                    offset_of!(GlobalLexCell, is_const) as i32,
-                );
-                let is_init = builder.ins().icmp_imm_s(IntCC::NotEqual, init_b, 0);
-                let not_const = builder.ins().icmp_imm_s(IntCC::Equal, is_const, 0);
-                let can_rw = builder.ins().band(is_init, not_const);
-                builder
-                    .ins()
-                    .brif(can_rw, lex_ready_blk, &[], fail_blk, &[]);
+            builder.switch_to_block(lex_cell_blk);
+            let lex_slot_ext = self.idx_to_ptr(builder, lex_slot);
+            let lex_off = builder.ins().ishl_imm_s(lex_slot_ext, 4);
+            let cell_ptr = builder.ins().iadd(lex_ptr, lex_off);
+            let init_b = builder.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                cell_ptr,
+                offset_of!(GlobalLexCell, initialized) as i32,
+            );
+            let is_const = builder.ins().load(
+                types::I8,
+                MemFlagsData::trusted(),
+                cell_ptr,
+                offset_of!(GlobalLexCell, is_const) as i32,
+            );
+            let is_init = builder.ins().icmp_imm_s(IntCC::NotEqual, init_b, 0);
+            let not_const = builder.ins().icmp_imm_s(IntCC::Equal, is_const, 0);
+            let can_rw = builder.ins().band(is_init, not_const);
+            builder
+                .ins()
+                .brif(can_rw, lex_ready_blk, &[], fail_blk, &[]);
 
-                builder.switch_to_block(lex_ready_blk);
-                let lex_val_ptr = builder
-                    .ins()
-                    .iadd_imm_s(cell_ptr, offset_of!(GlobalLexCell, value_bits) as i64);
-                builder
-                    .ins()
-                    .jump(ready_blk, &[BlockArg::Value(lex_val_ptr)]);
-            }
+            builder.switch_to_block(lex_ready_blk);
+            let lex_val_ptr = builder
+                .ins()
+                .iadd_imm_s(cell_ptr, offset_of!(GlobalLexCell, value_bits) as i64);
+            builder
+                .ins()
+                .jump(ready_blk, &[BlockArg::Value(lex_val_ptr)]);
 
             builder.switch_to_block(check_var_blk);
             let var_realm = builder.ins().load(
@@ -6395,7 +6262,7 @@ impl<'a> LowerState<'a> {
                 .ins()
                 .bitcast(types::F64, MemFlagsData::new(), init_bits);
             let init_f64 = builder.ins().select(is_i, lf_i, lf_f);
-            resolved.push((name_idx, slot_val_ptr_param, init_f64, is_gt_write));
+            resolved.push((name_idx, slot_val_ptr_param, init_f64));
         }
 
         let cont_blk = builder.current_block();
@@ -6405,7 +6272,7 @@ impl<'a> LowerState<'a> {
         }
 
         let body_set: HashSet<BlockId> = lp.body.iter().copied().collect();
-        for (name_idx, slot_val_ptr, init_f64, is_gt_write) in resolved {
+        for (name_idx, slot_val_ptr, init_f64) in resolved {
             let slot_ptr_var = builder.declare_var(self.ptr_ty);
             let val_var = builder.declare_var(types::F64);
             builder.def_var(slot_ptr_var, slot_val_ptr);
@@ -6415,12 +6282,7 @@ impl<'a> LowerState<'a> {
                 slot_ptr_var,
                 val_var,
                 body_set: body_set.clone(),
-                is_global_this_write: is_gt_write,
             });
-        }
-        for &gt_name_idx in &lp.global_this_get_name_idxs {
-            self.active_promoted_global_this_gets
-                .push((gt_name_idx, body_set.clone()));
         }
     }
 
@@ -12243,23 +12105,6 @@ impl<'a> LowerState<'a> {
             }
             Op::GetGlobal {
                 name_idx,
-                allow_missing_for_typeof: false,
-                ..
-            } if self
-                .active_promoted_global_this_gets
-                .iter()
-                .any(|(g, bs)| *g == *name_idx && bs.contains(&self.cur_bb)) =>
-            {
-                let gt_bits = builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted(),
-                    self.ctx_ptr,
-                    offset_of!(JitContext, global_this_bits) as i32,
-                );
-                self.set_val(id, gt_bits, Repr::Boxed);
-            }
-            Op::GetGlobal {
-                name_idx,
                 allow_missing_for_typeof,
                 frame,
             } => {
@@ -15953,6 +15798,28 @@ impl<'a> LowerState<'a> {
                 }
             }
             Op::StoreField { obj, slot, val } => {
+                if let Some((val_var, written_var, sf_repr)) = self
+                    .active_sunk_store_fields
+                    .iter()
+                    .find(|sf| sf.store_id == id && sf.body_set.contains(&self.cur_bb))
+                    .map(|sf| (sf.val_var, sf.written_var, sf.repr))
+                {
+                    let Some((vv, vr)) = self.get_val(*val) else {
+                        return false;
+                    };
+                    let store_v = match sf_repr {
+                        Repr::I32 | Repr::U32 => self.convert_repr(builder, vv, vr, sf_repr),
+                        Repr::F64 => self.unbox_to_f64(builder, vv, vr),
+                        Repr::Bool => self.convert_repr(builder, vv, vr, Repr::Bool),
+                        Repr::Boxed => self.box_to_i64(builder, vv, vr),
+                    };
+                    let one = builder.ins().iconst(types::I8, 1);
+                    builder.def_var(val_var, store_v);
+                    builder.def_var(written_var, one);
+                    let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                    self.set_val(id, undef, Repr::Boxed);
+                    return true;
+                }
                 let (Some((ov, or)), Some((vv, vr))) = (self.get_val(*obj), self.get_val(*val))
                 else {
                     return false;
@@ -15997,12 +15864,6 @@ impl<'a> LowerState<'a> {
                 define_own,
                 frame,
             } => {
-                if !*define_own
-                    && let Some(ok) =
-                        self.try_emit_promoted_global_this_set(builder, id, *name_idx, *val, *frame)
-                {
-                    return ok;
-                }
                 let (Some((ov, or)), Some((vv, vr))) = (self.get_val(*obj), self.get_val(*val))
                 else {
                     return false;
@@ -16052,11 +15913,6 @@ impl<'a> LowerState<'a> {
                 val,
                 frame,
             } => {
-                if let Some(ok) =
-                    self.try_emit_promoted_global_this_set(builder, id, *name_idx, *val, *frame)
-                {
-                    return ok;
-                }
                 let (Some((ov, or)), Some((vv, vr))) = (self.get_val(*obj), self.get_val(*val))
                 else {
                     return false;
@@ -16425,12 +16281,6 @@ impl<'a> LowerState<'a> {
                 define_own,
                 frame,
             } => {
-                if !*define_own
-                    && let Some(ok) =
-                        self.try_emit_promoted_global_this_set(builder, id, *name_idx, *val, *frame)
-                {
-                    return ok;
-                }
                 let (Some((ov, or)), Some((vv, vr))) = (self.get_val(*obj), self.get_val(*val))
                 else {
                     return false;

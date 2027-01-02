@@ -238,7 +238,7 @@ pub fn run_licm(graph: &mut OptGraph) {
                     // executes 0 times.
                     let is_get_global = matches!(op_clone, Op::GetGlobal { .. });
                     let spec_dense_vec_hoist = match op_clone {
-                        Op::CheckDenseVecArray { .. } => true,
+                        Op::CheckDenseVecArray { .. } | Op::CheckShapeWritable { .. } => true,
                         Op::LoadDenseVecLen { obj, .. } | Op::LoadDenseVecDataPtr { obj, .. } => {
                             hoisted_dense_vec_objs.contains(&obj)
                         }

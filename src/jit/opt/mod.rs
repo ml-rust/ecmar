@@ -2485,18 +2485,29 @@ pub struct OptGraph {
     pub hoisted_object_keys: HashSet<ValId>,
     /// Loops eligible for loop-carried numeric global promotion.
     pub promoted_global_loops: Vec<PromotedGlobalLoop>,
+    /// Loop-invariant `Op::StoreField` instructions sunk out of pure loops and flushed once
+    /// on loop exit / deopt / return.
+    pub sunk_store_field_loops: Vec<SunkStoreFieldLoop>,
 }
 
-/// Metadata for a promoted `globalThis.<prop> = v` write inside a [`PromotedGlobalLoop`].
-#[derive(Debug, Clone, Copy)]
-pub struct PromotedGlobalThisWrite {
-    /// Constant-pool name index of the written property (e.g. `"zz"`).
-    pub prop_name_idx: u16,
-    /// Constant-pool name index of the receiver `GetGlobal` (e.g. `"globalThis"`), when the
-    /// receiver is fetched inside the loop body; `None` when `obj_val` dominates the preheader.
-    pub recv_global_name_idx: Option<u16>,
-    /// SSA value of the receiver object (used when `recv_global_name_idx` is `None`).
-    pub obj_val: ValId,
+/// Metadata for a loop-invariant `Op::StoreField` sunk out of a pure loop and flushed once
+/// on every loop exit, deopt, and return.
+#[derive(Debug, Clone)]
+pub struct SunkStoreFieldLoop {
+    /// Unique preheader block dominating the loop.
+    pub preheader: BlockId,
+    /// Loop header block.
+    pub header: BlockId,
+    /// All blocks in the loop body.
+    pub body: Vec<BlockId>,
+    /// The `Op::StoreField` instruction ID being sunk.
+    pub store_id: ValId,
+    /// Loop-invariant receiver object SSA value (guarded by `CheckShapeWritable`).
+    pub obj: ValId,
+    /// Property slot index on `obj`.
+    pub slot: u32,
+    /// Representation of the stored value (`Repr::I32`/`U32`/`F64`/`Bool`/`Boxed`).
+    pub repr: Repr,
 }
 
 /// A natural loop where one or more numeric global variables are promoted to unboxed
@@ -2514,14 +2525,6 @@ pub struct PromotedGlobalLoop {
     pub preheader_frame: u32,
     /// Constant-pool name indices of promoted globals (read and written in the loop).
     pub name_idxs: Vec<u16>,
-    /// Promoted `globalThis.<prop> = v` writes inside this loop.
-    /// Promoted `name_idxs` listed here require `lex_slot == u32::MAX` (no lexical binding)
-    /// and a writable global data cell.
-    pub global_this_writes: Vec<PromotedGlobalThisWrite>,
-    /// Constant-pool name indices of `GetGlobal` reads inside the loop that are guarded in the
-    /// preheader to equal `ctx.global_this_bits` (so their loads inside the loop collapse to
-    /// `ctx.global_this_bits`).
-    pub global_this_get_name_idxs: Vec<u16>,
 }
 
 impl OptGraph {
@@ -2546,6 +2549,7 @@ impl OptGraph {
             hoisted_get_global: HashSet::new(),
             hoisted_object_keys: HashSet::new(),
             promoted_global_loops: Vec::new(),
+            sunk_store_field_loops: Vec::new(),
         }
     }
 
@@ -3809,8 +3813,6 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
         let mut get_globals: HashSet<u16> = HashSet::new();
         let mut set_globals: HashSet<u16> = HashSet::new();
         let mut set_non_numeric: HashSet<u16> = HashSet::new();
-        let mut in_loop_get_globals: HashMap<ValId, u16> = HashMap::new();
-        let mut gt_write_candidates: Vec<(u16, ValId)> = Vec::new();
         let mut ok = true;
         let mut candidate_frame: Option<u32> = None;
         let mut header_frame: Option<u32> = None;
@@ -3825,21 +3827,12 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
                         | Op::Call { .. }
                         | Op::DirectNativeCall { .. }
                         | Op::GenericCall { .. }
-                        | Op::SetProp {
-                            define_own: true,
-                            ..
-                        }
-                        | Op::SetPropPoly {
-                            define_own: true,
-                            ..
-                        }
                 ) {
                     ok = false;
                     break;
                 }
                 // `GetGlobal`, `SetGlobal`, `GenericArith`, `GetIndex`, `GetProp`,
-                // `GetPropPoly`, `ObjectKeys`, and eligible `SetProp*` (checked below as
-                // `globalThis.<prop> = v` writes) are conservatively marked `CALLS_JS`
+                // `GetPropPoly`, and `ObjectKeys` are conservatively marked `CALLS_JS`
                 // in `op_effects`; `lower.rs` flushes and reloads promoted globals around
                 // their slow paths so fast paths stay completely in registers.
                 if op_effects(&inst.op).intersects(Effects::CALLS_JS)
@@ -3854,15 +3847,6 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
                             | Op::GetProp { .. }
                             | Op::GetPropPoly { .. }
                             | Op::LoadField { .. }
-                            | Op::SetProp {
-                                define_own: false,
-                                ..
-                            }
-                            | Op::SetPropPoly {
-                                define_own: false,
-                                ..
-                            }
-                            | Op::SetPropMega { .. }
                     )
                 {
                     ok = false;
@@ -3893,35 +3877,8 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
                         ..
                     } => {
                         get_globals.insert(name_idx);
-                        in_loop_get_globals.insert(inst.id, name_idx);
                     }
                     Op::SetGlobal { name_idx, val, .. } => {
-                        set_globals.insert(name_idx);
-                        if !matches!(
-                            val_repr.get(&val).copied(),
-                            Some(Repr::I32 | Repr::U32 | Repr::F64)
-                        ) {
-                            set_non_numeric.insert(name_idx);
-                        }
-                    }
-                    Op::SetProp {
-                        obj,
-                        name_idx,
-                        val,
-                        define_own: false,
-                        ..
-                    }
-                    | Op::SetPropPoly {
-                        obj,
-                        name_idx,
-                        val,
-                        define_own: false,
-                        ..
-                    }
-                    | Op::SetPropMega {
-                        obj, name_idx, val, ..
-                    } => {
-                        gt_write_candidates.push((name_idx, obj));
                         set_globals.insert(name_idx);
                         if !matches!(
                             val_repr.get(&val).copied(),
@@ -3936,40 +3893,6 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
             if !ok {
                 break;
             }
-        }
-        if !ok {
-            continue;
-        }
-
-        // Resolve every `SetProp*` candidate as a `globalThis.<prop> = v` write.
-        // Reject the loop if any property write targets a non-`globalThis`-eligible receiver
-        // or overwrites one of the receiver globals.
-        let mut global_this_writes: Vec<PromotedGlobalThisWrite> = Vec::new();
-        let mut global_this_get_name_idxs: Vec<u16> = Vec::new();
-        for (prop_name_idx, obj_val) in gt_write_candidates {
-            let recv_global_name_idx = if let Some(&g_name) = in_loop_get_globals.get(&obj_val) {
-                if g_name == prop_name_idx || set_globals.contains(&g_name) {
-                    ok = false;
-                    break;
-                }
-                if !global_this_get_name_idxs.contains(&g_name) {
-                    global_this_get_name_idxs.push(g_name);
-                }
-                Some(g_name)
-            } else if let Some(&def_bb) = def_block.get(&obj_val)
-                && !lp.body_set.contains(&def_bb)
-                && dom.dominates(def_bb, preheader)
-            {
-                None
-            } else {
-                ok = false;
-                break;
-            };
-            global_this_writes.push(PromotedGlobalThisWrite {
-                prop_name_idx,
-                recv_global_name_idx,
-                obj_val,
-            });
         }
         if !ok {
             continue;
@@ -3990,16 +3913,6 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
         }
         name_idxs.sort_unstable();
         name_idxs.truncate(MAX_PROMOTED_PER_LOOP);
-        // Only keep `global_this_writes` metadata for actually promoted `name_idxs`.
-        // If any `SetProp*` candidate's `prop_name_idx` was dropped (e.g. non-numeric or
-        // truncated), drop the loop so we never leave an unguarded `SetProp*` inside a
-        // promoted loop.
-        if !global_this_writes
-            .iter()
-            .all(|w| name_idxs.contains(&w.prop_name_idx))
-        {
-            continue;
-        }
 
         let Some(base_frame_idx) = header_frame.or(candidate_frame) else {
             continue;
@@ -4054,12 +3967,224 @@ fn find_promoted_global_loops(graph: &mut OptGraph) {
             body: lp.body.clone(),
             preheader_frame,
             name_idxs,
-            global_this_writes,
-            global_this_get_name_idxs,
         });
     }
 
     graph.promoted_global_loops = result;
+}
+
+/// Finds pure loops containing loop-invariant `Op::StoreField { obj, slot, val }` whose
+/// `Op::CheckShapeWritable { obj, .. }` guard already dominates the loop preheader, allowing
+/// the store to be sunk out of the loop body and executed once on exit / deopt / return.
+fn find_sunk_store_field_loops(graph: &mut OptGraph) {
+    let dom = DomTree::compute(graph);
+    let loops = LoopInfo::find_loops(graph, &dom);
+    if loops.loops.is_empty() {
+        return;
+    }
+
+    let mut def_block: HashMap<ValId, BlockId> = HashMap::new();
+    let mut val_repr: HashMap<ValId, Repr> = HashMap::new();
+    let mut check_writable_pos: HashMap<ValId, Vec<(BlockId, usize)>> = HashMap::new();
+    let mut used_vals: HashSet<ValId> = HashSet::new();
+    let mut preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+
+    for b in &graph.blocks {
+        for phi in &b.phis {
+            def_block.insert(phi.id, b.id);
+            val_repr.insert(phi.id, phi.repr);
+            for &(_, v) in &phi.args {
+                used_vals.insert(v);
+            }
+        }
+        for (idx, inst) in b.insts.iter().enumerate() {
+            def_block.insert(inst.id, b.id);
+            val_repr.insert(inst.id, inst.repr);
+            if let Op::CheckShapeWritable { obj, .. } = inst.op {
+                check_writable_pos.entry(obj).or_default().push((b.id, idx));
+            }
+            visit_op_operands(&inst.op, |v| {
+                used_vals.insert(v);
+            });
+        }
+        match b.term {
+            Terminator::Jump(t) => preds.entry(t).or_default().push(b.id),
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                used_vals.insert(cond);
+                preds.entry(then_bb).or_default().push(b.id);
+                preds.entry(else_bb).or_default().push(b.id);
+            }
+            Terminator::Return(v) => {
+                used_vals.insert(v);
+            }
+            Terminator::Deopt { .. } | Terminator::Unreachable => {}
+        }
+    }
+    for fs in &graph.frames {
+        for &(_, v) in &fs.live_regs {
+            used_vals.insert(v);
+        }
+    }
+
+    let mut sunk_ids: HashSet<ValId> = HashSet::new();
+    let mut result: Vec<SunkStoreFieldLoop> = Vec::new();
+
+    // Outermost-first so a store in a doubly-nested pure loop sinks to the outermost exit.
+    for lp in loops.loops.iter().rev() {
+        let Some(preheader) = lp.preheader else {
+            continue;
+        };
+        if !matches!(
+            graph.blocks[preheader.idx()].term,
+            Terminator::Jump(t) if t == lp.header
+        ) {
+            continue;
+        }
+
+        let mut candidates: Vec<(ValId, ValId, u32, ValId)> = Vec::new();
+        let mut seen_targets: HashSet<(ValId, u32)> = HashSet::new();
+        let mut ok = true;
+
+        for &bb_id in &lp.body {
+            let block = &graph.blocks[bb_id.idx()];
+            for inst in &block.insts {
+                if let Op::StoreField { obj, slot, val } = inst.op {
+                    if sunk_ids.contains(&inst.id) || !seen_targets.insert((obj, slot)) {
+                        ok = false;
+                        break;
+                    }
+                    candidates.push((inst.id, obj, slot, val));
+                    continue;
+                }
+                let eff = op_effects(&inst.op);
+                if eff.intersects(
+                    Effects::CALLS_JS
+                        | Effects::SHAPES
+                        | Effects::GLOBALS
+                        | Effects::ELEMENTS
+                        | Effects::LENGTHS
+                        | Effects::MAY_GC,
+                ) || matches!(
+                    inst.op,
+                    Op::BytecodeOp { .. }
+                        | Op::GetGlobal { .. }
+                        | Op::GetGlobalDirect { .. }
+                        | Op::LoadField { .. }
+                        | Op::LoadElement { .. }
+                        | Op::LoadCtx { .. }
+                        | Op::LoadFnCtx { .. }
+                        | Op::LoadCtxFrom { .. }
+                        | Op::StoreElement { .. }
+                        | Op::StoreSeqElement { .. }
+                        | Op::StoreCtx { .. }
+                        | Op::StoreCtxFrom { .. }
+                        | Op::StoreCtxChecked { .. }
+                        | Op::SetGlobal { .. }
+                ) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if !ok || candidates.is_empty() {
+            continue;
+        }
+
+        // Verify every candidate is loop-invariant, unused, and guarded by a writable shape
+        // check on `preheader` (or along a single-predecessor straight-line chain into it)
+        // with no intervening shape/call effects.
+        let mut loop_sunk: Vec<SunkStoreFieldLoop> = Vec::new();
+        for (store_id, obj, slot, val) in candidates {
+            if used_vals.contains(&store_id) {
+                ok = false;
+                break;
+            }
+            let Some(&def_bb) = def_block.get(&obj) else {
+                ok = false;
+                break;
+            };
+            if lp.body_set.contains(&def_bb) || !dom.dominates(def_bb, preheader) {
+                ok = false;
+                break;
+            }
+            let Some(positions) = check_writable_pos.get(&obj) else {
+                ok = false;
+                break;
+            };
+            let store_bb = def_block.get(&store_id).copied();
+            let has_valid_check = positions.iter().any(|&(chk_bb, chk_idx)| {
+                if let Some(sbb) = store_bb
+                    && lp.body_set.contains(&chk_bb)
+                    && dom.dominates(chk_bb, sbb)
+                {
+                    if chk_bb == sbb {
+                        if let Some(store_pos) = graph.blocks[sbb.idx()]
+                            .insts
+                            .iter()
+                            .position(|i| i.id == store_id)
+                        {
+                            return chk_idx < store_pos;
+                        }
+                        return false;
+                    }
+                    return true;
+                }
+                let mut cur = preheader;
+                loop {
+                    if cur == chk_bb {
+                        return graph.blocks[chk_bb.idx()].insts[chk_idx + 1..]
+                            .iter()
+                            .all(|i| {
+                                !op_effects(&i.op).intersects(Effects::SHAPES | Effects::CALLS_JS)
+                            });
+                    }
+                    if graph.blocks[cur.idx()]
+                        .insts
+                        .iter()
+                        .any(|i| op_effects(&i.op).intersects(Effects::SHAPES | Effects::CALLS_JS))
+                    {
+                        return false;
+                    }
+                    match preds.get(&cur) {
+                        Some(ps) if ps.len() == 1 && !lp.body_set.contains(&ps[0]) => {
+                            cur = ps[0];
+                        }
+                        _ => return false,
+                    }
+                }
+            });
+            if !has_valid_check {
+                ok = false;
+                break;
+            }
+            let repr = val_repr.get(&val).copied().unwrap_or(Repr::Boxed);
+            loop_sunk.push(SunkStoreFieldLoop {
+                preheader,
+                header: lp.header,
+                body: lp.body.clone(),
+                store_id,
+                obj,
+                slot,
+                repr,
+            });
+        }
+        if !ok {
+            continue;
+        }
+        for entry in loop_sunk {
+            sunk_ids.insert(entry.store_id);
+            result.push(entry);
+        }
+    }
+
+    graph.sunk_store_field_loops = result;
 }
 
 /// Runs optimiser passes 2 → 3 → 4 → 5 → 6 in order on `graph`.
@@ -4071,6 +4196,7 @@ pub fn optimize(graph: &mut OptGraph) {
     attach_for_in_slots(graph);
     escape::run_escape(graph);
     find_promoted_global_loops(graph);
+    find_sunk_store_field_loops(graph);
 }
 
 /// Reason why [`try_build_ir`] declined to compile a function through the typed SSA pipeline.

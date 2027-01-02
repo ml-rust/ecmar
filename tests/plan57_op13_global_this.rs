@@ -86,6 +86,54 @@ realGlobal.shadowed = 777;
   assertEq(globalThis.shadowed, 999, "shadowed local updated");
 })();
 assertEq(realGlobal.shadowed, 777, "real globalThis untouched");
+
+// 6. Zero-iteration loop must NOT overwrite globalThis.zz.
+function writeLoop(k) {
+  for (var i = 0; i < k; i++) {
+    globalThis.zz = i;
+  }
+}
+for (var w = 0; w < 20; w++) writeLoop(200);
+globalThis.zz = 12345;
+writeLoop(0);
+assertEq(globalThis.zz, 12345, "0-iter loop leaves globalThis.zz untouched");
+assertEq(zz, 12345, "0-iter loop leaves zz untouched");
+
+// 7. Early break flushes the exact last written value.
+function breakLoop(k, stop) {
+  for (var i = 0; i < k; i++) {
+    globalThis.zz = i;
+    if (i === stop) break;
+  }
+}
+for (var w2 = 0; w2 < 20; w2++) breakLoop(200, 150);
+globalThis.zz = -99;
+breakLoop(200, 7);
+assertEq(globalThis.zz, 7, "early break flushes last written value");
+assertEq(zz, 7, "early break zz synced");
+
+// 8. Mid-loop throw flushes the exact last written value.
+function throwLoop(k, boom) {
+  for (var i = 0; i < k; i++) {
+    globalThis.zz = i;
+    if (i === boom) throw new Error("boom");
+  }
+}
+for (var w3 = 0; w3 < 20; w3++) {
+  try {
+    throwLoop(200, 50);
+  } catch (e) {}
+}
+globalThis.zz = -77;
+var threw = false;
+try {
+  throwLoop(200, 13);
+} catch (e) {
+  threw = true;
+}
+assertEq(threw, true, "throwLoop threw");
+assertEq(globalThis.zz, 13, "mid-loop throw flushes last written value");
+assertEq(zz, 13, "mid-loop throw zz synced");
 "#;
 
 fn run(config: VmConfig, disable_jit: bool) {
