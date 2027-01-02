@@ -71,12 +71,13 @@ mod view;
 pub(crate) use arena_store::{
     ARRAY_CELL_WORDS, ARRAY_DATA_PTR_OFFSET, ARRAY_FLAG_INLINE, FN_CELL_WORDS, FN_FLAG_DIRECT,
     INLINE_ARRAY_CAP, LargeString, MAX_ARENA_ASCII_BYTES, MAX_ARENA_UTF8_BYTES,
-    MAX_ARENA_UTF16_UNITS, PAYLOAD_INDEX_OFFSET, STR_ENC_ASCII, STR_ENC_UTF8, STR_ENC_UTF16,
-    STR_FLAG_ASCII, STR_FLAG_LARGE, STR_FLAG_LONE_SURROGATE, STR_KIND_FLAT_ASCII,
-    STR_KIND_FLAT_UTF8, STR_KIND_FLAT_UTF16, STR_KIND_LARGE_FLAT, STR_KIND_MASK, STR_KIND_PART,
-    STR_KIND_ROPE, STR_LARGE_CELL_WORDS, STR_PART_CELL_WORDS, STR_ROPE_CELL_WORDS,
-    STR_WORD2_OFFSET, STR_WORD3_OFFSET, TA_CELL_WORDS, TA_DATA_PTR_OFFSET, inline_array_cell_words,
-    str_kind, ta_fast_tag,
+    MAX_ARENA_UTF16_UNITS, PAYLOAD_INDEX_OFFSET, PROXY_CELL_WORDS, PROXY_HANDLER_OFFSET,
+    PROXY_TARGET_OFFSET, STR_ENC_ASCII, STR_ENC_UTF8, STR_ENC_UTF16, STR_FLAG_ASCII,
+    STR_FLAG_LARGE, STR_FLAG_LONE_SURROGATE, STR_KIND_FLAT_ASCII, STR_KIND_FLAT_UTF8,
+    STR_KIND_FLAT_UTF16, STR_KIND_LARGE_FLAT, STR_KIND_MASK, STR_KIND_PART, STR_KIND_ROPE,
+    STR_LARGE_CELL_WORDS, STR_PART_CELL_WORDS, STR_ROPE_CELL_WORDS, STR_WORD2_OFFSET,
+    STR_WORD3_OFFSET, TA_CELL_WORDS, TA_DATA_PTR_OFFSET, inline_array_cell_words, str_kind,
+    ta_fast_tag,
 };
 #[cfg(feature = "jit")]
 #[allow(unused_imports)]
@@ -4865,10 +4866,17 @@ impl Heap {
             }
             HeapObject::Proxy(p) => {
                 let idx = self.tables.proxies.alloc(p);
-                self.alloc_payload_cell(HeapKind::Proxy, idx, 0, side_cost)
+                let init = CellInit::new(HeapKind::Proxy as u8);
+                let cell = self
+                    .alloc_arena_cell(arena_store::PROXY_CELL_WORDS, init)
                     .inspect_err(|_| {
                         self.tables.proxies.free(idx);
-                    })
+                    })?;
+                self.gc
+                    .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+                self.side_bytes = self.side_bytes.saturating_add(side_cost);
+                arena_store::sync_proxy_cell(&mut self.gc, cell, p.target, p.handler, p.revoked);
+                Ok(Handle::new(HeapKind::Proxy, cell))
             }
             HeapObject::Iterator(i) => {
                 let idx = self.tables.iterators.alloc(i);
@@ -8612,12 +8620,26 @@ impl Heap {
         }
     }
 
+    /// Synchronizes a `Proxy` cell's cached inline `target`/`handler` words from its side payload.
+    #[inline]
+    pub fn sync_proxy_cell(&mut self, handle: Handle) {
+        let cell = handle.index();
+        if !self.gc.is_allocated(cell) || self.gc.kind(cell) != HeapKind::Proxy as u8 {
+            return;
+        }
+        if let Some(px) = self.proxy(handle) {
+            let (target, handler, revoked) = (px.target, px.handler, px.revoked);
+            arena_store::sync_proxy_cell(&mut self.gc, cell, target, handler, revoked);
+        }
+    }
+
     /// Replaces a proxy's target value in place, preserving proxy object identity.
     #[inline]
     pub fn set_proxy_target(&mut self, handle: Handle, target: JsValue) {
         if let Some(px) = self.proxy_mut(handle) {
             px.target = target;
         }
+        self.sync_proxy_cell(handle);
         if target.as_handle().is_some() {
             self.write_barrier(handle.index() as usize);
         }

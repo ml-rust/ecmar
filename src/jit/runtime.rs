@@ -522,6 +522,8 @@ pub struct JitHelpers {
     pub get_prop: extern "C" fn(*mut JitContext, u64, u32, u32) -> u64,
     /// Reads a static-key `super.prop` via `Vm::get_super_prop_ic`.
     pub get_super_prop: extern "C" fn(*mut JitContext, u64, u32, u64, u32) -> u64,
+    /// Checks ES262 §10.5.8 `Proxy` `get` trap target invariants after a direct compiled trap call.
+    pub proxy_get_invariant_check: extern "C" fn(*mut JitContext, u64, u64, u64) -> u64,
     /// Writes a named property via `Vm::set_prop_ic`.
     pub set_prop: extern "C" fn(*mut JitContext, u64, u32, u64, u32) -> i32,
     /// Defines an own writable/enumerable/configurable data property via `Vm::define_own_prop_ic`.
@@ -770,6 +772,7 @@ pub static DEFAULT_JIT_HELPERS: JitHelpers = JitHelpers {
     set_global: jit_set_global,
     get_prop: jit_get_prop,
     get_super_prop: jit_get_super_prop,
+    proxy_get_invariant_check: jit_proxy_get_invariant_check,
     set_prop: jit_set_prop,
     define_own_prop: jit_define_own_prop,
     get_index: jit_get_index,
@@ -2824,6 +2827,24 @@ pub extern "C" fn jit_get_prop(
                         } else {
                             crate::builtins::proxy_get(vm, h, key_val, obj)?
                         };
+                        if ic_idx != u32::MAX
+                            && let Some(kh) = key_val.as_handle()
+                            && vm
+                                .protos
+                                .get(proto_id as usize)
+                                .is_some_and(|p| p.lookup_proxy_get_ic(ic_idx as u16).is_none())
+                        {
+                            let name_arc = vm.read_const_str_arc(proto_id, name_idx as u16);
+                            let name = name_arc.as_deref().unwrap_or("");
+                            vm.maybe_record_proxy_get_ic(
+                                h,
+                                kh,
+                                Some(key),
+                                name,
+                                proto_id,
+                                ic_idx as u16,
+                            );
+                        }
                         return Ok(val.to_bits());
                     }
                 }
@@ -3021,6 +3042,26 @@ pub extern "C" fn jit_get_super_prop(
             })
         },
     )
+}
+
+/// Checks ES262 §10.5.8 `Proxy` `get` trap target invariants after a direct compiled trap call.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn jit_proxy_get_invariant_check(
+    ctx: *mut JitContext,
+    target_bits: u64,
+    key_bits: u64,
+    result_bits: u64,
+) -> u64 {
+    record_rt_call_ctx(ctx, "jit_proxy_get_invariant_check");
+    let target = JsValue::from_bits(target_bits);
+    let key = JsValue::from_bits(key_bits);
+    let result = JsValue::from_bits(result_bits);
+    with_ctx_vm_rooted(ctx, JsValue::empty().to_bits(), |vm, _fi, _pid| {
+        vm.with_temp_roots(&[target, key, result], |vm| {
+            crate::builtins::check_get_invariants(vm, target, key, result)?;
+            Ok(result.to_bits())
+        })
+    })
 }
 
 /// Writes a named property using the inline cache at `(proto_id, ic_idx)`.

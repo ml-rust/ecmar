@@ -11162,6 +11162,16 @@ impl Vm {
             if proto.hc_named_ics.len() != old_hc_len {
                 cleared_proto_ic = true;
             }
+            let old_pg_len = proto.proxy_get_ics.len();
+            proto.proxy_get_ics.retain(|(_, entry)| {
+                entry.key_str_bits != 0
+                    && JsValue::from_bits(entry.key_str_bits)
+                        .as_handle()
+                        .is_some_and(|h| self.heap.is_live(h))
+            });
+            if proto.proxy_get_ics.len() != old_pg_len {
+                cleared_proto_ic = true;
+            }
             let mut cleared_construct_ic = false;
             for (_, ic) in &mut proto.construct_ics {
                 if ic.callee_bits != 0 || ic.prototype_bits != 0 {

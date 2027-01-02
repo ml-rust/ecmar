@@ -1376,6 +1376,115 @@ impl Vm {
         }
     }
 
+    /// Records a monomorphic `Proxy` `get` trap IC entry at `(proto_id, ic_idx)` when
+    /// handler, trap, and target all satisfy fast-call and §10.5.8 invariant guards.
+    #[cfg(feature = "jit")]
+    pub(crate) fn maybe_record_proxy_get_ic(
+        &mut self,
+        proxy_h: Handle,
+        key_h: Handle,
+        key: Option<PropertyKey>,
+        name: &str,
+        proto_id: u32,
+        ic_idx: u16,
+    ) {
+        let Some(px) = self.heap.proxy(proxy_h) else {
+            return;
+        };
+        if px.revoked {
+            return;
+        }
+        let (target, handler) = (px.target, px.handler);
+        let Some(hh) = handler
+            .as_handle()
+            .filter(|h| h.kind() == HeapKind::Object && !self.heap.is_host_collection(*h))
+        else {
+            return;
+        };
+        let Some(ho) = self.heap.obj(hh) else {
+            return;
+        };
+        if ho.is_dict() || ho.has_host_data() {
+            return;
+        }
+        let handler_shape = ho.shape();
+        let get_pk = self.wk.get;
+        let Some(trap_slot) = self.shapes.lookup_key(handler_shape, get_pk) else {
+            return;
+        };
+        if (trap_slot as usize) >= crate::heap::INLINE_PROP_SLOTS || trap_slot > u32::from(u16::MAX)
+        {
+            return;
+        }
+        if self
+            .shapes
+            .slot_attrs(handler_shape, trap_slot)
+            .is_accessor()
+        {
+            return;
+        }
+        let Some(trap_val) = self.heap.get_object_slot(hh, trap_slot) else {
+            return;
+        };
+        let Some(fn_h) = trap_val
+            .as_handle()
+            .filter(|h| h.kind() == HeapKind::Function)
+        else {
+            return;
+        };
+        let Some(fv) = self.heap.func(fn_h) else {
+            return;
+        };
+        if fv.is_async()
+            || fv.is_generator()
+            || fv.bound_this().is_some()
+            || fv.bound_new_target().is_some()
+            || fv.captured_with_stack().is_some()
+        {
+            return;
+        }
+        let trap_proto_id = fv.proto_id();
+        let Some(trap_proto) = self.protos.get(trap_proto_id as usize) else {
+            return;
+        };
+        if trap_proto.is_async || trap_proto.is_generator || trap_proto.param_count > 4 {
+            return;
+        }
+        let Some(th) = target
+            .as_handle()
+            .filter(|h| h.kind() == HeapKind::Object && !self.heap.is_host_collection(*h))
+        else {
+            return;
+        };
+        let Some(to) = self.heap.obj(th) else {
+            return;
+        };
+        if to.is_dict() || to.frozen() || to.has_host_data() {
+            return;
+        }
+        let target_shape = to.shape();
+        if let Some(pk) = key.or_else(|| self.shapes.atoms.lookup_key(name))
+            && let Some(slot) = self.shapes.lookup_key(target_shape, pk)
+        {
+            let attrs = self.shapes.slot_attrs(target_shape, slot);
+            if !attrs.configurable() && (attrs.is_accessor() || !attrs.writable()) {
+                return;
+            }
+        }
+        if let Some(proto) = self.protos.get_mut(proto_id as usize) {
+            proto.record_proxy_get_ic(
+                ic_idx,
+                crate::ic::ProxyGetIc {
+                    handler_shape: handler_shape.0,
+                    trap_slot: trap_slot as u16,
+                    trap_proto_id,
+                    target_shape: target_shape.0,
+                    key_str_bits: JsValue::from_handle(key_h).to_bits(),
+                },
+            );
+        }
+    }
+
     /// Reads a named property using the inline cache at `(proto_id, ic_idx)`.
     ///
     /// `key` is the pre-resolved key of `name`. With `Some`, own-property lookups
@@ -2167,6 +2276,8 @@ impl Vm {
                     self.heap.alloc_string(name)?
                 };
                 if let Some(kh) = key_val.as_handle() {
+                    #[cfg(feature = "jit")]
+                    self.maybe_record_proxy_get_ic(handle, kh, key, name, proto_id, ic_idx);
                     crate::builtins::proxy_get_with_handle(self, handle, kh, obj)
                 } else {
                     crate::builtins::proxy_get(self, handle, key_val, obj)

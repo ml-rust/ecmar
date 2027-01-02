@@ -801,6 +801,10 @@ fn insert_boundary_conversions(
                     let f = Some(*frame);
                     *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
                 }
+                Op::GetPropProxy { obj, frame, .. } => {
+                    let f = Some(*frame);
+                    *obj = coerce_for(graph, &mut new_insts, reprs, *obj, Repr::Boxed, f);
+                }
                 Op::Typeof { val } => {
                     *val = coerce_for(graph, &mut new_insts, reprs, *val, Repr::Boxed, None);
                 }

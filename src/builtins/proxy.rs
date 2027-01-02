@@ -160,6 +160,7 @@ fn proxy_revocable(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<
                 px.target = JsValue::null();
                 px.handler = JsValue::null();
             }
+            vm.heap.sync_proxy_cell(proxy_h);
             Ok(JsValue::undefined())
         }),
         &[JsValue::from_handle(proxy_h)],
@@ -530,7 +531,7 @@ fn has_only_configurable_properties(vm: &Vm, target: JsValue) -> bool {
         })
 }
 
-fn check_get_invariants(
+pub(crate) fn check_get_invariants(
     vm: &mut Vm,
     target: JsValue,
     key: JsValue,

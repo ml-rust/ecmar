@@ -1193,6 +1193,27 @@ pub enum Op {
         /// Deopt frame state index.
         frame: u32,
     },
+    /// Direct compiled fast path for a monomorphic `Proxy` `get` trap site.
+    GetPropProxy {
+        /// Proxy receiver value.
+        obj: ValId,
+        /// Property name constant index (for slow fallback).
+        name_idx: u16,
+        /// Inline cache slot index (for slow fallback).
+        ic_idx: u16,
+        /// Expected hidden class of the plain non-dict `handler` object.
+        handler_shape: u32,
+        /// Inline property slot index of `"get"` on `handler`.
+        trap_slot: u16,
+        /// Expected `FunctionProto` id of the `"get"` trap closure.
+        trap_proto_id: u32,
+        /// Expected hidden class of the plain non-dict, non-frozen `target` object.
+        target_shape: u32,
+        /// Interned property key string handle bits passed as trap arg `q`.
+        key_str_bits: u64,
+        /// Deopt frame state index.
+        frame: u32,
+    },
     /// Multi-part string concatenation (`+` chain) lowered to `JitHelpers::concat_n`.
     ConcatN {
         /// Concatenated operand values in left-to-right order.
@@ -1657,6 +1678,7 @@ pub fn op_effects(op: &Op) -> Effects {
         | Op::GetSuperProp { .. }
         | Op::GetPropMega { .. }
         | Op::GetArrayProtoProp { .. }
+        | Op::GetPropProxy { .. }
         | Op::GetIndexSlow { .. }
         | Op::GetIndexKeyed { .. }
         | Op::HasProp { .. }
@@ -1745,6 +1767,7 @@ pub fn op_reads_effects(op: &Op) -> Effects {
         | Op::GetSuperProp { .. }
         | Op::GetPropMega { .. }
         | Op::GetArrayProtoProp { .. }
+        | Op::GetPropProxy { .. }
         | Op::GetIndexSlow { .. }
         | Op::GetIndexKeyed { .. }
         | Op::HasProp { .. }
@@ -1881,6 +1904,7 @@ pub fn visit_op_operands(op: &Op, mut f: impl FnMut(ValId)) {
         | Op::GetSuperProp { home: obj, .. }
         | Op::GetPropMega { obj, .. }
         | Op::GetArrayProtoProp { obj, .. }
+        | Op::GetPropProxy { obj, .. }
         | Op::GetPrivate { obj, .. } => f(*obj),
         Op::ConcatN { parts, .. } => {
             for p in parts.iter() {
@@ -2121,6 +2145,7 @@ pub fn rewrite_op_operands(op: &mut Op, mut f: impl FnMut(ValId) -> ValId) {
         | Op::GetSuperProp { home: obj, .. }
         | Op::GetPropMega { obj, .. }
         | Op::GetArrayProtoProp { obj, .. }
+        | Op::GetPropProxy { obj, .. }
         | Op::GetPrivate { obj, .. } => *obj = f(*obj),
         Op::ConcatN { parts, .. } => {
             for p in parts.iter_mut() {
@@ -2931,6 +2956,7 @@ pub(super) fn op_frame(op: &Op) -> Option<u32> {
         | Op::GetSuperProp { frame, .. }
         | Op::GetPropMega { frame, .. }
         | Op::GetArrayProtoProp { frame, .. }
+        | Op::GetPropProxy { frame, .. }
         | Op::ConcatN { frame, .. }
         | Op::GetIndexSlow { frame, .. }
         | Op::GetIndexKeyed { frame, .. }

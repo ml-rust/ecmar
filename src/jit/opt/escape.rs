@@ -895,6 +895,7 @@ fn op_frame(op: &Op) -> Option<u32> {
         | Op::GetSuperProp { frame, .. }
         | Op::GetPropMega { frame, .. }
         | Op::GetArrayProtoProp { frame, .. }
+        | Op::GetPropProxy { frame, .. }
         | Op::ConcatN { frame, .. }
         | Op::GetIndexSlow { frame, .. }
         | Op::GetIndexKeyed { frame, .. }

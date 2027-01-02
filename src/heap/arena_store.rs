@@ -181,6 +181,15 @@ pub const TA_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
 /// Total word size of a `TypedArray` arena cell (`header + payload_idx + data_ptr`).
 pub const TA_CELL_WORDS: u32 = HEADER_WORDS + 2;
 
+/// Body word offset of the cached `target` NaN-boxed `JsValue` bits on a `Proxy` cell.
+pub const PROXY_TARGET_OFFSET: u32 = HEADER_WORDS + 1;
+
+/// Body word offset of the cached `handler` NaN-boxed `JsValue` bits on a `Proxy` cell (`0` when revoked).
+pub const PROXY_HANDLER_OFFSET: u32 = HEADER_WORDS + 2;
+
+/// Total word size of a `Proxy` arena cell (`header + payload_idx + target_bits + handler_bits`).
+pub const PROXY_CELL_WORDS: u32 = HEADER_WORDS + 3;
+
 /// Body word offset of the cached flat table pointer (`*const WeakMapSlot`) on a `WeakMap` cell.
 pub const WEAKMAP_ENTRIES_PTR_OFFSET: u32 = HEADER_WORDS + 1;
 
@@ -1402,6 +1411,20 @@ fn ta_view_fields(ta: &JsTypedArray, bytes: &[u8], writable_ok: bool) -> (u32, u
             (u32::from(writable_ok), len, ptr)
         }
         None => (0, 0, 0),
+    }
+}
+
+/// Synchronizes a `Proxy` arena cell's cached `target` and `handler` value words.
+/// Writes `0` to both words when `revoked` is `true`.
+#[inline]
+pub fn sync_proxy_cell(gc: &mut Gc, cell: u32, target: JsValue, handler: JsValue, revoked: bool) {
+    debug_assert_eq!(gc.kind(cell), HeapKind::Proxy as u8);
+    if revoked {
+        gc.write_raw(cell, PROXY_TARGET_OFFSET, 0);
+        gc.write_raw(cell, PROXY_HANDLER_OFFSET, 0);
+    } else {
+        gc.write_raw(cell, PROXY_TARGET_OFFSET, target.to_bits());
+        gc.write_raw(cell, PROXY_HANDLER_OFFSET, handler.to_bits());
     }
 }
 

@@ -66,6 +66,8 @@ pub(crate) use json::parse_json_str;
 pub(crate) use object_math::{ArgumentsData, get_proto_handle, is_extensible_value};
 #[cfg(feature = "jit")]
 pub(crate) use object_math::{fn_apply, fn_call, obj_proto_has_own_property};
+#[cfg(feature = "jit")]
+pub(crate) use proxy::check_get_invariants;
 pub(crate) use proxy::{
     proxy_apply, proxy_construct, proxy_define_property, proxy_delete_property,
     proxy_enumerable_own_keys, proxy_get, proxy_get_own_descriptor, proxy_get_prototype_of,

@@ -26,9 +26,9 @@ use crate::heap::{
     FAST_META_TA_F64, FAST_META_TA_I8, FAST_META_TA_I16, FAST_META_TA_I32, FAST_META_TA_U8,
     FAST_META_TA_U8C, FAST_META_TA_U16, FAST_META_TA_U32, FN_FLAG_DIRECT, FN_PROTOTYPE_OFFSET,
     FN_STATE_BOUND_THIS, FN_STATE_OFFSET, FN_STATE_REALM_SHIFT, INLINE_PROP_SLOTS, OBJ_CELL_WORDS,
-    STR_ENC_UTF16, STR_FLAG_ASCII, STR_FLAT_DATA_BYTE_OFFSET, STR_HASH_BYTE_OFFSET,
-    STR_KIND_FLAT_ASCII, STR_KIND_FLAT_UTF16, STR_KIND_LARGE_FLAT, STR_KIND_MASK, STR_KIND_PART,
-    STR_KIND_ROPE, STR_UTF16_LEN_BYTE_OFFSET,
+    PROXY_HANDLER_OFFSET, PROXY_TARGET_OFFSET, STR_ENC_UTF16, STR_FLAG_ASCII,
+    STR_FLAT_DATA_BYTE_OFFSET, STR_HASH_BYTE_OFFSET, STR_KIND_FLAT_ASCII, STR_KIND_FLAT_UTF16,
+    STR_KIND_LARGE_FLAT, STR_KIND_MASK, STR_KIND_PART, STR_KIND_ROPE, STR_UTF16_LEN_BYTE_OFFSET,
 };
 use crate::ic::{BuiltinId, GlobalIcSlot, GlobalLexCell};
 use crate::jit::cranelift::{
@@ -67,6 +67,8 @@ const ARRAY_HANDLE_PREFIX: i64 = 0xfffd_0002_u32 as i64;
 const MAP_HANDLE_PREFIX: i64 = 0xfffd_0006_u32 as i64;
 const SET_HANDLE_PREFIX: i64 = 0xfffd_0007_u32 as i64;
 const WEAKMAP_HANDLE_PREFIX: i64 = 0xfffd_000e_u32 as i64;
+const PROXY_HANDLE_PREFIX: i64 =
+    0xfffd_0000_u32 as i64 | (crate::value::HeapKind::Proxy as u8 as i64);
 const TYPED_ARRAY_HANDLE_PREFIX: i64 =
     0xfffd_0000_u32 as i64 | (crate::value::HeapKind::TypedArray as u8 as i64);
 const STRING_HANDLE_PREFIX: i64 = 0xfffd_0000_u32 as i64;
@@ -163,6 +165,7 @@ fn graph_supported_for_lowering(graph: &OptGraph) -> bool {
                 | Op::GetSuperProp { .. }
                 | Op::GetPropMega { .. }
                 | Op::GetArrayProtoProp { .. }
+                | Op::GetPropProxy { .. }
                 | Op::ConcatN { .. }
                 | Op::GetIndexSlow { .. }
                 | Op::GetIndexKeyed { .. }
@@ -15111,6 +15114,332 @@ impl<'a> LowerState<'a> {
                     let fallback = self.emit_bytecode_op_inner(builder, *pc, Some(*dst), *frame);
                     builder.ins().jump(done_blk, &[BlockArg::Value(fallback)]);
                 }
+
+                builder.switch_to_block(done_blk);
+                self.set_val(id, out_param, Repr::Boxed);
+            }
+            Op::GetPropProxy {
+                obj,
+                name_idx,
+                ic_idx,
+                handler_shape,
+                trap_slot,
+                trap_proto_id,
+                target_shape,
+                key_str_bits,
+                frame,
+            } => {
+                let Some((ov, or)) = self.get_val(*obj) else {
+                    return false;
+                };
+                if (*trap_slot as usize) >= INLINE_PROP_SLOTS {
+                    return false;
+                }
+                let ob = self.box_to_i64(builder, ov, or);
+                let slow_blk = builder.create_block();
+                builder.set_cold_block(slow_blk);
+                let inv_blk = builder.create_block();
+                builder.set_cold_block(inv_blk);
+                let done_blk = builder.create_block();
+                let out_param = builder.append_block_param(done_blk, types::I64);
+
+                // 1. Guard arena_base != 0 and `obj` is a live Proxy handle.
+                let arena_ok = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::NotEqual, self.arena_base, 0);
+                let obj_pfx = builder.ins().ushr_imm_u(ob, 32);
+                let is_proxy = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, obj_pfx, PROXY_HANDLE_PREFIX);
+                let p_cell = builder.ins().ireduce(types::I32, ob);
+                let p_cell_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, p_cell, 0);
+                let p_ok = builder.ins().band(arena_ok, is_proxy);
+                let p_ok = builder.ins().band(p_ok, p_cell_nz);
+                let p_hdr_blk = builder.create_block();
+                builder.ins().brif(p_ok, p_hdr_blk, &[], slow_blk, &[]);
+
+                // 2. Load inline cached target_bits & handler_bits from Proxy cell; guard not revoked.
+                builder.switch_to_block(p_hdr_blk);
+                let p_hdr = self.emit_arena_hdr(builder, p_cell);
+                let target_bits = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    p_hdr,
+                    (PROXY_TARGET_OFFSET * 8) as i32,
+                );
+                let handler_bits = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    p_hdr,
+                    (PROXY_HANDLER_OFFSET * 8) as i32,
+                );
+                let h_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, handler_bits, 0);
+                let h_pfx = builder.ins().ushr_imm_u(handler_bits, 32);
+                let h_is_obj = builder
+                    .ins()
+                    .icmp_imm_s(IntCC::Equal, h_pfx, OBJECT_HANDLE_PREFIX);
+                let h_cell = builder.ins().ireduce(types::I32, handler_bits);
+                let h_cell_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, h_cell, 0);
+                let h_ok = builder.ins().band(h_nz, h_is_obj);
+                let h_ok = builder.ins().band(h_ok, h_cell_nz);
+                let h_hdr_blk = builder.create_block();
+                builder.ins().brif(h_ok, h_hdr_blk, &[], slow_blk, &[]);
+
+                // 3. Guard handler is plain non-dict Object with expected handler_shape.
+                builder.switch_to_block(h_hdr_blk);
+                let h_hdr = self.emit_arena_hdr(builder, h_cell);
+                let h_flags = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), h_hdr, 7);
+                let h_bad_mask = CellFlags::DICT_MODE.bits()
+                    | OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits()
+                    | CellFlags::HAS_HOST_DATA.bits();
+                let h_bad = builder.ins().band_imm_s(h_flags, i64::from(h_bad_mask));
+                let h_flags_ok = builder.ins().icmp_imm_s(IntCC::Equal, h_bad, 0);
+                let h_shape = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), h_hdr, 0);
+                let h_shape_ok =
+                    builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, h_shape, i64::from(*handler_shape));
+                let h_guard_ok = builder.ins().band(h_flags_ok, h_shape_ok);
+                let trap_blk = builder.create_block();
+                builder.ins().brif(h_guard_ok, trap_blk, &[], slow_blk, &[]);
+
+                // 4. Load trap from handler inline slot and guard Function, proto_id, direct, realm, !bound.
+                builder.switch_to_block(trap_blk);
+                let trap_bits = builder.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    h_hdr,
+                    ((OBJ_INLINE_OFFSET + u32::from(*trap_slot)) * 8) as i32,
+                );
+                let t_pfx = builder.ins().ushr_imm_u(trap_bits, 32);
+                let trap_is_fn =
+                    builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, t_pfx, FUNCTION_HANDLE_PREFIX);
+                let fn_cell = builder.ins().ireduce(types::I32, trap_bits);
+                let fn_cell_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, fn_cell, 0);
+                let fn_ok0 = builder.ins().band(trap_is_fn, fn_cell_nz);
+                let fn_hdr_blk = builder.create_block();
+                builder.ins().brif(fn_ok0, fn_hdr_blk, &[], slow_blk, &[]);
+
+                builder.switch_to_block(fn_hdr_blk);
+                let fn_hdr = self.emit_arena_hdr(builder, fn_cell);
+                let actual_pid = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), fn_hdr, 0);
+                let pid_ok =
+                    builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, actual_pid, i64::from(*trap_proto_id));
+                let fn_flags = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), fn_hdr, 7);
+                let direct_bit = builder
+                    .ins()
+                    .band_imm_s(fn_flags, i64::from(FN_FLAG_DIRECT.bits()));
+                let is_direct = builder.ins().icmp_imm_s(IntCC::NotEqual, direct_bit, 0);
+                let fn_state = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    fn_hdr,
+                    FN_STATE_OFFSET,
+                );
+                let fn_realm_idx = builder
+                    .ins()
+                    .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
+                let ctx_realm_idx = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, realm_index) as i32,
+                );
+                let same_realm = builder
+                    .ins()
+                    .icmp(IntCC::Equal, fn_realm_idx, ctx_realm_idx);
+                let bound_bit = builder
+                    .ins()
+                    .band_imm_s(fn_state, i64::from(FN_STATE_BOUND_THIS));
+                let not_bound = builder.ins().icmp_imm_s(IntCC::Equal, bound_bit, 0);
+                let fn_ok = builder.ins().band(pid_ok, is_direct);
+                let fn_ok = builder.ins().band(fn_ok, same_realm);
+                let fn_ok = builder.ins().band(fn_ok, not_bound);
+                let dt_check_blk = builder.create_block();
+                builder.ins().brif(fn_ok, dt_check_blk, &[], slow_blk, &[]);
+
+                // 5. Load fast_fn_ptr from direct_targets_ptr[trap_proto_id].
+                builder.switch_to_block(dt_check_blk);
+                let dt_len = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, direct_targets_len) as i32,
+                );
+                let pid_ptr = builder.ins().iconst(self.ptr_ty, i64::from(*trap_proto_id));
+                let dt_ib = builder.ins().icmp(IntCC::UnsignedLessThan, pid_ptr, dt_len);
+                let call_load_blk = builder.create_block();
+                builder.ins().brif(dt_ib, call_load_blk, &[], slow_blk, &[]);
+
+                builder.switch_to_block(call_load_blk);
+                let dt_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, direct_targets_ptr) as i32,
+                );
+                let dt_stride = builder
+                    .ins()
+                    .iconst(self.ptr_ty, std::mem::size_of::<DirectCallTarget>() as i64);
+                let dt_off = builder.ins().imul(pid_ptr, dt_stride);
+                let target_entry = builder.ins().iadd(dt_ptr, dt_off);
+                let fast_fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted(),
+                    target_entry,
+                    offset_of!(DirectCallTarget, fast_fn_ptr) as i32,
+                );
+                let fast_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, fast_fn_ptr, 0);
+                let call_blk = builder.create_block();
+                builder.ins().brif(fast_nz, call_blk, &[], slow_blk, &[]);
+
+                // 6. Call trap directly: fast_fn_ptr(ctx, handler, target, key_str, proxy, undef).
+                builder.switch_to_block(call_blk);
+                let key_str_v = builder.ins().iconst(types::I64, *key_str_bits as i64);
+                let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                self.flush_promoted_globals(builder);
+                if self.has_fuel_limit {
+                    self.flush_fuel(builder);
+                }
+                self.store_resume_pc_for_frame(builder, *frame);
+                let fc_inst = builder.ins().call_indirect(
+                    self.fast_call_sig,
+                    fast_fn_ptr,
+                    &[
+                        self.ctx_ptr,
+                        handler_bits,
+                        target_bits,
+                        key_str_v,
+                        ob,
+                        undef,
+                    ],
+                );
+                let fc_ret = builder.inst_results(fc_inst)[0];
+                if self.has_fuel_limit {
+                    self.reload_fuel(builder);
+                }
+                self.reload_promoted_globals(builder, *frame);
+                let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, fc_ret, TAG_EMPTY);
+                let fc_empty_blk = builder.create_block();
+                builder.set_cold_block(fc_empty_blk);
+                let post_blk = builder.create_block();
+                builder
+                    .ins()
+                    .brif(is_empty, fc_empty_blk, &[], post_blk, &[]);
+
+                builder.switch_to_block(fc_empty_blk);
+                let has_err = builder.ins().load(
+                    types::I32,
+                    MemFlagsData::trusted(),
+                    self.ctx_ptr,
+                    offset_of!(JitContext, has_error) as i32,
+                );
+                let is_err = builder.ins().icmp_imm_s(IntCC::NotEqual, has_err, 0);
+                let err_blk = builder.create_block();
+                builder.set_cold_block(err_blk);
+                builder.ins().brif(is_err, err_blk, &[], slow_blk, &[]);
+                builder.switch_to_block(err_blk);
+                self.emit_check_helper_error_to(
+                    builder,
+                    *frame,
+                    done_blk,
+                    &[BlockArg::Value(fc_ret)],
+                );
+
+                // 7. ES262 §10.5.8 post-call target invariant guard.
+                builder.switch_to_block(post_blk);
+                let tgt_pfx = builder.ins().ushr_imm_u(target_bits, 32);
+                let tgt_is_obj =
+                    builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tgt_pfx, OBJECT_HANDLE_PREFIX);
+                let tgt_cell = builder.ins().ireduce(types::I32, target_bits);
+                let tgt_cell_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, tgt_cell, 0);
+                let tgt_ok0 = builder.ins().band(tgt_is_obj, tgt_cell_nz);
+                let tgt_hdr_blk = builder.create_block();
+                builder.ins().brif(tgt_ok0, tgt_hdr_blk, &[], inv_blk, &[]);
+
+                builder.switch_to_block(tgt_hdr_blk);
+                let tgt_hdr = self.emit_arena_hdr(builder, tgt_cell);
+                let tgt_flags = builder
+                    .ins()
+                    .load(types::I8, MemFlagsData::trusted(), tgt_hdr, 7);
+                let tgt_bad_mask = CellFlags::DICT_MODE.bits()
+                    | CellFlags::FROZEN.bits()
+                    | OBJ_FLAG_HOST_COLLECTION_OVERRIDE.bits()
+                    | CellFlags::HAS_HOST_DATA.bits();
+                let tgt_bad = builder.ins().band_imm_s(tgt_flags, i64::from(tgt_bad_mask));
+                let tgt_flags_ok = builder.ins().icmp_imm_s(IntCC::Equal, tgt_bad, 0);
+                let tgt_shape = builder
+                    .ins()
+                    .load(types::I32, MemFlagsData::trusted(), tgt_hdr, 0);
+                let tgt_shape_ok =
+                    builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, tgt_shape, i64::from(*target_shape));
+                let tgt_ok = builder.ins().band(tgt_flags_ok, tgt_shape_ok);
+                builder
+                    .ins()
+                    .brif(tgt_ok, done_blk, &[BlockArg::Value(fc_ret)], inv_blk, &[]);
+
+                // Cold §10.5.8 invariant check fallback when target shape/flags changed.
+                builder.switch_to_block(inv_blk);
+                self.flush_promoted_globals(builder);
+                self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
+                let inv_fn = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, proxy_get_invariant_check) as i32,
+                );
+                let inv_call = builder.ins().call_indirect(
+                    self.ctx_val_3_sig,
+                    inv_fn,
+                    &[self.ctx_ptr, target_bits, key_str_v, fc_ret],
+                );
+                let inv_res = builder.inst_results(inv_call)[0];
+                self.reload_promoted_globals(builder, *frame);
+                self.emit_check_helper_error_to(
+                    builder,
+                    *frame,
+                    done_blk,
+                    &[BlockArg::Value(inv_res)],
+                );
+
+                // Cold slow fallback for revoked/changed handler/trap/non-fast-call cases.
+                builder.switch_to_block(slow_blk);
+                self.flush_promoted_globals(builder);
+                self.flush_fuel(builder);
+                self.store_resume_pc_for_frame(builder, *frame);
+                let fn_ptr = builder.ins().load(
+                    self.ptr_ty,
+                    MemFlagsData::trusted().with_readonly(),
+                    self.helpers_ptr,
+                    offset_of!(JitHelpers, get_prop) as i32,
+                );
+                let name_v = builder.ins().iconst(types::I32, i64::from(*name_idx));
+                let ic_v = builder.ins().iconst(types::I32, i64::from(*ic_idx));
+                let call = builder.ins().call_indirect(
+                    self.get_prop_sig,
+                    fn_ptr,
+                    &[self.ctx_ptr, ob, name_v, ic_v],
+                );
+                let res = builder.inst_results(call)[0];
+                self.reload_promoted_globals(builder, *frame);
+                self.emit_check_helper_error_to(builder, *frame, done_blk, &[BlockArg::Value(res)]);
 
                 builder.switch_to_block(done_blk);
                 self.set_val(id, out_param, Repr::Boxed);

@@ -19,6 +19,22 @@ pub(crate) struct HcNamedIc {
     pub proto_cell: Option<ValidityCellGuard>,
 }
 
+/// Cached guard state for a monomorphic `Proxy` `get` trap site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) struct ProxyGetIc {
+    /// Expected hidden class of the plain non-dict `handler` object.
+    pub handler_shape: u32,
+    /// Slot index of the own data property `"get"` on `handler`.
+    pub trap_slot: u16,
+    /// `FunctionProto` index of the `"get"` trap closure.
+    pub trap_proto_id: u32,
+    /// Expected hidden class of the plain non-dict, non-frozen `target` object.
+    pub target_shape: u32,
+    /// Cached interned property key string handle bits (weakly cleared on GC sweep).
+    pub key_str_bits: u64,
+}
+
 /// Cached `instanceof` lookup entry keyed by receiver shape, direct prototype, and constructor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceofIcEntry {

@@ -4083,6 +4083,20 @@ pub fn build_graph_with_lookup<'a>(
                                 holder_slot,
                                 frame,
                             }
+                        } else if poly_entries.is_empty()
+                            && let Some(pic) = proto.lookup_proxy_get_ic(ic_idx)
+                        {
+                            Op::GetPropProxy {
+                                obj: obj_v,
+                                name_idx,
+                                ic_idx,
+                                handler_shape: pic.handler_shape,
+                                trap_slot: pic.trap_slot,
+                                trap_proto_id: pic.trap_proto_id,
+                                target_shape: pic.target_shape,
+                                key_str_bits: pic.key_str_bits,
+                                frame,
+                            }
                         } else if use_mega && let Some(atom_id) = mega_prop_atom(proto, name_idx) {
                             Op::GetPropMega {
                                 obj: obj_v,
