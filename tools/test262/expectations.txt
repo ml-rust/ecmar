@@ -779,11 +779,8 @@ staging/sm/String/replace-throws-nonwritable-lastIndex-global.js	sloppy	FAIL
 staging/sm/String/replace-throws-nonwritable-lastIndex-global.js	strict	FAIL
 staging/sm/String/string-upper-lower-mapping.js	sloppy	FAIL
 staging/sm/String/string-upper-lower-mapping.js	strict	FAIL
-staging/sm/Symbol/enumeration-order.js	sloppy	FAIL
-staging/sm/Symbol/enumeration-order.js	strict	FAIL
 staging/sm/Symbol/property-inheritance.js	sloppy	FAIL
 staging/sm/Symbol/property-inheritance.js	strict	FAIL
-staging/sm/Symbol/property-reflection.js	sloppy	FAIL
 staging/sm/Symbol/surfaces.js	sloppy	FAIL
 staging/sm/Symbol/surfaces.js	strict	FAIL
 staging/sm/Symbol/toStringTag.js	sloppy	FAIL
@@ -846,7 +843,6 @@ staging/sm/global/parseInt-01.js	strict	FAIL
 staging/sm/lexical-environment/block-scoped-functions-annex-b-label.js	sloppy	FAIL
 staging/sm/lexical-environment/block-scoped-functions-annex-b-with.js	sloppy	FAIL
 staging/sm/lexical-environment/block-scoped-functions-deprecated-redecl.js	sloppy	FAIL
-staging/sm/lexical-environment/unscopables-proxy.js	sloppy	FAIL
 staging/sm/misc/future-reserved-words.js	sloppy	FAIL
 staging/sm/object/extensibility-01.js	sloppy	FAIL
 staging/sm/regress/regress-577648-1.js	sloppy	FAIL
