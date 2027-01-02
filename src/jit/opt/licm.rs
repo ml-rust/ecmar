@@ -232,15 +232,17 @@ pub fn run_licm(graph: &mut OptGraph) {
                     if !invariant {
                         continue;
                     }
-                    // `CheckDenseVecArray` (and hoisted `own` `GetPropPoly` which deopts on miss)
-                    // are pure speculative guards whose preheader deopt (resuming at the loop
-                    // header) is semantically safe even if the loop executes 0 times.
+                    // `CheckDenseVecArray`, hoisted `own` `GetPropPoly`, and hoisted `GetGlobal`
+                    // (each marked to deopt on miss) are pure speculative guards whose preheader
+                    // deopt (resuming at the loop header) is semantically safe even if the loop
+                    // executes 0 times.
+                    let is_get_global = matches!(op_clone, Op::GetGlobal { .. });
                     let spec_dense_vec_hoist = match op_clone {
                         Op::CheckDenseVecArray { .. } => true,
                         Op::LoadDenseVecLen { obj, .. } | Op::LoadDenseVecDataPtr { obj, .. } => {
                             hoisted_dense_vec_objs.contains(&obj)
                         }
-                        _ => is_own_gpp,
+                        _ => is_own_gpp || is_get_global,
                     };
                     // Guard/deopt-capable ops and shape-dependent `LoadField` may only hoist
                     // when guaranteed to execute before the loop can exit.
@@ -296,6 +298,9 @@ pub fn run_licm(graph: &mut OptGraph) {
                     }
                     if is_own_gpp {
                         graph.hoisted_get_prop_poly.insert(moved.id);
+                    }
+                    if is_get_global {
+                        graph.hoisted_get_global.insert(moved.id);
                     }
                     graph.blocks[bi].insts[ii].op = Op::Nop;
                     loop_defs.remove(&moved.id);

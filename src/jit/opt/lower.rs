@@ -12393,6 +12393,7 @@ impl<'a> LowerState<'a> {
                 if self.fast_call_abi
                     || inlined_global
                     || self.pure_for_in_by_bb.contains_key(&self.cur_bb)
+                    || self.graph.hoisted_get_global.contains(&id)
                 {
                     self.fill_cold_deopt_block_kind(builder, deopt_blk, *frame, DeoptKind::Other);
                 } else {

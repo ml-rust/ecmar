@@ -2454,6 +2454,8 @@ pub struct OptGraph {
     pub pure_for_in_loops: Vec<PureForInLoop>,
     /// `Op::GetPropPoly` instructions hoisted into a loop preheader (must deopt on miss).
     pub hoisted_get_prop_poly: HashSet<ValId>,
+    /// `Op::GetGlobal` instructions hoisted into a loop preheader (must deopt on miss).
+    pub hoisted_get_global: HashSet<ValId>,
     /// `Op::ObjectKeys` instructions hoisted out of an outer loop (must deopt on miss).
     pub hoisted_object_keys: HashSet<ValId>,
     /// Loops eligible for loop-carried numeric global promotion.
@@ -2496,6 +2498,7 @@ impl OptGraph {
             needs_virtual_deopt_materialization: false,
             pure_for_in_loops: Vec::new(),
             hoisted_get_prop_poly: HashSet::new(),
+            hoisted_get_global: HashSet::new(),
             hoisted_object_keys: HashSet::new(),
             promoted_global_loops: Vec::new(),
         }
