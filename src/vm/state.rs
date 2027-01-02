@@ -2647,11 +2647,20 @@ pub(crate) struct JitCodeRange {
     pub(crate) start: usize,
     /// Inclusive end address (`start + size`) of the native code region.
     pub(crate) end: usize,
+    /// Prefix maximum of `end` over `ranges[0..=i]` so backward scans handle overlapping ranges.
+    pub(crate) max_end: usize,
     /// Borrowed pointer to the owning `CompiledNativeFn` (valid while live in VM tables or retired list).
     pub(crate) compiled: *const crate::jit::CompiledNativeFn,
 }
 
 /// Lazily-maintained sorted index over all live and retired JIT code ranges in a `Vm`.
+///
+/// # Lifetime invariant
+/// Each `JitCodeRange::compiled` is a raw pointer borrowed from `jit_table`, `osr_unboxed_cache`,
+/// `osr_boxed_cache`, or `jit_retired_code`. Every site that installs, replaces, removes, or clears
+/// a `CompiledNativeFn` in those containers MUST call [`Vm::invalidate_jit_code_ranges`], which
+/// clears `ranges` and marks the index dirty so no dangling raw pointer can persist after code is
+/// freed.
 #[cfg(feature = "jit")]
 pub(crate) struct JitCodeRangeIndex {
     pub(crate) ranges: Vec<JitCodeRange>,
@@ -2662,6 +2671,19 @@ pub(crate) struct JitCodeRangeIndex {
     pub(crate) osr_boxed_len: usize,
     pub(crate) retired_len: usize,
     pub(crate) dirty: bool,
+}
+
+#[cfg(feature = "jit")]
+impl JitCodeRangeIndex {
+    #[inline]
+    pub(crate) fn invalidate(&mut self) {
+        if !self.dirty || !self.ranges.is_empty() {
+            self.ranges.clear();
+            self.min_addr = usize::MAX;
+            self.max_addr = 0;
+            self.dirty = true;
+        }
+    }
 }
 
 #[cfg(feature = "jit")]
@@ -3252,14 +3274,21 @@ impl Vm {
         }
     }
 
-    /// Marks the sorted JIT code range index dirty so the next stack walk rebuilds it.
+    /// Clears and marks dirty the sorted JIT code range index so the next stack walk rebuilds it.
+    ///
+    /// Clearing `ranges` immediately ensures no raw `CompiledNativeFn` pointer remains stored once
+    /// the caller replaces, removes, or frees compiled code.
     #[cfg(feature = "jit")]
     #[inline]
     pub(crate) fn invalidate_jit_code_ranges(&self) {
-        self.jit_code_ranges.borrow_mut().dirty = true;
+        self.jit_code_ranges.borrow_mut().invalidate();
     }
 
     /// Rebuilds the sorted JIT code range index if marked dirty or if table lengths changed.
+    ///
+    /// Callers mutating any `compiled` slot in `jit_table`, `osr_unboxed_cache`, `osr_boxed_cache`,
+    /// or `jit_retired_code` must call [`Self::invalidate_jit_code_ranges`] so raw pointers stored
+    /// in the index never dangle and in-place replacements are always reflected.
     #[cfg(feature = "jit")]
     pub(crate) fn ensure_jit_code_ranges(&self) {
         let jt_len = self.jit_table.len();
@@ -3285,12 +3314,14 @@ impl Vm {
             ranges.push(JitCodeRange {
                 start: s,
                 end: e,
+                max_end: 0,
                 compiled,
             });
             if let Some((fs, fe)) = c.fast_code_range() {
                 ranges.push(JitCodeRange {
                     start: fs,
                     end: fe,
+                    max_end: 0,
                     compiled,
                 });
             }
@@ -3317,8 +3348,15 @@ impl Vm {
             .sort_unstable_by_key(|r| (r.start, r.end, r.compiled as usize));
         idx.ranges
             .dedup_by_key(|r| (r.start, r.end, r.compiled as usize));
+        let mut running_max = 0usize;
+        for r in &mut idx.ranges {
+            if r.end > running_max {
+                running_max = r.end;
+            }
+            r.max_end = running_max;
+        }
         idx.min_addr = idx.ranges.first().map_or(usize::MAX, |r| r.start);
-        idx.max_addr = idx.ranges.iter().map(|r| r.end).max().unwrap_or(0);
+        idx.max_addr = running_max;
         idx.jit_table_len = jt_len;
         idx.osr_unboxed_len = ou_len;
         idx.osr_boxed_len = ob_len;
@@ -11147,6 +11185,7 @@ impl Vm {
                             true
                         }
                     });
+                    self.invalidate_jit_code_ranges();
                 }
             }
             #[cfg(not(feature = "jit"))]
@@ -11255,6 +11294,7 @@ impl Vm {
                             jit_active,
                             &mut self.jit_retired_code,
                         );
+                        self.invalidate_jit_code_ranges();
                     }
                     if let Some(target) = self.jit_direct_targets.get_mut(pid) {
                         *target = crate::jit::runtime::DirectCallTarget::default();
@@ -12914,6 +12954,7 @@ impl Vm {
                         }
                     }
                 }
+                self.invalidate_jit_code_ranges();
                 self.code_arena.release_unused_slab();
             }
         }

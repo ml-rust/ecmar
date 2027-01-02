@@ -6185,6 +6185,7 @@ impl Vm {
                                     jit_active,
                                     &mut self.jit_retired_code,
                                 );
+                                self.jit_code_ranges.borrow_mut().invalidate();
                                 entry.tier = new_tier;
                                 entry.last_used_epoch = self.code_age_epoch;
                                 entry.no_room_cleanup_epoch = None;
@@ -6312,6 +6313,7 @@ impl Vm {
                                     jit_active,
                                     &mut self.jit_retired_code,
                                 );
+                                self.jit_code_ranges.borrow_mut().invalidate();
                                 if res.optimize {
                                     entry.used = false;
                                 }
@@ -6383,6 +6385,7 @@ impl Vm {
                                     jit_active,
                                     &mut self.jit_retired_code,
                                 );
+                                self.jit_code_ranges.borrow_mut().invalidate();
                                 if res.optimize {
                                     entry.used = false;
                                 }
@@ -6596,6 +6599,7 @@ impl Vm {
                                     jit_active,
                                     &mut self.jit_retired_code,
                                 );
+                                self.jit_code_ranges.borrow_mut().invalidate();
                                 entry.compiled_ic_epoch = proto_ic_epoch;
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
                                 entry.last_used_epoch = self.code_age_epoch;
@@ -6719,6 +6723,7 @@ impl Vm {
                                 tier_up_disabled: prev_tier_up_disabled,
                             },
                         );
+                        self.jit_code_ranges.borrow_mut().invalidate();
                     }
                     crate::jit::CompileOutcome::NoRoom => {
                         self.note_jit_no_room();
@@ -6894,6 +6899,7 @@ impl Vm {
                                 tier_up_disabled: prev_tier_up_disabled,
                             },
                         );
+                        self.jit_code_ranges.borrow_mut().invalidate();
                     }
                 }
             } else if needs_tier_up {
@@ -7001,6 +7007,7 @@ impl Vm {
                                         jit_active,
                                         &mut self.jit_retired_code,
                                     );
+                                    self.jit_code_ranges.borrow_mut().invalidate();
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.optimized = true;
                                     entry.last_used_epoch = self.code_age_epoch;
@@ -7144,6 +7151,7 @@ impl Vm {
                                         jit_active,
                                         &mut self.jit_retired_code,
                                     );
+                                    self.jit_code_ranges.borrow_mut().invalidate();
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                                     entry.last_used_epoch = self.code_age_epoch;
@@ -7277,6 +7285,7 @@ impl Vm {
                                     jit_active,
                                     &mut self.jit_retired_code,
                                 );
+                                self.jit_code_ranges.borrow_mut().invalidate();
                                 entry.compiled_ic_epoch = proto_ic_epoch;
                                 entry.recompile_count = entry.recompile_count.saturating_add(1);
                                 entry.last_used_epoch = self.code_age_epoch;
@@ -7406,6 +7415,7 @@ impl Vm {
                                 tier_up_disabled: prev_tier_up_disabled,
                             },
                         );
+                        self.jit_code_ranges.borrow_mut().invalidate();
                     }
                     crate::jit::CompileOutcome::NoRoom => {
                         self.note_jit_no_room();
@@ -7580,6 +7590,7 @@ impl Vm {
                                 tier_up_disabled: prev_tier_up_disabled,
                             },
                         );
+                        self.jit_code_ranges.borrow_mut().invalidate();
                     }
                 }
             } else if needs_tier_up {
@@ -7684,6 +7695,7 @@ impl Vm {
                                         jit_active,
                                         &mut self.jit_retired_code,
                                     );
+                                    self.jit_code_ranges.borrow_mut().invalidate();
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.optimized = true;
                                     entry.last_used_epoch = self.code_age_epoch;
@@ -7816,6 +7828,7 @@ impl Vm {
                                         jit_active,
                                         &mut self.jit_retired_code,
                                     );
+                                    self.jit_code_ranges.borrow_mut().invalidate();
                                     entry.compiled_ic_epoch = proto_ic_epoch;
                                     entry.recompile_count = entry.recompile_count.saturating_add(1);
                                     entry.last_used_epoch = self.code_age_epoch;
@@ -8154,6 +8167,7 @@ impl Vm {
                 }
                 if let Some(old) = retired {
                     self.jit_retired_code.push(old);
+                    self.jit_code_ranges.borrow_mut().invalidate();
                 }
                 if compiled.omit_try_ops() {
                     self.sync_omitted_try_stack(frame_idx, proto_id, resume_pc);
@@ -8873,6 +8887,7 @@ impl Vm {
                         jit_active,
                         &mut self.jit_retired_code,
                     );
+                    self.jit_code_ranges.borrow_mut().invalidate();
                     entry.tier = if optimize {
                         JitCodeTier::CraneliftSpeed
                     } else {
@@ -9276,6 +9291,7 @@ impl Vm {
         }
         if let Some(old) = retired {
             self.jit_retired_code.push(old);
+            self.jit_code_ranges.borrow_mut().invalidate();
         }
         if disable_direct {
             self.disable_direct_call_target(proto_id);
@@ -10539,6 +10555,7 @@ impl Vm {
             }
             if let Some(old) = retired {
                 self.jit_retired_code.push(old);
+                self.jit_code_ranges.borrow_mut().invalidate();
             }
             if disable_direct {
                 self.disable_direct_call_target(proto_id);

@@ -890,6 +890,9 @@ fn collect_jit_frame_positions(
                 let mut j = idx;
                 while j > 0 {
                     let r = ranges[j - 1];
+                    if r.max_end < ret_addr {
+                        break;
+                    }
                     if ret_addr <= r.end {
                         // SAFETY: `r.compiled` points to a live `CompiledNativeFn` in
                         // `vm.jit_table`, `vm.osr_*_cache`, or `vm.jit_retired_code`.
@@ -902,10 +905,8 @@ fn collect_jit_frame_positions(
                             }
                             break;
                         }
-                        j -= 1;
-                    } else {
-                        break;
                     }
+                    j -= 1;
                 }
             }
             if matched.is_none() && !skip_trampoline && !seg.active_compiled.is_null() {
