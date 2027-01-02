@@ -1265,7 +1265,7 @@ fn lower_to_cranelift_inner(
             let gval_param = builder.append_block_param(verify_fn_blk, types::I64);
             let realm_idx = builder.ins().load(
                 types::I32,
-                MemFlagsData::trusted().with_readonly(),
+                MemFlagsData::trusted(),
                 ctx_ptr,
                 offset_of!(JitContext, realm_index) as i32,
             );
@@ -1943,8 +1943,6 @@ fn lower_to_cranelift_inner(
         self_global_epoch_var,
         self_global_vals: HashSet::new(),
         bb_dt_entry_cache: None,
-        bb_last_global: None,
-        bb_self_global_cache: None,
         opt_fail_seed,
         opt_fail_site_idx: 0,
         opt_fail_sig,
@@ -2072,8 +2070,6 @@ fn lower_to_cranelift_inner(
         state.known_obj_hdr.clear();
         state.verified_cells.clear();
         state.bb_dt_entry_cache = None;
-        state.bb_last_global = None;
-        state.bb_self_global_cache = None;
         state.cur_bb = bb_id;
         let bi = bb_id.idx();
         let cl_blk = state.cl_blocks[bi];
@@ -2201,8 +2197,6 @@ struct LowerState<'a> {
     self_global_epoch_var: Option<Variable>,
     self_global_vals: HashSet<ValId>,
     bb_dt_entry_cache: Option<(u32, Value)>,
-    bb_last_global: Option<(ValId, u32, Value, Value, Option<Value>)>,
-    bb_self_global_cache: Option<(u32, Value, Value, Value)>,
     opt_fail_seed: Option<u64>,
     opt_fail_site_idx: u32,
     opt_fail_sig: Option<SigRef>,
@@ -6380,26 +6374,6 @@ impl<'a> LowerState<'a> {
         let done_blk = builder.create_block();
         let result_param = builder.append_block_param(done_blk, types::I64);
 
-        // When a preceding `Op::GetGlobal` already hit `bb_self_global_cache` (so the
-        // callee handle, proto_id, direct flag, realm, and non-bound state were all
-        // verified in this block at the matching `global_epoch`), jump straight to
-        // `call self_fref` without re-checking the arena header or function metadata.
-        let is_self_fast = self.self_func_ref.is_some()
-            && callee_pid == self.graph.proto_id
-            && arg_vals.len() <= 4;
-        let verified_blk = if is_self_fast
-            && let Some((g_vid, _, _, _, Some(verified_i8))) = self.bb_last_global
-            && g_vid == callee
-        {
-            let vblk = builder.create_block();
-            let guard_blk = builder.create_block();
-            builder.ins().brif(verified_i8, vblk, &[], guard_blk, &[]);
-            builder.switch_to_block(guard_blk);
-            Some(vblk)
-        } else {
-            None
-        };
-
         // 1. Guard arena_base != 0, callee is Function handle with cell_off != 0.
         let arena_ok = builder
             .ins()
@@ -6440,7 +6414,7 @@ impl<'a> LowerState<'a> {
             .ushr_imm_s(fn_state, i64::from(FN_STATE_REALM_SHIFT));
         let ctx_realm_idx = builder.ins().load(
             types::I32,
-            MemFlagsData::trusted().with_readonly(),
+            MemFlagsData::trusted(),
             self.ctx_ptr,
             offset_of!(JitContext, realm_index) as i32,
         );
@@ -6463,15 +6437,6 @@ impl<'a> LowerState<'a> {
             && callee_pid == self.graph.proto_id
             && arg_vals.len() <= 4
         {
-            if let Some((g_vid, g_name, g_epoch, g_is_var, _)) = self.bb_last_global
-                && g_vid == callee
-            {
-                self.bb_self_global_cache = Some((g_name, callee_v, g_epoch, g_is_var));
-            }
-            if let Some(vblk) = verified_blk {
-                builder.ins().jump(vblk, &[]);
-                builder.switch_to_block(vblk);
-            }
             let shared_call_err_blk = builder.create_block();
             builder.set_cold_block(shared_call_err_blk);
             let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
@@ -11711,68 +11676,9 @@ impl<'a> LowerState<'a> {
                     .get(*frame as usize)
                     .map_or(self.graph.proto_id, |fs| fs.proto_id);
                 let inlined_global = op_proto_id != self.graph.proto_id;
-                let track_self_global =
-                    self.fast_call_abi && !inlined_global && self.self_func_ref.is_some();
-                let has_self_cache = track_self_global
-                    && matches!(
-                        self.bb_self_global_cache,
-                        Some((cached_name, _, _, _)) if cached_name == u32::from(*name_idx)
-                    );
-                let is_var_param = if track_self_global {
-                    Some(builder.append_block_param(done_blk, types::I8))
-                } else {
-                    None
-                };
-                let verified_param = if has_self_cache {
-                    Some(builder.append_block_param(done_blk, types::I8))
-                } else {
-                    None
-                };
-                let (one_i8, zero_i8) = if track_self_global {
-                    (
-                        Some(builder.ins().iconst(types::I8, 1)),
-                        Some(builder.ins().iconst(types::I8, 0)),
-                    )
-                } else {
-                    (None, None)
-                };
-                let self_load_epoch = if track_self_global {
-                    let ep_ptr = builder.ins().load(
-                        self.ptr_ty,
-                        MemFlagsData::trusted(),
-                        self.ctx_ptr,
-                        offset_of!(JitContext, global_epoch_ptr) as i32,
-                    );
-                    let cur_ep = builder
-                        .ins()
-                        .load(types::I64, MemFlagsData::trusted(), ep_ptr, 0);
-                    if let Some((cached_name, cached_val, cached_epoch, cached_is_var)) =
-                        self.bb_self_global_cache
-                        && cached_name == u32::from(*name_idx)
-                    {
-                        let ep_eq = builder.ins().icmp(IntCC::Equal, cur_ep, cached_epoch);
-                        let hit_ok = builder.ins().band(ep_eq, cached_is_var);
-                        let miss_blk = builder.create_block();
-                        let hit_args = match (one_i8, verified_param) {
-                            (Some(o), Some(_)) => vec![
-                                BlockArg::Value(cached_val),
-                                BlockArg::Value(o),
-                                BlockArg::Value(o),
-                            ],
-                            (Some(o), None) => {
-                                vec![BlockArg::Value(cached_val), BlockArg::Value(o)]
-                            }
-                            _ => vec![BlockArg::Value(cached_val)],
-                        };
-                        builder
-                            .ins()
-                            .brif(hit_ok, done_blk, &hit_args, miss_blk, &[]);
-                        builder.switch_to_block(miss_blk);
-                    }
-                    Some(cur_ep)
-                } else {
-                    None
-                };
+                let is_var_param: Option<Value> = None;
+                let verified_param: Option<Value> = None;
+                let (one_i8, zero_i8): (Option<Value>, Option<Value>) = (None, None);
                 let slot_ptr = if !inlined_global
                     && self.fast_call_abi
                     && self.live_global_ics_base != 0
@@ -11945,7 +11851,7 @@ impl<'a> LowerState<'a> {
                 builder.switch_to_block(check_var_blk);
                 let var_realm = builder.ins().load(
                     types::I32,
-                    MemFlagsData::trusted().with_readonly(),
+                    MemFlagsData::trusted(),
                     self.ctx_ptr,
                     offset_of!(JitContext, realm_index) as i32,
                 );
@@ -12321,10 +12227,7 @@ impl<'a> LowerState<'a> {
                 }
 
                 builder.switch_to_block(done_blk);
-                if let (Some(ep), Some(is_var_p)) = (self_load_epoch, is_var_param) {
-                    self.bb_last_global =
-                        Some((id, u32::from(*name_idx), ep, is_var_p, verified_param));
-                }
+                let _ = (is_var_param, verified_param, one_i8, zero_i8);
                 self.set_val(id, out_param, Repr::Boxed);
             }
             Op::SetGlobal {
@@ -12492,7 +12395,7 @@ impl<'a> LowerState<'a> {
                 builder.switch_to_block(check_var_blk);
                 let var_realm = builder.ins().load(
                     types::I32,
-                    MemFlagsData::trusted().with_readonly(),
+                    MemFlagsData::trusted(),
                     self.ctx_ptr,
                     offset_of!(JitContext, realm_index) as i32,
                 );
