@@ -327,7 +327,9 @@ fn get_proxy_trap_key(
             }
             return Ok(Some(trap));
         }
-        if let Some(o) = vm.heap.obj(h)
+        if vm.shapes.lookup_key(shape, key).is_none()
+            && !vm.heap.is_host_collection(h)
+            && let Some(o) = vm.heap.obj(h)
             && !o.is_dict()
         {
             match o.proto() {
