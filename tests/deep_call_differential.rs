@@ -30,40 +30,78 @@ impl Rng {
 
 struct Mode {
     name: &'static str,
-    cfg: VmConfig,
+    cfg: fn() -> VmConfig,
+    runs: usize,
 }
 
-fn compiled_modes() -> [Mode; 4] {
+fn hot8_sync() -> VmConfig {
+    VmConfig {
+        hot_threshold: 8,
+        sync_jit: true,
+        ..VmConfig::default()
+    }
+}
+
+fn hot50_sync() -> VmConfig {
+    VmConfig {
+        hot_threshold: 50,
+        sync_jit: true,
+        ..VmConfig::default()
+    }
+}
+
+fn nobase_hot50_sync() -> VmConfig {
+    VmConfig {
+        hot_threshold: 50,
+        baseline_threshold: u32::MAX,
+        sync_jit: true,
+        ..VmConfig::default()
+    }
+}
+
+fn base_hot8_sync() -> VmConfig {
+    VmConfig {
+        hot_threshold: u32::MAX,
+        baseline_threshold: 8,
+        sync_jit: true,
+        ..VmConfig::default()
+    }
+}
+
+fn bg_hot30() -> VmConfig {
+    VmConfig {
+        hot_threshold: 30,
+        sync_jit: false,
+        ..VmConfig::default()
+    }
+}
+
+fn compiled_modes() -> [Mode; 5] {
     [
         Mode {
             name: "hot8_sync",
-            cfg: VmConfig {
-                hot_threshold: 8,
-                sync_jit: true,
-                ..VmConfig::default()
-            },
+            cfg: hot8_sync,
+            runs: 1,
         },
         Mode {
             name: "nobase_hot50_sync",
-            cfg: VmConfig {
-                hot_threshold: 50,
-                baseline_threshold: u32::MAX,
-                sync_jit: true,
-                ..VmConfig::default()
-            },
+            cfg: nobase_hot50_sync,
+            runs: 1,
         },
         Mode {
             name: "base_hot8_sync",
-            cfg: VmConfig {
-                hot_threshold: u32::MAX,
-                baseline_threshold: 8,
-                sync_jit: true,
-                ..VmConfig::default()
-            },
+            cfg: base_hot8_sync,
+            runs: 1,
         },
         Mode {
             name: "default",
-            cfg: VmConfig::default(),
+            cfg: VmConfig::default,
+            runs: 1,
+        },
+        Mode {
+            name: "bg_hot30",
+            cfg: bg_hot30,
+            runs: 1,
         },
     ]
 }
@@ -92,16 +130,53 @@ fn run_captured(cfg: VmConfig, jit_enabled: bool, script: &str) -> Result<String
     Ok(realm.format_value(val))
 }
 
-fn assert_differential(name: &str, script: &str) {
+fn assert_differential_modes(name: &str, script: &str, modes: &[Mode]) {
     let interp = run_captured(VmConfig::default(), false, script);
-    for mode in compiled_modes() {
-        let got = run_captured(mode.cfg, true, script);
-        assert_eq!(
-            got, interp,
-            "case={name} mode={} diverged from interpreter",
-            mode.name
-        );
+    for mode in modes {
+        for run in 0..mode.runs {
+            let got = run_captured((mode.cfg)(), true, script);
+            assert_eq!(
+                got, interp,
+                "case={name} mode={} run={run} diverged from interpreter",
+                mode.name
+            );
+        }
     }
+}
+
+fn assert_differential(name: &str, script: &str) {
+    assert_differential_modes(name, script, &compiled_modes());
+}
+
+fn assert_differential_with_bg_repeats(name: &str, script: &str, bg_runs: usize) {
+    let modes = [
+        Mode {
+            name: "hot8_sync",
+            cfg: hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "nobase_hot50_sync",
+            cfg: nobase_hot50_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "base_hot8_sync",
+            cfg: base_hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "default",
+            cfg: VmConfig::default,
+            runs: 1,
+        },
+        Mode {
+            name: "bg_hot30",
+            cfg: bg_hot30,
+            runs: bg_runs,
+        },
+    ];
+    assert_differential_modes(name, script, &modes);
 }
 
 const FIXED_337: &str = r##"let g=0,W=0;const out=[];const id=x=>x;class C{constructor(n,k){this.v=n>0?P0(n-1,k,n):k;this.w=n}get q(){return this.w}}
@@ -221,6 +296,282 @@ fn crash_forwarding() {
     assert_differential("crash_forwarding", CRASH_FORWARDING);
 }
 
+// Inline regression copy of skipped-catch-small.js with console.log capture.
+const SKIPPED_CATCH_SMALL: &str = r##"const out=[];class C{constructor(){}}const H=x=>x===undefined?1:typeof x==="number"?(x%1e6)+3:typeof x==="object"&&x?((x.length|0)):7
+function P0(n,k=5){t2=[n,k];if(n<=0)return n===0&&TH?thr:H();try{r=P2.call(O,n-1,k)}catch(e){if(n%7)throw e;(e.message)}return (H()+H())|0}function P1(n){if(n<=0){(a)}const r=O.P2(+n)}function P2(n,k){t2=[n,k];(++W>600);if(n<=0)return n===0&&TH?thr():H();(P0(n-1))+(n%50===1?H(P0(3)):0)}function thr(){throw new RangeError("t"+H())}function G(){const o={get v(){(2)}}}const O={P2};(O)
+for(const F of [P0,P2])for(let i=0;i<25;i++){W=0;(i%5)}let L=[10,61,62,63,64,65194];for(const d of L)for(const F of [P0,P1,P2])for(const th of [false,true]){TH=th;try{r=F(d)}catch(e){r=e.name+e.message}out.push(d+' '+r)}console.log(out.join('\n'))
+"##;
+
+// Inline regression copy of wrong-position.js.
+const WRONG_POSITION: &str = r##"'use strict';const U=undefined,o={a:{}},K=0,FZ=Object.freeze({a:1});let sink=0;function thr(e){throw e}
+const f0={m(n){if(n===T) sink=new o.a();
+ sink=1+(0|0);}};
+const f1=(n)=>{
+ try{f0.m(n)}catch(e){throw e}};
+const f2={m(n){
+ if(n>=0)
+  f1(n);}};
+class f3{constructor(n){
+ f1(n);}}
+function f4(n){
+ if(n>=0)
+  f1(n);}
+const T=40,out=[];
+for(let r=0;r<44;r++){for(const F of [n=>f0.m(n),n=>f1(n),n=>f2.m(n),n=>new f3(n),n=>f4(n)]){try{F(r)}catch(e){out.push(r+' '+(e.stack+'').replace(/evalmachine\.<anonymous>/g,'<anonymous>').split('\n').filter(l=>!/node:|vmrun|file:/.test(l)).join('\n'))}}}
+console.log(out.join('\n'));
+"##;
+
+// Regression guard for self-call optimization: a self-recursive function that
+// overwrites its own global binding mid-recursion must invoke the new binding.
+const SELF_RECURSIVE_GLOBAL_REPLACE: &str = r##"
+function f(n) {
+  if (n === 5) f = () => 999;
+  return n <= 0 ? 0 : f(n - 1) + 1;
+}
+function runSloppy() {
+  const orig = f;
+  const out = [];
+  for (let i = 0; i < 60; i++) {
+    out.push(orig(3));
+  }
+  out.push(orig(10));
+  f = orig;
+  out.push(orig(70));
+  f = orig;
+  return out.join(',');
+}
+function makeStrict() {
+  'use strict';
+  function g(n) {
+    if (n === 5) g = () => 777;
+    return n <= 0 ? 0 : g(n - 1) + 1;
+  }
+  return g;
+}
+const out = [runSloppy()];
+const s0 = makeStrict();
+for (let i = 0; i < 60; i++) out.push(s0(3));
+out.push(s0(10));
+const s1 = makeStrict();
+out.push(s1(70));
+console.log(out.join('\n'));
+"##;
+
+// Deep catch/finally frame tracking across depths > 64.
+const DEEP_CATCH_FINALLY_FRAMES: &str = r##"'use strict';
+const log = [];
+let catchCount = 0;
+let finallyCount = 0;
+function rec(n, throwAt) {
+  let z0 = n + 1, z1 = n + 2, z2 = n + 3, z3 = n + 4;
+  try {
+    if (n <= 0) {
+      if (throwAt) throw new RangeError('boom:' + z0);
+      return z1;
+    }
+    return rec(n - 1, throwAt) + (z2 & 1);
+  } catch (e) {
+    catchCount++;
+    log.push('C' + n + ':' + e.name);
+    if (n % 7 !== 0) throw e;
+    return z3;
+  } finally {
+    finallyCount++;
+    log.push('F' + n);
+  }
+}
+for (let i = 0; i < 40; i++) {
+  try { rec(i % 5, (i & 1) === 1); } catch (e) {}
+}
+const results = [];
+for (const d of [10, 63, 64, 65, 80, 96]) {
+  for (const th of [false, true]) {
+    try {
+      results.push(d + ':' + th + ':' + rec(d, th));
+    } catch (e) {
+      results.push(d + ':' + th + ':ERR:' + e.name + ':' + e.message);
+    }
+  }
+}
+console.log(results.join('|'), catchCount, finallyCount, log.join(','));
+"##;
+
+// Deep for...of iterator closing (.return()) on throw and break at depths > 64.
+const DEEP_FOR_OF_ITERATOR_CLOSE: &str = r##"'use strict';
+const log = [];
+function makeIter(tag, count, onReturnThrow) {
+  let i = 0;
+  return {
+    [Symbol.iterator]() { return this; },
+    next() {
+      if (i >= count) return { value: undefined, done: true };
+      return { value: i++, done: false };
+    },
+    return() {
+      log.push('R:' + tag);
+      if (onReturnThrow) throw new Error('ret:' + tag);
+      return { value: undefined, done: true };
+    }
+  };
+}
+function walk(n, mode) {
+  let acc = 0;
+  for (const x of makeIter(n, 3, mode === 'retThrow' && n === 35)) {
+    if (n <= 0) {
+      if (mode === 'throw') throw new TypeError('leaf');
+      if (mode === 'retThrow') throw new TypeError('leaf2');
+      return x + 10;
+    }
+    if (mode === 'break' && n === 70 && x === 1) {
+      acc += 100;
+      break;
+    }
+    acc += walk(n - 1, mode);
+    if (mode === 'return' && n === 40 && x === 0) return acc + 1;
+    if (mode === 'break' && n === 30 && x === 0) break;
+    break;
+  }
+  return acc;
+}
+for (let i = 0; i < 40; i++) {
+  try { walk(i % 4, i % 3 === 0 ? 'throw' : 'normal'); } catch (e) {}
+}
+const results = [];
+for (const d of [65, 72, 90]) {
+  for (const mode of ['normal', 'throw', 'break', 'return', 'retThrow']) {
+    if (mode === 'normal' && d > 10) continue;
+    try {
+      results.push(d + ':' + mode + ':' + walk(d, mode));
+    } catch (e) {
+      results.push(d + ':' + mode + ':ERR:' + e.name + ':' + e.message);
+    }
+  }
+}
+console.log(results.join('|'), log.length, log.join(','));
+"##;
+
+// Deep generator return()/throw() unwinding across depths > 64.
+const DEEP_GENERATOR_RETURN_THROW: &str = r##"'use strict';
+const log = [];
+function* genDeep(n) {
+  try {
+    if (n <= 0) {
+      yield 'leaf';
+      return 'done';
+    }
+    return yield* genDeep(n - 1);
+  } catch (e) {
+    log.push('GC' + n + ':' + e.name);
+    if (n % 11 !== 0) throw e;
+    yield 'recovered:' + n;
+    return 'caught:' + n;
+  } finally {
+    log.push('GF' + n);
+  }
+}
+function drive(depth, action) {
+  const g = genDeep(depth);
+  const s0 = g.next();
+  let s1;
+  try {
+    if (action === 'return') {
+      s1 = g.return('stop:' + depth);
+    } else {
+      s1 = g.throw(new RangeError('gt:' + depth));
+    }
+  } catch (e) {
+    return depth + ':' + action + ':ERR:' + e.name + ':' + e.message + ':' + s0.value;
+  }
+  const s2 = g.next();
+  return depth + ':' + action + ':' + s0.value + ':' + s1.value + ':' + s1.done + ':' + s2.done;
+}
+for (let i = 0; i < 40; i++) {
+  drive(i % 5, i % 2 === 0 ? 'return' : 'throw');
+}
+const results = [];
+for (const d of [65, 72, 95]) {
+  results.push(drive(d, 'return'));
+  results.push(drive(d, 'throw'));
+}
+console.log(results.join('|'), log.length, log.join(','));
+"##;
+
+#[test]
+fn skipped_catch_small() {
+    let modes = [
+        Mode {
+            name: "nobase_hot50_sync",
+            cfg: nobase_hot50_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "hot8_sync",
+            cfg: hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "bg_hot30",
+            cfg: bg_hot30,
+            runs: 5,
+        },
+    ];
+    assert_differential_modes("skipped_catch_small", SKIPPED_CATCH_SMALL, &modes);
+}
+
+#[test]
+fn wrong_position() {
+    let modes = [
+        Mode {
+            name: "hot8_sync",
+            cfg: hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "hot50_sync",
+            cfg: hot50_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "bg_hot30",
+            cfg: bg_hot30,
+            runs: 5,
+        },
+    ];
+    assert_differential_modes("wrong_position", WRONG_POSITION, &modes);
+}
+
+#[test]
+fn self_recursive_global_replace() {
+    assert_differential_with_bg_repeats(
+        "self_recursive_global_replace",
+        SELF_RECURSIVE_GLOBAL_REPLACE,
+        5,
+    );
+}
+
+#[test]
+fn deep_catch_finally_frames() {
+    assert_differential_with_bg_repeats("deep_catch_finally_frames", DEEP_CATCH_FINALLY_FRAMES, 5);
+}
+
+#[test]
+fn deep_for_of_iterator_close() {
+    assert_differential_with_bg_repeats(
+        "deep_for_of_iterator_close",
+        DEEP_FOR_OF_ITERATOR_CLOSE,
+        5,
+    );
+}
+
+#[test]
+fn deep_generator_return_throw() {
+    assert_differential_with_bg_repeats(
+        "deep_generator_return_throw",
+        DEEP_GENERATOR_RETURN_THROW,
+        5,
+    );
+}
+
 fn generate_program(seed: u64) -> String {
     let mut rng = Rng(seed ^ 0x53d0_9e37_79b9_7f4a);
     let strict = rng.chance(1, 2);
@@ -231,7 +582,7 @@ fn generate_program(seed: u64) -> String {
         src.push_str("'use strict';\n");
     }
     src.push_str(
-        "let g=0,fin=0,W=0,TH=false;const out=[];\n\
+        "let g=0,cat=0,fin=0,W=0,TH=false;const out=[],cf=[],ff=[];\n\
          const H=x=>x===undefined?1:typeof x==='number'?(x%1e6)|0:typeof x==='string'?x.length:Array.isArray(x)?H(x[0])+3:typeof x==='object'&&x?(H(x.x)+(x.length|0)):7;\n\
          function thr(k){throw new RangeError('t'+H(k));}\n\
          function G(n,f){const o={get v(){return f(n,1,2);}};return o.v;}\n\
@@ -310,7 +661,7 @@ fn generate_program(seed: u64) -> String {
         match body_mode {
             0 => {
                 src.push_str(&format!(
-                    "let r=0;try{{r={call_expr};}}catch(e){{if(n%7)throw e;r=H(e.message);}}finally{{fin++;}}return (H(r)+H(t1)+H(a))|0;}}\n"
+                    "let r=0;try{{r={call_expr};}}catch(e){{cat++;cf.push('P{i}:'+n);if(n%7)throw e;r=H(e.message);}}finally{{fin++;ff.push('P{i}:'+n);}}return (H(r)+H(t1)+H(a))|0;}}\n"
                 ));
             }
             1 => {
@@ -344,7 +695,7 @@ fn generate_program(seed: u64) -> String {
            try{{r=F(d,d&7,1.5);}}catch(e){{r=e.name+e.message;}}\n\
            out.push(d+' '+r);\n\
          }}\n\
-         console.log(out.join('\\n'),g,fin);\n"
+         console.log(out.join('\\n'),g,cat,fin,cf.join(','),ff.join(','));\n"
     ));
 
     src
