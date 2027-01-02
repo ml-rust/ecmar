@@ -76,6 +76,53 @@ fn bg_hot30() -> VmConfig {
     }
 }
 
+fn nobase_hot8_sync() -> VmConfig {
+    VmConfig {
+        hot_threshold: 8,
+        baseline_threshold: u32::MAX,
+        sync_jit: true,
+        ..VmConfig::default()
+    }
+}
+
+fn bg_hot4096() -> VmConfig {
+    VmConfig {
+        hot_threshold: 4096,
+        sync_jit: false,
+        ..VmConfig::default()
+    }
+}
+
+fn self_recursion_modes() -> [Mode; 5] {
+    [
+        Mode {
+            name: "hot8_sync",
+            cfg: hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "nobase_hot8_sync",
+            cfg: nobase_hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "base_hot8_sync",
+            cfg: base_hot8_sync,
+            runs: 1,
+        },
+        Mode {
+            name: "bg_hot30",
+            cfg: bg_hot30,
+            runs: 1,
+        },
+        Mode {
+            name: "bg_hot4096",
+            cfg: bg_hot4096,
+            runs: 1,
+        },
+    ]
+}
+
 fn compiled_modes() -> [Mode; 5] {
     [
         Mode {
@@ -726,4 +773,708 @@ fn generated_seeds_8_to_12() {
 #[test]
 fn generated_seeds_12_to_16() {
     run_seed_batch(12, 16);
+}
+
+fn run_captured_and_check_health(
+    cfg: VmConfig,
+    jit_enabled: bool,
+    script: &str,
+) -> Result<String, String> {
+    let mut realm = Realm::with_config(cfg).map_err(|e| format!("realm init: {e:?}"))?;
+    realm.set_jit_enabled(jit_enabled);
+    realm
+        .eval(
+            "var __p53_out = [];\n\
+             var console = { log: function () {\n\
+                 var parts = [];\n\
+                 for (var i = 0; i < arguments.length; i++) parts.push(String(arguments[i]));\n\
+                 __p53_out.push(parts.join(' '));\n\
+             } };",
+        )
+        .map_err(|e| format!("console setup: {e:?}"))?;
+    realm
+        .eval(script)
+        .map_err(|e| format!("script eval: {e:?}"))?;
+    let val = realm
+        .eval("__p53_out.join('\\n')")
+        .map_err(|e| format!("output read: {e:?}"))?;
+    let out = realm.format_value(val);
+    let health = realm
+        .eval("1 + 2")
+        .map_err(|e| format!("health check eval: {e:?}"))?;
+    assert_eq!(
+        realm.format_value(health),
+        "3",
+        "realm unhealthy after script evaluation"
+    );
+    Ok(out)
+}
+
+fn assert_self_recursion_differential(name: &str, script: &str) {
+    let interp = run_captured_and_check_health(VmConfig::default(), false, script);
+    for mode in self_recursion_modes() {
+        for run in 0..mode.runs {
+            let got = run_captured_and_check_health((mode.cfg)(), true, script);
+            assert_eq!(
+                got, interp,
+                "case={name} mode={} run={run} diverged from interpreter",
+                mode.name
+            );
+        }
+    }
+}
+
+const PANIC_ENDLESS_RECURSION: &str = r##"
+const out=[];let hook=null,hc=0;const H=x=>typeof x==='object'&&x?JSON.stringify(x):String(x);
+function st(){return new Error('q').stack.split('\n').length}
+function mk(n,l){return n?{l:mk(n-1,l),r:n%3?mk(n-2<0?0:n-2,l):null,v:n,get g(){return hook?hook(n):n},valueOf(){return hook?hook(n):n}}:null}
+let f0=(n,a,b,c)=>{return n<3?-0:f0(n-1)+(a<b?1:2)};
+const T0=false;const orig0=f0;
+let f1=(n,a,b)=>{if(n<2)return undefined;let r=f1(n-1);if(r>46)r=r-4;return r+f1(n-2,1.5,n,2147483647)+(n>3?a:0)};
+const T1=false;const orig1=f1;
+let f2=(n)=>{return n<1?'':f2(n-1|0)+f2(n-3,n,-0)+n};
+const T2=false;const orig2=f2;
+var f3=function(n){if(!(n>0))return n+n;let r=0;for(let i=0;i<2;i++)r+=f3(n-3,n,n);return r};
+const T3=false;const orig3=f3;
+function t(l,f){let r;try{r=H(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r)}
+{const A=T0?mk(7):11;for(let i=0;i<40;i++)t('w0',()=>f0(A,i,2,3));
+t('c0.0',()=>f0(undefined));
+t('d0.0',()=>{let d=T0?null:27;return f0(d,'z',1)});
+t('c0.1',()=>f0(A,null,true));
+t('d0.1',()=>{let d=T0?null:23;return f0(d,0.5,1)});
+t('c0.2',()=>f0(A));
+t('c0.3',()=>f0(T0?{l:null,r:null}:7n,1,2));
+hook=n=>{if(n==3||n==5){f0=()=>100}return n};t('h0.3',()=>f0(A,1,2));hook=null;t('k0.3',()=>f0(3,1,2));f0=orig0;
+t('d0.3',()=>{let d=T0?null:20;return f0(d,0.5,1)});
+t('c0.4',()=>f0(A,2147483647,1,1));
+hook=n=>{if(n==3||n==5){hc+=orig0(T0?mk(2):3,1,2)|0}return n};t('h0.4',()=>f0(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k0.4',()=>f0(3,1,2));f0=orig0;
+t('c0.5',()=>f0(T0?mk(3):'7',1,2));
+t('d0.5',()=>{let d=T0?null:26;return f0(d,1,1)});
+t('c0.6',()=>f0(A,{},[]));
+t('c0.7',()=>f0(A,1.5,2,3));
+hook=n=>{if(n==3||n==5){hc+=st()>0?1:0}return n};t('h0.7',()=>f0(T0?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k0.7',()=>f0(3,1,2));f0=orig0;
+t('c0.8',()=>f0(A,2147483647,1,1));
+t('d0.8',()=>{let d=T0?null:24;return f0(d,'z',1)});
+}
+{const A=T1?mk(7):11;for(let i=0;i<40;i++)t('w1',()=>f1(A,i,2,3));
+t('c1.0',()=>f1(T1?A:{valueOf(){return 6}},1,2));
+t('c1.1',()=>f1(A,null,true));
+t('c1.2',()=>f1(A,1.5,2,3));
+hook=n=>{if(n==3||n==5){if(n==3){f1=x=>7}}return n};t('h1.2',()=>f1(T1?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k1.2',()=>f1(3,1,2));f1=orig1;
+t('c1.3',()=>f1(A,1.5,2,3));
+t('c1.4',()=>f1(A,2147483647,1,1));
+hook=n=>{if(n==3||n==5){globalThis.zz14=1;f1=orig2}return n};t('h1.4',()=>f1(A,1,2));hook=null;t('k1.4',()=>f1(3,1,2));f1=orig1;
+t('c1.5',()=>f1(A));
+t('c1.6',()=>f1(A,2147483647,1,1));
+t('c1.7',()=>f1(A,{},[]));
+t('c1.8',()=>f1(T1?mk(3):'7',1,2));
+}
+{const A=T2?mk(7):11;for(let i=0;i<40;i++)t('w2',()=>f2(A,i,2,3));
+t('c2.0',()=>f2(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+hook=n=>{if(n==3||n==5){throw new TypeError('hk'+n)}return n};t('h2.0',()=>f2(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k2.0',()=>f2(3,1,2));f2=orig2;
+t('c2.1',()=>f2(A,2147483647,1,1));
+t('d2.1',()=>{let d=T2?null:25;return f2(d,'z',1)});
+t('c2.2',()=>f2(undefined));
+t('c2.3',()=>f2(T2?A:{valueOf(){return 6}},1,2));
+hook=n=>{if(n==3||n==5){f2=null}return n};t('h2.3',()=>f2(A,1,2));hook=null;t('k2.3',()=>f2(3,1,2));f2=orig2;
+t('c2.4',()=>f2(T2?A:{valueOf(){return 6}},1,2));
+t('d2.4',()=>{let d=T2?null:24;return f2(d,1,1)});
+t('c2.5',()=>f2(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+hook=n=>{if(n==3||n==5){hc+=st()>0?1:0}return n};t('h2.5',()=>f2(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k2.5',()=>f2(3,1,2));f2=orig2;
+t('c2.6',()=>f2(A,2147483647,1,1));
+hook=n=>{if(n==3||n==5){hc+=orig2(T2?mk(2):3,1,2)|0}return n};t('h2.6',()=>f2(A,1,2));hook=null;t('k2.6',()=>f2(3,1,2));f2=orig2;
+t('c2.7',()=>f2(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+t('d2.7',()=>{let d=T2?null:20;return f2(d,0.5,1)});
+t('c2.8',()=>f2(A,'x','y'));
+hook=n=>{if(n==3||n==5){throw new TypeError('hk'+n)}return n};t('h2.8',()=>f2(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k2.8',()=>f2(3,1,2));f2=orig2;
+t('d2.8',()=>{let d=T2?null:26;return f2(d,0.5,1)});
+}
+{const A=T3?mk(7):11;for(let i=0;i<40;i++)t('w3',()=>f3(A,i,2,3));
+t('c3.0',()=>f3(T3?{l:null,r:null}:7n,1,2));
+hook=n=>{if(n==3||n==5){f3=()=>100}return n};t('h3.0',()=>f3(A,1,2));hook=null;t('k3.0',()=>f3(3,1,2));f3=orig3;
+t('c3.1',()=>f3(A,2147483647,1,1));
+hook=n=>{if(n==3||n==5){f3=()=>100}return n};t('h3.1',()=>f3(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k3.1',()=>f3(3,1,2));f3=orig3;
+t('c3.2',()=>f3(A,2147483647,1,1));
+t('c3.3',()=>f3(A,'x','y'));
+t('c3.4',()=>f3(A));
+t('c3.5',()=>f3(A,Symbol.iterator,1));
+hook=n=>{if(n==3||n==5){throw new TypeError('hk'+n)}return n};t('h3.5',()=>f3(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k3.5',()=>f3(3,1,2));f3=orig3;
+t('c3.6',()=>f3(T3?mk(5):9.5,1,2));
+t('c3.7',()=>f3(A,1,2,3));
+t('c3.8',()=>f3(A,2147483647,1,1));
+}
+console.log(out.join('\n'),hc);
+"##;
+
+const ENDLESS_RECURSION: &str = r##"
+let f=(n)=>{return n<2?1:f(n-1|0)&&f(n-2)+(n&7)};
+let g=n=>n<2?1:g(n-1)+1;
+function h(n){return n<1?'':h(n-1|0)+h(n-3)+n}
+for(let i=0;i<60;i++){f(i%12);g(i%12);h(i%7)}
+const c={};
+for(const k of [f,g,h])for(let i=0;i<5;i++){let r;try{r=String(k(undefined)).slice(0,20)}catch(e){r=e.name+': '+e.message}r=k.name+' '+r;c[r]=(c[r]||0)+1}
+console.log(JSON.stringify(c));
+"##;
+
+const NOT_A_FUNCTION: &str = r##"
+const out=[];const t=(l,f)=>{let r;try{r=String(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r.slice(0,60))};
+function mk(n){return n?{l:mk(n-1),r:n%3?mk(n-2<0?0:n-2):null,v:n}:null}
+function a(n,k){return n?a(n.l,k+1)+a(n.r)+1:0}
+function b(n,k){return n<1?k:b(n-1,k)+1}
+function c(n){return n<2?n:c(n-1)+c(n-2)}
+function d(n,k){return n<1?0:d(n-1,k)+k}
+function e(n){return n?e(n.l)+e(n.r)+n.v:0}
+const A=mk(7),S=mk(5);S.l.v='x';const D=mk(5);D.r.v=0.5;
+for(let i=0;i<3000;i++){a(A,i);b(i%9,1);c(i%9);d(i%9,1);e(A)}
+for(let i=0;i<40;i++)t('a',()=>a(A,i));
+for(const v of ['s',1.5,undefined,null,2147483647,1n,{},-0])t('b '+typeof v,()=>b(9,v));
+for(const v of [9.5,'9',true,-0,null,undefined&&0])t('c '+typeof v,()=>c(v));
+for(const v of ['s',1.5,undefined,null,2147483647,{}])t('d '+typeof v,()=>d(9,v));
+for(const v of [A,S,D])t('e',()=>e(v));
+const g={};for(const x of out)g[x]=(g[x]||0)+1;console.log(JSON.stringify(g,null,1));
+"##;
+
+const REPLACED_FUNCTION: &str = r##"
+const out=[];
+function f1(n,a){return n<3?1:f1(n-1|0)+f1(n-3)+a}
+const o1=f1;for(let i=0;i<40;i++)f1(11,i,2,3);
+function g(n,a){return n<2?1:g(n-1,a)+a}
+const og=g;for(let i=0;i<40;i++)g(9,i);
+for(let i=0;i<6;i++){
+ f1=()=>100;out.push('f1 replaced '+f1(3,1,2));f1=o1;out.push('f1 old, new inside '+f1(5,1));
+ const v={valueOf(){f1=()=>1000;return 1}};out.push('f1 during '+f1(7,v));f1=o1;
+ const w={valueOf(){g=()=>1000;return 1}};out.push('g during '+g(7,w)+' '+g(3,1));g=og;out.push('g '+g(7,1));}
+console.log(out.join('\n'));
+"##;
+
+const OLD_FUNCTION_RUNS_1: &str = r##"'use strict';
+const out=[];let hook=null,hc=0;const H=x=>typeof x==='object'&&x?JSON.stringify(x):String(x);
+function st(){return new Error('q').stack.split('\n').length}
+function mk(n,l){return n?{l:mk(n-1,l),r:n%3?mk(n-2<0?0:n-2,l):null,v:n,get g(){return hook?hook(n):n},valueOf(){return hook?hook(n):n}}:null}
+var f0=function(n,a){if(n<2)return a+n;let r=f0(n-2,n,2147483647);if(r>5)r=r-3;return r+n};
+const T0=false;const orig0=f0;
+function f1(n,a){return n<3?1:f1(n-1|0)+f1(n-3)+a}
+const T1=false;const orig1=f1;
+function f2(n,a,b){return n?f2(n.l,1)+f2(n.r)+n.v*0.5:0}
+const T2=true;const orig2=f2;
+function f3(n,a){return n?f3(n.l,'s')+f3(n.r)+n.g:null}
+const T3=true;const orig3=f3;
+function t(l,f){let r;try{r=H(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r)}
+{const A=T0?mk(7):11;for(let i=0;i<40;i++)t('w0',()=>f0(A,i,2,3));
+t('c0.0',()=>f0(A,1.5,2,3));
+t('c0.1',()=>f0(T0?{l:null,r:null}:7n,1,2));
+hook=n=>{if(n==3||n==5){if(n==3){f0=x=>7}}return n};t('h0.1',()=>f0(T0?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k0.1',()=>f0(3,1,2));f0=orig0;
+t('c0.2',()=>f0(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+t('d0.2',()=>{let d=T0?null:25;return f0(d,1,1)});
+t('c0.3',()=>f0(A));
+hook=n=>{if(n==3||n==5){hc+=st()>0?1:0}return n};t('h0.3',()=>f0(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k0.3',()=>f0(3,1,2));f0=orig0;
+t('d0.3',()=>{let d=T0?null:22;return f0(d,0.5,1)});
+t('c0.4',()=>f0(A,null,true));
+hook=n=>{if(n==3||n==5){f0=()=>100}return n};t('h0.4',()=>f0(T0?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k0.4',()=>f0(3,1,2));f0=orig0;
+t('c0.5',()=>f0(A,{},[]));
+t('d0.5',()=>{let d=T0?null:22;return f0(d,0.5,1)});
+t('c0.6',()=>f0(A,Symbol.iterator,1));
+t('c0.7',()=>f0(A,'x','y'));
+t('c0.8',()=>f0(A,1,2,3));
+}
+{const A=T1?mk(7):11;for(let i=0;i<40;i++)t('w1',()=>f1(A,i,2,3));
+t('c1.0',()=>f1(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+hook=n=>{if(n==3||n==5){f1=()=>100}return n};t('h1.0',()=>f1(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k1.0',()=>f1(3,1,2));f1=orig1;
+t('c1.1',()=>f1(A,'x','y'));
+t('c1.2',()=>f1(T1?A:{valueOf(){return 6}},1,2));
+t('d1.2',()=>{let d=T1?null:24;return f1(d,1,1)});
+t('c1.3',()=>f1(T1?{l:null,r:null}:7n,1,2));
+hook=n=>{if(n==3||n==5){if(n==3){f1=x=>7}}return n};t('h1.3',()=>f1(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k1.3',()=>f1(3,1,2));f1=orig1;
+t('c1.4',()=>f1(T1?mk(5):9.5,1,2));
+t('c1.5',()=>f1(A,{},[]));
+hook=n=>{if(n==3||n==5){hc+=st()>0?1:0}return n};t('h1.5',()=>f1(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k1.5',()=>f1(3,1,2));f1=orig1;
+t('c1.6',()=>f1(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+t('c1.7',()=>f1(T1?mk(3):'7',1,2));
+t('c1.8',()=>f1(A,-0,-0));
+}
+{const A=T2?mk(7):11;for(let i=0;i<40;i++)t('w2',()=>f2(A,i,2,3));
+t('c2.0',()=>f2(T2?{l:null,r:null}:7n,1,2));
+t('c2.1',()=>f2(T2?A:{valueOf(){return 6}},1,2));
+t('c2.2',()=>f2(A,null,true));
+t('c2.3',()=>f2(T2?mk(5):9.5,1,2));
+t('c2.4',()=>f2(A,null,true));
+t('c2.5',()=>f2(undefined));
+hook=n=>{if(n==3||n==5){globalThis.zz25=1;f2=orig3}return n};t('h2.5',()=>f2(T2?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k2.5',()=>f2(3,1,2));f2=orig2;
+t('c2.6',()=>f2(A,Symbol.iterator,1));
+t('c2.7',()=>f2(A,Symbol.iterator,1));
+t('c2.8',()=>f2(A,'x','y'));
+hook=n=>{if(n==3||n==5){hc+=st()>0?1:0}return n};t('h2.8',()=>f2(A,1,2));hook=null;t('k2.8',()=>f2(3,1,2));f2=orig2;
+}
+{const A=T3?mk(7):11;for(let i=0;i<40;i++)t('w3',()=>f3(A,i,2,3));
+t('c3.0',()=>f3(A,'x','y'));
+hook=n=>{if(n==3||n==5){hc+=orig3(T3?mk(2):3,1,2)|0}return n};t('h3.0',()=>f3(A,1,2));hook=null;t('k3.0',()=>f3(3,1,2));f3=orig3;
+t('c3.1',()=>f3(T3?{l:null,r:null}:7n,1,2));
+t('c3.2',()=>f3(undefined));
+hook=n=>{if(n==3||n==5){globalThis.zz32=1;f3=orig0}return n};t('h3.2',()=>f3(T3?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k3.2',()=>f3(3,1,2));f3=orig3;
+t('c3.3',()=>f3(A,-0,-0));
+t('d3.3',()=>{let d=T3?null:27;return f3(d,'z',1)});
+t('c3.4',()=>f3(A,2147483647,1,1));
+t('c3.5',()=>f3(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+t('c3.6',()=>f3(A,'x','y'));
+t('d3.6',()=>{let d=T3?null:26;return f3(d,0.5,1)});
+t('c3.7',()=>f3(A,'x','y'));
+t('d3.7',()=>{let d=T3?null:27;return f3(d,0.5,1)});
+t('c3.8',()=>f3(A,null,true));
+}
+console.log(out.join('\n'),hc);
+"##;
+
+const OLD_FUNCTION_RUNS_2: &str = r##"
+const out=[];let hook=null,hc=0;const H=x=>typeof x==='object'&&x?JSON.stringify(x):String(x);
+function st(){return new Error('q').stack.split('\n').length}
+function mk(n,l){return n?{l:mk(n-1,l),r:n%3?mk(n-2<0?0:n-2,l):null,v:n,get g(){return hook?hook(n):n},valueOf(){return hook?hook(n):n}}:null}
+function f0(n,a,b,c){if(n<2)return -0;let r=f0(n-1|0,1.5,'s');if(r>26)r=r-8;return r+(a<b?1:2)}
+const T0=false;const orig0=f0;
+function f1(n,a){return n<2?-0:f1(n-2,n,2147483647,n*0.5)+f1(n-3,n,n,-0)+(n>3?a:0)}
+const T1=false;const orig1=f1;
+function f2(n,a){if(!(n>0))return -0;let r=0;for(let i=0;i<2;i++)r+=f2(n-3,'s',n);return r-a}
+const T2=false;const orig2=f2;
+function f3(n){if(n<2)return '';let r=f3(n-1,n+n);if(r>0)r=r-6;return r+(n>3?n:0)}
+const T3=false;const orig3=f3;
+function t(l,f){let r;try{r=H(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r)}
+{const A=T0?mk(7):11;for(let i=0;i<40;i++)t('w0',()=>f0(A,i,2,3));
+t('c0.0',()=>f0(A,1.5,2,3));
+t('c0.1',()=>f0(A,null,true));
+t('c0.2',()=>f0(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+hook=n=>{if(n==3||n==5){throw new TypeError('hk'+n)}return n};t('h0.2',()=>f0(T0?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k0.2',()=>f0(3,1,2));f0=orig0;
+t('c0.3',()=>f0(A,2147483647,1,1));
+t('c0.4',()=>f0(A,Symbol.iterator,1));
+t('d0.4',()=>{let d=T0?null:22;return f0(d,0.5,1)});
+t('c0.5',()=>f0(A,2147483647,1,1));
+t('c0.6',()=>f0(T0?mk(5):9.5,1,2));
+t('c0.7',()=>f0(T0?A:{valueOf(){return 6}},1,2));
+hook=n=>{if(n==3||n==5){f0=()=>100}return n};t('h0.7',()=>f0(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k0.7',()=>f0(3,1,2));f0=orig0;
+t('c0.8',()=>f0(A,2147483647,1,1));
+}
+{const A=T1?mk(7):11;for(let i=0;i<40;i++)t('w1',()=>f1(A,i,2,3));
+t('c1.0',()=>f1(T1?mk(5):9.5,1,2));
+t('c1.1',()=>f1(A));
+hook=n=>{if(n==3||n==5){f1=null}return n};t('h1.1',()=>f1(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k1.1',()=>f1(3,1,2));f1=orig1;
+t('c1.2',()=>f1(T1?mk(5):9.5,1,2));
+t('c1.3',()=>f1(A,null,true));
+t('c1.4',()=>f1(A,'x','y'));
+t('c1.5',()=>f1(A,1,2,3));
+t('d1.5',()=>{let d=T1?null:22;return f1(d,0.5,1)});
+t('c1.6',()=>f1(A,1.5,2,3));
+t('d1.6',()=>{let d=T1?null:21;return f1(d,'z',1)});
+t('c1.7',()=>f1(A,'x','y'));
+t('c1.8',()=>f1(undefined));
+hook=n=>{if(n==3||n==5){if(n==3){f1=x=>7}}return n};t('h1.8',()=>f1(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k1.8',()=>f1(3,1,2));f1=orig1;
+}
+{const A=T2?mk(7):11;for(let i=0;i<40;i++)t('w2',()=>f2(A,i,2,3));
+t('c2.0',()=>f2(T2?mk(5):9.5,1,2));
+t('c2.1',()=>f2(A,1.5,2,3));
+t('d2.1',()=>{let d=T2?null:23;return f2(d,1,1)});
+t('c2.2',()=>f2(A,2147483647,1,1));
+t('c2.3',()=>f2(A,1.5,2,3));
+t('c2.4',()=>f2(T2?mk(3):'7',1,2));
+t('d2.4',()=>{let d=T2?null:25;return f2(d,'z',1)});
+t('c2.5',()=>f2(undefined));
+t('c2.6',()=>f2(T2?A:{valueOf(){return 6}},1,2));
+t('c2.7',()=>f2(T2?A:{valueOf(){return 6}},1,2));
+hook=n=>{if(n==3||n==5){f2=null}return n};t('h2.7',()=>f2(A,1,2));hook=null;t('k2.7',()=>f2(3,1,2));f2=orig2;
+t('c2.8',()=>f2(T2?{l:null,r:null}:7n,1,2));
+}
+{const A=T3?mk(7):11;for(let i=0;i<40;i++)t('w3',()=>f3(A,i,2,3));
+t('c3.0',()=>f3(A,Symbol.iterator,1));
+hook=n=>{if(n==3||n==5){f3=null}return n};t('h3.0',()=>f3(A,1,2));hook=null;t('k3.0',()=>f3(3,1,2));f3=orig3;
+t('d3.0',()=>{let d=T3?null:23;return f3(d,0.5,1)});
+t('c3.1',()=>f3(A,'x','y'));
+hook=n=>{if(n==3||n==5){globalThis.zz31=1;f3=orig0}return n};t('h3.1',()=>f3(A,1,2));hook=null;t('k3.1',()=>f3(3,1,2));f3=orig3;
+t('c3.2',()=>f3(A,{},[]));
+t('c3.3',()=>f3(A,1.5,2,3));
+t('d3.3',()=>{let d=T3?null:20;return f3(d,1,1)});
+t('c3.4',()=>f3(A,1,2,3));
+t('c3.5',()=>f3(A,-0,-0));
+t('c3.6',()=>f3(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+t('c3.7',()=>f3(undefined));
+hook=n=>{if(n==3||n==5){throw new TypeError('hk'+n)}return n};t('h3.7',()=>f3(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k3.7',()=>f3(3,1,2));f3=orig3;
+t('c3.8',()=>f3(A,{},[]));
+}
+console.log(out.join('\n'),hc);
+"##;
+
+const OLD_FUNCTION_RUNS_3: &str = r##"
+const out=[];let hook=null,hc=0;const H=x=>typeof x==='object'&&x?JSON.stringify(x):String(x);
+function st(){return new Error('q').stack.split('\n').length}
+function mk(n,l){return n?{l:mk(n-1,l),r:n%3?mk(n-2<0?0:n-2,l):null,v:n,get g(){return hook?hook(n):n},valueOf(){return hook?hook(n):n}}:null}
+function f0(n,a){return n<2?n:f0(n-1)+f0(n-2,undefined)*1.0000001}
+const T0=false;const orig0=f0;
+var f1=function(n,a){return n<2?0.5:f1(n-1,a)+a};
+const T1=false;const orig1=f1;
+function f2(n,a,b,c){return n<2?1:f2(n-1,n*0.5,-0,'s')+f2(n-2,-0,a)*1.0000001}
+const T2=false;const orig2=f2;
+function f3(n,a,b,c){return n?f3(n.l,undefined)+f3(n.r)+n.g:null}
+const T3=true;const orig3=f3;
+function t(l,f){let r;try{r=H(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r)}
+{const A=T0?mk(7):11;for(let i=0;i<40;i++)t('w0',()=>f0(A,i,2,3));
+t('c0.0',()=>f0(undefined));
+t('c0.1',()=>f0(undefined));
+t('d0.1',()=>{let d=T0?null:20;return f0(d,0.5,1)});
+t('c0.2',()=>f0(A,'x','y'));
+t('c0.3',()=>f0(A,Symbol.iterator,1));
+t('c0.4',()=>f0(T0?mk(5):9.5,1,2));
+t('c0.5',()=>f0(A));
+t('c0.6',()=>f0(T0?{l:null,r:null}:7n,1,2));
+hook=n=>{if(n==3||n==5){if(n==3){f0=x=>7}}return n};t('h0.6',()=>f0(T0?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k0.6',()=>f0(3,1,2));f0=orig0;
+t('c0.7',()=>f0(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+t('c0.8',()=>f0(T0?{l:null,r:null}:7n,1,2));
+hook=n=>{if(n==3||n==5){f0=null}return n};t('h0.8',()=>f0(A,1,2));hook=null;t('k0.8',()=>f0(3,1,2));f0=orig0;
+t('d0.8',()=>{let d=T0?null:26;return f0(d,'z',1)});
+}
+{const A=T1?mk(7):11;for(let i=0;i<40;i++)t('w1',()=>f1(A,i,2,3));
+t('c1.0',()=>f1(A,1.5,2,3));
+t('c1.1',()=>f1(undefined));
+hook=n=>{if(n==3||n==5){f1=()=>100}return n};t('h1.1',()=>f1(A,1,2));hook=null;t('k1.1',()=>f1(3,1,2));f1=orig1;
+t('c1.2',()=>f1(A));
+hook=n=>{if(n==3||n==5){throw new TypeError('hk'+n)}return n};t('h1.2',()=>f1(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k1.2',()=>f1(3,1,2));f1=orig1;
+t('d1.2',()=>{let d=T1?null:27;return f1(d,'z',1)});
+t('c1.3',()=>f1(T1?A:{valueOf(){return 6}},1,2));
+t('c1.4',()=>f1(A,1,2,3));
+t('c1.5',()=>f1(A,null,true));
+t('c1.6',()=>f1(A,2147483647,1,1));
+t('d1.6',()=>{let d=T1?null:27;return f1(d,'z',1)});
+t('c1.7',()=>f1(A));
+hook=n=>{if(n==3||n==5){if(n==3){f1=x=>7}}return n};t('h1.7',()=>f1(T1?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k1.7',()=>f1(3,1,2));f1=orig1;
+t('c1.8',()=>f1(A,Symbol.iterator,1));
+}
+{const A=T2?mk(7):11;for(let i=0;i<40;i++)t('w2',()=>f2(A,i,2,3));
+t('c2.0',()=>f2(A,'x','y'));
+t('c2.1',()=>f2(A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}));
+hook=n=>{if(n==3||n==5){globalThis.zz21=1;f2=orig3}return n};t('h2.1',()=>f2(T2?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k2.1',()=>f2(3,1,2));f2=orig2;
+t('c2.2',()=>f2(A,1,2,3));
+hook=n=>{if(n==3||n==5){hc+=st()>0?1:0}return n};t('h2.2',()=>f2(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k2.2',()=>f2(3,1,2));f2=orig2;
+t('d2.2',()=>{let d=T2?null:20;return f2(d,0.5,1)});
+t('c2.3',()=>f2(A,{},[]));
+t('d2.3',()=>{let d=T2?null:23;return f2(d,'z',1)});
+t('c2.4',()=>f2(A,1.5,2,3));
+hook=n=>{if(n==3||n==5){if(n==3){f2=x=>7}}return n};t('h2.4',()=>f2(A,1,2));hook=null;t('k2.4',()=>f2(3,1,2));f2=orig2;
+t('c2.5',()=>f2(A,null,true));
+hook=n=>{if(n==3||n==5){hc+=st()>0?1:0}return n};t('h2.5',()=>f2(T2?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k2.5',()=>f2(3,1,2));f2=orig2;
+t('c2.6',()=>f2(A,1.5,2,3));
+t('c2.7',()=>f2(T2?A:{valueOf(){return 6}},1,2));
+hook=n=>{if(n==3||n==5){hc+=orig2(T2?mk(2):3,1,2)|0}return n};t('h2.7',()=>f2(T2?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k2.7',()=>f2(3,1,2));f2=orig2;
+t('c2.8',()=>f2(A,2147483647,1,1));
+hook=n=>{if(n==3||n==5){hc+=orig2(T2?mk(2):3,1,2)|0}return n};t('h2.8',()=>f2(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k2.8',()=>f2(3,1,2));f2=orig2;
+}
+{const A=T3?mk(7):11;for(let i=0;i<40;i++)t('w3',()=>f3(A,i,2,3));
+t('c3.0',()=>f3(T3?A:{valueOf(){return 6}},1,2));
+hook=n=>{if(n==3||n==5){hc+=orig3(T3?mk(2):3,1,2)|0}return n};t('h3.0',()=>f3(T3?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k3.0',()=>f3(3,1,2));f3=orig3;
+t('c3.1',()=>f3(A,null,true));
+hook=n=>{if(n==3||n==5){f3=null}return n};t('h3.1',()=>f3(A,{valueOf(){return hook?hook(3):1}},2));hook=null;t('k3.1',()=>f3(3,1,2));f3=orig3;
+t('d3.1',()=>{let d=T3?null:22;return f3(d,'z',1)});
+t('c3.2',()=>f3(undefined));
+t('c3.3',()=>f3(A));
+hook=n=>{if(n==3||n==5){hc+=orig3(T3?mk(2):3,1,2)|0}return n};t('h3.3',()=>f3(T3?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k3.3',()=>f3(3,1,2));f3=orig3;
+t('c3.4',()=>f3(T3?{l:null,r:null}:7n,1,2));
+hook=n=>{if(n==3||n==5){f3=()=>100}return n};t('h3.4',()=>f3(T3?A:{valueOf(){return hook?hook(5):5}},1,2));hook=null;t('k3.4',()=>f3(3,1,2));f3=orig3;
+t('c3.5',()=>f3(A,{},[]));
+hook=n=>{if(n==3||n==5){hc+=orig3(T3?mk(2):3,1,2)|0}return n};t('h3.5',()=>f3(A,1,2));hook=null;t('k3.5',()=>f3(3,1,2));f3=orig3;
+t('d3.5',()=>{let d=T3?null:21;return f3(d,0.5,1)});
+t('c3.6',()=>f3(A,'x','y'));
+t('c3.7',()=>f3(T3?mk(3):'7',1,2));
+t('c3.8',()=>f3(undefined));
+t('d3.8',()=>{let d=T3?null:21;return f3(d,'z',1)});
+}
+console.log(out.join('\n'),hc);
+"##;
+
+#[test]
+fn panic_endless_recursion() {
+    let out =
+        match run_captured_and_check_health(VmConfig::default(), false, PANIC_ENDLESS_RECURSION) {
+            Ok(v) => v,
+            Err(e) => {
+                assert_eq!(e, "", "interpreter failed");
+                return;
+            }
+        };
+    assert!(
+        out.contains("RangeError: Maximum call stack size exceeded"),
+        "expected RangeError message, got:\n{out}"
+    );
+    assert_self_recursion_differential("panic_endless_recursion", PANIC_ENDLESS_RECURSION);
+}
+
+#[test]
+fn endless_recursion() {
+    let out = match run_captured_and_check_health(VmConfig::default(), false, ENDLESS_RECURSION) {
+        Ok(v) => v,
+        Err(e) => {
+            assert_eq!(e, "", "interpreter failed");
+            return;
+        }
+    };
+    assert!(
+        out.contains("RangeError: Maximum call stack size exceeded"),
+        "expected RangeError message, got:\n{out}"
+    );
+    assert_self_recursion_differential("endless_recursion", ENDLESS_RECURSION);
+}
+
+#[test]
+fn not_a_function() {
+    assert_self_recursion_differential("not_a_function", NOT_A_FUNCTION);
+}
+
+#[test]
+fn replaced_function() {
+    assert_self_recursion_differential("replaced_function", REPLACED_FUNCTION);
+}
+
+#[test]
+fn old_function_runs_1() {
+    assert_self_recursion_differential("old_function_runs_1", OLD_FUNCTION_RUNS_1);
+}
+
+#[test]
+fn old_function_runs_2() {
+    assert_self_recursion_differential("old_function_runs_2", OLD_FUNCTION_RUNS_2);
+}
+
+#[test]
+fn old_function_runs_3() {
+    assert_self_recursion_differential("old_function_runs_3", OLD_FUNCTION_RUNS_3);
+}
+
+fn sanitize_params(expr: &str, params: &[&str]) -> String {
+    let mut out = String::with_capacity(expr.len());
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b == b'a' || b == b'b' || b == b'c')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            && (i + 1 == bytes.len()
+                || !bytes[i + 1].is_ascii_alphanumeric() && bytes[i + 1] != b'_')
+        {
+            let ch = b as char;
+            if params.iter().any(|p| p.len() == 1 && p.starts_with(ch)) {
+                out.push(ch);
+            } else {
+                out.push('n');
+            }
+        } else {
+            out.push(b as char);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn pick<'a>(rng: &mut Rng, items: &'a [&'a str]) -> &'a str {
+    items[rng.range(0, items.len() - 1)]
+}
+
+fn generate_self_recursion_program(seed: u64) -> String {
+    const PARAMS: [&str; 4] = ["n", "a", "b", "c"];
+    const DECS: [&str; 4] = ["n-1", "n-1", "n-2", "n-1|0"];
+    const RAW_ARGS: [&str; 12] = [
+        "a",
+        "n",
+        "a+1",
+        "1.5",
+        "b",
+        "'s'",
+        "a+b",
+        "undefined",
+        "n*0.5",
+        "c",
+        "-0",
+        "2147483647",
+    ];
+    const TREE_TERMS: [&str; 6] = ["n.v", "n.g", "1", "+n", "n.v*0.5", "n.v+''"];
+    const TREE_BASES: [&str; 5] = ["0", "1", "0.5", "''", "null"];
+    const BASES: [&str; 8] = ["n", "1", "a", "0.5", "a+b", "-0", "undefined", "''"];
+    const EXTRAS: [&str; 9] = [
+        "",
+        "+a",
+        "+n",
+        "-a",
+        "|0",
+        "*1.0000001",
+        "+(a<b?1:2)",
+        "+(a&7)",
+        "+(n>3?a:0)",
+    ];
+    const CALL_ARGS: [&str; 15] = [
+        "A,1,2,3",
+        "A,1.5,2,3",
+        "A,'x','y'",
+        "A",
+        "A,{},[]",
+        "A,2147483647,1,1",
+        "A,-0,-0",
+        "A,null,true",
+        "T?mk(5):9.5,1,2",
+        "T?mk(3):'7',1,2",
+        "T?{l:null,r:null}:7n,1,2",
+        "A,Symbol.iterator,1",
+        "T?A:{valueOf(){return 6}},1,2",
+        "undefined",
+        "A,{valueOf(){hc++;return hook?hook(3):1}},{valueOf(){return 2}}",
+    ];
+    const DEEP_SECOND: [&str; 3] = ["1", "0.5", "'z'"];
+    const HOOK_CALL_ARGS: [&str; 3] = [
+        "A,{valueOf(){return hook?hook(3):1}},2",
+        "A,1,2",
+        "T?A:{valueOf(){return hook?hook(5):5}},1,2",
+    ];
+
+    let mut rng = Rng(seed ^ 0x51a7_c0de_f00d_cafe);
+    let mut o = String::with_capacity(4096);
+
+    if rng.chance(1, 2) {
+        o.push_str("'use strict';\n");
+    }
+    o.push_str(
+        "const out=[];let hook=null,hc=0;const H=x=>typeof x==='object'&&x?JSON.stringify(x):String(x);\n\
+         function st(){return new Error('q').stack.split('\\n').length}\n\
+         function mk(n,l){return n?{l:mk(n-1,l),r:n%3?mk(n-2<0?0:n-2,l):null,v:n,get g(){return hook?hook(n):n},valueOf(){return hook?hook(n):n}}:null}\n",
+    );
+
+    let mut trees = [false; 4];
+    for (i, is_tree) in trees.iter_mut().enumerate() {
+        let f = format!("f{i}");
+        let tree = rng.chance(1, 3);
+        *is_tree = tree;
+        let np = rng.range(1, 4);
+        let ps = &PARAMS[..np];
+        let ps_joined = ps.join(",");
+        let dec = pick(&mut rng, &DECS);
+
+        let make_call = |rng: &mut Rng, d: &str| -> String {
+            let extra_cnt = rng.range(0, 4);
+            let mut args = vec![d.to_string()];
+            for _ in 0..extra_cnt {
+                args.push(sanitize_params(pick(rng, &RAW_ARGS), ps));
+            }
+            let max_len = rng.range(1, 5);
+            args.truncate(max_len);
+            format!("{f}({})", args.join(","))
+        };
+
+        let body = if tree {
+            let t = pick(&mut rng, &TREE_TERMS);
+            let base = pick(&mut rng, &TREE_BASES);
+            let extra = if np > 1 {
+                let raw = sanitize_params(pick(&mut rng, &RAW_ARGS), ps);
+                let replaced = match raw.as_str() {
+                    "n" => "1".to_string(),
+                    "n*0.5" => "1*0.5".to_string(),
+                    _ => raw,
+                };
+                format!(",{replaced}")
+            } else {
+                String::new()
+            };
+            format!("return n?{f}(n.l{extra})+{f}(n.r)+{t}:{base}")
+        } else {
+            let base = sanitize_params(pick(&mut rng, &BASES), ps);
+            let ex = sanitize_params(pick(&mut rng, &EXTRAS), ps);
+            let c2 = match rng.range(0, 3) {
+                0 => String::new(),
+                1 => format!("+{}", make_call(&mut rng, "n-2")),
+                2 => format!("+{}", make_call(&mut rng, "n-3")),
+                _ => format!("&&{}", make_call(&mut rng, "n-2")),
+            };
+            match rng.range(0, 2) {
+                0 => format!(
+                    "return n<{threshold}?{base}:{call}{c2}{ex}",
+                    threshold = rng.range(1, 3),
+                    call = make_call(&mut rng, dec)
+                ),
+                1 => format!(
+                    "if(n<2)return {base};let r={call};if(r>{lim})r=r-{sub};return r{c2}{ex}",
+                    call = make_call(&mut rng, dec),
+                    lim = rng.range(0, 49),
+                    sub = rng.range(0, 8)
+                ),
+                _ => format!(
+                    "if(!(n>0))return {base};let r=0;for(let i=0;i<2;i++)r+={call};return r{ex}",
+                    call = make_call(&mut rng, "n-3")
+                ),
+            }
+        };
+
+        match rng.range(0, 3) {
+            0 => o.push_str(&format!("var {f}=function({ps_joined}){{{body}}};\n")),
+            1 => o.push_str(&format!("let {f}=({ps_joined})=>{{{body}}};\n")),
+            _ => o.push_str(&format!("function {f}({ps_joined}){{{body}}}\n")),
+        }
+        o.push_str(&format!("const T{i}={tree};const orig{i}={f};\n"));
+    }
+
+    o.push_str(
+        "function t(l,f){let r;try{r=H(f())}catch(e){r=e.name+': '+e.message}out.push(l+' '+r)}\n",
+    );
+
+    for i in 0..4 {
+        let f = format!("f{i}");
+        o.push_str(&format!(
+            "{{const A=T{i}?mk(7):11;for(let i=0;i<40;i++)t('w{i}',()=>{f}(A,i,2,3));\n"
+        ));
+        for j in 0..9 {
+            let a = pick(&mut rng, &CALL_ARGS).replace("T?", &format!("T{i}?"));
+            o.push_str(&format!("t('c{i}.{j}',()=>{f}({a}));\n"));
+            if rng.chance(1, 3) {
+                let act = match rng.range(0, 6) {
+                    0 => format!("{f}=()=>100"),
+                    1 => format!("{f}=null"),
+                    2 => "throw new TypeError('hk'+n)".to_string(),
+                    3 => format!("hc+=orig{i}(T{i}?mk(2):3,1,2)|0"),
+                    4 => "hc+=st()>0?1:0".to_string(),
+                    5 => format!("if(n==3){{{f}=x=>7}}"),
+                    _ => format!("globalThis.zz{i}{j}=1;{f}=orig{}", (i + 1) % 4),
+                };
+                let ha = pick(&mut rng, &HOOK_CALL_ARGS).replace("T?", &format!("T{i}?"));
+                o.push_str(&format!(
+                    "hook=n=>{{if(n==3||n==5){{{act}}}return n}};t('h{i}.{j}',()=>{f}({ha}));hook=null;t('k{i}.{j}',()=>{f}(3,1,2));{f}=orig{i};\n"
+                ));
+            }
+            if rng.chance(1, 5) {
+                let d_val = rng.range(20, 27);
+                let d2 = pick(&mut rng, &DEEP_SECOND);
+                o.push_str(&format!(
+                    "t('d{i}.{j}',()=>{{let d=T{i}?null:{d_val};return {f}(d,{d2},1)}});\n"
+                ));
+            }
+        }
+        o.push_str("}\n");
+    }
+
+    o.push_str("console.log(out.join('\\n'),hc);\n");
+    o
+}
+
+fn run_self_rec_seed_batch(start: u64, end: u64) {
+    for seed in start..end {
+        let script = generate_self_recursion_program(seed);
+        assert_self_recursion_differential(&format!("self_rec_seed_{seed}"), &script);
+    }
+}
+
+#[test]
+fn self_rec_seeds_0_to_3() {
+    run_self_rec_seed_batch(0, 3);
+}
+
+#[test]
+fn self_rec_seeds_3_to_6() {
+    run_self_rec_seed_batch(3, 6);
+}
+
+#[test]
+fn self_rec_seeds_6_to_9() {
+    run_self_rec_seed_batch(6, 9);
+}
+
+#[test]
+fn self_rec_seeds_9_to_12() {
+    run_self_rec_seed_batch(9, 12);
 }
