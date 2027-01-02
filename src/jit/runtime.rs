@@ -9607,6 +9607,7 @@ pub(crate) fn scan_jit_native_stack(
     {
         std::hint::black_box(&mut saved_regs);
     }
+    let (arena_base, arena_end, max_cell_words) = heap.stack_scan_bounds();
     let sp = (&raw const saved_regs) as usize;
     if sp < stack_top && stack_top - sp <= 16 * 1024 * 1024 {
         let mut addr = sp & !7;
@@ -9615,10 +9616,92 @@ pub(crate) fn scan_jit_native_stack(
             // SAFETY: `[sp, stack_top)` is a valid contiguous range of the current thread's
             // native stack between this frame's local buffer and the outermost JIT entry anchor.
             let word = unsafe { (addr as *const u64).read_unaligned() };
-            heap.find_live_handle_for_stack_word(word, &mut |h| {
-                f("jit_native_stack", JsValue::from_handle(h));
-            });
+            heap.find_live_handle_for_stack_word_fast(
+                word,
+                arena_base,
+                arena_end,
+                max_cell_words,
+                &mut |h| {
+                    f("jit_native_stack", JsValue::from_handle(h));
+                },
+            );
             addr += 8;
+        }
+    }
+}
+
+/// Conservatively scans exact native JIT stack segments `(entry_sp, pause_sp)` plus
+/// callee-saved registers, skipping interleaved Rust `run_frame_loop` frames.
+#[inline(never)]
+pub(crate) fn scan_jit_native_stack_segments(
+    segments: &[(usize, usize)],
+    heap: &crate::heap::Heap,
+    f: &mut impl FnMut(&'static str, JsValue),
+) {
+    let mut saved_regs = [0u64; 12];
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!(
+            "mov [{arr} + 0], rbx",
+            "mov [{arr} + 8], rbp",
+            "mov [{arr} + 16], r12",
+            "mov [{arr} + 24], r13",
+            "mov [{arr} + 32], r14",
+            "mov [{arr} + 40], r15",
+            arr = in(reg) saved_regs.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!(
+            "stp x19, x20, [{arr}, #0]",
+            "stp x21, x22, [{arr}, #16]",
+            "stp x23, x24, [{arr}, #32]",
+            "stp x25, x26, [{arr}, #48]",
+            "stp x27, x28, [{arr}, #64]",
+            "str x29, [{arr}, #80]",
+            arr = in(reg) saved_regs.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        std::hint::black_box(&mut saved_regs);
+    }
+    let (arena_base, arena_end, max_cell_words) = heap.stack_scan_bounds();
+    for word in saved_regs {
+        heap.find_live_handle_for_stack_word_fast(
+            word,
+            arena_base,
+            arena_end,
+            max_cell_words,
+            &mut |h| {
+                f("jit_native_stack", JsValue::from_handle(h));
+            },
+        );
+    }
+    let cur_sp = (&raw const saved_regs) as usize;
+    for &(entry_sp, pause_sp) in segments {
+        let low = if pause_sp != 0 { pause_sp } else { cur_sp };
+        if low < entry_sp && entry_sp - low <= 16 * 1024 * 1024 {
+            let mut addr = low & !7;
+            let end = entry_sp & !7;
+            while addr < end {
+                // SAFETY: `[low, entry_sp)` is a valid contiguous range of the current thread's
+                // native stack for an active or paused JIT segment.
+                let word = unsafe { (addr as *const u64).read_unaligned() };
+                heap.find_live_handle_for_stack_word_fast(
+                    word,
+                    arena_base,
+                    arena_end,
+                    max_cell_words,
+                    &mut |h| {
+                        f("jit_native_stack", JsValue::from_handle(h));
+                    },
+                );
+                addr += 8;
+            }
         }
     }
 }

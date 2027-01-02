@@ -184,6 +184,30 @@ impl Space {
         })
     }
 
+    /// Returns `true` if `cell` is the header offset of an allocated cell that the last
+    /// collection did not find dead.
+    ///
+    /// Performs a single metadata lookup and checks the start bit before touching `arena`.
+    #[inline]
+    pub(super) fn is_live(&self, arena: &Arena, cell: u32) -> bool {
+        let rel = cell & (BLOCK_WORDS - 1);
+        let Some(m) = self.meta(block_of(cell)) else {
+            return false;
+        };
+        if !m.is_start(rel) {
+            return false;
+        }
+        let state = arena.state_bits(cell);
+        if state == CellState::Free.bits() {
+            return false;
+        }
+        match m.sweep {
+            SweepState::Swept => true,
+            SweepState::PendingMinor => state != CellState::New.bits(),
+            SweepState::PendingFull => m.is_marked(rel),
+        }
+    }
+
     /// Returns the location and size of the allocated cell at `cell`.
     pub(super) fn cell_info(&self, arena: &Arena, cell: u32) -> Option<CellInfo> {
         let block = block_of(cell);

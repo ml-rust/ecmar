@@ -198,6 +198,12 @@ impl Gc {
             .saturating_sub(self.space.empty_count)
     }
 
+    /// Returns an exclusive upper bound on valid cell word indices in the backing arena.
+    #[inline]
+    pub fn arena_used_words(&self) -> u32 {
+        (self.space.metas.len() as u32).saturating_mul(super::block::BLOCK_WORDS)
+    }
+
     /// Returns the total number of blocks in the backing arena.
     #[inline]
     pub fn arena_total_blocks(&self) -> u32 {
@@ -410,7 +416,7 @@ impl Gc {
     /// reached yet is not live.
     #[inline]
     pub fn is_live(&self, cell: u32) -> bool {
-        self.is_allocated(cell) && !self.space.is_pending_dead(&self.arena, cell)
+        self.space.is_live(&self.arena, cell)
     }
 
     /// Returns `true` if `cell` is the header of an allocated cell.

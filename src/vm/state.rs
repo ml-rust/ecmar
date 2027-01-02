@@ -2482,6 +2482,11 @@ pub struct Vm {
     /// Outer native stack upper bound for conservative JIT stack scanning (`0` when idle).
     #[cfg(feature = "jit")]
     pub(crate) jit_stack_top: usize,
+    /// Active JIT native stack segments as `(entry_sp, pause_sp)` pairs.
+    /// `pause_sp == 0` marks an active segment (`[cur_sp, entry_sp]`); non-zero marks a
+    /// segment paused while Rust `run_frame_loop` executes below `pause_sp`.
+    #[cfg(feature = "jit")]
+    pub(crate) jit_stack_segments: Vec<(usize, usize)>,
     /// Stack of saved outer `JitContext` frames for nested JIT re-entries.
     #[cfg(feature = "jit")]
     pub(crate) saved_jit_entries: Vec<crate::jit::SavedJitEntry>,
@@ -3076,6 +3081,8 @@ impl Vm {
             jit_ctx_depth: 0,
             #[cfg(feature = "jit")]
             jit_stack_top: 0,
+            #[cfg(feature = "jit")]
+            jit_stack_segments: Vec::new(),
             #[cfg(feature = "jit")]
             saved_jit_entries: Vec::new(),
             #[cfg(feature = "jit")]
@@ -9911,7 +9918,13 @@ impl Vm {
             }
         }
         #[cfg(feature = "jit")]
-        if self.jit_stack_top != 0 {
+        if !self.jit_stack_segments.is_empty() {
+            crate::jit::runtime::scan_jit_native_stack_segments(
+                &self.jit_stack_segments,
+                &self.heap,
+                &mut f,
+            );
+        } else if self.jit_stack_top != 0 {
             crate::jit::runtime::scan_jit_native_stack(self.jit_stack_top, &self.heap, &mut f);
         }
     }

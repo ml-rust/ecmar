@@ -2435,7 +2435,21 @@ impl Vm {
             }
             return Err(err);
         }
+        #[cfg(feature = "jit")]
+        let paused_jit_seg = if let Some(seg) = self.jit_stack_segments.last_mut()
+            && seg.1 == 0
+        {
+            let pause_anchor = 0u64;
+            seg.1 = (&raw const pause_anchor as usize).saturating_sub(64);
+            true
+        } else {
+            false
+        };
         let res = self.run_frame_loop_inner(entry_idx);
+        #[cfg(feature = "jit")]
+        if paused_jit_seg && let Some(seg) = self.jit_stack_segments.last_mut() {
+            seg.1 = 0;
+        }
         while self.frames.len() > entry_idx + 1 {
             let _ = self.pop_frame();
         }

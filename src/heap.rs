@@ -3229,24 +3229,53 @@ impl Heap {
         }
     }
 
-    /// Conservatively identifies any live heap handle referenced by a raw 64-bit native stack or
-    /// register word. Checks boxed `JsValue` handles, interior arena pointers, and raw 32-bit cell
-    /// indices in the low and high halves.
-    #[cfg(feature = "jit")]
+    /// Test helper for single-word conservative stack scanning.
+    #[cfg(all(test, feature = "jit"))]
     pub(crate) fn find_live_handle_for_stack_word(&self, word: u64, out: &mut impl FnMut(Handle)) {
+        let (arena_base, arena_end, max_cell_words) = self.stack_scan_bounds();
+        self.find_live_handle_for_stack_word_fast(word, arena_base, arena_end, max_cell_words, out);
+    }
+
+    /// Returns `(arena_base, arena_end, max_cell_words)` for conservative native-stack scanning.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub(crate) fn stack_scan_bounds(&self) -> (usize, usize, u32) {
+        let (base, end) = self.gc.arena_byte_range();
+        (base, end, self.gc.arena_used_words())
+    }
+
+    /// Fast path for conservative stack scanning with hoisted arena bounds.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    pub(crate) fn find_live_handle_for_stack_word_fast(
+        &self,
+        word: u64,
+        arena_base: usize,
+        arena_end: usize,
+        max_cell_words: u32,
+        out: &mut impl FnMut(Handle),
+    ) {
         if word == 0 {
             return;
         }
-        // 1) Boxed JsValue handle.
-        if let Some(h) = JsValue::from_bits(word).as_handle()
-            && self.gc.is_live(h.index())
-            && self.gc.kind(h.index()) == h.kind() as u8
-        {
-            out(h);
+        // Fast-reject immediate non-handle NaN-boxed constants (BOOL, NULL, UNDEFINED, EMPTY).
+        let tag_hi = word >> 48;
+        if (0xfffa..=0xfffc).contains(&tag_hi) || tag_hi == 0xfffe {
             return;
         }
+        // 1) Boxed JsValue handle.
+        if let Some(h) = JsValue::from_bits(word).as_handle() {
+            let idx = h.index();
+            if idx < max_cell_words && self.gc.is_live(idx) && self.gc.kind(idx) == h.kind() as u8 {
+                out(h);
+                return;
+            }
+        }
         // 2) Interior pointer into the GC arena.
-        if let Some(cell) = self.gc.find_live_cell_for_ptr(word as usize)
+        let addr = word as usize;
+        if addr >= arena_base
+            && addr < arena_end
+            && let Some(cell) = self.gc.find_live_cell_for_ptr(addr)
             && let Some(kind) = arena_store::heap_kind_from_u8(self.gc.kind(cell))
         {
             out(Handle::new(kind, cell));
@@ -3255,6 +3284,7 @@ impl Heap {
         // 3) Raw 32-bit cell index in low and/or high half.
         let lo = word as u32;
         if lo != 0
+            && lo < max_cell_words
             && self.gc.is_live(lo)
             && let Some(kind) = arena_store::heap_kind_from_u8(self.gc.kind(lo))
         {
@@ -3262,6 +3292,7 @@ impl Heap {
         }
         let hi = (word >> 32) as u32;
         if hi != 0
+            && hi < max_cell_words
             && self.gc.is_live(hi)
             && let Some(kind) = arena_store::heap_kind_from_u8(self.gc.kind(hi))
         {

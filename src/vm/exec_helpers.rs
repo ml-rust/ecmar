@@ -3113,12 +3113,21 @@ impl Vm {
                         f.flags |= crate::vm::FRAME_JIT;
                     }
                     let stack_anchor = 0u64;
+                    let entry_sp = (&raw const stack_anchor) as usize;
                     let prev_stack_top = self.jit_stack_top;
                     if prev_stack_top == 0 {
-                        self.jit_stack_top = (&raw const stack_anchor) as usize;
+                        self.jit_stack_top = entry_sp;
+                    }
+                    let pushed_jit_seg =
+                        self.jit_stack_segments.last().is_none_or(|&(_, p)| p != 0);
+                    if pushed_jit_seg {
+                        self.jit_stack_segments.push((entry_sp, 0));
                     }
                     let (outcome, effective_pc, _check_pc, _inlined_protos) =
                         crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
+                    if pushed_jit_seg {
+                        self.jit_stack_segments.pop();
+                    }
                     self.jit_stack_top = prev_stack_top;
                     if !prev_frame_jit && let Some(f) = self.frames.get_mut(frame_idx) {
                         f.flags &= !crate::vm::FRAME_JIT;
@@ -7946,11 +7955,19 @@ impl Vm {
             f.flags |= crate::vm::FRAME_JIT;
         }
         let stack_anchor = 0u64;
+        let entry_sp = (&raw const stack_anchor) as usize;
         let prev_stack_top = self.jit_stack_top;
         if prev_stack_top == 0 {
-            self.jit_stack_top = (&raw const stack_anchor) as usize;
+            self.jit_stack_top = entry_sp;
+        }
+        let pushed_jit_seg = self.jit_stack_segments.last().is_none_or(|&(_, p)| p != 0);
+        if pushed_jit_seg {
+            self.jit_stack_segments.push((entry_sp, 0));
         }
         let outcome = compiled.execute_raw(ctx_ptr);
+        if pushed_jit_seg {
+            self.jit_stack_segments.pop();
+        }
         self.jit_stack_top = prev_stack_top;
         if !prev_frame_jit && let Some(f) = self.frames.get_mut(frame_idx) {
             f.flags &= !crate::vm::FRAME_JIT;
@@ -10658,12 +10675,20 @@ impl Vm {
             f.flags |= crate::vm::FRAME_JIT;
         }
         let stack_anchor = 0u64;
+        let entry_sp = (&raw const stack_anchor) as usize;
         let prev_stack_top = self.jit_stack_top;
         if prev_stack_top == 0 {
-            self.jit_stack_top = (&raw const stack_anchor) as usize;
+            self.jit_stack_top = entry_sp;
+        }
+        let pushed_jit_seg = self.jit_stack_segments.last().is_none_or(|&(_, p)| p != 0);
+        if pushed_jit_seg {
+            self.jit_stack_segments.push((entry_sp, 0));
         }
         let (outcome, effective_pc, check_pc, inlined_protos) =
             crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
+        if pushed_jit_seg {
+            self.jit_stack_segments.pop();
+        }
         self.jit_stack_top = prev_stack_top;
         if !prev_frame_jit && let Some(f) = self.frames.get_mut(frame_idx) {
             f.flags &= !crate::vm::FRAME_JIT;
@@ -10961,9 +10986,14 @@ impl Vm {
 
             self.jit_ctx_depth += 1;
             let stack_anchor = 0u64;
+            let entry_sp = (&raw const stack_anchor) as usize;
             let prev_stack_top = self.jit_stack_top;
             if prev_stack_top == 0 {
-                self.jit_stack_top = (&raw const stack_anchor) as usize;
+                self.jit_stack_top = entry_sp;
+            }
+            let pushed_jit_seg = self.jit_stack_segments.last().is_none_or(|&(_, p)| p != 0);
+            if pushed_jit_seg {
+                self.jit_stack_segments.push((entry_sp, 0));
             }
             #[allow(unsafe_code)]
             let res_bits = unsafe {
@@ -10971,6 +11001,9 @@ impl Vm {
                     std::mem::transmute(fast_fn_ptr);
                 f(ctx_ptr, this_bits, a0, a1, a2, a3)
             };
+            if pushed_jit_seg {
+                self.jit_stack_segments.pop();
+            }
             self.jit_stack_top = prev_stack_top;
             self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
             let at_outermost = self.jit_ctx_depth == 0;
@@ -11138,12 +11171,20 @@ impl Vm {
             ctx.cur_argc = args.len() as u32;
         }
         let stack_anchor = 0u64;
+        let entry_sp = (&raw const stack_anchor) as usize;
         let prev_stack_top = self.jit_stack_top;
         if prev_stack_top == 0 {
-            self.jit_stack_top = (&raw const stack_anchor) as usize;
+            self.jit_stack_top = entry_sp;
+        }
+        let pushed_jit_seg = self.jit_stack_segments.last().is_none_or(|&(_, p)| p != 0);
+        if pushed_jit_seg {
+            self.jit_stack_segments.push((entry_sp, 0));
         }
         let (outcome, effective_pc, check_pc, inlined_protos) =
             crate::jit::runtime::exec_compiled_raw(compiled_ptr, ctx_ptr);
+        if pushed_jit_seg {
+            self.jit_stack_segments.pop();
+        }
         self.jit_stack_top = prev_stack_top;
         let (_, _, _, ctx_baseline_osr_budget, ctx_pending_error) = self.end_jit_entry(has_saved);
         if entry_tier == JitCodeTier::Baseline && ctx_baseline_osr_budget < u64::MAX {
@@ -11713,9 +11754,14 @@ impl Vm {
             .and_then(Option::as_ref)
             .map_or(JitCodeTier::CraneliftSpeed, |e| e.tier);
         let stack_anchor = 0u64;
+        let entry_sp = (&raw const stack_anchor) as usize;
         let prev_stack_top = self.jit_stack_top;
         if prev_stack_top == 0 {
-            self.jit_stack_top = (&raw const stack_anchor) as usize;
+            self.jit_stack_top = entry_sp;
+        }
+        let pushed_jit_seg = self.jit_stack_segments.last().is_none_or(|&(_, p)| p != 0);
+        if pushed_jit_seg {
+            self.jit_stack_segments.push((entry_sp, 0));
         }
         self.jit_ctx_depth += 1;
         self.active_fast_jit_ctxs.push(&raw const fast.ctx);
@@ -11723,6 +11769,9 @@ impl Vm {
             crate::jit::runtime::exec_compiled_raw(compiled_ptr, &mut fast.ctx);
         self.active_fast_jit_ctxs.pop();
         self.jit_ctx_depth = self.jit_ctx_depth.saturating_sub(1);
+        if pushed_jit_seg {
+            self.jit_stack_segments.pop();
+        }
         self.jit_stack_top = prev_stack_top;
         self.fuel = fast.ctx.fuel;
         self.stats.ic_hits += fast.ctx.ic_hits;
