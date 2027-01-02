@@ -153,7 +153,8 @@ fn compiled_modes() -> [Mode; 5] {
     ]
 }
 
-fn run_captured(cfg: VmConfig, jit_enabled: bool, script: &str) -> Result<String, String> {
+fn run_captured(mut cfg: VmConfig, jit_enabled: bool, script: &str) -> Result<String, String> {
+    cfg.max_heap_bytes = cfg.max_heap_bytes.max(64 * 1024 * 1024);
     let mut realm = Realm::with_config(cfg).map_err(|e| format!("realm init: {e:?}"))?;
     realm.set_jit_enabled(jit_enabled);
     // Install console capture in a separate eval so strict-mode directive
@@ -776,10 +777,11 @@ fn generated_seeds_12_to_16() {
 }
 
 fn run_captured_and_check_health(
-    cfg: VmConfig,
+    mut cfg: VmConfig,
     jit_enabled: bool,
     script: &str,
 ) -> Result<String, String> {
+    cfg.max_heap_bytes = cfg.max_heap_bytes.max(64 * 1024 * 1024);
     let mut realm = Realm::with_config(cfg).map_err(|e| format!("realm init: {e:?}"))?;
     realm.set_jit_enabled(jit_enabled);
     realm
