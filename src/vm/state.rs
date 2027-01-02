@@ -13656,6 +13656,27 @@ impl Vm {
         self.symbol_reverse_registry.get(&id).cloned()
     }
 
+    /// Formats a property key for error messages, decoding internal symbol keys
+    /// into `Symbol(<desc>)` or `Symbol()` so `__sym_<id>` never leaks.
+    pub(crate) fn format_property_key(&self, key: impl AsRef<str>) -> String {
+        let key = key.as_ref();
+        if let Some(id_str) = key.strip_prefix(SYMBOL_KEY_PREFIX)
+            && let Ok(id) = id_str.parse::<u64>()
+        {
+            return match self.symbol_description(id) {
+                Some(desc) => {
+                    if let Some(units) = crate::heap::decode_utf16_key(&desc) {
+                        format!("Symbol({})", String::from_utf16_lossy(&units))
+                    } else {
+                        format!("Symbol({desc})")
+                    }
+                }
+                None => "Symbol()".to_owned(),
+            };
+        }
+        key.to_owned()
+    }
+
     /// Returns the live heap cell for symbol `id`, or allocates and records a new one.
     pub(crate) fn symbol_for_id(
         &mut self,

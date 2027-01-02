@@ -632,7 +632,8 @@ fn obj_proto_define_accessor(
         )?;
         if !ok {
             return Err(EcmaError::TypeError(format!(
-                "Cannot define property: {key}"
+                "Cannot define property: {}",
+                vm.format_property_key(key)
             )));
         }
         return Ok(JsValue::undefined());
@@ -2283,12 +2284,14 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                                     continue;
                                 }
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot set property {k} of #<Object> which has only a getter"
+                                    "Cannot set property {} of #<Object> which has only a getter",
+                                    vm.format_property_key(&k)
                                 )));
                             }
                             crate::vm::SetPropLookup::ReadOnly => {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot assign to read only property '{k}' of object '#<Object>'"
+                                    "Cannot assign to read only property '{}' of object '#<Object>'",
+                                    vm.format_property_key(&k)
                                 )));
                             }
                             crate::vm::SetPropLookup::Absent => {
@@ -2296,7 +2299,8 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                                     && (!tobj.extensible() || tobj.frozen())
                                 {
                                     return Err(EcmaError::TypeError(format!(
-                                        "Cannot add property {k}, object is not extensible"
+                                        "Cannot add property {}, object is not extensible",
+                                        vm.format_property_key(&k)
                                     )));
                                 }
                             }
@@ -2383,13 +2387,15 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         }
                         vm.restore_roots(iter_mark);
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot set property {k} of #<Object> which has only a getter"
+                            "Cannot set property {} of #<Object> which has only a getter",
+                            vm.format_property_key(&k)
                         )));
                     }
                     crate::vm::SetPropLookup::ReadOnly => {
                         vm.restore_roots(iter_mark);
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{k}' of object '#<Object>'"
+                            "Cannot assign to read only property '{}' of object '#<Object>'",
+                            vm.format_property_key(&k)
                         )));
                     }
                     crate::vm::SetPropLookup::Absent => {
@@ -2398,7 +2404,8 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                         {
                             vm.restore_roots(iter_mark);
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot add property {k}, object is not extensible"
+                                "Cannot add property {}, object is not extensible",
+                                vm.format_property_key(&k)
                             )));
                         }
                     }
@@ -2529,7 +2536,7 @@ fn normalize_property_descriptor(vm: &mut Vm, desc_val: JsValue) -> EcmaResult<J
     let has_data = own_value.is_some() || own_writable.is_some();
     if is_accessor && has_data {
         return Err(EcmaError::TypeError(
-            "Invalid property descriptor: cannot specify both accessors and value/writable".into(),
+            "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>".into(),
         ));
     }
 
@@ -2703,7 +2710,7 @@ fn apply_define_property_with_array(
     let has_data = own_value.is_some() || own_writable.is_some();
     if is_accessor && has_data {
         return Err(EcmaError::TypeError(
-            "Invalid property descriptor: cannot specify both accessors and value/writable".into(),
+            "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>".into(),
         ));
     }
     let req_enumerable = own_enumerable.map(|v| vm.is_truthy(v));
@@ -2713,7 +2720,8 @@ fn apply_define_property_with_array(
         if let Some(num_idx) = canonical_numeric_index_string(vm, key) {
             let Some(idx) = is_valid_integer_index(vm, target, num_idx) else {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot define property: {key}"
+                    "Cannot define property: {}",
+                    vm.format_property_key(key)
                 )));
             };
             let immutable = match vm.heap.typed_array(target) {
@@ -2727,7 +2735,8 @@ fn apply_define_property_with_array(
                     || req_writable == Some(true)
                 {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot define property: {key}"
+                        "Cannot define property: {}",
+                        vm.format_property_key(key)
                     )));
                 }
                 if let Some(val) = own_value {
@@ -2739,7 +2748,8 @@ fn apply_define_property_with_array(
                     .unwrap_or_else(JsValue::undefined);
                     if !same_value(vm, val, cur) {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot define property: {key}"
+                            "Cannot define property: {}",
+                            vm.format_property_key(key)
                         )));
                     }
                 }
@@ -2751,7 +2761,8 @@ fn apply_define_property_with_array(
                 || req_writable == Some(false)
             {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot define property: {key}"
+                    "Cannot define property: {}",
+                    vm.format_property_key(key)
                 )));
             }
             if let Some(val) = own_value {
@@ -2781,19 +2792,22 @@ fn apply_define_property_with_array(
         if !cur_desc.attrs.configurable {
             if req_configurable == Some(true) {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot redefine property: {key}"
+                    "Cannot redefine property: {}",
+                    vm.format_property_key(key)
                 )));
             }
             if let Some(e) = req_enumerable
                 && e != cur_desc.attrs.enumerable
             {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot redefine property: {key}"
+                    "Cannot redefine property: {}",
+                    vm.format_property_key(key)
                 )));
             }
             if (is_accessor && !existing_accessor) || (has_data && existing_accessor) {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot redefine property: {key}"
+                    "Cannot redefine property: {}",
+                    vm.format_property_key(key)
                 )));
             }
             match cur_desc.kind {
@@ -2801,14 +2815,16 @@ fn apply_define_property_with_array(
                     if !cur_desc.attrs.writable {
                         if req_writable == Some(true) {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot redefine property: {key}"
+                                "Cannot redefine property: {}",
+                                vm.format_property_key(key)
                             )));
                         }
                         if let Some(new_val) = own_value
                             && !same_value(vm, new_val, cur_val)
                         {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot redefine property: {key}"
+                                "Cannot redefine property: {}",
+                                vm.format_property_key(key)
                             )));
                         }
                     }
@@ -2822,7 +2838,8 @@ fn apply_define_property_with_array(
                         )
                     {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot redefine property: {key}"
+                            "Cannot redefine property: {}",
+                            vm.format_property_key(key)
                         )));
                     }
                     if let Some(new_set) = req_set
@@ -2833,7 +2850,8 @@ fn apply_define_property_with_array(
                         )
                     {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot redefine property: {key}"
+                            "Cannot redefine property: {}",
+                            vm.format_property_key(key)
                         )));
                     }
                 }
@@ -2841,7 +2859,8 @@ fn apply_define_property_with_array(
         }
     } else if !vm.heap.is_extensible(target) {
         return Err(EcmaError::TypeError(format!(
-            "Cannot define property {key}, object is not extensible"
+            "Cannot define property {}, object is not extensible",
+            vm.format_property_key(key)
         )));
     }
 
@@ -3182,7 +3201,7 @@ fn apply_array_set_length(vm: &mut Vm, array_h: Handle, desc_val: JsValue) -> Ec
     let has_data = own_value.is_some() || own_writable.is_some();
     if is_accessor && has_data {
         return Err(EcmaError::TypeError(
-            "Invalid property descriptor: cannot specify both accessors and value/writable".into(),
+            "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>".into(),
         ));
     }
 
@@ -3357,7 +3376,8 @@ fn obj_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaRes
         let ok = crate::builtins::proxy::proxy_define_property(vm, h, key_arg, normalized_desc)?;
         if !ok {
             return Err(EcmaError::TypeError(format!(
-                "Cannot define property: {key}"
+                "Cannot define property: {}",
+                vm.format_property_key(key)
             )));
         }
         return Ok(target);
@@ -4635,7 +4655,8 @@ fn obj_define_properties(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaR
                 vm.restore_roots(iter_mark);
                 if !ok? {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot define property: {key}"
+                        "Cannot define property: {}",
+                        vm.format_property_key(key)
                     )));
                 }
             }

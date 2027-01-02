@@ -1385,7 +1385,7 @@ fn check_non_configurable_desc_compat(
     let result_is_data = has_val || has_wr;
     if result_is_accessor && result_is_data {
         return Err(EcmaError::TypeError(
-            "Invalid property descriptor. Cannot both specify accessors and a value or a writable attribute".into(),
+            "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>".into(),
         ));
     }
     match td.kind {
@@ -1532,7 +1532,7 @@ fn to_completed_property_descriptor(
     let is_data = has_value || has_writable;
     if is_accessor && is_data {
         return Err(EcmaError::TypeError(
-            "Invalid property descriptor. Cannot both specify accessors and a value or a writable attribute".into(),
+            "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>".into(),
         ));
     }
     if is_accessor {
@@ -2562,7 +2562,7 @@ fn reflect_define_property(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> Ecm
     }
     if has_accessor && has_data {
         return Err(EcmaError::TypeError(
-            "Invalid property descriptor. Cannot both specify accessors and a value or a attribute"
+            "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>"
                 .into(),
         ));
     }

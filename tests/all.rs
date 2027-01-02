@@ -5580,3 +5580,55 @@ fn define_properties_and_create_use_symbol_keys() -> EcmaResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn symbol_and_descriptor_error_texts() -> EcmaResult<()> {
+    let mut realm = Realm::new()?;
+    let result = realm.eval(
+        r#"
+        "use strict";
+        function msg(fn) {
+            try {
+                fn();
+                return "NO_ERROR";
+            } catch (e) {
+                return e.message;
+            }
+        }
+        var symT = Symbol("t");
+        var symAnon = Symbol();
+        var frozen = Object.freeze({ [symT]: 1 });
+        var getterObj = Object.defineProperty({}, symT, { get() { return 1; } });
+        [
+            msg(() => Object.defineProperties(Object.freeze({}), { [Symbol("t")]: { value: 1 } })),
+            msg(() => Object.defineProperty(Object.freeze({}), Symbol(), { value: 1 })),
+            msg(() => Object.defineProperty({}, "a", { get() {}, value: 1 })),
+            msg(() => Object.defineProperty({}, "a", { set() {}, writable: true })),
+            msg(() => Object.defineProperty(frozen, symT, { value: 2 })),
+            msg(() => { delete frozen[symT]; }),
+            msg(() => { frozen[symT] = 2; }),
+            msg(() => { getterObj[symT] = 2; }),
+            msg(() => Object.defineProperty(Object.freeze({}), symAnon, { value: 1 })),
+        ]
+        "#,
+    )?;
+    let got = realm.format_value(result);
+    assert!(
+        !got.contains("__sym_"),
+        "error message leaked internal symbol key: {got}"
+    );
+    let expected = [
+        "Cannot define property Symbol(t), object is not extensible",
+        "Cannot define property Symbol(), object is not extensible",
+        "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>",
+        "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute, #<Object>",
+        "Cannot redefine property: Symbol(t)",
+        "Cannot delete property 'Symbol(t)' of #<Object>",
+        "Cannot assign to read only property 'Symbol(t)' of object '#<Object>'",
+        "Cannot set property 'Symbol(t)' which has only a getter",
+        "Cannot define property Symbol(), object is not extensible",
+    ]
+    .join(",");
+    assert_eq!(got, expected);
+    Ok(())
+}

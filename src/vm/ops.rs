@@ -1391,7 +1391,8 @@ impl Vm {
         if obj.is_nullish() {
             let base = if obj.is_null() { "null" } else { "undefined" };
             return Err(EcmaError::TypeError(format!(
-                "Cannot read properties of {base} (reading '{name}')"
+                "Cannot read properties of {base} (reading '{}')",
+                self.format_property_key(name)
             )));
         }
 
@@ -3608,7 +3609,8 @@ impl Vm {
         })?;
         if !ok {
             return Err(EcmaError::TypeError(format!(
-                "'defineProperty' on proxy: trap returned falsish for property '{name}'"
+                "'defineProperty' on proxy: trap returned falsish for property '{}'",
+                self.format_property_key(name)
             )));
         }
         Ok(())
@@ -3634,7 +3636,8 @@ impl Vm {
         let Some(handle) = obj.as_handle() else {
             let name = self.to_property_key(key);
             return Err(EcmaError::TypeError(format!(
-                "Cannot define property '{name}' on primitive"
+                "Cannot define property '{}' on primitive",
+                self.format_property_key(name)
             )));
         };
         let name = self.to_property_key(key).into_owned();
@@ -3725,7 +3728,8 @@ impl Vm {
                 self.record_ic_miss_reason("non_object");
             }
             return Err(EcmaError::TypeError(format!(
-                "Cannot define property '{name}' on primitive"
+                "Cannot define property '{}' on primitive",
+                self.format_property_key(name)
             )));
         };
         match handle.kind() {
@@ -3927,12 +3931,14 @@ impl Vm {
             if obj.is_null() || obj.is_undefined() {
                 let base = if obj.is_null() { "null" } else { "undefined" };
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot set properties of {base} (setting '{name}')"
+                    "Cannot set properties of {base} (setting '{}')",
+                    self.format_property_key(name)
                 )));
             }
             if self.is_current_frame_strict() {
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot set property '{name}' on primitive"
+                    "Cannot set property '{}' on primitive",
+                    self.format_property_key(name)
                 )));
             }
             return Ok(());
@@ -4094,7 +4100,8 @@ impl Vm {
                             let _ = res?;
                         } else if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot set property '{name}' which has only a getter"
+                                "Cannot set property '{}' which has only a getter",
+                                self.format_property_key(name)
                             )));
                         }
                         return Ok(());
@@ -4108,7 +4115,8 @@ impl Vm {
                         };
                         if !ok && self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "'set' on proxy: trap returned falsish for property '{name}'"
+                                "'set' on proxy: trap returned falsish for property '{}'",
+                                self.format_property_key(name)
                             )));
                         }
                         return Ok(());
@@ -4116,7 +4124,8 @@ impl Vm {
                     SetPropLookup::ReadOnly => {
                         if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot assign to read only property '{name}' of object '#<Object>'"
+                                "Cannot assign to read only property '{}' of object '#<Object>'",
+                                self.format_property_key(name)
                             )));
                         }
                         return Ok(());
@@ -4131,7 +4140,8 @@ impl Vm {
                         .is_none()
                 {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot add property {name}, object is not extensible"
+                        "Cannot add property {}, object is not extensible",
+                        self.format_property_key(name)
                     )));
                 }
                 let key = match key {
@@ -4370,7 +4380,8 @@ impl Vm {
                         let _ = self.call_value(setter, obj, &[val])?;
                     } else if self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter"
+                            "Cannot set property '{}' which has only a getter",
+                            self.format_property_key(name)
                         )));
                     }
                     return Ok(());
@@ -4391,7 +4402,8 @@ impl Vm {
                 };
                 if !ok && self.is_current_frame_strict() {
                     return Err(EcmaError::TypeError(format!(
-                        "'set' on proxy: trap returned falsish for property '{name}'"
+                        "'set' on proxy: trap returned falsish for property '{}'",
+                        self.format_property_key(name)
                     )));
                 }
                 Ok(())
@@ -4413,7 +4425,8 @@ impl Vm {
                                 let _ = self.call_value(setter, obj, &[val])?;
                             } else if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot set property '{name}' which has only a getter"
+                                    "Cannot set property '{}' which has only a getter",
+                                    self.format_property_key(name)
                                 )));
                             }
                             return Ok(());
@@ -4427,7 +4440,8 @@ impl Vm {
                             };
                             if !ok && self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "'set' on proxy: trap returned falsish for property '{name}'"
+                                    "'set' on proxy: trap returned falsish for property '{}'",
+                                    self.format_property_key(name)
                                 )));
                             }
                             return Ok(());
@@ -4451,7 +4465,8 @@ impl Vm {
                             let _ = self.call_value(setter, obj, &[val])?;
                         } else if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot set property '{name}' which has only a getter"
+                                "Cannot set property '{}' which has only a getter",
+                                self.format_property_key(name)
                             )));
                         }
                         return Ok(());
@@ -4462,7 +4477,8 @@ impl Vm {
                         if !desc.attrs.writable {
                             if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot assign to read only property '{name}' of object '#<Object>'"
+                                    "Cannot assign to read only property '{}' of object '#<Object>'",
+                                    self.format_property_key(name)
                                 )));
                             }
                             return Ok(());
@@ -4482,7 +4498,8 @@ impl Vm {
                         let _ = self.call_value(setter, obj, &[val])?;
                     } else if self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter"
+                            "Cannot set property '{}' which has only a getter",
+                            self.format_property_key(name)
                         )));
                     }
                     return Ok(());
@@ -4627,7 +4644,8 @@ impl Vm {
                         let _ = self.call_value(setter, obj, &[val])?;
                     } else if self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter"
+                            "Cannot set property '{}' which has only a getter",
+                            self.format_property_key(name)
                         )));
                     }
                     return Ok(());
@@ -4655,7 +4673,8 @@ impl Vm {
                 if read_only {
                     if self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}' of object '#<Object>'"
+                            "Cannot assign to read only property '{}' of object '#<Object>'",
+                            self.format_property_key(name)
                         )));
                     }
                     return Ok(());
@@ -4703,7 +4722,8 @@ impl Vm {
                         if !proto_writable {
                             if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot assign to read only property '{name}' of object '#<Object>'"
+                                    "Cannot assign to read only property '{}' of object '#<Object>'",
+                                    self.format_property_key(name)
                                 )));
                             }
                             return Ok(());
@@ -4737,7 +4757,8 @@ impl Vm {
                             let _ = self.call_value(setter, obj, &[val])?;
                         } else if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot set property '{name}' which has only a getter"
+                                "Cannot set property '{}' which has only a getter",
+                                self.format_property_key(name)
                             )));
                         }
                         return Ok(());
@@ -4765,7 +4786,8 @@ impl Vm {
                     if read_only {
                         if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot assign to read only property '{name}' of object '#<Object>'"
+                                "Cannot assign to read only property '{}' of object '#<Object>'",
+                                self.format_property_key(name)
                             )));
                         }
                         return Ok(());
@@ -4817,7 +4839,8 @@ impl Vm {
                             let _ = self.call_value(setter, obj, &[val])?;
                         } else if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot set property '{name}' which has only a getter"
+                                "Cannot set property '{}' which has only a getter",
+                                self.format_property_key(name)
                             )));
                         }
                         return Ok(());
@@ -4828,7 +4851,8 @@ impl Vm {
                     {
                         if self.is_current_frame_strict() {
                             return Err(EcmaError::TypeError(format!(
-                                "Cannot assign to read only property '{name}' of object '#<Object>'"
+                                "Cannot assign to read only property '{}' of object '#<Object>'",
+                                self.format_property_key(name)
                             )));
                         }
                         return Ok(());
@@ -4857,14 +4881,16 @@ impl Vm {
                         let _ = self.call_value(setter, obj, &[val])?;
                     } else if self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter"
+                            "Cannot set property '{}' which has only a getter",
+                            self.format_property_key(name)
                         )));
                     }
                     return Ok(());
                 }
                 if self.is_current_frame_strict() {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot create property '{name}' on primitive"
+                        "Cannot create property '{}' on primitive",
+                        self.format_property_key(name)
                     )));
                 }
                 Ok(())
@@ -5236,7 +5262,8 @@ impl Vm {
                     }
                     let name = self.shapes.key_name(prop_key);
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot set property '{name}' which has only a getter"
+                        "Cannot set property '{}' which has only a getter",
+                        self.format_property_key(name)
                     )));
                 }
                 SetPropLookup::ProtoProxy(proxy_h) => {
@@ -5244,7 +5271,8 @@ impl Vm {
                     if !ok {
                         let name = self.shapes.key_name(prop_key);
                         return Err(EcmaError::TypeError(format!(
-                            "'set' on proxy: trap returned falsish for property '{name}'"
+                            "'set' on proxy: trap returned falsish for property '{}'",
+                            self.format_property_key(name)
                         )));
                     }
                     return Ok(());
@@ -5252,14 +5280,16 @@ impl Vm {
                 SetPropLookup::ReadOnly => {
                     let name = self.shapes.key_name(prop_key);
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot assign to read only property '{name}' of object '#<Object>'"
+                        "Cannot assign to read only property '{}' of object '#<Object>'",
+                        self.format_property_key(name)
                     )));
                 }
                 SetPropLookup::OwnDataWritable => {
                     if frozen {
                         let name = self.shapes.key_name(prop_key);
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}' of object '#<Object>'"
+                            "Cannot assign to read only property '{}' of object '#<Object>'",
+                            self.format_property_key(name)
                         )));
                     }
                 }
@@ -5267,7 +5297,8 @@ impl Vm {
                     if frozen || !extensible {
                         let name = self.shapes.key_name(prop_key);
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}' of object '#<Object>'"
+                            "Cannot assign to read only property '{}' of object '#<Object>'",
+                            self.format_property_key(name)
                         )));
                     }
                 }
@@ -5297,7 +5328,8 @@ impl Vm {
             if self.heap.obj(bag).is_some_and(|o| o.frozen()) {
                 let name = self.to_property_key(key);
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot assign to read only property '{name}' of object '#<Array>'"
+                    "Cannot assign to read only property '{}' of object '#<Array>'",
+                    self.format_property_key(name)
                 )));
             }
             let name = self.to_property_key(key).into_owned();
@@ -5309,12 +5341,14 @@ impl Vm {
                             return Ok(());
                         }
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter"
+                            "Cannot set property '{}' which has only a getter",
+                            self.format_property_key(name)
                         )));
                     }
                     PropertyKind::Data if !desc.attrs.writable => {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}' of object '#<Array>'"
+                            "Cannot assign to read only property '{}' of object '#<Array>'",
+                            self.format_property_key(name)
                         )));
                     }
                     PropertyKind::Data => {}
@@ -5328,7 +5362,8 @@ impl Vm {
                     return Ok(());
                 }
                 return Err(EcmaError::TypeError(format!(
-                    "Cannot set property '{name}' which has only a getter"
+                    "Cannot set property '{}' which has only a getter",
+                    self.format_property_key(name)
                 )));
             }
             let key_val = self.heap.alloc_string(&name)?;
@@ -5358,7 +5393,8 @@ impl Vm {
                         return Ok(());
                     }
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot set property '{name}' which has only a getter"
+                        "Cannot set property '{}' which has only a getter",
+                        self.format_property_key(name)
                     )));
                 }
             }
@@ -5382,12 +5418,14 @@ impl Vm {
                             return Ok(());
                         }
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter"
+                            "Cannot set property '{}' which has only a getter",
+                            self.format_property_key(name)
                         )));
                     }
                     PropertyKind::Data if !desc.attrs.writable => {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot assign to read only property '{name}' of object '#<Object>'"
+                            "Cannot assign to read only property '{}' of object '#<Object>'",
+                            self.format_property_key(name)
                         )));
                     }
                     PropertyKind::Data => {}
@@ -5408,7 +5446,8 @@ impl Vm {
                 };
                 if read_only {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot assign to read only property '{name}' of object '#<Object>'"
+                        "Cannot assign to read only property '{}' of object '#<Object>'",
+                        self.format_property_key(name)
                     )));
                 }
             }
@@ -5537,7 +5576,8 @@ impl Vm {
                         let _ = self.call_value(setter, obj, &[val])?;
                     } else if self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot set property '{name}' which has only a getter"
+                            "Cannot set property '{}' which has only a getter",
+                            self.format_property_key(name)
                         )));
                     }
                     return Ok(());
@@ -5551,7 +5591,8 @@ impl Vm {
                 {
                     if self.is_current_frame_strict() {
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot add property {name}, object is not extensible"
+                            "Cannot add property {}, object is not extensible",
+                            self.format_property_key(name)
                         )));
                     }
                     return Ok(());
@@ -5564,7 +5605,8 @@ impl Vm {
                 if !ok && self.is_current_frame_strict() {
                     let name = self.to_property_key(key);
                     return Err(EcmaError::TypeError(format!(
-                        "'set' on proxy: trap returned falsish for property '{name}'"
+                        "'set' on proxy: trap returned falsish for property '{}'",
+                        self.format_property_key(name)
                     )));
                 }
                 Ok(())
@@ -5597,7 +5639,8 @@ impl Vm {
                                 let _ = self.call_value(setter, obj, &[val])?;
                             } else if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot set property '{name}' which has only a getter"
+                                    "Cannot set property '{}' which has only a getter",
+                                    self.format_property_key(name)
                                 )));
                             }
                             return Ok(());
@@ -5606,7 +5649,8 @@ impl Vm {
                             let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
                             if !ok && self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "'set' on proxy: trap returned falsish for property '{name}'"
+                                    "'set' on proxy: trap returned falsish for property '{}'",
+                                    self.format_property_key(name)
                                 )));
                             }
                             return Ok(());
@@ -5678,7 +5722,8 @@ impl Vm {
                                 } else if self.is_current_frame_strict() {
                                     let name = self.shapes.key_name(prop_key);
                                     return Err(EcmaError::TypeError(format!(
-                                        "Cannot set property '{name}' which has only a getter"
+                                        "Cannot set property '{}' which has only a getter",
+                                        self.format_property_key(name)
                                     )));
                                 }
                                 return Ok(());
@@ -5688,7 +5733,8 @@ impl Vm {
                                 if !ok && self.is_current_frame_strict() {
                                     let name = self.shapes.key_name(prop_key);
                                     return Err(EcmaError::TypeError(format!(
-                                        "'set' on proxy: trap returned falsish for property '{name}'"
+                                        "'set' on proxy: trap returned falsish for property '{}'",
+                                        self.format_property_key(name)
                                     )));
                                 }
                                 return Ok(());
@@ -5697,7 +5743,8 @@ impl Vm {
                                 if self.is_current_frame_strict() {
                                     let name = self.shapes.key_name(prop_key);
                                     return Err(EcmaError::TypeError(format!(
-                                        "Cannot assign to read only property '{name}' of object '#<Object>'"
+                                        "Cannot assign to read only property '{}' of object '#<Object>'",
+                                        self.format_property_key(name)
                                     )));
                                 }
                                 return Ok(());
@@ -5714,7 +5761,8 @@ impl Vm {
                     {
                         let name = self.shapes.key_name(prop_key);
                         return Err(EcmaError::TypeError(format!(
-                            "Cannot add property {name}, object is not extensible"
+                            "Cannot add property {}, object is not extensible",
+                            self.format_property_key(name)
                         )));
                     }
                     let _ = self
@@ -5814,7 +5862,8 @@ impl Vm {
                                 let _ = self.call_value(setter, obj, &[val])?;
                             } else if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot set property '{name}' which has only a getter"
+                                    "Cannot set property '{}' which has only a getter",
+                                    self.format_property_key(name)
                                 )));
                             }
                             return Ok(());
@@ -5823,7 +5872,8 @@ impl Vm {
                             let ok = crate::builtins::proxy_set(self, proxy_h, key, val, obj)?;
                             if !ok && self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "'set' on proxy: trap returned falsish for property '{name}'"
+                                    "'set' on proxy: trap returned falsish for property '{}'",
+                                    self.format_property_key(name)
                                 )));
                             }
                             return Ok(());
@@ -5831,7 +5881,8 @@ impl Vm {
                         SetPropLookup::ReadOnly => {
                             if self.is_current_frame_strict() {
                                 return Err(EcmaError::TypeError(format!(
-                                    "Cannot assign to read only property '{name}' of object '#<Object>'"
+                                    "Cannot assign to read only property '{}' of object '#<Object>'",
+                                    self.format_property_key(name)
                                 )));
                             }
                             return Ok(());
@@ -5847,7 +5898,8 @@ impl Vm {
                         .is_none()
                 {
                     return Err(EcmaError::TypeError(format!(
-                        "Cannot add property {name}, object is not extensible"
+                        "Cannot add property {}, object is not extensible",
+                        self.format_property_key(name)
                     )));
                 }
                 let _ = self
