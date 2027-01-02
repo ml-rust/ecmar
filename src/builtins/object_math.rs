@@ -2428,7 +2428,10 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 } else {
                     false
                 }
-            } else if src_h.kind() == HeapKind::Object && !vm.heap.is_host_collection(src_h) {
+            } else if src_h.kind() == HeapKind::Object
+                && !vm.heap.is_host_collection(src_h)
+                && k.parse::<u32>().is_err()
+            {
                 vm.heap
                     .get_property_descriptor(src_h, &k, &vm.shapes)
                     .is_some_and(|(_, d)| d.attrs.enumerable)

@@ -2939,14 +2939,12 @@ pub fn build_graph_with_lookup<'a>(
                 && skipped_imm_closures.remove(&site.cb_pc)
             {
                 let mut inline_res: Option<(BlockId, ValId)> = None;
-                if let Some(callee_view) = lookup_callee(site.cb_proto_id) {
-                    let is_arrow = callee_view.proto.is_arrow;
-                    let uses_this = callee_view
-                        .proto
-                        .code
-                        .iter()
-                        .any(|o| matches!(o, OpCode::LoadThis { .. }));
-                    if is_arrow || !uses_this {
+                if let Some(callee_view) = lookup_callee(site.cb_proto_id)
+                    && callee_view.proto.is_arrow
+                    && supports_inline_callee(callee_view.proto, 1, lookup_callee)
+                {
+                    let is_arrow = true;
+                    {
                         let saved_blocks = graph.blocks.len();
                         let saved_insts = graph.blocks[bb.idx()].insts.len();
                         let saved_frames = graph.frames.len();
