@@ -6711,6 +6711,13 @@ impl<'a> LowerState<'a> {
             self.ctx_ptr,
             offset_of!(JitContext, deopt_site_id) as i32,
         );
+        let one_exact = builder.ins().iconst(types::I32, 1);
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            one_exact,
+            self.ctx_ptr,
+            offset_of!(JitContext, resume_pc_is_next) as i32,
+        );
         self.restore_jit_fp(builder);
         let err_status = builder
             .ins()
@@ -11333,6 +11340,13 @@ impl<'a> LowerState<'a> {
                         site_v,
                         self.ctx_ptr,
                         offset_of!(JitContext, deopt_site_id) as i32,
+                    );
+                    let one_exact = builder.ins().iconst(types::I32, 1);
+                    builder.ins().store(
+                        MemFlagsData::trusted(),
+                        one_exact,
+                        self.ctx_ptr,
+                        offset_of!(JitContext, resume_pc_is_next) as i32,
                     );
                     self.restore_jit_fp(builder);
                     let err_st = builder.ins().iconst(

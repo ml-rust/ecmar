@@ -13393,7 +13393,7 @@ fn emit_direct_call_sequence_ext(
 
         builder.switch_to_block(fc_err_blk);
         state.emit_flush_regs(builder, state.live_mask(pc));
-        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc + 1));
         builder
             .ins()
             .jump(state.error_block, &[BlockArg::Value(pc_v)]);
@@ -13564,7 +13564,7 @@ fn emit_direct_call_sequence_ext(
 
         builder.switch_to_block(fc_err_blk);
         state.emit_flush_regs(builder, state.live_mask(pc));
-        let pc_v = builder.ins().iconst(types::I32, i64::from(pc));
+        let pc_v = builder.ins().iconst(types::I32, i64::from(pc + 1));
         builder
             .ins()
             .jump(state.error_block, &[BlockArg::Value(pc_v)]);

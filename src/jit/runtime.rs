@@ -5321,7 +5321,13 @@ pub extern "C" fn jit_resume_child_in_place(
                 if let Some(f) = vm.frames.get_mut(top) {
                     f.ip = throw_pc.saturating_add(1) as usize;
                 }
-                if omit_try_ops {
+                if omit_try_ops
+                    || (vm.frames.extras(top).is_none_or(|e| e.try_stack.is_empty())
+                        && vm
+                            .protos
+                            .get(child_proto_id as usize)
+                            .is_some_and(|p| p.can_omit_jit_try()))
+                {
                     vm.sync_omitted_try_stack(top, child_proto_id, throw_pc);
                 }
             }
@@ -5376,6 +5382,7 @@ pub extern "C" fn jit_resume_child_in_place(
                     if p_base <= rs_cap {
                         (*ctx).regs_ptr = rs_base.add(p_base);
                     }
+                    (*ctx).child_frame_exited = prev_child_exited;
                 }
                 return match res {
                     Ok(v) => v.to_bits(),
@@ -6953,32 +6960,52 @@ pub extern "C" fn jit_exec_single_op(ctx: *mut JitContext, pc: u32) -> i32 {
                 }
                 Ok(SINGLE_OP_BAILOUT)
             }
-            Err(err) => match vm.handle_exception(frame_idx, &err) {
-                Ok(true) => {
-                    let catch_ip = vm.frames.get(frame_idx).map_or(next_pc, |f| f.ip);
-                    // SAFETY: `ctx` remains valid; report exception handler resume PC.
-                    unsafe {
-                        (*ctx).resume_pc = catch_ip as u32;
-                    }
-                    Ok(SINGLE_OP_BAILOUT)
+            Err(err) => {
+                let omit_try_ops = vm
+                    .jit_table
+                    .get(proto_id as usize)
+                    .and_then(Option::as_ref)
+                    .and_then(|e| e.compiled.as_ref())
+                    .is_some_and(|c| c.omit_try_ops());
+                if omit_try_ops
+                    || (vm
+                        .frames
+                        .extras(frame_idx)
+                        .is_none_or(|e| e.try_stack.is_empty())
+                        && vm
+                            .protos
+                            .get(proto_id as usize)
+                            .is_some_and(|p| p.can_omit_jit_try()))
+                {
+                    vm.sync_omitted_try_stack(frame_idx, proto_id, pc);
                 }
-                Ok(false) => {
-                    // SAFETY: `ctx` remains valid; record throwing PC so `handle_jit_error`
-                    // does not overwrite the captured frame PC with 0.
-                    unsafe {
-                        (*ctx).resume_pc = pc;
+                match vm.handle_exception(frame_idx, &err) {
+                    Ok(true) => {
+                        let catch_ip = vm.frames.get(frame_idx).map_or(next_pc, |f| f.ip);
+                        // SAFETY: `ctx` remains valid; report exception handler resume PC.
+                        unsafe {
+                            (*ctx).resume_pc = catch_ip as u32;
+                        }
+                        Ok(SINGLE_OP_BAILOUT)
                     }
-                    Err(err)
-                }
-                Err(handler_err) => {
-                    // SAFETY: `ctx` remains valid; record throwing PC so `handle_jit_error`
-                    // does not overwrite the captured frame PC with 0.
-                    unsafe {
-                        (*ctx).resume_pc = pc;
+                    Ok(false) => {
+                        // SAFETY: `ctx` remains valid; record throwing PC so `handle_jit_error`
+                        // does not overwrite the captured frame PC with 0.
+                        unsafe {
+                            (*ctx).resume_pc = pc;
+                        }
+                        Err(err)
                     }
-                    Err(handler_err)
+                    Err(handler_err) => {
+                        // SAFETY: `ctx` remains valid; record throwing PC so `handle_jit_error`
+                        // does not overwrite the captured frame PC with 0.
+                        unsafe {
+                            (*ctx).resume_pc = pc;
+                        }
+                        Err(handler_err)
+                    }
                 }
-            },
+            }
         }
     })
 }
