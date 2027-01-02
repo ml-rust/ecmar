@@ -2776,6 +2776,23 @@ pub extern "C" fn jit_get_prop(
                             };
                         }
                     }
+                    HeapKind::NativeFn => {
+                        if let Some(proto) = vm.protos.get(proto_id as usize)
+                            && !proto.constants.get(name_idx as usize).is_some_and(|c| {
+                                matches!(c, crate::bytecode::Constant::String(s) if s.as_ref() == "prototype")
+                            })
+                            && let Some(Some(key)) = proto.const_keys.get(name_idx as usize)
+                            && let Some(id) = vm.heap.native_fn(h)
+                            && let Some(bag) = vm.native_props.get(&id.0).copied()
+                            && let Some(o) = vm.heap.obj(bag)
+                            && !o.is_dict()
+                            && let Some((slot, attrs)) = vm.shapes.find(o.shape(), *key)
+                                    && !attrs.is_accessor()
+                            && let Some(val) = vm.heap.get_object_slot(bag, slot)
+                        {
+                            return val.to_bits();
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3029,51 +3046,7 @@ pub extern "C" fn jit_set_prop(
                 vm.record_jit_prop_miss(proto_id, ic_idx as u16, crate::vm::PropAccessKind::Set);
             }
             res?;
-            if vm.current_realm.index() == 0
-                && vm.proxy_global_this().is_none()
-                && obj_bits == vm.cur_realm.global_this.to_bits()
-                && let Some(info) = vm.global_var_cell_info(name)
-            {
-                let p_idx = proto_id as usize;
-                let n_idx = name_idx as usize;
-                let struct_epoch = vm.heap.global_struct_epoch;
-                if vm.proto_global_ic.len() <= p_idx {
-                    vm.proto_global_ic.resize_with(p_idx + 1, Vec::new);
-                }
-                let const_len = vm
-                    .protos
-                    .get(p_idx)
-                    .map_or(n_idx + 1, |p| p.constants.len().max(n_idx + 1));
-                if let Some(row) = vm.proto_global_ic.get_mut(p_idx) {
-                    if row.len() < const_len {
-                        row.resize(const_len, GlobalIcSlot::EMPTY);
-                    }
-                    // Never clobber a lexical (`let`/`const`) binding slot; `globalThis.x`
-                    // targets the global object property, not the lexical environment.
-                    if let Some(slot) = row.get_mut(n_idx)
-                        && slot.lex_slot == u32::MAX
-                    {
-                        match info {
-                            crate::vm::GlobalVarSlot::ArenaPtr(ptr, prop_slot, writable) => {
-                                slot.var_cell_ptr = ptr;
-                                slot.var_slot_idx = prop_slot;
-                                slot.var_dict_idx = u32::MAX;
-                                slot.var_writable = writable;
-                            }
-                            crate::vm::GlobalVarSlot::DictIdx(idx, writable) => {
-                                slot.var_cell_ptr = std::ptr::null_mut();
-                                slot.var_slot_idx = u32::MAX;
-                                slot.var_dict_idx = idx;
-                                slot.var_writable = writable;
-                            }
-                        }
-                        slot.missing_typeof = 0;
-                        slot.var_struct_epoch = struct_epoch;
-                        slot.e0.epoch = 0;
-                        slot.e1.epoch = 0;
-                    }
-                }
-            }
+            vm.record_global_this_set_ic(proto_id, name_idx as u16, obj_bits, name);
             if let Some(h) = obj.as_handle()
                 && matches!(h.kind(), HeapKind::Object | HeapKind::Array)
             {
@@ -5977,6 +5950,12 @@ pub extern "C" fn jit_object_assign_two(
     {
         return fallback;
     }
+    if Some(target_h) == vm.cur_realm.global_this.as_handle()
+        || vm.heap.is_host_collection(src1_h)
+        || vm.heap.is_host_collection(src2_h)
+    {
+        return fallback;
+    }
     let target_ok = vm.heap.obj(target_h).is_some_and(|o| {
         o.shape() == crate::shape::ShapeId::ROOT
             && o.slot_len() == 0
@@ -5993,62 +5972,68 @@ pub extern "C" fn jit_object_assign_two(
     let (src1_shape, src1_len) = match vm.heap.obj(src1_h) {
         Some(s)
             if !s.is_dict()
+                && !s.has_host_data()
                 && s.shape().is_plain_public()
                 && !s.has_overflow()
                 && s.slot_len() <= crate::heap::INLINE_PROP_SLOTS as u32 =>
         {
-            (s.shape(), s.slot_len() as usize)
+            (s.shape(), s.slot_len())
         }
         _ => return fallback,
     };
     let (src2_shape, src2_len) = match vm.heap.obj(src2_h) {
         Some(s)
             if !s.is_dict()
+                && !s.has_host_data()
                 && s.shape().is_plain_public()
                 && !s.has_overflow()
                 && s.slot_len() <= crate::heap::INLINE_PROP_SLOTS as u32 =>
         {
-            (s.shape(), s.slot_len() as usize)
+            (s.shape(), s.slot_len())
         }
         _ => return fallback,
     };
-    if src1_len + src2_len > crate::heap::INLINE_PROP_SLOTS
-        || vm.shapes.has_proto_key(src1_shape)
-        || vm.shapes.has_proto_key(src2_shape)
+    if src1_len == 0 && src2_len == 0 {
+        return target_bits;
+    }
+    if src1_len == 0 {
+        if vm.shapes.has_proto_key(src2_shape) {
+            return fallback;
+        }
+        vm.heap
+            .clone_object_slots_into(src2_h, target_h, src2_shape);
+        return target_bits;
+    }
+    if src2_len == 0 {
+        if vm.shapes.has_proto_key(src1_shape) {
+            return fallback;
+        }
+        vm.heap
+            .clone_object_slots_into(src1_h, target_h, src1_shape);
+        return target_bits;
+    }
+    let proto_ver = vm.cur_realm.for_in_proto_ver;
+    let Some(Some(plan)) = vm.assign_plan_cache.get(&(src1_shape, src2_shape)) else {
+        return fallback;
+    };
+    if (plan.adds_new_keys && proto_ver != plan.proto_epoch)
+        || plan.final_slot_count > crate::heap::INLINE_PROP_SLOTS as u32
+        || plan.copies.iter().any(|&(d, s)| {
+            usize::from(d) >= crate::heap::INLINE_PROP_SLOTS
+                || usize::from(s) >= crate::heap::INLINE_PROP_SLOTS
+        })
     {
         return fallback;
     }
-    let mut src2_keys = [None; crate::heap::INLINE_PROP_SLOTS];
-    {
-        let keys = vm.shapes.keys(src2_shape);
-        if keys.len() < src2_len {
-            return fallback;
-        }
-        for (dst, &k) in src2_keys[..src2_len].iter_mut().zip(&keys[..src2_len]) {
-            *dst = Some(k);
-        }
-    }
-    // Pre-compute shape transitions before mutating `target_h` so any error returns cleanly.
-    let mut cur_shape = src1_shape;
-    for key in src2_keys[..src2_len].iter().flatten().copied() {
-        let Ok((next_shape, _, _)) =
-            vm.shapes
-                .try_transition_key(cur_shape, key, crate::shape::SlotAttrs::DEFAULT)
-        else {
-            return fallback;
-        };
-        if !next_shape.is_plain_public() || vm.shapes.has_proto_key(next_shape) {
-            return fallback;
-        }
-        cur_shape = next_shape;
-    }
-    vm.heap
-        .clone_object_slots_into(src1_h, target_h, src1_shape);
-    for (i, key) in src2_keys[..src2_len].iter().flatten().copied().enumerate() {
-        if let Some(val) = vm.heap.get_object_slot(src2_h, i as u32) {
-            let _ = vm.heap.set_property_key(target_h, key, val, &mut vm.shapes);
-        }
-    }
+    vm.heap.copy_assign_plan_inline(
+        target_h,
+        src1_h,
+        src1_len,
+        src2_h,
+        plan.final_shape,
+        plan.final_slot_count,
+        &plan.copies,
+    );
     target_bits
 }
 

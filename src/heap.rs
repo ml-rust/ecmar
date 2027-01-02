@@ -3461,6 +3461,53 @@ impl Heap {
         self.note_global_struct_change(dst_cell);
     }
 
+    /// Copies inline slots from `src1`, applies a cached inline `(dst_slot, src_slot)` plan
+    /// from `src2`, writes `final_shape` and `final_slot_count`, and emits one write barrier.
+    ///
+    /// Caller guarantees `dst`, `src1`, and `src2` are distinct plain non-global objects,
+    /// `src1_len <= INLINE_PROP_SLOTS`, `final_slot_count <= INLINE_PROP_SLOTS`, and every
+    /// `(dst_slot, src_slot)` in `copies` is `< INLINE_PROP_SLOTS`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "jit")]
+    pub(crate) fn copy_assign_plan_inline(
+        &mut self,
+        dst: Handle,
+        src1: Handle,
+        src1_len: u32,
+        src2: Handle,
+        final_shape: ShapeId,
+        final_slot_count: u32,
+        copies: &[(u16, u16)],
+    ) {
+        let dst_cell = dst.index();
+        let src1_cell = src1.index();
+        let src2_cell = src2.index();
+        self.gc.set_shape(dst_cell, final_shape.0);
+        for i in 0..src1_len {
+            let bits = self.gc.read(src1_cell, arena_store::OBJ_INLINE_OFFSET + i);
+            self.gc
+                .write_value(dst_cell, arena_store::OBJ_INLINE_OFFSET + i, bits);
+        }
+        for &(dst_slot, src_slot) in copies {
+            let bits = self.gc.read(
+                src2_cell,
+                arena_store::OBJ_INLINE_OFFSET + u32::from(src_slot),
+            );
+            self.gc.write_value(
+                dst_cell,
+                arena_store::OBJ_INLINE_OFFSET + u32::from(dst_slot),
+                bits,
+            );
+        }
+        self.gc.write_raw(
+            dst_cell,
+            arena_store::OBJ_SLOT_LEN_OFFSET,
+            u64::from(final_slot_count),
+        );
+        self.gc.barrier(dst_cell);
+    }
+
     /// Returns a mutable pointer to the GC arena base for JIT code.
     #[inline]
     pub fn arena_base_mut(&mut self) -> *mut u64 {

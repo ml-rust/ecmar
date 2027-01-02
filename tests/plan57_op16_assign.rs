@@ -227,6 +227,83 @@ function assertThrowsTypeError(fn, msg) {
     assertEq(oldTarget.w.nested, i + 1, "gc barrier w.nested");
   }
 })();
+
+// 13. Replacing Object.assign mid-loop.
+(function () {
+  var origAssign = Object.assign;
+  var customCalls = 0;
+  var custom = function (t, a, b) {
+    customCalls++;
+    return { z: a.x + b.z + 1000 };
+  };
+  var a = { x: 1, y: 2 };
+  var b = { z: 3 };
+  var sink = 0;
+  try {
+    for (var i = 0; i < 200; i++) {
+      if (i === 50) Object.assign = custom;
+      sink += Object.assign({}, a, b).z;
+    }
+  } finally {
+    Object.assign = origAssign;
+  }
+  assertEq(customCalls, 150, "replaced Object.assign call count");
+  assertEq(sink, 50 * 3 + 150 * 1004, "replaced Object.assign sink");
+})();
+
+// 14. Replacing Object mid-loop.
+(function () {
+  var origObject = Object;
+  var customCalls = 0;
+  var customObj = {
+    assign: function (t, a, b) {
+      customCalls++;
+      return { z: a.x + b.z + 2000 };
+    }
+  };
+  var a = { x: 2, y: 4 };
+  var b = { z: 5 };
+  var sink = 0;
+  try {
+    for (var i = 0; i < 200; i++) {
+      if (i === 50) Object = customObj;
+      sink += Object.assign({}, a, b).z;
+    }
+  } finally {
+    Object = origObject;
+  }
+  assertEq(customCalls, 150, "replaced Object call count");
+  assertEq(sink, 50 * 5 + 150 * 2007, "replaced Object sink");
+})();
+
+// 15. Getter on `a` / `b` inside a hot opt loop.
+(function () {
+  var gaCalls = 0;
+  var gbCalls = 0;
+  var a = { x: 1 };
+  Object.defineProperty(a, "y", {
+    enumerable: true,
+    get: function () {
+      gaCalls++;
+      return 10;
+    }
+  });
+  var b = { w: 2 };
+  Object.defineProperty(b, "z", {
+    enumerable: true,
+    get: function () {
+      gbCalls++;
+      return 20;
+    }
+  });
+  var sink = 0;
+  for (var i = 0; i < 300; i++) {
+    sink += Object.assign({}, a, b).z;
+  }
+  assertEq(gaCalls, 300, "getter a.y calls in hot loop");
+  assertEq(gbCalls, 300, "getter b.z calls in hot loop");
+  assertEq(sink, 300 * 20, "getter sink in hot loop");
+})();
 "#;
 
 fn run(config: VmConfig, disable_jit: bool) {
@@ -254,6 +331,21 @@ fn plan57_op16_assign_hot8_sync() {
     run(
         VmConfig {
             hot_threshold: 8,
+            sync_jit: true,
+            sync_tier2_budget_ns_per_sec: u64::MAX,
+            ..VmConfig::default()
+        },
+        false,
+    );
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn plan57_op16_assign_nobase_hot50_sync() {
+    run(
+        VmConfig {
+            baseline_threshold: 0,
+            hot_threshold: 50,
             sync_jit: true,
             sync_tier2_budget_ns_per_sec: u64::MAX,
             ..VmConfig::default()
