@@ -198,7 +198,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn stack_limit_error(&self) -> EcmaError {
-        EcmaError::RangeError("maximum call stack size exceeded".into())
+        EcmaError::RangeError("Maximum call stack size exceeded".into())
     }
 
     #[cold]
@@ -1805,7 +1805,16 @@ impl Vm {
         frame.callee = JsValue::from_handle(handle);
         frame.argc = u16::try_from(args.len()).unwrap_or(u16::MAX);
         frame.set_context(context);
-        let frame_idx = self.push_raw_frame(frame);
+        let frame_idx = match self.push_raw_frame(frame) {
+            Ok(idx) => idx,
+            Err(err) => {
+                self.reg_top = base;
+                if let Some(prev) = prev_realm {
+                    self.switch_realm(prev);
+                }
+                return Err(err);
+            }
+        };
         if let Some(prev) = prev_realm
             && let Some(e) = self.frames.extras_or_alloc(frame_idx)
         {

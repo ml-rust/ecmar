@@ -9250,7 +9250,7 @@ impl Vm {
     /// Pushes an execution frame onto the call stack, ensuring its prototype's
     /// weak inline-cache handles are fresh with respect to the latest full GC.
     #[inline]
-    pub(crate) fn push_raw_frame(&mut self, frame: Frame) -> usize {
+    pub(crate) fn push_raw_frame(&mut self, frame: Frame) -> EcmaResult<usize> {
         self.ensure_proto_ics_fresh(frame.proto_id);
         self.frames.push(frame)
     }
@@ -9328,7 +9328,11 @@ impl Vm {
         }
         self.reg_top = new_top;
         frame.reg_base = base;
-        Ok(self.push_raw_frame(frame))
+        let idx = self.push_raw_frame(frame);
+        if idx.is_err() {
+            self.reg_top = base;
+        }
+        idx
     }
 
     /// Pushes a saved frame with its extras and locals, initializing its registers from `regs`.
@@ -9356,7 +9360,11 @@ impl Vm {
         saved.frame.reg_base = base;
         saved.frame.reg_count = regs.len();
         self.ensure_proto_ics_fresh(saved.frame.proto_id);
-        Ok(self.frames.push_saved(saved))
+        let idx = self.frames.push_saved(saved);
+        if idx.is_err() {
+            self.reg_top = base;
+        }
+        idx
     }
 
     /// Pops the top call frame and rewinds [`Vm::reg_top`] to its `reg_base`.

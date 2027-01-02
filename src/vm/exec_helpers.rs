@@ -2938,7 +2938,13 @@ impl Vm {
         }
         self.reg_top = new_top;
         frame.reg_base = base;
-        let frame_idx = self.push_raw_frame(frame);
+        let frame_idx = match self.push_raw_frame(frame) {
+            Ok(idx) => idx,
+            Err(err) => {
+                self.reg_top = base;
+                return Err(err);
+            }
+        };
         let reg_stack = &mut self.reg_stack;
         let frames = &mut self.frames;
         let needs_async_extras = async_promise.is_some();
@@ -9336,7 +9342,7 @@ impl Vm {
             None => {
                 let mut frame = Frame::new(proto_id, reg_base, reg_count, this_val);
                 frame.ip = resume_pc as usize;
-                self.push_raw_frame(frame)
+                self.push_raw_frame(frame)?
             }
         };
         if omit_try_ops {
@@ -10305,7 +10311,9 @@ impl Vm {
                 let mut inlined = Frame::new(inlined_proto_id, self.reg_top, 0, this_val);
                 inlined.flags = crate::vm::FRAME_JIT;
                 inlined.ip = inlined_pc.saturating_add(1) as usize;
-                self.push_raw_frame(inlined);
+                if self.push_raw_frame(inlined).is_err() {
+                    break;
+                }
             }
         }
         if let crate::vm::state::PendingErrorFrames::Captured(Some(ref mut frames)) =
@@ -10979,7 +10987,7 @@ impl Vm {
                 self.jit_ctx.as_deref_mut()
             {
                 let err_flag = ctx.has_error;
-                let pending_err = if res_bits == TAG_EMPTY && err_flag != 0 {
+                let pending_err = if err_flag != 0 {
                     ctx.pending_error.take()
                 } else {
                     None
@@ -11051,12 +11059,12 @@ impl Vm {
                 }
             }
 
-            if res_bits != TAG_EMPTY {
-                return Ok(JsValue::from_bits(res_bits));
-            }
             if out_has_error != 0 {
                 return Err(out_pending_error
                     .unwrap_or_else(|| EcmaError::TypeError("JIT runtime error".into())));
+            }
+            if res_bits != TAG_EMPTY {
+                return Ok(JsValue::from_bits(res_bits));
             }
             return self.call_value(callee, this_val, args);
         }
@@ -11109,7 +11117,10 @@ impl Vm {
         frame.callee = callee;
         frame.argc = args.len().min(u16::MAX as usize) as u16;
         frame.set_context(fn_context);
-        self.push_raw_frame(frame);
+        if let Err(err) = self.push_raw_frame(frame) {
+            self.reg_top = base;
+            return Err(err);
+        }
 
         let mut has_saved = false;
         let ctx_ptr = self.begin_jit_entry(
@@ -11414,7 +11425,10 @@ impl Vm {
         frame.argc = argc as u16;
         frame.set_context(fn_context);
         let context_bits = fn_context.map_or(0, |c| JsValue::from_handle(c).to_bits());
-        self.push_raw_frame(frame);
+        if self.push_raw_frame(frame).is_err() {
+            self.reg_top = base;
+            return None;
+        }
         let (fast_meta_ptr, fast_meta_len) = self.heap.fast_meta_raw();
         let inline_slots_ptr = self.heap.inline_slots_raw();
         let slot_gen_ptr = self.heap.slot_gen_raw();
@@ -11589,7 +11603,11 @@ impl Vm {
         }
         self.reg_top = fast.base;
         let res = self.call_value(cb_fn, fast.this_arg, args);
-        self.push_raw_frame(fast.frame);
+        if let Err(err) = self.push_raw_frame(fast.frame) {
+            self.reg_top = fast.base;
+            fast.last_gc_runs = u64::MAX;
+            return Err(err);
+        }
         self.reg_top = prev_top;
         fast.last_gc_runs = u64::MAX;
         res
@@ -11752,7 +11770,11 @@ impl Vm {
                 while self.frames.len() > fast.saved_frames_len {
                     self.frames.pop();
                 }
-                self.push_raw_frame(fast.frame);
+                if let Err(err) = self.push_raw_frame(fast.frame) {
+                    self.reg_top = fast.base;
+                    fast.last_gc_runs = u64::MAX;
+                    return Err(err);
+                }
                 self.reg_top = prev_top;
                 fast.last_gc_runs = u64::MAX;
                 res
@@ -11773,7 +11795,11 @@ impl Vm {
                 while self.frames.len() > fast.saved_frames_len {
                     self.frames.pop();
                 }
-                self.push_raw_frame(fast.frame);
+                if let Err(err) = self.push_raw_frame(fast.frame) {
+                    self.reg_top = fast.base;
+                    fast.last_gc_runs = u64::MAX;
+                    return Err(err);
+                }
                 self.reg_top = prev_top;
                 fast.last_gc_runs = u64::MAX;
                 res

@@ -5255,8 +5255,9 @@ pub extern "C" fn jit_resume_child_in_place(
     child_reg_count: u32,
     child_this_bits: u64,
 ) -> u64 {
+    const TAG_EMPTY_BITS: u64 = 0xfffe_0000_0000_0000;
     if ctx.is_null() {
-        return JsValue::undefined().to_bits();
+        return TAG_EMPTY_BITS;
     }
     record_rt_call_ctx(ctx, "jit_resume_child_in_place");
     // SAFETY: `ctx` is valid, live, and exclusively accessed during this synchronous call.
@@ -5265,7 +5266,7 @@ pub extern "C" fn jit_resume_child_in_place(
     let (vm_ptr, child_resume_pc, child_fuel, child_ic_hits) =
         unsafe { ((*ctx).vm, (*ctx).resume_pc, (*ctx).fuel, (*ctx).ic_hits) };
     if vm_ptr.is_null() {
-        return JsValue::undefined().to_bits();
+        return TAG_EMPTY_BITS;
     }
     // SAFETY: `vm_ptr` is exclusively borrowed for this synchronous trampoline call.
     let vm = unsafe { &mut *vm_ptr };
@@ -5388,7 +5389,7 @@ pub extern "C" fn jit_resume_child_in_place(
                     Ok(v) => v.to_bits(),
                     Err(e) => {
                         record_error(ctx, e);
-                        JsValue::undefined().to_bits()
+                        TAG_EMPTY_BITS
                     }
                 };
             }
@@ -5402,7 +5403,7 @@ pub extern "C" fn jit_resume_child_in_place(
                 }
                 (*ctx).has_error = 1;
             }
-            JsValue::undefined().to_bits()
+            TAG_EMPTY_BITS
         }
         crate::jit::JIT_STATUS_FUEL_EXHAUSTED => {
             if let Some(top) = vm.frames.len().checked_sub(1).filter(|&i| {
@@ -5418,7 +5419,7 @@ pub extern "C" fn jit_resume_child_in_place(
                 EcmaError::FuelExhausted
             };
             record_error(ctx, err);
-            JsValue::undefined().to_bits()
+            TAG_EMPTY_BITS
         }
         _ => {
             let res = vm.resume_direct_child_bailout(
@@ -5460,7 +5461,7 @@ pub extern "C" fn jit_resume_child_in_place(
                 Ok(v) => v.to_bits(),
                 Err(err) => {
                     record_error(ctx, err);
-                    JsValue::undefined().to_bits()
+                    TAG_EMPTY_BITS
                 }
             }
         }

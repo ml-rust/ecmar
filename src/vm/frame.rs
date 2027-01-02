@@ -384,16 +384,17 @@ impl FrameStack {
 
     /// Pushes `frame` and returns its index. The frame must carry `NO_EXTRAS`.
     #[inline]
-    pub(crate) fn push(&mut self, mut frame: Frame) -> usize {
+    pub(crate) fn push(&mut self, mut frame: Frame) -> Result<usize, EcmaError> {
         frame.extras = NO_EXTRAS;
         let idx = self.raw.len;
         if let Some(slot) = self.buf.get_mut(idx) {
             *slot = frame;
         } else {
             let cap = self.buf.capacity();
-            debug_assert!(idx < cap, "FrameStack::buf reserved capacity exceeded");
             if idx >= cap {
-                return idx;
+                return Err(EcmaError::RangeError(
+                    "Maximum call stack size exceeded".to_owned(),
+                ));
             }
             let old_ptr = self.buf.as_ptr();
             let new_len = self.buf.len().saturating_mul(2).max(idx + 1).min(cap);
@@ -409,7 +410,7 @@ impl FrameStack {
             self.raw.cap = self.buf.len().min(self.max_depth).min(cap);
         }
         self.raw.len = idx + 1;
-        idx
+        Ok(idx)
     }
 
     /// Pops the top frame and recycles its extras.
@@ -436,15 +437,15 @@ impl FrameStack {
     }
 
     /// Pushes a saved frame and reattaches its extras. Returns its index.
-    pub(crate) fn push_saved(&mut self, saved: SavedFrame) -> usize {
-        let idx = self.push(saved.frame);
+    pub(crate) fn push_saved(&mut self, saved: SavedFrame) -> Result<usize, EcmaError> {
+        let idx = self.push(saved.frame)?;
         if let Some(extras) = saved.extras
             && !extras.is_empty()
             && let Some(slot) = self.extras_or_alloc(idx)
         {
             *slot = extras;
         }
-        idx
+        Ok(idx)
     }
 
     /// Returns the extras of frame `idx`, if attached.
@@ -650,6 +651,7 @@ impl<'a> IntoIterator for &'a FrameStack {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -661,9 +663,9 @@ mod tests {
     fn push_pop_tracks_len_and_order() {
         let mut s = FrameStack::with_reserved(2, 4);
         assert!(s.is_empty());
-        assert_eq!(s.push(frame(1)), 0);
-        assert_eq!(s.push(frame(2)), 1);
-        assert_eq!(s.push(frame(3)), 2);
+        assert_eq!(s.push(frame(1)).unwrap(), 0);
+        assert_eq!(s.push(frame(2)).unwrap(), 1);
+        assert_eq!(s.push(frame(3)).unwrap(), 2);
         assert_eq!(s.len(), 3);
         assert_eq!(s.last().map(|f| f.proto_id), Some(3));
         assert_eq!(s[1].proto_id, 2);
@@ -674,11 +676,23 @@ mod tests {
     }
 
     #[test]
+    fn push_past_reserved_capacity_returns_range_error() {
+        let mut s = FrameStack::with_reserved(1, 2);
+        assert_eq!(s.push(frame(1)).unwrap(), 0);
+        assert_eq!(s.push(frame(2)).unwrap(), 1);
+        assert!(matches!(
+            &s.push(frame(3)),
+            Err(EcmaError::RangeError(msg)) if msg == "Maximum call stack size exceeded"
+        ));
+        assert_eq!(s.len(), 2);
+    }
+
+    #[test]
     fn growth_updates_raw_view() {
         let mut s = FrameStack::with_reserved(1, 64);
         let initial_ptr = s.raw.ptr;
         for i in 0..64 {
-            s.push(frame(i));
+            s.push(frame(i)).unwrap();
         }
         assert_eq!(s.raw.len, 64);
         assert_eq!(s.buf.len(), 64);
@@ -694,7 +708,7 @@ mod tests {
     #[test]
     fn extras_are_lazy() {
         let mut s = FrameStack::with_capacity(4);
-        let idx = s.push(frame(0));
+        let idx = s.push(frame(0)).unwrap();
         assert!(s.extras(idx).is_none());
         assert!(s.new_target(idx).is_undefined());
         assert!(!s.has_with(idx));
@@ -709,7 +723,7 @@ mod tests {
     #[test]
     fn extras_are_recycled_and_reset() {
         let mut s = FrameStack::with_capacity(4);
-        let a = s.push(frame(0));
+        let a = s.push(frame(0)).unwrap();
         if let Some(e) = s.extras_or_alloc(a) {
             e.new_target = JsValue::from_int(7);
             e.try_stack.push(TryHandler {
@@ -721,7 +735,7 @@ mod tests {
             });
         }
         s.pop();
-        let b = s.push(frame(1));
+        let b = s.push(frame(1)).unwrap();
         assert!(s.extras(b).is_none());
         let rec = s
             .extras_or_alloc(b)
@@ -734,8 +748,8 @@ mod tests {
     #[test]
     fn nested_frames_get_distinct_extras() {
         let mut s = FrameStack::with_capacity(4);
-        let a = s.push(frame(0));
-        let b = s.push(frame(1));
+        let a = s.push(frame(0)).unwrap();
+        let b = s.push(frame(1)).unwrap();
         if let Some(e) = s.extras_or_alloc(a) {
             e.new_target = JsValue::from_int(1);
         }
@@ -751,7 +765,7 @@ mod tests {
     fn saved_frames_round_trip() {
         let ctx = Handle::new(HeapKind::Context, 3);
         let mut s = FrameStack::with_capacity(4);
-        let idx = s.push(frame(5));
+        let idx = s.push(frame(5)).unwrap();
         s[idx].set_context(Some(ctx));
         if let Some(e) = s.extras_or_alloc(idx) {
             e.with_stack.push(JsValue::from_int(9));
@@ -762,11 +776,11 @@ mod tests {
         assert_eq!(saved.frame.proto_id, 5);
         assert_eq!(saved.frame.extras, NO_EXTRAS);
         assert_eq!(saved.frame.context(), Some(ctx));
-        let back = s.push_saved(saved);
+        let back = s.push_saved(saved).unwrap();
         assert!(s.has_with(back));
         assert_eq!(s[back].context(), Some(ctx));
         s.pop();
-        let again = s.push(frame(6));
+        let again = s.push(frame(6)).unwrap();
         assert!(s.extras(again).is_none());
         assert_eq!(s[again].context(), None);
     }
@@ -776,7 +790,7 @@ mod tests {
         let ctx0 = Handle::new(HeapKind::Context, 0);
         let try_ctx = Handle::new(HeapKind::Context, 7);
         let mut s = FrameStack::with_capacity(4);
-        let idx = s.push(frame(0));
+        let idx = s.push(frame(0)).unwrap();
         assert_eq!(s[idx].context, NO_CONTEXT);
         assert_eq!(s[idx].context(), None);
         s[idx].set_context(Some(ctx0));
@@ -803,11 +817,11 @@ mod tests {
     #[test]
     fn jit_flag_is_visible() {
         let mut s = FrameStack::with_capacity(4);
-        s.push(frame(0));
+        s.push(frame(0)).unwrap();
         assert!(!s.has_jit_frames());
         let mut jf = frame(1);
         jf.flags = FRAME_JIT;
-        s.push(jf);
+        s.push(jf).unwrap();
         assert!(s.has_jit_frames());
         s.pop();
         assert!(!s.has_jit_frames());
