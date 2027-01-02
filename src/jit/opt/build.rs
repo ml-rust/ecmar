@@ -1970,8 +1970,12 @@ fn match_scalar_ctx_for_cb(
     if p_pc >= q_pc {
         return None;
     }
-    let site = cb_sites[0];
-    let call_pc = site.call_pc as usize;
+    let (call_pc, fn_pc_opt, cb_pc) = if let Some(s) = cb_sites.first() {
+        (s.call_pc as usize, Some(s.fn_pc as usize), s.cb_pc as usize)
+    } else {
+        let s = imm_closure_sites.first()?;
+        (s.call_pc as usize, None, s.cb_pc as usize)
+    };
     if call_pc <= p_pc || call_pc >= q_pc {
         return None;
     }
@@ -1979,8 +1983,8 @@ fn match_scalar_ctx_for_cb(
     // `StoreCtx` into the scalarized depth-0 context, or `fn_pc`/`cb_pc`) so a
     // pre-loop deopt can safely resume at `p_pc` and recreate the VM context.
     let pure_prefix = ((p_pc + 1)..call_pc).all(|k| {
-        k == site.fn_pc as usize
-            || k == site.cb_pc as usize
+        fn_pc_opt == Some(k)
+            || k == cb_pc
             || matches!(
                 proto.code[k],
                 OpCode::Nop
