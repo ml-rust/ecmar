@@ -1070,6 +1070,17 @@ pub(crate) struct SpreadPlan {
     pub(crate) copies: Box<[(u16, u16)]>,
 }
 
+/// Cached shape transition and slot copy plan for `Object.assign(dst, src)`.
+#[derive(Debug, Clone)]
+pub(crate) struct AssignPlan {
+    pub(crate) final_shape: ShapeId,
+    #[allow(dead_code)]
+    pub(crate) final_slot_count: u32,
+    pub(crate) proto_epoch: u32,
+    pub(crate) adds_new_keys: bool,
+    pub(crate) copies: Box<[(u16, u16)]>,
+}
+
 /// Cached O(1) result for the realm-level half of `array_species_ok_inner`.
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 #[derive(Clone, Copy)]
@@ -2540,6 +2551,8 @@ pub struct Vm {
     pub(crate) shape_enum_array_indices: Vec<u32>,
     /// Cached `(dst_shape, src_shape) -> SpreadPlan` transitions for fast `{ ...src }`.
     pub(crate) spread_plan_cache: FxHashMap<(ShapeId, ShapeId), SpreadPlan>,
+    /// Cached `(dst_shape, src_shape) -> Option<AssignPlan>` transitions for fast `Object.assign`.
+    pub(crate) assign_plan_cache: FxHashMap<(ShapeId, ShapeId), Option<AssignPlan>>,
     /// Detailed per-function exit and compiled-code lifecycle stats (allocated only when `jit_stats_enabled`).
     #[cfg(feature = "jit")]
     pub(crate) jit_detail_stats: Option<Box<JitDetailStats>>,
@@ -3116,6 +3129,7 @@ impl Vm {
             shape_enum_arrays: Vec::new(),
             shape_enum_array_indices: Vec::new(),
             spread_plan_cache: FxHashMap::default(),
+            assign_plan_cache: FxHashMap::default(),
             #[cfg(feature = "jit")]
             jit_detail_stats: None,
             #[cfg(feature = "jit")]

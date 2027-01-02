@@ -43,8 +43,9 @@ pub(crate) use script_cache::{
 };
 pub(crate) use state::lookup_regexp_results_cache_slice;
 pub(crate) use state::{
-    ArrayPropBag, AsyncContinuation, BuiltinFn, DirectEvalCtx, LastRegExpMatch, NativeCallable,
-    NativeFrameEntry, RegExpMatchMeta, RootedVec, SYMBOL_KEY_PREFIX, format_u64_stack,
+    ArrayPropBag, AssignPlan, AsyncContinuation, BuiltinFn, DirectEvalCtx, LastRegExpMatch,
+    NativeCallable, NativeFrameEntry, RegExpMatchMeta, RootedVec, SYMBOL_KEY_PREFIX,
+    format_u64_stack,
 };
 pub use state::{
     CompiledCodeKind, CompiledFnLifecycle, ConsoleEntry, ConsoleLevel, DEFAULT_MAX_CALL_DEPTH,

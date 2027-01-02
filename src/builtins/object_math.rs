@@ -2159,6 +2159,118 @@ fn to_object_for_assign(vm: &mut Vm, val: JsValue) -> EcmaResult<JsValue> {
     Ok(JsValue::from_handle(obj))
 }
 
+const ASSIGN_PLAN_CACHE_MAX: usize = 1024;
+const ASSIGN_PLAN_MAX_SRC_SLOTS: usize = 16;
+
+/// Applies a cached or freshly built `(target_shape, src_shape)` copy plan.
+/// Returns `Ok(false)` when this pair is ineligible and should fall back.
+fn try_assign_with_plan(
+    vm: &mut Vm,
+    target_h: Handle,
+    target_shape: ShapeId,
+    src_h: Handle,
+    src_shape: ShapeId,
+    src_len: usize,
+) -> EcmaResult<bool> {
+    if src_len > ASSIGN_PLAN_MAX_SRC_SLOTS {
+        return Ok(false);
+    }
+    if let Some(plan_opt) = vm.assign_plan_cache.get(&(target_shape, src_shape)) {
+        if let Some(plan) = plan_opt {
+            if !plan.adds_new_keys || vm.cur_realm.for_in_proto_ver == plan.proto_epoch {
+                vm.heap.copy_object_slots_with_shape(
+                    target_h,
+                    src_h,
+                    plan.final_shape,
+                    Some(&plan.copies),
+                )?;
+                return Ok(true);
+            }
+        } else {
+            return Ok(false);
+        }
+    }
+    let mut src_keys =
+        [crate::atom::PropertyKey::String(crate::atom::Atom(0)); ASSIGN_PLAN_MAX_SRC_SLOTS];
+    let key_count = {
+        let keys = vm.shapes.keys(src_shape);
+        if keys.len() < src_len {
+            return Ok(false);
+        }
+        let mut eligible = true;
+        for (i, k) in keys.iter().take(src_len).enumerate() {
+            match *k {
+                crate::atom::PropertyKey::String(a) => {
+                    if vm
+                        .shapes
+                        .atoms
+                        .str(a)
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_digit)
+                    {
+                        eligible = false;
+                        break;
+                    }
+                    src_keys[i] = *k;
+                }
+                _ => {
+                    eligible = false;
+                    break;
+                }
+            }
+        }
+        if !eligible {
+            if vm.assign_plan_cache.len() >= ASSIGN_PLAN_CACHE_MAX {
+                vm.assign_plan_cache.clear();
+            }
+            vm.assign_plan_cache.insert((target_shape, src_shape), None);
+            return Ok(false);
+        }
+        src_len
+    };
+    let mut cur_shape = target_shape;
+    let mut copies: Vec<(u16, u16)> = Vec::with_capacity(key_count);
+    for (src_slot, &key) in src_keys.iter().take(key_count).enumerate() {
+        if let Some((existing_slot, existing_attrs)) = vm.shapes.find(cur_shape, key) {
+            if !existing_attrs.is_writable_data() {
+                if vm.assign_plan_cache.len() >= ASSIGN_PLAN_CACHE_MAX {
+                    vm.assign_plan_cache.clear();
+                }
+                vm.assign_plan_cache.insert((target_shape, src_shape), None);
+                return Ok(false);
+            }
+            copies.push((existing_slot as u16, src_slot as u16));
+        } else {
+            let (next_shape, new_slot, _) =
+                vm.shapes
+                    .try_transition_key(cur_shape, key, crate::shape::SlotAttrs::DEFAULT)?;
+            cur_shape = next_shape;
+            copies.push((new_slot as u16, src_slot as u16));
+        }
+    }
+    let copies_box = copies.into_boxed_slice();
+    let adds_new_keys = cur_shape != target_shape;
+    let final_slot_count = vm.shapes.keys(cur_shape).len() as u32;
+    let proto_epoch = vm.cur_realm.for_in_proto_ver;
+    vm.heap
+        .copy_object_slots_with_shape(target_h, src_h, cur_shape, Some(&copies_box))?;
+    if vm.assign_plan_cache.len() >= ASSIGN_PLAN_CACHE_MAX {
+        vm.assign_plan_cache.clear();
+    }
+    vm.assign_plan_cache.insert(
+        (target_shape, src_shape),
+        Some(crate::vm::AssignPlan {
+            final_shape: cur_shape,
+            final_slot_count,
+            proto_epoch,
+            adds_new_keys,
+            copies: copies_box,
+        }),
+    );
+    Ok(true)
+}
+
 fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let raw_target = args.first().copied().unwrap_or_else(JsValue::undefined);
     if raw_target.is_nullish() {
@@ -2250,7 +2362,7 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                 .then_some((sobj.shape(), sobj.slot_len() as usize))
             })
         {
-            if src_len == 0 {
+            if src_len == 0 || target_h == src_h {
                 continue;
             }
             let Some(mut target_shape) = vm
@@ -2264,6 +2376,11 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             };
             if target_shape == ShapeId::ROOT {
                 vm.heap.clone_object_slots_into(src_h, target_h, src_shape);
+                continue;
+            }
+            if Some(target_h) != vm.cur_realm.global_this.as_handle()
+                && try_assign_with_plan(vm, target_h, target_shape, src_h, src_shape, src_len)?
+            {
                 continue;
             }
             if src_len <= 8 {
