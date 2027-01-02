@@ -1454,7 +1454,7 @@ pub enum Op {
     },
     /// Direct `Map`/`Set`/`WeakMap` method call after [`Op::CheckCollectionProtoMethod`].
     ///
-    /// For `MapGet`, `MapHas`, `SetHas`, and [`WEAKMAP_GET_BUILTIN_ID`], this lowers to a
+    /// For `MapGet`, `MapHas`, `SetHas`, and `WEAKMAP_GET_BUILTIN_ID`, this lowers to a
     /// pure leaf C call with no frame flush, fuel sync, or error check.
     CollectionCall {
         /// Receiver `Map`, `Set`, or `WeakMap` value.
@@ -1462,9 +1462,9 @@ pub enum Op {
         /// First argument (key/value).
         arg0: ValId,
         /// Optional second argument (value for `Map.prototype.set`, or guarded callee for
-        /// [`WEAKMAP_GET_BUILTIN_ID`]).
+        /// `WEAKMAP_GET_BUILTIN_ID`).
         arg1: Option<ValId>,
-        /// [`crate::ic::BuiltinId`] index, or [`WEAKMAP_GET_BUILTIN_ID`].
+        /// [`crate::ic::BuiltinId`] index, or `WEAKMAP_GET_BUILTIN_ID`.
         builtin_id: u8,
         /// Deopt frame state index.
         frame: u32,
