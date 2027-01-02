@@ -2253,7 +2253,10 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
         vm.is_virtual_alloc_proto_clean()
             || op.is_some_and(|p| {
                 vm.heap.obj(p).is_some_and(|pobj| {
-                    pobj.shape().is_plain() && !pobj.is_dict() && pobj.proto().is_none()
+                    pobj.shape().is_plain()
+                        && !pobj.is_dict()
+                        && !pobj.frozen()
+                        && pobj.proto().is_none()
                 })
             })
     };
@@ -2318,18 +2321,71 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
             && !vm.heap.is_host_collection(src_h)
             && let Some((src_shape, src_len)) = vm.heap.obj(src_h).and_then(|sobj| {
                 (!sobj.is_dict()
+                    && !sobj.has_host_data()
                     && sobj.shape().is_plain_public()
                     && !vm.shapes.has_proto_key(sobj.shape()))
                 .then_some((sobj.shape(), sobj.slot_len() as usize))
             })
         {
-            let target_is_empty = vm
+            if src_len == 0 {
+                continue;
+            }
+            let Some(mut target_shape) = vm
                 .heap
                 .obj(target_h)
-                .is_some_and(|tobj| tobj.shape() == ShapeId::ROOT);
-            if target_is_empty {
+                .filter(|tobj| !tobj.is_dict())
+                .map(|tobj| tobj.shape())
+            else {
+                target_is_plain = false;
+                continue;
+            };
+            if target_shape == ShapeId::ROOT {
                 vm.heap.clone_object_slots_into(src_h, target_h, src_shape);
                 continue;
+            }
+            if src_len <= 8 {
+                let mut keys = [crate::atom::PropertyKey::String(crate::atom::Atom(0)); 8];
+                let mut vals = [JsValue::undefined(); 8];
+                let src_keys = vm.shapes.keys(src_shape);
+                let count = src_len.min(src_keys.len());
+                keys[..count].copy_from_slice(&src_keys[..count]);
+                let mut ok = true;
+                for (i, slot_val) in vals[..count].iter_mut().enumerate() {
+                    if let Some(v) = vm.heap.get_object_slot(src_h, i as u32) {
+                        *slot_val = v;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let mut still_shape = true;
+                    for i in 0..count {
+                        let key = keys[i];
+                        let val = vals[i];
+                        if still_shape
+                            && let Some((existing_slot, attrs)) = vm.shapes.find(target_shape, key)
+                            && attrs.is_writable_data()
+                            && vm
+                                .heap
+                                .set_object_slot_in_place(target_h, existing_slot, val)
+                        {
+                            continue;
+                        }
+                        let _ = vm
+                            .heap
+                            .set_property_key(target_h, key, val, &mut vm.shapes)?;
+                        if let Some(tobj) = vm.heap.obj(target_h)
+                            && !tobj.is_dict()
+                        {
+                            target_shape = tobj.shape();
+                        } else {
+                            still_shape = false;
+                            target_is_plain = false;
+                        }
+                    }
+                    continue;
+                }
             }
             for slot_idx in 0..src_len {
                 let Some(key) = vm.shapes.keys(src_shape).get(slot_idx).copied() else {
@@ -2342,37 +2398,47 @@ fn obj_assign(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVal
                     .heap
                     .set_property_key(target_h, key, val, &mut vm.shapes)?;
             }
-            vm.heap.refresh_fast_meta(target_h);
+            if let Some(tobj) = vm.heap.obj(target_h)
+                && (tobj.is_dict() || !tobj.shape().is_plain())
+            {
+                target_is_plain = false;
+            }
             continue;
         }
         // Slow source may execute getters/proxies and mutate target shape or prototype.
         target_is_plain = false;
-        let keys = if src_h.kind() == HeapKind::Proxy {
-            let raw_keys = crate::builtins::proxy_own_keys(vm, src_h)?;
-            let mut enum_keys = Vec::with_capacity(raw_keys.len());
-            for k in raw_keys {
-                let iter_mark = vm.save_roots();
-                let key_val = key_string_to_js_value(vm, &k)?;
-                vm.push_root(key_val);
-                let desc = crate::builtins::proxy_get_own_descriptor(vm, src_h, key_val)?;
-                vm.push_root(desc);
-                let is_enum = if !desc.is_undefined() {
-                    let enumerable = vm.get_property(desc, "enumerable")?;
-                    vm.is_truthy(enumerable)
-                } else {
-                    false
-                };
-                vm.restore_roots(iter_mark);
-                if is_enum {
-                    enum_keys.push(k);
-                }
-            }
-            enum_keys
+        let src_is_proxy = src_h.kind() == HeapKind::Proxy;
+        let keys = if src_is_proxy {
+            crate::builtins::proxy_own_keys(vm, src_h)?
         } else {
             own_enumerable_keys_with_symbols(vm, *src, src_h)?
         };
         for k in keys {
             let iter_mark = vm.save_roots();
+            // ES262 §20.1.2.1 step 4.c.ii: re-check [[GetOwnProperty]] before [[Get]]
+            // because an earlier getter or trap may have deleted or changed this key.
+            let still_enum = if src_is_proxy {
+                let key_val = key_string_to_js_value(vm, &k)?;
+                vm.push_root(key_val);
+                let desc = crate::builtins::proxy_get_own_descriptor(vm, src_h, key_val)?;
+                vm.push_root(desc);
+                if !desc.is_undefined() {
+                    let enumerable = vm.get_property(desc, "enumerable")?;
+                    vm.is_truthy(enumerable)
+                } else {
+                    false
+                }
+            } else if src_h.kind() == HeapKind::Object {
+                vm.heap
+                    .get_property_descriptor(src_h, &k, &vm.shapes)
+                    .is_some_and(|(_, d)| d.attrs.enumerable)
+            } else {
+                true
+            };
+            if !still_enum {
+                vm.restore_roots(iter_mark);
+                continue;
+            }
             let v = vm.get_property(*src, &k)?;
             vm.push_root(v);
             if target_h.kind() == HeapKind::Object {

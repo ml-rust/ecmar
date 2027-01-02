@@ -4935,6 +4935,23 @@ impl Vm {
                 self.nullish_read_index_error(obj, key),
             ));
         }
+        if let Some(handle) = obj.as_handle()
+            && handle.kind() == HeapKind::Object
+            && let Some(kh) = key.as_handle()
+            && kh.kind() == HeapKind::String
+            && !self.heap.is_host_collection(handle)
+            && let Some(o) = self.heap.obj(handle)
+            && !o.is_dict()
+            && !o.has_host_data()
+            && let Some(atom) = self.heap.string_cached_atom(kh)
+            && let Some(slot) = self.shapes.lookup_key(o.shape(), PropertyKey::String(atom))
+            && !self.shapes.slot_attrs(o.shape(), slot).is_accessor()
+        {
+            return Ok(self
+                .heap
+                .get_object_slot(handle, slot)
+                .unwrap_or_else(JsValue::undefined));
+        }
         let key = if let Some(kh) = key.as_handle()
             && !matches!(
                 kh.kind(),
@@ -5032,7 +5049,15 @@ impl Vm {
                 let name = self.to_property_key(key).into_owned();
                 self.get_prop_ic(obj, &name, u32::MAX, 0)
             }
-            HeapKind::Proxy => crate::builtins::proxy_get(self, handle, key, obj),
+            HeapKind::Proxy => {
+                if let Some(kh) = key.as_handle()
+                    && matches!(kh.kind(), HeapKind::String | HeapKind::Symbol)
+                {
+                    crate::builtins::proxy_get_with_handle(self, handle, kh, obj)
+                } else {
+                    crate::builtins::proxy_get(self, handle, key, obj)
+                }
+            }
             HeapKind::TypedArray => {
                 if let Some(num) = key.as_number() {
                     let num = if num == 0.0 { 0.0 } else { num };

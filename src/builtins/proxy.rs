@@ -327,6 +327,24 @@ fn get_proxy_trap_key(
             }
             return Ok(Some(trap));
         }
+        if let Some(o) = vm.heap.obj(h)
+            && !o.is_dict()
+        {
+            match o.proto() {
+                None => return Ok(None),
+                Some(p)
+                    if Some(p) == vm.cur_realm.object_proto
+                        && vm.heap.obj(p).is_some_and(|pobj| {
+                            !pobj.is_dict()
+                                && pobj.proto().is_none()
+                                && vm.shapes.lookup_key(pobj.shape(), key).is_none()
+                        }) =>
+                {
+                    return Ok(None);
+                }
+                Some(_) => {}
+            }
+        }
     }
     get_proxy_trap_slow(vm, handler, trap_name)
 }
@@ -529,15 +547,17 @@ fn check_get_invariants(
         && let Some(kh) = key.as_handle()
         && kh.kind() == HeapKind::String
     {
-        let pk = vm
-            .heap
-            .string_cached_atom(kh)
-            .map(PropertyKey::String)
-            .or_else(|| {
-                vm.heap
-                    .string_as_flat_str(kh)
-                    .and_then(|s| vm.shapes.atoms.lookup_key(s))
-            });
+        let pk = if let Some(atom) = vm.heap.string_cached_atom(kh) {
+            Some(PropertyKey::String(atom))
+        } else if let Some(s) = vm.heap.string_as_flat_str(kh) {
+            match vm.shapes.atoms.lookup_key(s) {
+                Some(pk) => Some(pk),
+                // A flat string with no interned atom cannot be an own shape key.
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
         if let Some(pk) = pk {
             match vm.shapes.lookup_key(o.shape(), pk) {
                 None => return Ok(()),
@@ -654,8 +674,7 @@ pub(crate) fn proxy_get(
         {
             return proxy_get(vm, th, key, receiver);
         }
-        let args = [target, key, receiver];
-        reflect_get(vm, JsValue::undefined(), &args)
+        reflect_get_already_keyed(vm, target, key, receiver)
     })
 }
 
@@ -701,8 +720,7 @@ pub(crate) fn proxy_get_with_handle(
         {
             return proxy_get(vm, th, key, receiver);
         }
-        let args = [target, key, receiver];
-        reflect_get(vm, JsValue::undefined(), &args)
+        reflect_get_already_keyed(vm, target, key, receiver)
     })
 }
 
@@ -2111,6 +2129,33 @@ fn reflect_get(vm: &mut Vm, _this: JsValue, args: &[JsValue]) -> EcmaResult<JsVa
     let raw_key = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let receiver = args.get(2).copied().unwrap_or(target);
     reflect_get_value(vm, target, raw_key, receiver)
+}
+
+#[inline]
+fn reflect_get_already_keyed(
+    vm: &mut Vm,
+    target: JsValue,
+    key: JsValue,
+    receiver: JsValue,
+) -> EcmaResult<JsValue> {
+    if let Some(th) = target.as_handle()
+        && th.kind() == HeapKind::Object
+        && !vm.heap.is_host_collection(th)
+        && let Some(o) = vm.heap.obj(th)
+        && !o.is_dict()
+        && !o.has_host_data()
+        && let Some(kh) = key.as_handle()
+        && kh.kind() == HeapKind::String
+        && let Some(atom) = vm.heap.string_cached_atom(kh)
+        && let Some(slot) = vm.shapes.lookup_key(o.shape(), PropertyKey::String(atom))
+        && !vm.shapes.slot_attrs(o.shape(), slot).is_accessor()
+    {
+        return Ok(vm
+            .heap
+            .get_object_slot(th, slot)
+            .unwrap_or_else(JsValue::undefined));
+    }
+    reflect_get_value(vm, target, key, receiver)
 }
 
 pub(crate) fn reflect_get_value(
