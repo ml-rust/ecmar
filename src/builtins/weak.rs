@@ -57,6 +57,9 @@ fn install_weak_map(vm: &mut Vm, proto: Handle) -> EcmaResult<()> {
     ];
     for (name, f, len) in methods {
         let val = vm.alloc_builtin(f)?;
+        if name == "get" {
+            vm.cur_realm.weakmap_get_bits = val.to_bits();
+        }
         crate::builtins::intl::set_fn_meta(vm, val, name, len)?;
         let _ = vm
             .heap
@@ -243,7 +246,7 @@ fn wm_get(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     let Some(kh) = args.first().copied().and_then(JsValue::as_handle) else {
         return Ok(JsValue::undefined());
     };
-    let found = wm.entries.get(&kh).copied();
+    let found = wm.entries.get(&kh);
     Ok(found.unwrap_or_else(JsValue::undefined))
 }
 
@@ -270,6 +273,7 @@ fn wm_set(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<JsValue> {
     if let Some(wm) = vm.heap.weak_map_mut(h) {
         wm.entries.insert(kh, val);
     }
+    vm.heap.sync_weak_map_cell(h);
     Ok(this)
 }
 
@@ -287,7 +291,7 @@ fn wm_get_or_insert(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     )?;
     let default_val = args.get(1).copied().unwrap_or_else(JsValue::undefined);
     let existing = match vm.heap.weak_map(h) {
-        Some(wm) => wm.entries.get(&kh).copied(),
+        Some(wm) => wm.entries.get(&kh),
         _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
     };
     if let Some(v) = existing {
@@ -297,6 +301,7 @@ fn wm_get_or_insert(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> EcmaResult<
     if let Some(wm) = vm.heap.weak_map_mut(h) {
         wm.entries.insert(kh, default_val);
     }
+    vm.heap.sync_weak_map_cell(h);
     Ok(default_val)
 }
 
@@ -316,7 +321,7 @@ fn wm_get_or_insert_computed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
         ));
     }
     let existing = match vm.heap.weak_map(h) {
-        Some(wm) => wm.entries.get(&kh).copied(),
+        Some(wm) => wm.entries.get(&kh),
         _ => return Err(EcmaError::TypeError("Expected WeakMap receiver".into())),
     };
     if let Some(v) = existing {
@@ -338,6 +343,7 @@ fn wm_get_or_insert_computed(vm: &mut Vm, this: JsValue, args: &[JsValue]) -> Ec
     if let Some(wm) = vm.heap.weak_map_mut(h) {
         wm.entries.insert(kh, value);
     }
+    vm.heap.sync_weak_map_cell(h);
     Ok(value)
 }
 

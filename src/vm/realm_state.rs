@@ -112,6 +112,8 @@ pub(crate) struct RealmState {
     pub(crate) async_generator_fn_proto: Option<Handle>,
     /// Cached `WeakMap.prototype` handle.
     pub(crate) weak_map_proto: Option<Handle>,
+    /// Raw NaN-boxed `JsValue` bits of built-in `WeakMap.prototype.get` (`0` when unset).
+    pub(crate) weakmap_get_bits: u64,
     /// Cached `WeakSet.prototype` handle.
     pub(crate) weak_set_proto: Option<Handle>,
     /// Cached `WeakRef.prototype` handle.
@@ -239,6 +241,7 @@ impl RealmState {
             async_generator_proto: None,
             async_generator_fn_proto: None,
             weak_map_proto: None,
+            weakmap_get_bits: 0,
             weak_set_proto: None,
             weak_ref_proto: None,
             finalization_registry_proto: None,

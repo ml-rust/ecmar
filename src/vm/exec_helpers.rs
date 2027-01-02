@@ -9430,6 +9430,7 @@ impl Vm {
         let builtin_fn_bits = self.cur_realm.builtin_fn_bits;
         let fn_call_bits = self.cur_realm.fn_call_bits;
         let fn_apply_bits = self.cur_realm.fn_apply_bits;
+        let weakmap_get_bits = self.cur_realm.weakmap_get_bits;
         let global_this_bits = self.cur_realm.global_this.to_bits();
         let alloc = self
             .heap
@@ -9443,6 +9444,7 @@ impl Vm {
             builtin_fn_bits,
             fn_call_bits,
             fn_apply_bits,
+            weakmap_get_bits,
             global_epoch_ptr,
             global_struct_epoch_ptr,
             scalar_repl_ver_ptr,
@@ -9501,6 +9503,7 @@ impl Vm {
         let builtin_fn_bits = self.cur_realm.builtin_fn_bits;
         let fn_call_bits = self.cur_realm.fn_call_bits;
         let fn_apply_bits = self.cur_realm.fn_apply_bits;
+        let weakmap_get_bits = self.cur_realm.weakmap_get_bits;
         let global_this_bits = self.cur_realm.global_this.to_bits();
         let object_proto = self
             .cur_realm
@@ -9536,6 +9539,7 @@ impl Vm {
             ctx.builtin_fn_bits = builtin_fn_bits;
             ctx.fn_call_bits = fn_call_bits;
             ctx.fn_apply_bits = fn_apply_bits;
+            ctx.weakmap_get_bits = weakmap_get_bits;
             ctx.global_this_bits = global_this_bits;
             ctx.alloc.object_proto = object_proto;
             ctx.alloc.array_proto = array_proto;
@@ -9614,6 +9618,7 @@ impl Vm {
                 self.cur_realm.builtin_fn_bits,
                 self.cur_realm.fn_call_bits,
                 self.cur_realm.fn_apply_bits,
+                self.cur_realm.weakmap_get_bits,
                 self.cur_realm
                     .object_proto
                     .map_or(0, |h| u64::from(h.index())),
@@ -9681,6 +9686,7 @@ impl Vm {
             builtin_fn_bits,
             fn_call_bits,
             fn_apply_bits,
+            weakmap_get_bits,
             object_proto,
             string_proto_idx,
             symbol_proto_idx,
@@ -9709,6 +9715,7 @@ impl Vm {
             ctx.builtin_fn_bits = builtin_fn_bits;
             ctx.fn_call_bits = fn_call_bits;
             ctx.fn_apply_bits = fn_apply_bits;
+            ctx.weakmap_get_bits = weakmap_get_bits;
             ctx.alloc.object_proto = object_proto;
             ctx.obj_has_own_prop_bits = obj_has_own_prop_bits;
             ctx.object_proto_clean = object_proto_clean;
@@ -11547,6 +11554,7 @@ impl Vm {
             builtin_fn_bits: self.cur_realm.builtin_fn_bits,
             fn_call_bits: self.cur_realm.fn_call_bits,
             fn_apply_bits: self.cur_realm.fn_apply_bits,
+            weakmap_get_bits: self.cur_realm.weakmap_get_bits,
             last_bound_call: crate::ic::BoundCallIc::EMPTY,
             direct_targets_ptr,
             direct_targets_len,

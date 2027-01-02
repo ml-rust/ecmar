@@ -764,7 +764,7 @@ pub(crate) fn visit_cell_edges<V: CellEdgeVisitor>(
             if !visitor.is_full() {
                 let payload_idx = arena.read(cell, PAYLOAD_INDEX_OFFSET) as u32;
                 if let Some(wm) = tables.weak_maps.get(payload_idx) {
-                    for (&k, &v) in &wm.entries {
+                    for (k, v) in wm.entries.iter() {
                         visit_handle(visitor, EdgeDesc::Internal("weak_map_key"), k);
                         visit_js_value(visitor, EdgeDesc::Internal("weak_map_val"), v);
                     }
@@ -1094,7 +1094,7 @@ impl GcHost for HeapGcHost<'_> {
             let Some(wm) = self.tables.weak_maps.get(payload_idx) else {
                 continue;
             };
-            for (&key_h, &val) in &wm.entries {
+            for (key_h, val) in wm.entries.iter() {
                 let Some(val_h) = val.as_handle() else {
                     continue;
                 };

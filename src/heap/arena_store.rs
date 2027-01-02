@@ -181,6 +181,15 @@ pub const TA_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
 /// Total word size of a `TypedArray` arena cell (`header + payload_idx + data_ptr`).
 pub const TA_CELL_WORDS: u32 = HEADER_WORDS + 2;
 
+/// Body word offset of the cached flat table pointer (`*const WeakMapSlot`) on a `WeakMap` cell.
+pub const WEAKMAP_ENTRIES_PTR_OFFSET: u32 = HEADER_WORDS + 1;
+
+/// Body word offset of the cached flat table mask (`capacity - 1`) on a `WeakMap` cell.
+pub const WEAKMAP_MASK_OFFSET: u32 = HEADER_WORDS + 2;
+
+/// Total word size of a `WeakMap` arena cell (`header + payload_idx + entries_ptr + mask`).
+pub const WEAKMAP_CELL_WORDS: u32 = HEADER_WORDS + 3;
+
 /// Body word offset of the cached element slice pointer (`u64`) on an `Array` cell.
 pub const ARRAY_DATA_PTR_OFFSET: u32 = HEADER_WORDS + 1;
 

@@ -11393,9 +11393,16 @@ impl<'a> LowerState<'a> {
                     .ins()
                     .load(types::I64, flags_mem, slot_hdr, slot_off);
                 if *builtin_id == super::WEAKMAP_GET_BUILTIN_ID {
-                    // Callee identity is verified live in `jit_weakmap_get_direct` so this
-                    // stays multi-realm safe without extending `JitContext`.
-                    builder.ins().jump(done_blk, &[]);
+                    let expected = builder.ins().load(
+                        types::I64,
+                        flags_mem,
+                        self.ctx_ptr,
+                        offset_of!(JitContext, weakmap_get_bits) as i32,
+                    );
+                    let expected_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, expected, 0);
+                    let method_eq = builder.ins().icmp(IntCC::Equal, loaded, expected);
+                    let ok_final = builder.ins().band(expected_nz, method_eq);
+                    builder.ins().brif(ok_final, done_blk, &[], fail_blk, &[]);
                 } else {
                     let off = (offset_of!(JitContext, builtin_fn_bits)
                         + usize::from(*builtin_id) * 8) as i32;
@@ -11471,33 +11478,99 @@ impl<'a> LowerState<'a> {
                     );
                     builder.inst_results(call)[0]
                 } else if b_id == super::WEAKMAP_GET_BUILTIN_ID {
-                    let Some(callee_id) = arg1 else {
-                        return false;
-                    };
-                    let Some((cv, cr)) = self.get_val(*callee_id) else {
-                        return false;
-                    };
-                    let cb = self.box_to_i64(builder, cv, cr);
-                    let fn_ptr = builder.ins().load(
+                    let _ = arg1;
+                    let _ = frame;
+                    // Inline open-addressed flat table probe; `CheckCollectionCall` has already
+                    // verified that `recv` is a `HeapKind::WeakMap` and `WeakMap.prototype.get`
+                    // is the intact built-in.
+                    let probe_init_blk = builder.create_block();
+                    let loop_hdr_blk = builder.create_block();
+                    let idx_param = builder.append_block_param(loop_hdr_blk, types::I32);
+                    let check_empty_blk = builder.create_block();
+                    let next_blk = builder.create_block();
+                    let done_blk = builder.create_block();
+                    let out_param = builder.append_block_param(done_blk, types::I64);
+
+                    let undef = builder.ins().iconst(types::I64, TAG_UNDEFINED);
+                    let hi = builder.ins().ushr_imm_u(a0b, 48);
+                    let is_handle = builder.ins().icmp_imm_s(IntCC::Equal, hi, 0xfffd);
+                    builder.ins().brif(
+                        is_handle,
+                        probe_init_blk,
+                        &[],
+                        done_blk,
+                        &[BlockArg::Value(undef)],
+                    );
+
+                    builder.switch_to_block(probe_init_blk);
+                    let wm_cell = builder.ins().ireduce(types::I32, rb);
+                    let wm_hdr = self.emit_arena_hdr(builder, wm_cell);
+                    let entries_ptr = builder.ins().load(
                         self.ptr_ty,
-                        flags_mem,
-                        self.helpers_ptr,
-                        offset_of!(JitHelpers, weakmap_get) as i32,
+                        MemFlagsData::trusted(),
+                        wm_hdr,
+                        (crate::heap::arena_store::WEAKMAP_ENTRIES_PTR_OFFSET * 8) as i32,
                     );
-                    let call = builder.ins().call_indirect(
-                        self.ctx_val_3_sig,
-                        fn_ptr,
-                        &[self.ctx_ptr, cb, rb, a0b],
+                    let ptr_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, entries_ptr, 0);
+                    let mask = builder.ins().load(
+                        types::I32,
+                        MemFlagsData::trusted(),
+                        wm_hdr,
+                        (crate::heap::arena_store::WEAKMAP_MASK_OFFSET * 8) as i32,
                     );
-                    let res = builder.inst_results(call)[0];
-                    let ok_blk = builder.create_block();
-                    let fail_blk = builder.create_block();
-                    builder.set_cold_block(fail_blk);
-                    let fast_ok = builder.ins().icmp_imm_s(IntCC::NotEqual, res, TAG_EMPTY);
-                    builder.ins().brif(fast_ok, ok_blk, &[], fail_blk, &[]);
-                    self.fill_cold_deopt_block_kind(builder, fail_blk, *frame, DeoptKind::Other);
-                    builder.switch_to_block(ok_blk);
-                    res
+                    let key_cell = builder.ins().ireduce(types::I32, a0b);
+                    let key_nz = builder.ins().icmp_imm_s(IntCC::NotEqual, key_cell, 0);
+                    let can_probe = builder.ins().band(ptr_nz, key_nz);
+                    let mult = builder.ins().iconst(types::I32, i64::from(0x9e37_79b1_u32));
+                    let h = builder.ins().imul(key_cell, mult);
+                    let init_idx = builder.ins().band(h, mask);
+                    builder.ins().brif(
+                        can_probe,
+                        loop_hdr_blk,
+                        &[BlockArg::Value(init_idx)],
+                        done_blk,
+                        &[BlockArg::Value(undef)],
+                    );
+
+                    builder.switch_to_block(loop_hdr_blk);
+                    let idx_ext = self.idx_to_ptr(builder, idx_param);
+                    let slot_off = builder.ins().ishl_imm_s(idx_ext, 4);
+                    let slot_ptr = builder.ins().iadd(entries_ptr, slot_off);
+                    let k = builder
+                        .ins()
+                        .load(types::I32, MemFlagsData::trusted(), slot_ptr, 0);
+                    let hit_val =
+                        builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), slot_ptr, 8);
+                    let is_hit = builder.ins().icmp(IntCC::Equal, k, key_cell);
+                    builder.ins().brif(
+                        is_hit,
+                        done_blk,
+                        &[BlockArg::Value(hit_val)],
+                        check_empty_blk,
+                        &[],
+                    );
+
+                    builder.switch_to_block(check_empty_blk);
+                    let is_empty = builder.ins().icmp_imm_s(IntCC::Equal, k, 0);
+                    builder.ins().brif(
+                        is_empty,
+                        done_blk,
+                        &[BlockArg::Value(undef)],
+                        next_blk,
+                        &[],
+                    );
+
+                    builder.switch_to_block(next_blk);
+                    let next_raw = builder.ins().iadd_imm_s(idx_param, 1);
+                    let next_idx = builder.ins().band(next_raw, mask);
+                    builder
+                        .ins()
+                        .jump(loop_hdr_blk, &[BlockArg::Value(next_idx)]);
+
+                    builder.switch_to_block(done_blk);
+                    out_param
                 } else if b_id == BuiltinId::MapSet.index() as u8 {
                     let Some(a1_id) = arg1 else {
                         return false;

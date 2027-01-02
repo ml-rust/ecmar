@@ -2361,11 +2361,263 @@ pub struct JsProxy {
     pub private_bag: Option<Handle>,
 }
 
+const WEAK_MAP_TOMBSTONE: u32 = u32::MAX;
+
+/// Single 16-byte open-addressed slot inside [`WeakMapTable`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WeakMapSlot {
+    /// Arena cell index of the weak key (`0` = empty, `u32::MAX` = tombstone).
+    pub key_cell: u32,
+    /// `HeapKind` discriminant of the weak key (zero-extended `u8`).
+    pub key_kind: u32,
+    /// Raw NaN-boxed `JsValue` bits for the associated value.
+    pub value_bits: u64,
+}
+
+impl WeakMapSlot {
+    /// Empty sentinel slot.
+    pub const EMPTY: Self = Self {
+        key_cell: 0,
+        key_kind: 0,
+        value_bits: 0,
+    };
+
+    #[inline]
+    fn key_handle(self) -> Option<Handle> {
+        let kind = arena_store::heap_kind_from_u8(self.key_kind as u8)?;
+        Some(Handle::new(kind, self.key_cell))
+    }
+}
+
+/// Flat open-addressed power-of-2 hash table for `JsWeakMap`.
+///
+/// Always maintains at least 1 genuinely empty (`key_cell == 0`) slot when non-empty
+/// so inline JIT linear-probing loops are guaranteed to terminate.
+#[derive(Debug, Clone, Default)]
+pub struct WeakMapTable {
+    slots: Box<[WeakMapSlot]>,
+    live: usize,
+    tombstones: usize,
+}
+
+impl WeakMapTable {
+    #[inline]
+    const fn hash_cell(cell: u32) -> u32 {
+        cell.wrapping_mul(0x9e37_79b1)
+    }
+
+    /// Returns the number of live entries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live
+    }
+
+    /// Returns `true` if the table has no live entries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+
+    /// Returns `(entries_ptr, mask)` for caching in the `WeakMap` arena cell.
+    /// When empty/unallocated, returns `(null, 0)`.
+    #[inline]
+    pub fn raw_parts(&self) -> (*const WeakMapSlot, u32) {
+        if self.slots.is_empty() {
+            (std::ptr::null(), 0)
+        } else {
+            (self.slots.as_ptr(), (self.slots.len() - 1) as u32)
+        }
+    }
+
+    /// Looks up the value associated with `key`.
+    #[inline]
+    pub fn get(&self, key: &Handle) -> Option<JsValue> {
+        let len = self.slots.len();
+        if len == 0 {
+            return None;
+        }
+        let target = key.index();
+        if target == 0 || target == WEAK_MAP_TOMBSTONE {
+            return None;
+        }
+        let mask = len - 1;
+        let mut idx = (Self::hash_cell(target) as usize) & mask;
+        loop {
+            // SAFETY: `idx` is masked to `0..len`.
+            let slot = self.slots[idx];
+            if slot.key_cell == target {
+                return Some(JsValue::from_bits(slot.value_bits));
+            }
+            if slot.key_cell == 0 {
+                return None;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Returns `true` if `key` is present in the table.
+    #[inline]
+    pub fn contains_key(&self, key: &Handle) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Inserts or updates `(key, val)`, returning the previous value if present.
+    pub fn insert(&mut self, key: Handle, val: JsValue) -> Option<JsValue> {
+        let target = key.index();
+        debug_assert!(target != 0 && target != WEAK_MAP_TOMBSTONE);
+        if self.slots.is_empty() || (self.live + self.tombstones + 1) * 4 >= self.slots.len() * 3 {
+            let new_cap = if self.slots.is_empty() {
+                8
+            } else if self.live * 2 >= self.slots.len() {
+                self.slots.len() * 2
+            } else {
+                self.slots.len()
+            };
+            self.rehash(new_cap);
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (Self::hash_cell(target) as usize) & mask;
+        let mut first_tombstone: Option<usize> = None;
+        loop {
+            let slot = self.slots[idx];
+            if slot.key_cell == target {
+                let old = JsValue::from_bits(slot.value_bits);
+                self.slots[idx].value_bits = val.to_bits();
+                return Some(old);
+            }
+            if slot.key_cell == 0 {
+                let dst = first_tombstone.unwrap_or(idx);
+                if first_tombstone.is_some() {
+                    self.tombstones -= 1;
+                }
+                self.slots[dst] = WeakMapSlot {
+                    key_cell: target,
+                    key_kind: key.kind() as u32,
+                    value_bits: val.to_bits(),
+                };
+                self.live += 1;
+                return None;
+            }
+            if slot.key_cell == WEAK_MAP_TOMBSTONE && first_tombstone.is_none() {
+                first_tombstone = Some(idx);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Removes `key` from the table, returning its value if present.
+    /// Converts the slot to a tombstone in-place without reallocating.
+    pub fn remove(&mut self, key: &Handle) -> Option<JsValue> {
+        if self.live == 0 || self.slots.is_empty() {
+            return None;
+        }
+        let target = key.index();
+        if target == 0 || target == WEAK_MAP_TOMBSTONE {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (Self::hash_cell(target) as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.key_cell == target {
+                let old = JsValue::from_bits(slot.value_bits);
+                self.slots[idx] = WeakMapSlot {
+                    key_cell: WEAK_MAP_TOMBSTONE,
+                    key_kind: 0,
+                    value_bits: 0,
+                };
+                self.live -= 1;
+                if self.live == 0 {
+                    self.slots.fill(WeakMapSlot::EMPTY);
+                    self.tombstones = 0;
+                } else {
+                    self.tombstones += 1;
+                }
+                return Some(old);
+            }
+            if slot.key_cell == 0 {
+                return None;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Retains only entries satisfying `keep(key, val)`.
+    /// Converts dead entries to tombstones in-place without reallocating so cached
+    /// `(entries_ptr, mask)` words in the arena cell remain valid across GC sweeps.
+    pub fn retain(&mut self, mut keep: impl FnMut(&Handle, &mut JsValue) -> bool) {
+        if self.live == 0 {
+            return;
+        }
+        let mut removed = 0usize;
+        for slot in &mut self.slots {
+            if slot.key_cell != 0 && slot.key_cell != WEAK_MAP_TOMBSTONE {
+                let Some(k) = slot.key_handle() else {
+                    slot.key_cell = WEAK_MAP_TOMBSTONE;
+                    slot.key_kind = 0;
+                    slot.value_bits = 0;
+                    removed += 1;
+                    continue;
+                };
+                let mut v = JsValue::from_bits(slot.value_bits);
+                if !keep(&k, &mut v) {
+                    slot.key_cell = WEAK_MAP_TOMBSTONE;
+                    slot.key_kind = 0;
+                    slot.value_bits = 0;
+                    removed += 1;
+                } else {
+                    slot.value_bits = v.to_bits();
+                }
+            }
+        }
+        if removed > 0 {
+            self.live -= removed;
+            if self.live == 0 {
+                self.slots.fill(WeakMapSlot::EMPTY);
+                self.tombstones = 0;
+            } else {
+                self.tombstones += removed;
+            }
+        }
+    }
+
+    /// Iterates over all live `(key, value)` pairs.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (Handle, JsValue)> + '_ {
+        self.slots.iter().filter_map(|slot| {
+            if slot.key_cell != 0 && slot.key_cell != WEAK_MAP_TOMBSTONE {
+                let k = slot.key_handle()?;
+                Some((k, JsValue::from_bits(slot.value_bits)))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two() && new_cap >= 8);
+        let mut new_slots = vec![WeakMapSlot::EMPTY; new_cap].into_boxed_slice();
+        let mask = new_cap - 1;
+        for &slot in &self.slots {
+            if slot.key_cell != 0 && slot.key_cell != WEAK_MAP_TOMBSTONE {
+                let mut idx = (Self::hash_cell(slot.key_cell) as usize) & mask;
+                while new_slots[idx].key_cell != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = slot;
+            }
+        }
+        self.slots = new_slots;
+        self.tombstones = 0;
+    }
+}
+
 /// ECMAScript `WeakMap` holding weak object keys.
 #[derive(Debug, Clone, Default)]
 pub struct JsWeakMap {
-    /// Weak key handle and associated value pairs.
-    pub entries: FxHashMap<Handle, JsValue>,
+    /// Weak key handle and associated value pairs stored in a flat open-addressed table.
+    pub entries: WeakMapTable,
 }
 
 /// ECMAScript `WeakSet` holding weak object values.
@@ -3932,6 +4184,22 @@ impl Heap {
         res
     }
 
+    /// Refreshes the cached flat table `(entries_ptr, mask)` words in a `WeakMap` arena cell.
+    #[inline]
+    pub fn sync_weak_map_cell(&mut self, h: Handle) {
+        let cell = h.index();
+        let payload_idx = self.gc.read(cell, arena_store::PAYLOAD_INDEX_OFFSET) as u32;
+        let (ptr, mask) = self
+            .tables
+            .weak_maps
+            .get(payload_idx)
+            .map_or((std::ptr::null(), 0u32), |wm| wm.entries.raw_parts());
+        self.gc
+            .write_raw(cell, arena_store::WEAKMAP_ENTRIES_PTR_OFFSET, ptr as u64);
+        self.gc
+            .write_raw(cell, arena_store::WEAKMAP_MASK_OFFSET, u64::from(mask));
+    }
+
     /// Helper for allocating any side-table-backed cell.
     #[inline]
     fn alloc_payload_cell(
@@ -4478,11 +4746,28 @@ impl Heap {
             }
             HeapObject::WeakMap(w) => {
                 let proto = self.default_protos.weak_map;
+                let (ptr, mask) = w.entries.raw_parts();
                 let idx = self.tables.weak_maps.alloc(w);
-                self.alloc_payload_cell(HeapKind::WeakMap, idx, proto, side_cost)
-                    .inspect_err(|_| {
+                let init = CellInit::new(HeapKind::WeakMap as u8).with_proto(proto);
+                match self.alloc_arena_cell(arena_store::WEAKMAP_CELL_WORDS, init) {
+                    Ok(cell) => {
+                        self.gc
+                            .write_raw(cell, arena_store::PAYLOAD_INDEX_OFFSET, idx as u64);
+                        self.gc.write_raw(
+                            cell,
+                            arena_store::WEAKMAP_ENTRIES_PTR_OFFSET,
+                            ptr as u64,
+                        );
+                        self.gc
+                            .write_raw(cell, arena_store::WEAKMAP_MASK_OFFSET, u64::from(mask));
+                        self.side_bytes = self.side_bytes.saturating_add(side_cost);
+                        Ok(Handle::new(HeapKind::WeakMap, cell))
+                    }
+                    Err(e) => {
                         self.tables.weak_maps.free(idx);
-                    })
+                        Err(e)
+                    }
+                }
             }
             HeapObject::WeakSet(w) => {
                 let proto = self.default_protos.weak_set;
@@ -8950,7 +9235,7 @@ mod tests {
         for _ in 0..CHAIN_LEN {
             keys.push(heap.alloc_object(None)?);
         }
-        let mut entries = FxHashMap::default();
+        let mut entries = WeakMapTable::default();
         for pair in keys.windows(2) {
             if let [k, v] = pair {
                 entries.insert(*k, JsValue::from_handle(*v));

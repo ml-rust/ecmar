@@ -10726,7 +10726,7 @@ impl Vm {
                 let Some(wm) = tables.weak_maps.get(payload_idx) else {
                     continue;
                 };
-                for (&key_h, &val) in &wm.entries {
+                for (key_h, val) in wm.entries.iter() {
                     let Some(val_h) = val.as_handle() else {
                         continue;
                     };

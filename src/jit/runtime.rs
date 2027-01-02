@@ -170,6 +170,8 @@ pub struct JitContext {
     pub fn_call_bits: u64,
     /// Raw NaN-boxed `JsValue` bits of built-in `Function.prototype.apply` (`0` when unset).
     pub fn_apply_bits: u64,
+    /// Raw NaN-boxed `JsValue` bits of built-in `WeakMap.prototype.get` (`0` when unset).
+    pub weakmap_get_bits: u64,
     /// Most recently observed monomorphic `BoundFn` target for zero-recompile rebinding.
     ///
     /// Cleared on GC sweep so it never retains dead handles across collections.
@@ -343,6 +345,7 @@ impl JitContext {
         builtin_fn_bits: [u64; crate::ic::BUILTIN_ID_COUNT],
         fn_call_bits: u64,
         fn_apply_bits: u64,
+        weakmap_get_bits: u64,
         global_epoch_ptr: *const u64,
         global_struct_epoch_ptr: *const u64,
         scalar_repl_ver_ptr: *const u32,
@@ -405,6 +408,7 @@ impl JitContext {
             builtin_fn_bits,
             fn_call_bits,
             fn_apply_bits,
+            weakmap_get_bits,
             last_bound_call: crate::ic::BoundCallIc::EMPTY,
             direct_targets_ptr: std::ptr::null(),
             direct_targets_len: 0,
@@ -8303,7 +8307,6 @@ pub(crate) extern "C" fn jit_weakmap_get_direct(
     };
     wm.entries
         .get(&kh)
-        .copied()
         .unwrap_or_else(JsValue::undefined)
         .to_bits()
 }
